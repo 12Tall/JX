@@ -103,7 +103,7 @@ console.log(even(1000000));
 
 ### 结构体与多文件模块
 
-以下示例请使用当前源码构建的 JX，已发布的 `v0.1.2` 不含这些语法。[geometry.jx](examples/modules/geometry.jx) 导出结构体 `Point`、构造函数 `point` 和计数器 `created`。[main.jx](examples/modules/main.jx) 通过相对路径导入它们，修改别名的字段，并读取最新计数：
+以下示例需要 JX `v0.1.3` 或更高版本。[geometry.jx](examples/modules/geometry.jx) 导出结构体 `Point`、构造函数 `point` 和计数器 `created`。[main.jx](examples/modules/main.jx) 通过相对路径导入它们，修改别名的字段，并读取最新计数：
 
 ```sh
 "$jx" examples/modules/main.jx                       # 42 1 true
