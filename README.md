@@ -113,7 +113,9 @@ console.log(even(1000000));
 
 当前源码在同一份 `.jx` 中支持动态对象字面量和具名 `struct`，可用 `fn` 或 `function` 声明函数。模块使用相对路径导入，拒绝循环依赖。详见[语法说明与操作手册](docs/manual.md)。
 
-### 源码新特性（v0.1.3 之后）
+### v0.1.4 新特性与迁移
+
+**不兼容变更**：JX 不再加载 `.js`，源文件及模块统一用 `.jx`。迁移时还需检查导入路径、整数溢出、布尔条件和字符串拼接。详见[操作手册](docs/manual.md)。
 
 用默认参数、字段简写和解构声明即可完成对象构造与取值：
 
@@ -124,7 +126,7 @@ const { x, y: height } = point(7);
 print(`坐标：${x}, ${height}`); // 坐标：7, 7
 ```
 
-[完整示例](examples/modules/unpack.jx)演示了导入别名 `import { pair as makePair } from "./pairs";` 和数组交换 `[a, b] = [b, a];`。还支持语句级 `i++`、`i--`。`==`、`!=` 是严格比较短写。**迁移注意**：条件必须为布尔值；字符串与其他类型拼接请用模板或 `String(value)`。
+[完整示例](examples/modules/unpack.jx)演示了导入别名 `import { pair as makePair } from "./pairs";` 和数组交换 `[a, b] = [b, a];`。还支持语句级 `i++`、`i--`。`==`、`!=` 是严格比较短写。条件必须为布尔值；字符串与其他类型拼接请用模板或 `String(value)`。
 
 ### MVP 的边界
 
