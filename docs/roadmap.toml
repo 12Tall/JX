@@ -31,3 +31,6 @@ loops_break_and_continue = "实现 while、break 和 continue，用循环版奇�
 ["扩展严格 AOT"]
 native_and_vm_agree_on_control_flow = "让严格 AOT 覆盖分支和循环，逐例核对 VM 与原生输出"
 native_and_vm_agree_on_recursive_calls = "支持静态递归函数，用相同输入核对递归结果"
+
+["定长数组与系统基础"]
+arrays_indexing_and_bounds_checking = "定长数组字面量、索引读写、.length 与双端边界检查"

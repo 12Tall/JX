@@ -4,7 +4,7 @@ use crate::syntax::{Param, Statement, Stmt};
 use crate::value::Type;
 use std::collections::HashMap;
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub struct Local {
     pub index: usize,
     pub ty: Type,
@@ -27,7 +27,7 @@ impl<'a> Scope<'a> {
             slots: parent.map_or(0, |s| s.slots),
         };
         for p in params {
-            scope.define(&p.name, p.ty, true);
+            scope.define(&p.name, p.ty.clone(), true);
         }
         for stmt in body {
             if let Statement::Define(p, _, _) = &stmt.kind {
@@ -48,7 +48,7 @@ impl<'a> Scope<'a> {
         let mut scope = Some(self);
         while let Some(current) = scope {
             if let Some(entry) = current.names.get(name) {
-                return entry.map(Some).ok_or_else(|| {
+                return entry.clone().map(Some).ok_or_else(|| {
                     pos.error(format!("cannot access '{name}' before initialization"))
                 });
             }

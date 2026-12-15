@@ -1,7 +1,7 @@
 //! Stack bytecode for the interpreter. JX calls use explicit frames, not the Rust call stack.
 use crate::lexer::{Pos, Result};
 use crate::scope::Scope;
-use crate::syntax::{Expr, Expression, Param, Statement, Stmt};
+use crate::syntax::{Expr, Expression, Mode, Param, Statement, Stmt};
 use crate::value::{Type, Value};
 use std::collections::HashMap;
 use std::io::Write;
@@ -22,6 +22,11 @@ enum Op {
     Discard,
     Print(usize),
     Fail(String),
+    MakeArray(usize),
+    Index,
+    ReadIndexForUpdate,
+    Property(String),
+    AssignIndex,
     Call {
         name: String,
         argc: usize,
@@ -87,6 +92,21 @@ impl Compiler {
                 self.patch(end);
                 return;
             }
+            Expression::Array(elements) => {
+                for elem in elements {
+                    self.expr(scope, elem, false);
+                }
+                Op::MakeArray(elements.len())
+            }
+            Expression::Index(target, idx) => {
+                self.expr(scope, target, false);
+                self.expr(scope, idx, false);
+                Op::Index
+            }
+            Expression::Property(target, prop) => {
+                self.expr(scope, target, false);
+                Op::Property(prop.clone())
+            }
             Expression::Call(name, args) => match scope.lookup(name, pos) {
                 Err(e) => Op::Fail(e.message),
                 Ok(Some(_)) => Op::Fail(format!("'{name}' is not callable")),
@@ -123,9 +143,9 @@ impl Compiler {
                 // Keep the initializer's value on the stack as the next local slot.
                 self.expr(scope, expr, false);
                 if p.ty != Type::Dynamic {
-                    self.emit(pos, Op::Cast(p.ty));
+                    self.emit(pos, Op::Cast(p.ty.clone()));
                 }
-                scope.define(&p.name, p.ty, *mutable);
+                scope.define(&p.name, p.ty.clone(), *mutable);
             }
             Statement::Assign(name, expr) => {
                 self.expr(scope, expr, false);
@@ -136,6 +156,23 @@ impl Compiler {
                     Err(e) => Op::Fail(e.message),
                 };
                 self.emit(pos, op);
+            }
+            Statement::AssignIndex {
+                target,
+                index,
+                rhs,
+                update,
+            } => {
+                self.expr(scope, target, false);
+                self.expr(scope, index, false);
+                if let Some(update) = update {
+                    self.emit(update.index_pos, Op::ReadIndexForUpdate);
+                }
+                self.expr(scope, rhs, false);
+                if let Some(update) = update {
+                    self.emit(update.op_pos, Op::Binary(update.op));
+                }
+                self.emit(pos, Op::AssignIndex);
             }
             Statement::Block(body) => self.block(pos, scope, body),
             Statement::If(test, yes, no) => {
@@ -210,10 +247,16 @@ struct Binding {
     value: Value,
 }
 
-#[derive(Default)]
 pub struct Vm {
+    mode: Mode,
     globals: HashMap<String, Binding>,
     functions: HashMap<String, Function>,
+}
+
+impl Default for Vm {
+    fn default() -> Self {
+        Self::new(Mode::Jx)
+    }
 }
 
 struct Frame<'a> {
@@ -224,6 +267,14 @@ struct Frame<'a> {
 }
 
 impl Vm {
+    pub fn new(mode: Mode) -> Self {
+        Self {
+            mode,
+            globals: HashMap::new(),
+            functions: HashMap::new(),
+        }
+    }
+
     fn run(&mut self, code: &Code, out: &mut impl Write) -> Result<()> {
         let mut frame = Frame {
             code,
@@ -247,11 +298,11 @@ impl Vm {
                     stack.push(binding.value.clone());
                 }
                 Op::DefineGlobal(p, mutable) => {
-                    let value = stack.pop().unwrap().cast(p.ty, *pos)?;
+                    let value = stack.pop().unwrap().cast(&p.ty, *pos)?;
                     self.globals.insert(
                         p.name.clone(),
                         Binding {
-                            ty: p.ty,
+                            ty: p.ty.clone(),
                             mutable: *mutable,
                             value,
                         },
@@ -265,13 +316,13 @@ impl Vm {
                     if !binding.mutable {
                         return Err(pos.error(format!("cannot assign to const '{name}'")));
                     }
-                    binding.value = stack.pop().unwrap().cast(binding.ty, *pos)?;
+                    binding.value = stack.pop().unwrap().cast(&binding.ty, *pos)?;
                 }
                 Op::SetLocal(index, ty) => {
-                    stack[frame.base + index] = stack.pop().unwrap().cast(*ty, *pos)?;
+                    stack[frame.base + index] = stack.pop().unwrap().cast(ty, *pos)?;
                 }
                 Op::Cast(ty) => {
-                    let value = stack.pop().unwrap().cast(*ty, *pos)?;
+                    let value = stack.pop().unwrap().cast(ty, *pos)?;
                     stack.push(value);
                 }
                 Op::Unary(op) => {
@@ -293,6 +344,33 @@ impl Vm {
                 Op::Discard => {
                     stack.pop().unwrap();
                 }
+                Op::MakeArray(count) => {
+                    let elements = stack.drain(stack.len() - count..).collect();
+                    stack.push(Value::array(elements));
+                }
+                Op::Index => {
+                    let idx = stack.pop().unwrap();
+                    let arr = stack.pop().unwrap();
+                    stack.push(arr.index(&idx, *pos)?);
+                }
+                Op::ReadIndexForUpdate => {
+                    // Retain the destination, but only an owned old value crosses the RHS.
+                    let [arr, idx] = &stack[stack.len() - 2..] else {
+                        unreachable!("index update needs a target and index");
+                    };
+                    let old = arr.index(idx, *pos)?;
+                    stack.push(old);
+                }
+                Op::Property(prop) => {
+                    let obj = stack.pop().unwrap();
+                    stack.push(obj.property(prop, self.mode, *pos)?);
+                }
+                Op::AssignIndex => {
+                    let val = stack.pop().unwrap();
+                    let idx = stack.pop().unwrap();
+                    let arr = stack.pop().unwrap();
+                    arr.set_index(&idx, val, *pos)?;
+                }
                 Op::Print(argc) => {
                     let fields = stack
                         .drain(stack.len() - argc..)
@@ -312,29 +390,28 @@ impl Vm {
                             f.params.len()
                         )));
                     }
-                    let mut base = stack.len() - argc;
-                    for (arg, param) in stack[base..].iter_mut().zip(&f.params) {
-                        *arg = arg.clone().cast(param.ty, *pos)?;
-                    }
                     // Do not skip the caller's result check when types differ.
-                    if *tail && f.result == frame.result {
+                    let reuse_frame = *tail && f.result == frame.result;
+                    if !reuse_frame && callers.len() >= 1024 {
+                        return Err(pos.error("call depth exceeded"));
+                    }
+                    let mut base = stack.len() - argc;
+                    Value::cast_many(&mut stack[base..], f.params.iter().map(|p| &p.ty), *pos)?;
+                    if reuse_frame {
                         stack.drain(frame.base..base);
                         base = frame.base;
                     } else {
-                        if callers.len() >= 1024 {
-                            return Err(pos.error("call depth exceeded"));
-                        }
                         callers.push(frame);
                     }
                     frame = Frame {
                         code: &f.code,
                         pc: 0,
                         base,
-                        result: f.result,
+                        result: f.result.clone(),
                     };
                 }
                 Op::Return => {
-                    let value = stack.pop().unwrap().cast(frame.result, *pos)?;
+                    let value = stack.pop().unwrap().cast(&frame.result, *pos)?;
                     stack.truncate(frame.base);
                     stack.push(value);
                     frame = callers.pop().unwrap();

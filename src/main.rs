@@ -28,7 +28,7 @@ fn report(name: &str, e: Error) -> String {
 
 fn run(source: &str, name: &str, mode: Mode) -> Result<(), String> {
     parse(source, mode)
-        .and_then(|p| Vm::default().execute(p, false, &mut io::stdout().lock()))
+        .and_then(|p| Vm::new(mode).execute(p, false, &mut io::stdout().lock()))
         .map_err(|e| report(name, e))
 }
 

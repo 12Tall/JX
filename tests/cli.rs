@@ -204,6 +204,31 @@ fn js_and_jx_do_not_share_integer_overflow_rules() {
 }
 
 #[test]
+fn array_and_string_lengths_follow_mode_arithmetic() {
+    let dir = workspace("length-mode");
+    let path = dir.join("length.js");
+    fs::write(
+        &path,
+        r#"console.log([1].length % [].length, "a".length % "".length, "a".length + 2147483647);"#,
+    )
+    .unwrap();
+    assert_eq!(
+        success(jx(&[path.to_str().unwrap()])),
+        "NaN NaN 2147483648\n"
+    );
+    fs::remove_dir_all(dir).unwrap();
+
+    for (source, expected) in [
+        ("print([1].length % [].length);", "remainder by zero"),
+        (r#"print("a".length % "".length);"#, "remainder by zero"),
+        ("print([1].length + 2147483647);", "i32 overflow"),
+        (r#"print("a".length + 2147483647);"#, "i32 overflow"),
+    ] {
+        failure(jx(&["-e", source]), expected);
+    }
+}
+
+#[test]
 fn precedence_unicode_and_lazy_branches() {
     let source = r#"
         /* Unicode */ let 数: int32 = 8
@@ -638,5 +663,423 @@ fn native_and_vm_agree_without_source_or_jx_at_runtime() {
         .output()
         .unwrap();
     assert_eq!(success(native), interpreted);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn array_aliases_mutation_and_length_side_effects_agree() {
+    let dir = workspace("array-alias");
+    let path = dir.join("test.jx");
+    let exe = dir.join("app");
+    fs::write(
+        &path,
+        r#"
+        function change(a: [i32; 2]): [i32; 2] {
+            a[0] = 9;
+            print("changed");
+            return a;
+        }
+        function id(a: [i32; 2]): [i32; 2] {
+            return a;
+        }
+        const a = [1, 2];
+        const b = id(a);
+        a[0] = 3;
+        b[1] = 7;
+        print(a, a === b, a === [3, 7]);
+        print(change(a).length);
+        print(a);
+        let matrix = [a, b];
+        matrix[0][1] = 8;
+        print(matrix, b);
+        print(["hello", "world"]);
+    "#,
+    )
+    .unwrap();
+    success(jx(&[
+        "build",
+        path.to_str().unwrap(),
+        "--aot=strict",
+        "-o",
+        exe.to_str().unwrap(),
+    ]));
+    for output in [
+        jx(&[path.to_str().unwrap()]),
+        Command::new(&exe).output().unwrap(),
+    ] {
+        assert_eq!(
+            success(output),
+            "[3, 7] true false\nchanged\n2\n[9, 7]\n[[9, 8], [9, 8]] [9, 8]\n[hello, world]\n"
+        );
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn compound_index_assignment_saves_destination_and_old_value() {
+    let dir = workspace("compound-index");
+    let path = dir.join("test.jx");
+    let exe = dir.join("app");
+    fs::write(
+        &path,
+        r#"
+        function target(a: [i32; 2]): [i32; 2] {
+            print("target");
+            return a;
+        }
+        function next(counter: [i32; 1]): i32 {
+            print("index", counter[0]);
+            let i = counter[0];
+            counter[0] = i + 1;
+            return i;
+        }
+        function change(a: [i32; 2]): i32 {
+            print("rhs");
+            a[0] = 99;
+            return 5;
+        }
+        function replace(matrix: [[i32; 2]; 1]): i32 {
+            print("replace");
+            matrix[0] = [8, 9];
+            return 3;
+        }
+        let a = [10, 20];
+        let counter = [0];
+        target(a)[next(counter)] += change(a);
+        print(a, counter);
+        let matrix = [a];
+        matrix[0][next(counter)] -= replace(matrix);
+        print(matrix, a, counter);
+    "#,
+    )
+    .unwrap();
+    let input = path.to_str().unwrap();
+    success(jx(&["build", input, "-o", exe.to_str().unwrap()]));
+    for output in [jx(&[input]), Command::new(&exe).output().unwrap()] {
+        assert_eq!(
+            success(output),
+            "target\nindex 0\nrhs\n[15, 20] [1]\nindex 1\nreplace\n[[8, 9]] [15, 17] [2]\n"
+        );
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn compound_index_assignment_checks_bounds_before_rhs() {
+    let dir = workspace("compound-index-bounds");
+    let path = dir.join("test.jx");
+    let exe = dir.join("app");
+    fs::write(
+        &path,
+        r#"
+        function index(): i32 {
+            print("index");
+            return 2;
+        }
+        function rhs(): i32 {
+            print("rhs");
+            return 1;
+        }
+        let a = [10, 20];
+        a[index()] += rhs();
+    "#,
+    )
+    .unwrap();
+    let input = path.to_str().unwrap();
+    success(jx(&["build", input, "-o", exe.to_str().unwrap()]));
+    for output in [jx(&[input]), Command::new(&exe).output().unwrap()] {
+        assert_eq!(output.stdout, b"index\n");
+        failure(output, "index out of bounds");
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn array_constraints_follow_aliases_parameters_and_returns() {
+    for source in [
+        "const a: [i32; 1] = [1]; let alias = a; alias[0] = 'bad';",
+        "function write(a) { a[0] = false; } let a: [i32; 1] = [1]; write(a);",
+        "function write(a: [i32; 1]) { a[0] = false; } let a = [1]; write(a);",
+        "function check(a: [i32; 1]) {} let a = [1]; check(a); a[0] = false;",
+        "function check(a): [i32; 1] { return a; } let a = [1]; check(a); a[0] = false;",
+        "let row = [1]; let m: [[i32; 1]; 1] = [row]; row[0] = false;",
+        "let row = [2]; let m: [[i32; 1]; 1] = [[1]]; m[0] = row; row[0] = false;",
+    ] {
+        failure(jx(&["-e", source]), "expected an in-range i32 integer");
+    }
+    failure(
+        jx(&["-e", "let m: [[i32; 2]; 1] = [[1, 2]]; m[0] = [9];"]),
+        "expected array of length 2",
+    );
+}
+
+#[test]
+fn array_casts_keep_identity_and_store_converted_elements() {
+    let source = r#"
+        let row = [2147483647];
+        let raw = [row, row];
+        function widen(a: [[f64; 1]; 2]): [[f64; 1]; 2] { return a; }
+        let wide = widen(raw);
+        print(wide === raw, wide[0] === row, wide[1] === row, row[0] + 1);
+        row[0] = 2147483647;
+        print(wide[1][0] + 1);
+        let incoming = [2147483647];
+        wide[0] = incoming;
+        print(wide[0] === incoming, incoming[0] + 1);
+    "#;
+    assert_eq!(
+        success(jx(&["-e", source])),
+        "true true true 2147483648\n2147483648\ntrue 2147483648\n"
+    );
+    for source in [
+        "let a = [2147483647.0]; let typed: [i32; 1] = a; print(a[0] + 1);",
+        "let a: [i32; 1] = [0]; a[0] = 2147483647.0; print(a[0] + 1);",
+    ] {
+        failure(jx(&["-e", source]), "i32 overflow");
+    }
+    failure(
+        jx(&["-e", "let a: [i32; 1] = [1]; a[0] = 2.5;"]),
+        "expected an in-range i32 integer",
+    );
+}
+
+#[test]
+fn array_casts_reject_incompatible_constraints() {
+    for source in [
+        "let a: [i32; 1] = [1]; let b: [f64; 1] = a;",
+        "let a: [f64; 1] = [1]; let b: [i32; 1] = a;",
+        "let a: [i32; 0] = []; let b: [f64; 0] = a;",
+        "let a: [i32; 1] = [1]; let m: [[f64; 1]; 1] = [a];",
+    ] {
+        failure(jx(&["-e", source]), "incompatible array element type");
+    }
+}
+
+#[test]
+fn failed_array_conversions_leave_no_changes_in_repl() {
+    let mut child = Command::new(JX)
+        .arg("repl")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let script = br#"
+        let row = [2147483647]
+        let raw = [row, row, [false]]
+        let bad: [[f64; 1]; 3] = raw
+        print(row[0] + 1)
+        row[0] = false
+        raw[0] = false
+        print(raw)
+        let arg = [2147483647]
+        function conflict(a: [f64; 1], b: [i32; 1]) { print("entered"); }
+        conflict(arg, arg)
+        print(arg[0] + 1)
+        arg[0] = false
+        print(arg)
+        let leaf = [2147483647]
+        let middle = [leaf]
+        let matrix = [middle]
+        function nestedConflict(a: [[[f64; 1]; 1]; 1], b: [i32; 1]) { print("entered"); }
+        nestedConflict(matrix, leaf)
+        print(leaf[0] + 1)
+        leaf[0] = false
+        middle[0] = false
+        matrix[0] = false
+        print(leaf, middle, matrix)
+        let returnRow = [2147483647]
+        let returnData = [returnRow, [false]]
+        function widenReturn(a): [[f64; 1]; 2] { return a; }
+        widenReturn(returnData)
+        print(returnRow[0] + 1)
+        returnRow[0] = false
+        returnData[1] = false
+        print(returnData)
+        let initial: [i32; 1] = [1]
+        let target: [[[i32; 1]; 2]; 1] = [[initial, initial]]
+        let incoming = [2147483647.0]
+        target[0] = [incoming, [false]]
+        print(target, incoming[0] + 1)
+        incoming[0] = false
+        print(incoming)
+        .exit
+    "#;
+    child.stdin.take().unwrap().write_all(script).unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success());
+    let errors = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        out.stdout,
+        b"[false, [false], [false]]\n[false]\n[false] [false] [false]\n[[false], false]\n[[[1], [1]]] 2147483648\n[false]\n",
+        "{errors}"
+    );
+    let errors: Vec<_> = errors.lines().collect();
+    let expected = [
+        "expected a number",
+        "i32 overflow",
+        "incompatible array element type",
+        "i32 overflow",
+        "incompatible array element type",
+        "i32 overflow",
+        "expected a number",
+        "i32 overflow",
+        "expected an in-range i32 integer",
+    ];
+    assert_eq!(errors.len(), expected.len(), "{errors:?}");
+    for (err, expected) in errors.iter().zip(expected) {
+        assert!(err.contains(expected), "expected {expected:?}, got {err:?}");
+    }
+}
+
+#[test]
+fn js_array_number_indices_support_read_write_and_loops() {
+    let dir = workspace("js-array-indices");
+    let path = dir.join("array.js");
+    let input = path.to_str().unwrap();
+    fs::write(
+        &path,
+        r#"
+        const a = [10, 20, 30];
+        a[-0] = 11;
+        let i = 0;
+        while (i < a.length) {
+            a[i] += i;
+            console.log(a[i]);
+            i += 1;
+        }
+        console.log(a[-0], a);
+    "#,
+    )
+    .unwrap();
+    let out = jx(&[input]);
+    fs::remove_dir_all(dir).unwrap();
+    assert_eq!(success(out), "11\n21\n32\n11 [11, 21, 32]\n");
+    assert_eq!(
+        success(jx(&["-e", "let a = [10, 20]; print(a[2 / 2]);"])),
+        "20\n"
+    );
+}
+
+#[test]
+fn js_array_number_indices_distinguish_invalid_numbers_from_bounds() {
+    let dir = workspace("js-array-index-errors");
+    let path = dir.join("array.js");
+    let input = path.to_str().unwrap();
+    for (index, expected) in [
+        ("1.5", "array index must be an integer"),
+        ("-0.5", "array index must be an integer"),
+        ("0 / 0", "array index must be an integer"),
+        ("1 / 0", "array index must be an integer"),
+        ("-1 / 0", "array index must be an integer"),
+        ("-1.0", "index out of bounds"),
+        ("2.0", "index out of bounds"),
+        ("1e100", "index out of bounds"),
+    ] {
+        for stmt in [
+            format!("console.log(a[{index}]);"),
+            format!("a[{index}] = 9;"),
+        ] {
+            fs::write(&path, format!("let a = [1, 2]; {stmt}")).unwrap();
+            failure(jx(&[input]), expected);
+        }
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn arrays_indexing_and_bounds_checking() {
+    let basic = r#"
+        let a = [10, 20, 30];
+        print(a[0], a[1], a[2], a.length);
+        a[1] = 99;
+        a[2] += 5;
+        print(a[0], a[1], a[2]);
+        print(a);
+        const s = "hello";
+        print(s.length);
+    "#;
+    assert_eq!(
+        success(jx(&["-e", basic])),
+        "10 20 30 3\n10 99 35\n[10, 99, 35]\n5\n"
+    );
+
+    for (invalid, expected) in [
+        ("let a = [1, 2]; print(a[2]);", "index out of bounds"),
+        ("let a = [1, 2]; print(a[-1]);", "index out of bounds"),
+        ("let a = [1, 2]; a[2] = 9;", "index out of bounds"),
+        ("let a = [1, 2]; a[-1] = 9;", "index out of bounds"),
+        ("let a = 42; print(a[0]);", "cannot index non-array"),
+        (
+            "let a = [1, 2]; print(a[false]);",
+            "array index must be an integer",
+        ),
+        ("(1 + 2) = 3;", "invalid assignment target"),
+        ("let a: [i32; 3] = [1, 2];", "expected array of length 3"),
+    ] {
+        failure(jx(&["-e", invalid]), expected);
+    }
+
+    let dir = workspace("array");
+    let path = dir.join("array.jx");
+    let exe = dir.join("array_bin");
+    let input = path.to_str().unwrap();
+    let build = ["build", input, "-o", exe.to_str().unwrap()];
+
+    for (invalid, expected) in [
+        ("let a = [1, false];", "strict AOT expected I32, got Bool"),
+        ("let a = 1; print(a[0]);", "cannot index non-array"),
+    ] {
+        fs::write(&path, invalid).unwrap();
+        failure(jx(&build), expected);
+        assert!(!exe.exists());
+    }
+
+    // Verify runtime out-of-bounds in native executable
+    fs::write(&path, "let a: [i32; 2] = [1, 2]; print(a[5]);").unwrap();
+    success(jx(&build));
+    failure(
+        Command::new(&exe).env_clear().output().unwrap(),
+        "index out of bounds",
+    );
+    fs::remove_file(&exe).unwrap();
+
+    let source = r#"
+        function sum(arr: [i32; 4]): i32 {
+            let total = 0;
+            let i = 0;
+            while (i < arr.length) {
+                total += arr[i];
+                i += 1;
+            }
+            return total;
+        }
+
+        function reverse(arr: [i32; 4]): [i32; 4] {
+            let out: [i32; 4] = [0, 0, 0, 0];
+            let i = 0;
+            while (i < 4) {
+                out[i] = arr[3 - i];
+                i += 1;
+            }
+            return out;
+        }
+
+        let nums: [i32; 4] = [5, 12, 19, 26];
+        print(sum(nums), nums.length);
+        nums[1] += 8;
+        print(nums[0], nums[1], nums[2], nums[3]);
+        let rev = reverse(nums);
+        print(rev);
+        print(sum(rev));
+    "#;
+    fs::write(&path, source).unwrap();
+    success(jx(&build));
+    for result in [
+        jx(&[input]),
+        Command::new(&exe).env_clear().output().unwrap(),
+    ] {
+        assert_eq!(success(result), "62 4\n5 20 19 26\n[26, 19, 20, 5]\n70\n");
+    }
     fs::remove_dir_all(dir).unwrap();
 }

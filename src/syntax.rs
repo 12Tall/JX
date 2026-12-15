@@ -2,6 +2,8 @@ use crate::lexer::{Error, Kind, Pos, Result, Token, lex};
 use crate::value::{Type, Value};
 use std::collections::HashSet;
 
+const NESTING_LIMIT: usize = 64;
+
 pub struct Param {
     pub name: String,
     pub ty: Type,
@@ -12,9 +14,21 @@ pub struct Stmt {
     pub kind: Statement,
 }
 
+pub struct IndexUpdate {
+    pub op: &'static str,
+    pub op_pos: Pos,
+    pub index_pos: Pos,
+}
+
 pub enum Statement {
     Define(Param, bool, Expr), // binding, mutable, initializer
     Assign(String, Expr),
+    AssignIndex {
+        target: Box<Expr>,
+        index: Box<Expr>,
+        rhs: Expr,
+        update: Option<IndexUpdate>,
+    },
     Function(String, Vec<Param>, Type, Vec<Stmt>),
     Block(Vec<Stmt>),
     If(Expr, Vec<Stmt>, Vec<Stmt>),
@@ -36,11 +50,13 @@ fn returns(stmts: &[Stmt]) -> bool {
     })
 }
 
+#[derive(Clone)]
 pub struct Expr {
     pub pos: Pos,
     pub kind: Expression,
 }
 
+#[derive(Clone)]
 pub enum Expression {
     Literal(Value),
     Name(String),
@@ -48,6 +64,9 @@ pub enum Expression {
     Binary(&'static str, Box<Expr>, Box<Expr>),
     Choose(Box<Expr>, Box<Expr>, Box<Expr>),
     Call(String, Vec<Expr>),
+    Array(Vec<Expr>),
+    Index(Box<Expr>, Box<Expr>),
+    Property(Box<Expr>, String),
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -151,14 +170,32 @@ impl<'a> Parser<'a> {
         Ok(name.clone())
     }
 
-    fn annotation(&mut self) -> Result<Type> {
-        if !self.take(":") {
-            return Ok(Type::Dynamic);
+    fn parse_type(&mut self) -> Result<Type> {
+        if self.depth >= NESTING_LIMIT {
+            return Err(self.peek().pos.error("type nesting limit exceeded"));
         }
-        if self.mode == Mode::Js {
-            return Err(self.error("type annotations require a .jx file"));
-        }
+        self.depth += 1;
+        let ty = self.parse_type_inner();
+        self.depth -= 1;
+        ty
+    }
+
+    fn parse_type_inner(&mut self) -> Result<Type> {
         let pos = self.peek().pos;
+        if self.take("[") {
+            let elem_ty = self.parse_type()?;
+            self.expect(";")?;
+            let len_pos = self.peek().pos;
+            let Kind::Number(s) = &self.peek().kind else {
+                return Err(len_pos.error("expected array length integer"));
+            };
+            let len: usize = s
+                .parse()
+                .map_err(|_| len_pos.error("invalid array length"))?;
+            self.bump();
+            self.expect("]")?;
+            return Ok(Type::Array(Box::new(elem_ty), len));
+        }
         let name = self.name()?;
         match name.as_str() {
             "i32" | "int32" => Ok(Type::I32),
@@ -167,6 +204,16 @@ impl<'a> Parser<'a> {
             "string" => Ok(Type::String),
             _ => Err(pos.error(format!("unknown type '{name}'"))),
         }
+    }
+
+    fn annotation(&mut self) -> Result<Type> {
+        if !self.take(":") {
+            return Ok(Type::Dynamic);
+        }
+        if self.mode == Mode::Js {
+            return Err(self.error("type annotations require a .jx file"));
+        }
+        self.parse_type()
     }
 
     fn param(&mut self) -> Result<Param> {
@@ -228,7 +275,7 @@ impl<'a> Parser<'a> {
     }
 
     fn statement(&mut self) -> Result<Stmt> {
-        if self.stmt_depth >= 64 {
+        if self.stmt_depth >= NESTING_LIMIT {
             return Err(self.peek().pos.error("statement nesting limit exceeded"));
         }
         self.stmt_depth += 1;
@@ -261,7 +308,7 @@ impl<'a> Parser<'a> {
                 }
             }
             let result = self.annotation()?;
-            self.function_result = Some(result);
+            self.function_result = Some(result.clone());
             let body = self.block(&params)?;
             self.function_result = None;
             if result != Type::Dynamic && !returns(&body) {
@@ -286,11 +333,11 @@ impl<'a> Parser<'a> {
             self.loops -= 1;
             Statement::While(test, body)
         } else if self.take("return") {
-            let Some(result) = self.function_result else {
+            let Some(ref result) = self.function_result else {
                 return Err(pos.error("return outside a function"));
             };
             let value = if matches!(self.peek().kind, Kind::Symbol(";" | "}")) {
-                if result != Type::Dynamic {
+                if *result != Type::Dynamic {
                     return Err(pos.error("typed function must return a value"));
                 }
                 Expr {
@@ -324,27 +371,47 @@ impl<'a> Parser<'a> {
                 self.expect("log")?;
             }
             self.expect("(")?;
-            Statement::Print(self.args()?)
-        } else if matches!(self.peek().kind, Kind::Word(_))
-            && let Kind::Symbol(op @ ("=" | "+=" | "-=" | "*=" | "/=" | "%=")) = self.tokens[1].kind
-        {
-            let name = self.name()?;
-            let at = self.bump().pos;
-            let mut value = self.expr(0)?;
-            if op != "=" {
-                // Only identifiers are assignable, so reading the target has no side effects.
-                let lhs = Expr {
-                    pos,
-                    kind: Expression::Name(name.clone()),
-                };
-                value = Expr {
-                    pos: at,
-                    kind: Expression::Binary(&op[..1], Box::new(lhs), Box::new(value)),
-                };
-            }
-            Statement::Assign(name, value)
+            Statement::Print(self.args()?.0)
         } else {
-            Statement::Evaluate(self.expr(0)?)
+            let expr = self.expr(0)?;
+            if let Kind::Symbol(op @ ("=" | "+=" | "-=" | "*=" | "/=" | "%=")) = self.peek().kind {
+                let at = self.bump().pos;
+                let rhs = self.expr(0)?;
+                let binary = (op != "=").then(|| &op[..1]);
+                match expr.kind {
+                    Expression::Name(name) => {
+                        let value = if let Some(op) = binary {
+                            Expr {
+                                pos: at,
+                                kind: Expression::Binary(
+                                    op,
+                                    Box::new(Expr {
+                                        pos: expr.pos,
+                                        kind: Expression::Name(name.clone()),
+                                    }),
+                                    Box::new(rhs),
+                                ),
+                            }
+                        } else {
+                            rhs
+                        };
+                        Statement::Assign(name, value)
+                    }
+                    Expression::Index(target, index) => Statement::AssignIndex {
+                        target,
+                        index,
+                        rhs,
+                        update: binary.map(|op| IndexUpdate {
+                            op,
+                            op_pos: at,
+                            index_pos: expr.pos,
+                        }),
+                    },
+                    _ => return Err(expr.pos.error("invalid assignment target")),
+                }
+            } else {
+                Statement::Evaluate(expr)
+            }
         };
         if !matches!(
             kind,
@@ -361,18 +428,21 @@ impl<'a> Parser<'a> {
         Ok(Stmt { pos, kind })
     }
 
-    fn args(&mut self) -> Result<Vec<Expr>> {
+    fn args(&mut self) -> Result<(Vec<Expr>, usize)> {
         let mut args = Vec::new();
+        let mut height = 0;
         if !self.take(")") {
             loop {
-                args.push(self.expr(0)?);
+                let (arg, arg_height) = self.expr_with_height(0)?;
+                args.push(arg);
+                height = height.max(arg_height);
                 if self.take(")") {
                     break;
                 }
                 self.expect(",")?;
             }
         }
-        Ok(args)
+        Ok((args, height))
     }
 
     fn literal(&self, s: &str, pos: Pos) -> Result<Value> {
@@ -388,12 +458,32 @@ impl<'a> Parser<'a> {
     }
 
     fn expr(&mut self, precedence: u8) -> Result<Expr> {
-        if self.depth >= 64 {
+        self.expr_with_height(precedence).map(|(expr, _)| expr)
+    }
+
+    fn expr_with_height(&mut self, precedence: u8) -> Result<(Expr, usize)> {
+        if self.depth >= NESTING_LIMIT {
             return Err(self.peek().pos.error("expression nesting limit exceeded"));
         }
         self.depth += 1;
+        let expr = self.parse_expr(precedence);
+        self.depth -= 1;
+        expr
+    }
+
+    // Bound AST height as well as parser recursion: postfix operators wrap the
+    // previous node without recursing, and grouping must not reset the budget.
+    fn nest_expr(pos: Pos, child_height: usize) -> Result<usize> {
+        if child_height >= NESTING_LIMIT {
+            return Err(pos.error("expression nesting limit exceeded"));
+        }
+        Ok(child_height + 1)
+    }
+
+    fn parse_expr(&mut self, precedence: u8) -> Result<(Expr, usize)> {
         let initial = self.tokens.len();
         let pos = self.peek().pos;
+        let mut height = 1;
         let mut lhs = match &self.peek().kind {
             Kind::Number(s) => {
                 self.bump();
@@ -414,7 +504,9 @@ impl<'a> Parser<'a> {
             Kind::Word(_) => {
                 let name = self.name()?;
                 if self.take("(") {
-                    Expression::Call(name, self.args()?)
+                    let (args, args_height) = self.args()?;
+                    height = Self::nest_expr(pos, args_height)?;
+                    Expression::Call(name, args)
                 } else {
                     Expression::Name(name)
                 }
@@ -429,18 +521,65 @@ impl<'a> Parser<'a> {
                     self.bump();
                     Expression::Literal(self.literal(&format!("-{s}"), pos)?)
                 } else {
-                    Expression::Unary(op, Box::new(self.expr(6)?))
+                    let (operand, operand_height) = self.expr_with_height(6)?;
+                    height = Self::nest_expr(pos, operand_height)?;
+                    Expression::Unary(op, Box::new(operand))
                 }
             }
             Kind::Symbol("(") => {
                 self.bump();
-                let grouped = self.expr(0)?;
+                let (grouped, grouped_height) = self.expr_with_height(0)?;
                 self.expect(")")?;
+                height = grouped_height;
                 grouped.kind
+            }
+            Kind::Symbol("[") => {
+                self.bump();
+                let mut elements = Vec::new();
+                let mut element_height = 0;
+                if !self.take("]") {
+                    loop {
+                        let (element, h) = self.expr_with_height(0)?;
+                        element_height = element_height.max(h);
+                        elements.push(element);
+                        if self.take("]") {
+                            break;
+                        }
+                        self.expect(",")?;
+                    }
+                }
+                height = Self::nest_expr(pos, element_height)?;
+                Expression::Array(elements)
             }
             _ => return Err(self.error("expected expression")),
         };
         let mut at = pos;
+        let mut current = Expr { pos: at, kind: lhs };
+        loop {
+            let suffix_pos = self.peek().pos;
+            if self.take("[") {
+                let (index, index_height) = self.expr_with_height(0)?;
+                self.expect("]")?;
+                height = Self::nest_expr(suffix_pos, height.max(index_height))?;
+                let idx_pos = self.last.pos;
+                current = Expr {
+                    pos: idx_pos,
+                    kind: Expression::Index(Box::new(current), Box::new(index)),
+                };
+            } else if self.take(".") {
+                height = Self::nest_expr(suffix_pos, height)?;
+                let name = self.name()?;
+                let prop_pos = self.last.pos;
+                current = Expr {
+                    pos: prop_pos,
+                    kind: Expression::Property(Box::new(current), name),
+                };
+            } else {
+                break;
+            }
+        }
+        lhs = current.kind;
+        at = current.pos;
         while let Kind::Symbol(op) = self.peek().kind {
             let level = match op {
                 "===" | "!==" => 1,
@@ -452,25 +591,77 @@ impl<'a> Parser<'a> {
             if level < precedence {
                 break;
             }
-            // Bound left-nested trees as well as recursive parser calls.
+            // Preserve the token budget for infix expressions.
             if initial - self.tokens.len() > 512 {
                 return Err(pos.error("expression too long"));
             }
             let left = Expr { pos: at, kind: lhs };
             at = self.bump().pos;
-            lhs = Expression::Binary(op, Box::new(left), Box::new(self.expr(level + 1)?));
+            let (right, right_height) = self.expr_with_height(level + 1)?;
+            height = Self::nest_expr(at, height.max(right_height))?;
+            lhs = Expression::Binary(op, Box::new(left), Box::new(right));
         }
         let mut expr = Expr { pos: at, kind: lhs };
         if precedence == 0 && self.take("?") {
-            let yes = self.expr(0)?;
+            let (yes, yes_height) = self.expr_with_height(0)?;
             self.expect(":")?;
-            let no = self.expr(0)?;
+            let (no, no_height) = self.expr_with_height(0)?;
+            height = Self::nest_expr(pos, height.max(yes_height).max(no_height))?;
             expr = Expr {
                 pos,
                 kind: Expression::Choose(Box::new(expr), Box::new(yes), Box::new(no)),
             };
         }
-        self.depth -= 1;
-        Ok(expr)
+        Ok((expr, height))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn array_definition(depth: usize) -> String {
+        format!(
+            "let a: {}i32{} = 0;",
+            "[".repeat(depth),
+            "; 1]".repeat(depth)
+        )
+    }
+
+    fn assert_nesting_error(source: &str, message: &str) {
+        let error = parse(source, Mode::Jx)
+            .err()
+            .expect("expected nesting error");
+        assert_eq!(error.message, message);
+        assert!(!error.incomplete);
+    }
+
+    #[test]
+    fn bounds_array_type_nesting() {
+        parse(&array_definition(10), Mode::Jx).unwrap();
+        assert_nesting_error(&array_definition(10_000), "type nesting limit exceeded");
+    }
+
+    #[test]
+    fn bounds_postfix_nesting() {
+        let source = format!("a{};", "[0]".repeat(10));
+        parse(&source, Mode::Jx).unwrap();
+        for source in [
+            format!("a{};", "[0]".repeat(10_000)),
+            format!("a{};", ".length".repeat(10_000)),
+            format!("(a{}){};", "[0]".repeat(40), ".length".repeat(40)),
+            format!("{}0{};", "f(".repeat(100), ")".repeat(100)),
+        ] {
+            assert_nesting_error(&source, "expression nesting limit exceeded");
+        }
+    }
+
+    #[test]
+    fn nesting_budget_is_per_path() {
+        let element = format!("{}a{}{}", "f(".repeat(10), "[0]".repeat(10), ")".repeat(10));
+        let statements = format!("{element};").repeat(100);
+        let elements = format!("{element},").repeat(100);
+        let source = format!("{statements}[{elements}{element}];");
+        parse(&source, Mode::Jx).unwrap();
     }
 }
