@@ -15,6 +15,38 @@ pub enum Type {
     Bool,
     String,
     Array(Box<Type>, usize),
+    DynArray(Box<Type>),
+}
+
+pub enum ArrayMethod {
+    Push,
+    Pop,
+}
+
+pub enum StringMethod {
+    Slice,
+    IndexOf,
+}
+
+pub enum BuiltinMethod {
+    Array(ArrayMethod),
+    String(StringMethod),
+}
+
+impl BuiltinMethod {
+    pub fn resolve(name: &str, argc: usize, pos: Pos) -> Result<Self> {
+        let (method, expected) = match name {
+            "push" => (Self::Array(ArrayMethod::Push), 1),
+            "pop" => (Self::Array(ArrayMethod::Pop), 0),
+            "slice" => (Self::String(StringMethod::Slice), 2),
+            "indexOf" => (Self::String(StringMethod::IndexOf), 1),
+            _ => return Err(pos.error(format!("method '{name}' not found"))),
+        };
+        if argc != expected {
+            return Err(pos.error(format!("'{name}' expects {expected} arguments, got {argc}")));
+        }
+        Ok(method)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -29,11 +61,23 @@ pub enum Value {
 
 type ArrayRef = Rc<RefCell<ArrayData>>;
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum ArrayKind {
+    Fixed(usize),
+    Dynamic,
+}
+
+#[derive(Debug)]
+struct ArrayConstraint {
+    element_type: Type,
+    kind: ArrayKind,
+}
+
 #[derive(Debug)]
 pub struct ArrayData {
     elements: Vec<Value>,
     // Once set, the constraint belongs to this object, not to a binding.
-    element_type: Option<Type>,
+    constraint: Option<ArrayConstraint>,
 }
 
 impl Drop for ArrayData {
@@ -134,39 +178,57 @@ impl CastPlan {
             (Type::Number, v) => Ok(Value::Number(v.number(pos)?)),
             (Type::I32, Value::Number(n)) if n == f64::from(n as i32) => Ok(Value::Int(n as i32)),
             (Type::Array(elem_ty, len), Value::Array(arr)) => {
-                self.plan_array(&arr, elem_ty, *len, pos)?;
+                self.plan_array(&arr, elem_ty, ArrayKind::Fixed(*len), pos)?;
                 Ok(Value::Array(arr))
             }
-            (Type::Array(..), _) => Err(pos.error("expected array")),
+            (Type::DynArray(elem_ty), Value::Array(arr)) => {
+                self.plan_array(&arr, elem_ty, ArrayKind::Dynamic, pos)?;
+                Ok(Value::Array(arr))
+            }
+            (Type::Array(..) | Type::DynArray(_), _) => Err(pos.error("expected array")),
             (Type::I32, _) => Err(pos.error("expected an in-range i32 integer")),
             (Type::Bool, _) => Err(pos.error("expected bool")),
             (Type::String, _) => Err(pos.error("expected string")),
         }
     }
 
-    fn plan_array(&mut self, arr: &ArrayRef, elem_ty: &Type, len: usize, pos: Pos) -> Result<()> {
+    fn plan_array(
+        &mut self,
+        arr: &ArrayRef,
+        elem_ty: &Type,
+        kind: ArrayKind,
+        pos: Pos,
+    ) -> Result<()> {
         let data = arr.borrow();
-        if data.elements.len() != len {
+        if let ArrayKind::Fixed(len) = kind
+            && data.elements.len() != len
+        {
             return Err(pos.error(format!(
                 "expected array of length {len}, got {}",
                 data.elements.len()
             )));
         }
         let id = Rc::as_ptr(arr);
-        let constraint = data.element_type.as_ref().or_else(|| {
+        let constraint = data.constraint.as_ref().or_else(|| {
             self.arrays
                 .get(&id)
-                .and_then(|(_, staged)| staged.element_type.as_ref())
+                .and_then(|(_, staged)| staged.constraint.as_ref())
         });
         if let Some(existing) = constraint {
-            return if existing == elem_ty {
-                // Existing writes (or the staged conversion) already validated these elements.
-                Ok(())
-            } else {
-                Err(pos.error(format!(
-                    "incompatible array element type: already {existing:?}, requested {elem_ty:?}"
-                )))
-            };
+            if existing.kind != kind {
+                return Err(pos.error(format!(
+                    "incompatible array kind: already {:?}, requested {kind:?}",
+                    existing.kind
+                )));
+            }
+            if existing.element_type != *elem_ty {
+                return Err(pos.error(format!(
+                    "incompatible array element type: already {:?}, requested {elem_ty:?}",
+                    existing.element_type
+                )));
+            }
+            // Existing writes (or the staged conversion) already validated these elements.
+            return Ok(());
         }
         // Array graphs are acyclic, so no descendant can revisit this node
         // before it is staged. Later visits through aliases use the same plan.
@@ -181,7 +243,10 @@ impl CastPlan {
                 Rc::clone(arr),
                 ArrayData {
                     elements,
-                    element_type: Some(elem_ty.clone()),
+                    constraint: Some(ArrayConstraint {
+                        element_type: elem_ty.clone(),
+                        kind,
+                    }),
                 },
             ),
         );
@@ -195,8 +260,8 @@ impl CastPlan {
     }
 }
 
-fn checked_index(idx: &Value, len: usize, pos: Pos) -> Result<usize> {
-    let i = match idx {
+fn nonnegative_index(idx: &Value, integer_error: &str, pos: Pos) -> Result<Option<usize>> {
+    Ok(match idx {
         Value::Int(i) => usize::try_from(*i).ok(),
         Value::Number(n) if n.is_finite() && n.fract() == 0.0 => {
             // Check the exclusive usize limit before converting; compare the
@@ -207,17 +272,27 @@ fn checked_index(idx: &Value, len: usize, pos: Pos) -> Result<usize> {
                 None
             }
         }
-        _ => return Err(pos.error("array index must be an integer")),
-    };
-    i.filter(|i| *i < len)
+        _ => return Err(pos.error(integer_error)),
+    })
+}
+
+fn checked_index(idx: &Value, len: usize, pos: Pos) -> Result<usize> {
+    nonnegative_index(idx, "array index must be an integer", pos)?
+        .filter(|i| *i < len)
         .ok_or_else(|| pos.error("index out of bounds"))
+}
+
+fn array_item(arr: &ArrayRef, idx: &Value, pos: Pos) -> Result<Value> {
+    let data = arr.borrow();
+    let i = checked_index(idx, data.elements.len(), pos)?;
+    Ok(data.elements[i].clone())
 }
 
 impl Value {
     pub fn array(elements: Vec<Self>) -> Self {
         Self::Array(Rc::new(RefCell::new(ArrayData {
             elements,
-            element_type: None,
+            constraint: None,
         })))
     }
 
@@ -269,29 +344,45 @@ impl Value {
     }
 
     pub fn index(&self, idx: &Self, pos: Pos) -> Result<Self> {
-        let Self::Array(arr) = self else {
-            return Err(pos.error("cannot index non-array"));
-        };
-        let data = arr.borrow();
-        let i = checked_index(idx, data.elements.len(), pos)?;
-        Ok(data.elements[i].clone())
+        match self {
+            Self::Array(arr) => array_item(arr, idx, pos),
+            Self::Text(s) => nonnegative_index(idx, "string index must be an integer", pos)?
+                .and_then(|i| s.chars().nth(i))
+                .map(|c| Self::Text(Rc::from(c.encode_utf8(&mut [0; 4]) as &str)))
+                .ok_or_else(|| pos.error("index out of bounds")),
+            _ => Err(pos.error("cannot index non-array")),
+        }
+    }
+
+    fn index_assignment_target(&self, pos: Pos) -> Result<&ArrayRef> {
+        match self {
+            Self::Array(arr) => Ok(arr),
+            Self::Text(_) => Err(pos.error("cannot assign to string index")),
+            _ => Err(pos.error("cannot index non-array")),
+        }
+    }
+
+    pub fn index_for_update(&self, idx: &Self, pos: Pos) -> Result<Self> {
+        array_item(self.index_assignment_target(pos)?, idx, pos)
     }
 
     pub fn set_index(&self, idx: &Self, val: Self, pos: Pos) -> Result<()> {
-        let Self::Array(arr) = self else {
-            return Err(pos.error("cannot index non-array"));
-        };
+        let arr = self.index_assignment_target(pos)?;
         let i = checked_index(idx, arr.borrow().elements.len(), pos)?;
-        if val.reaches_array(arr) {
-            return Err(pos.error("array assignment would create a cycle"));
-        }
-        // Cycle checking above ensures the cast cannot touch the destination.
-        let val = match &arr.borrow().element_type {
-            Some(ty) => val.cast(ty, pos)?,
-            None => val,
-        };
+        let val = val.prepare_array_element(arr, "array assignment would create a cycle", pos)?;
         arr.borrow_mut().elements[i] = val;
         Ok(())
+    }
+
+    fn prepare_array_element(self, arr: &ArrayRef, cycle_error: &str, pos: Pos) -> Result<Self> {
+        if self.reaches_array(arr) {
+            return Err(pos.error(cycle_error));
+        }
+        // Cycle checking above ensures the cast cannot touch the destination.
+        match &arr.borrow().constraint {
+            Some(constraint) => self.cast(&constraint.element_type, pos),
+            None => Ok(self),
+        }
     }
 
     fn reaches_array(&self, target: &ArrayRef) -> bool {
@@ -321,10 +412,120 @@ impl Value {
             (Self::Text(s), "length") => s.chars().count(),
             _ => return Err(pos.error(format!("property '{prop}' not found"))),
         };
-        Ok(match mode {
-            Mode::Js => Self::Number(len as f64),
-            Mode::Jx => Self::Int(len as i32),
-        })
+        Self::length_value(len, mode, pos)
+    }
+
+    fn length_value(len: usize, mode: Mode, pos: Pos) -> Result<Self> {
+        match mode {
+            Mode::Js => Ok(Self::Number(len as f64)),
+            Mode::Jx => i32::try_from(len)
+                .map(Self::Int)
+                .map_err(|_| pos.error("length out of range")),
+        }
+    }
+
+    pub fn call_method(
+        &self,
+        name: &str,
+        mut args: Vec<Self>,
+        mode: Mode,
+        pos: Pos,
+    ) -> Result<Self> {
+        let method = match BuiltinMethod::resolve(name, args.len(), pos)? {
+            BuiltinMethod::Array(method) => method,
+            BuiltinMethod::String(method) => {
+                return self.call_string_method(name, method, &args, mode, pos);
+            }
+        };
+        let Self::Array(arr) = self else {
+            return Err(pos.error(format!("method '{name}' requires an array")));
+        };
+        let (kind, len) = {
+            let data = arr.borrow();
+            (
+                data.constraint.as_ref().map(|c| c.kind),
+                data.elements.len(),
+            )
+        };
+        match kind {
+            Some(ArrayKind::Fixed(_)) => {
+                return Err(pos.error(format!("cannot call '{name}' on a fixed-length array")));
+            }
+            None if mode == Mode::Jx => {
+                return Err(pos.error(format!("method '{name}' requires a dynamic array (T[])")));
+            }
+            _ => {}
+        }
+        match method {
+            ArrayMethod::Push => {
+                let new_len = len
+                    .checked_add(1)
+                    .ok_or_else(|| pos.error("length out of range"))?;
+                let result = Self::length_value(new_len, mode, pos)?;
+                let val = args.pop().unwrap().prepare_array_element(
+                    arr,
+                    "array push would create a cycle",
+                    pos,
+                )?;
+                arr.borrow_mut().elements.push(val);
+                Ok(result)
+            }
+            ArrayMethod::Pop => arr
+                .borrow_mut()
+                .elements
+                .pop()
+                .ok_or_else(|| pos.error("cannot pop an empty array")),
+        }
+    }
+
+    fn call_string_method(
+        &self,
+        name: &str,
+        method: StringMethod,
+        args: &[Self],
+        mode: Mode,
+        pos: Pos,
+    ) -> Result<Self> {
+        let Self::Text(s) = self else {
+            return Err(pos.error(format!("method '{name}' requires a string")));
+        };
+        match method {
+            StringMethod::Slice => {
+                let bounds_error = || pos.error("slice bounds out of range");
+                let integer_error = "slice bounds must be integers";
+                let start = nonnegative_index(&args[0], integer_error, pos)?;
+                let end = nonnegative_index(&args[1], integer_error, pos)?;
+                let (Some(start), Some(end)) = (start, end) else {
+                    return Err(bounds_error());
+                };
+                if start > end {
+                    return Err(bounds_error());
+                }
+                // Include the boundary immediately after the last scalar.
+                let mut bytes = s.char_indices().map(|(byte, _)| byte).chain([s.len()]);
+                let from = bytes.nth(start).ok_or_else(bounds_error)?;
+                let to = if start == end {
+                    from
+                } else {
+                    bytes.nth(end - start - 1).ok_or_else(bounds_error)?
+                };
+                Ok(Self::Text(s[from..to].into()))
+            }
+            StringMethod::IndexOf => {
+                let Self::Text(sub) = &args[0] else {
+                    return Err(pos.error("indexOf expects a string"));
+                };
+                let offset = s.find(sub.as_ref()).map(|byte| s[..byte].chars().count());
+                match (mode, offset) {
+                    (Mode::Js, Some(i)) => Ok(Self::Number(i as f64)),
+                    (Mode::Js, None) => Ok(Self::Number(-1.0)),
+                    (Mode::Jx, Some(i)) => i32::try_from(i)
+                        .map(Self::Int)
+                        .map_err(|_| pos.error("string position out of range")),
+                    (Mode::Jx, None) => Ok(Self::Int(-1)),
+                }
+            }
+        }
     }
 
     pub fn unary(&self, op: &str, pos: Pos) -> Result<Self> {
@@ -424,6 +625,26 @@ mod tests {
         assert_eq!(shared.to_string(), "[[2, 3], [2, 3]]");
         drop(shared);
         assert!(weak_leaf.upgrade().is_none());
+    }
+
+    #[test]
+    fn push_returns_length_for_the_mode_and_stores_the_cast_value() {
+        let js = Value::array(vec![]);
+        let jx = Value::array(vec![])
+            .cast(&Type::DynArray(Box::new(Type::I32)), POS)
+            .unwrap();
+        for (array, mode, length, item) in [
+            (js, Mode::Js, Value::Number(1.0), Value::Number(7.0)),
+            (jx, Mode::Jx, Value::Int(1), Value::Int(7)),
+        ] {
+            assert_eq!(
+                array
+                    .call_method("push", vec![Value::Number(7.0)], mode, POS)
+                    .unwrap(),
+                length,
+            );
+            assert_eq!(array.call_method("pop", vec![], mode, POS).unwrap(), item);
+        }
     }
 
     #[test]

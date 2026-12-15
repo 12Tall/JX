@@ -34,3 +34,8 @@ native_and_vm_agree_on_recursive_calls = "支持静态递归函数，用相同�
 
 ["定长数组与系统基础"]
 arrays_indexing_and_bounds_checking = "定长数组字面量、索引读写、.length 与双端边界检查"
+
+["动态数组、循环与字符串"]
+native_and_vm_agree_on_for_loops = "支持 for 循环、作用域隔离及 continue 步进语义"
+dynamic_arrays_and_method_chains_agree = "支持 T[] 动态数组、push/pop 方法与双端一致性"
+native_and_vm_agree_on_unicode_string_operations = "支持 Unicode 标量字符串索引、slice、indexOf 与严格 AOT 拼接"

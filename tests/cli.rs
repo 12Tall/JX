@@ -433,6 +433,118 @@ fn native_and_vm_agree_on_control_flow() {
 }
 
 #[test]
+fn native_and_vm_agree_on_for_loops() {
+    let dir = workspace("for-loops");
+    let path = dir.join("for.jx");
+    let exe = dir.join("for");
+    let input = path.to_str().unwrap();
+    let build = ["build", input, "--aot=strict", "-o", exe.to_str().unwrap()];
+    fs::write(
+        &path,
+        r#"
+        function find(a: [[i32; 3]; 2], wanted: i32): i32 {
+            for (let i = 0; i < a.length; i += 1) {
+                for (let j = 0; j < a[i].length; j += 1) {
+                    if (a[i][j] === wanted) return i * 10 + j;
+                }
+            }
+            return -1;
+        }
+        function tick(a: [i32; 1], n: i32): bool {
+            a[0] += n;
+            return a[0] < 5;
+        }
+
+        let total = 0;
+        let i = 99;
+        for (let i = 0; i < 5; i += 1) total += i;
+        print(total, i);
+
+        let a = [0];
+        let visits = 0;
+        for (; a[0] < 10; a[0] += 1) {
+            visits += 1;
+            if (visits > 5) break;
+            if (a[0] === 1) { let a = [42]; continue; }
+            if (a[0] === 3) { let stop = 5; break; }
+            total += a[0];
+        }
+        print(a, visits, total);
+
+        for (i = 0; ; ) { i += 1; if (i < 3) continue; break; }
+        for (; i < 5;) i += 1;
+        for (;;) break;
+        let skipped = 0;
+        for (const dead = 1; false; i += dead) skipped += 1;
+        let dead = 7;
+        print(i, skipped, dead);
+
+        let trace = [0];
+        for (tick(trace, 1); tick(trace, 1); tick(trace, 2)) print(trace[0]);
+        print(trace[0]);
+        let matrix = [[1, 2, 3], [4, 5, 6]];
+        print(find(matrix, 5), find(matrix, 0));
+        "#,
+    )
+    .unwrap();
+    success(jx(&build));
+    let vm = success(jx(&[input]));
+    assert_eq!(vm, "10 99\n[3] 4 12\n5 0 7\n2\n5\n11 -1\n");
+    assert_eq!(success(Command::new(&exe).output().unwrap()), vm);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn for_loop_scope_and_validation() {
+    let dir = workspace("for-errors");
+    let path = dir.join("for.jx");
+    let exe = dir.join("for");
+    let input = path.to_str().unwrap();
+    let build = ["build", input, "--aot=strict", "-o", exe.to_str().unwrap()];
+    for (source, vm_error, native_error) in [
+        (
+            "for (let i = 0; i < 1; i += 1) {} print(i);",
+            "unknown variable 'i'",
+            "unknown or captured variable 'i'",
+        ),
+        (
+            "let i = 3; for (let i = i; false;) {}",
+            "before initialization",
+            "before initialization",
+        ),
+        (
+            "for (;; i += 1) { let i = 0; }",
+            "unknown variable 'i'",
+            "unknown variable 'i'",
+        ),
+        (
+            "function f(): i32 { for (;;) return 1; }",
+            "return on all paths",
+            "return on all paths",
+        ),
+        (
+            "for (let i = 0\ni < 1; i += 1) {}",
+            "expected ';'",
+            "expected ';'",
+        ),
+    ] {
+        fs::write(&path, source).unwrap();
+        failure(jx(&[input]), vm_error);
+        failure(jx(&build), native_error);
+        assert!(!exe.exists());
+    }
+    fs::write(&path, "for (; 1;) break;").unwrap();
+    assert!(success(jx(&[input])).is_empty());
+    failure(jx(&build), "expected Bool");
+    assert!(!exe.exists());
+    failure(
+        jx(&["-e", &format!("{};", "for (;;) ".repeat(100))]),
+        "statement nesting limit exceeded",
+    );
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn native_and_vm_agree_on_recursive_calls() {
     let dir = workspace("recursive");
     let path = dir.join("recursive.jx");
@@ -712,6 +824,448 @@ fn array_aliases_mutation_and_length_side_effects_agree() {
             "[3, 7] true false\nchanged\n2\n[9, 7]\n[[9, 8], [9, 8]] [9, 8]\n[hello, world]\n"
         );
     }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn dynamic_arrays_and_method_chains_agree() {
+    let dir = workspace("dynamic-arrays");
+    let path = dir.join("test.jx");
+    let exe = dir.join("app");
+    let input = path.to_str().unwrap();
+    fs::write(
+        &path,
+        r#"
+        function empty(yes: bool): i32[] { return yes ? [] : [99]; }
+        function id(a: i32[]): i32[] { return a; }
+        function receiver(a: i32[]): i32[] { print("receiver", a.length); return a; }
+        function argument(a: i32[]): i32 { print("argument"); return a.pop(); }
+        function push(n: i32): i32 { return n + 10; }
+
+        let a: i32[] = [1, 2];
+        const alias = a;
+        let grown: i32 = alias.push(3);
+        print(grown, a, a === alias, a === id([1, 2, 3]));
+        print(a.push(a.pop()), a);
+        print(receiver(alias).push(argument(a)), a, push(3));
+        a[0] += a.pop();
+        print(a);
+
+        let matrix: i32[][] = [[]];
+        print(matrix[0].push(8), matrix.push([]), matrix);
+        matrix[1] = [];
+        print(matrix[1].push(9), matrix.pop().pop(), matrix);
+        let rows: [i32; 2][] = [[3, 4]];
+        print(rows.push([5, 6]), rows.pop()[1], rows);
+        let cols: [i32[]; 2] = [[], [7]];
+        cols[0] = [];
+        cols[0].push(6);
+        print(cols[0].length, cols);
+
+        let blank: i32[] = [];
+        let zero: [i32; 0] = [];
+        print(blank, id([]), empty(true), empty(false), zero);
+        blank = false ? [42] : [];
+        print(blank.push(5), blank.pop(), blank.length);
+        "#,
+    )
+    .unwrap();
+    success(jx(&[
+        "build",
+        input,
+        "--aot=strict",
+        "-o",
+        exe.to_str().unwrap(),
+    ]));
+    let expected = concat!(
+        "3 [1, 2, 3] true false\n",
+        "3 [1, 2, 3]\nreceiver 3\nargument\n3 [1, 2, 3] 13\n[4, 2]\n",
+        "1 2 [[8], []]\n1 9 [[8]]\n2 6 [[3, 4]]\n1 [[6], [7]]\n",
+        "[] [] [] [99] []\n1 5 0\n",
+    );
+    for output in [jx(&[input]), Command::new(&exe).output().unwrap()] {
+        assert_eq!(success(output), expected);
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn dynamic_array_runtime_errors_agree() {
+    let dir = workspace("dynamic-array-runtime-errors");
+    let path = dir.join("test.jx");
+    let exe = dir.join("app");
+    let input = path.to_str().unwrap();
+    let build = ["build", input, "--aot=strict", "-o", exe.to_str().unwrap()];
+    for (source, error) in [
+        (
+            "let a: i32[] = [];\na.pop();",
+            "2:3: cannot pop an empty array",
+        ),
+        (
+            "let a: i32[] = [1];\na[0] += a.pop();",
+            "2:1: index out of bounds",
+        ),
+        (
+            "let a: i32[] = [1];\na[0] = a.pop();",
+            "2:1: index out of bounds",
+        ),
+    ] {
+        fs::write(&path, source).unwrap();
+        success(jx(&build));
+        for output in [jx(&[input]), Command::new(&exe).output().unwrap()] {
+            failure(output, error);
+        }
+        fs::remove_file(&exe).unwrap();
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn dynamic_array_methods_and_constraints_reject_invalid_programs() {
+    let dir = workspace("dynamic-array-type-errors");
+    let path = dir.join("test.jx");
+    let exe = dir.join("app");
+    let input = path.to_str().unwrap();
+    let build = ["build", input, "--aot=strict", "-o", exe.to_str().unwrap()];
+    for (source, vm_error, aot_error) in [
+        (
+            "let a: [i32; 1] = [1]; let alias = a; alias.push(2);",
+            "cannot call 'push' on a fixed-length array",
+            "cannot call 'push' on a fixed-length array",
+        ),
+        (
+            "let a: [i32; 1] = [1]; let alias = a; alias.pop();",
+            "cannot call 'pop' on a fixed-length array",
+            "cannot call 'pop' on a fixed-length array",
+        ),
+        (
+            "let a = [1]; a.push(2);",
+            "requires a dynamic array (T[])",
+            "cannot call 'push' on a fixed-length array",
+        ),
+        (
+            "let a: i32[] = [1]; let b: [i32; 1] = a;",
+            "incompatible array kind",
+            "expected Array",
+        ),
+        (
+            "let a: [i32; 1] = [1]; let b: i32[] = a;",
+            "incompatible array kind",
+            "expected DynArray",
+        ),
+        (
+            "let a: i32[] = []; let b: bool[] = a;",
+            "incompatible array element type",
+            "expected DynArray(Bool)",
+        ),
+        (
+            "let a: i32[] = [1]; let alias = a; alias.pop(); alias.push(false);",
+            "expected an in-range i32 integer",
+            "expected I32, got Bool",
+        ),
+        (
+            "let a: i32[] = [1]; let alias = a; alias[0] = false;",
+            "expected an in-range i32 integer",
+            "expected I32, got Bool",
+        ),
+        (
+            "let a: [i32; 1][] = []; let row: i32[] = [1]; a.push(row);",
+            "incompatible array kind",
+            "expected Array",
+        ),
+        (
+            "let a: i32[][] = []; a.push(a);",
+            "array push would create a cycle",
+            "expected DynArray(I32), got DynArray(DynArray(I32))",
+        ),
+        (
+            "let a: i32[] = []; a.push();",
+            "'push' expects 1 arguments, got 0",
+            "'push' expects 1 arguments, got 0",
+        ),
+        (
+            "let a: i32[] = []; a.pop(1);",
+            "'pop' expects 0 arguments, got 1",
+            "'pop' expects 0 arguments, got 1",
+        ),
+        (
+            "let a: i32[] = []; a.missing();",
+            "method 'missing' not found",
+            "method 'missing' not found",
+        ),
+        (
+            "'text'.pop();",
+            "method 'pop' requires an array",
+            "method 'pop' requires an array",
+        ),
+    ] {
+        fs::write(&path, source).unwrap();
+        failure(jx(&[input]), vm_error);
+        failure(jx(&build), aot_error);
+        assert!(!exe.exists());
+    }
+    fs::write(&path, "let a = [];").unwrap();
+    failure(
+        jx(&build),
+        "requires an element type for an empty array literal",
+    );
+    assert!(!exe.exists());
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn vm_dynamic_array_kind_constraints_are_atomic() {
+    let mut child = Command::new(JX)
+        .arg("repl")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let script = br#"
+        let row = [2147483647]
+        let matrix = [row]
+        function conflict(a: f64[][], b: [f64; 1]) { print("entered"); }
+        conflict(matrix, row)
+        print(row[0] + 1)
+        let fixed: [[i32; 1]; 1] = matrix
+        row[0] = 3
+        print(fixed)
+        let dynamic: i32[] = []
+        let child = [dynamic]
+        dynamic.push(child)
+        print(dynamic)
+        .exit
+    "#;
+    child.stdin.take().unwrap().write_all(script).unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success());
+    let errors = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.stdout, b"[[3]]\n[]\n", "{errors}");
+    let errors: Vec<_> = errors.lines().collect();
+    let expected = [
+        "incompatible array kind",
+        "i32 overflow",
+        "array push would create a cycle",
+    ];
+    assert_eq!(errors.len(), expected.len(), "{errors:?}");
+    for (err, expected) in errors.iter().zip(expected) {
+        assert!(err.contains(expected), "expected {expected:?}, got {err:?}");
+    }
+}
+
+#[test]
+fn js_array_methods_share_aliases_and_reject_cycles() {
+    let dir = workspace("js-array-methods");
+    let path = dir.join("test.js");
+    let input = path.to_str().unwrap();
+    fs::write(
+        &path,
+        "let a = []; const alias = a; print(alias.push(12), a.push(a.pop()), a.length, a.pop(), a);",
+    )
+    .unwrap();
+    assert_eq!(success(jx(&[input])), "1 1 1 12 []\n");
+    for (source, error) in [
+        ("let a = []; a.push(a);", "array push would create a cycle"),
+        (
+            "let a = []; a.push([[a]]);",
+            "array push would create a cycle",
+        ),
+        ("let a = []; a.pop();", "cannot pop an empty array"),
+    ] {
+        fs::write(&path, source).unwrap();
+        failure(jx(&[input]), error);
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn native_and_vm_agree_on_unicode_string_operations() {
+    let dir = workspace("unicode-strings");
+    let path = dir.join("test.jx");
+    let exe = dir.join("app");
+    let input = path.to_str().unwrap();
+    fs::write(
+        &path,
+        r#"
+        function join(parts: string[]): string { return parts[0] + parts[1]; }
+        function receiver(s: string): string { print("receiver"); return s; }
+        function bound(i: i32): i32 { print(i); return i; }
+
+        let s: string = "中😀abc";
+        print(s.length, s[0], s[1], s[4], s.slice(0, 2), s.slice(1, 4)[0]);
+        print(s.slice(0, 0) === "", s.slice(1, 1) === "", s.slice(s.length, s.length) === "");
+        print("".length, "".slice(0, 0) === "", "".indexOf(""), "".indexOf("x"));
+        print(s.indexOf("a"), s.indexOf("😀a"), (s + s).indexOf("bc"), s.indexOf("x"), s.indexOf(""));
+        let combined: string = join([s[0] + s[1], s.slice(2, s.length)]);
+        print(combined, combined === s, combined !== s, combined !== "中😀ab");
+        combined += "!";
+        let parts: [string; 1] = ["中"];
+        parts[0] += "😀";
+        print(combined, parts, parts[0] === s.slice(0, 2));
+
+        let decomposed = "é";
+        print(decomposed.length, decomposed.indexOf("́"), decomposed === "é");
+        print(receiver(s).slice(bound(1), bound(3)));
+        "#,
+    )
+    .unwrap();
+    success(jx(&[
+        "build",
+        input,
+        "--aot=strict",
+        "-o",
+        exe.to_str().unwrap(),
+    ]));
+    let expected = concat!(
+        "5 中 😀 c 中😀 😀\ntrue true true\n0 true 0 -1\n2 1 3 -1 0\n",
+        "中😀abc true false true\n中😀abc! [中😀] true\n",
+        "2 1 false\nreceiver\n1\n3\n😀a\n",
+    );
+    for output in [jx(&[input]), Command::new(&exe).output().unwrap()] {
+        assert_eq!(success(output), expected);
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn string_bounds_errors_agree() {
+    let dir = workspace("string-bounds");
+    let path = dir.join("test.jx");
+    let exe = dir.join("app");
+    let input = path.to_str().unwrap();
+    let build = ["build", input, "--aot=strict", "-o", exe.to_str().unwrap()];
+    for (expr, error) in [
+        ("s[-1]", "2:11: index out of bounds"),
+        ("s[s.length]", "2:17: index out of bounds"),
+        ("s.slice(-1, 2)", "2:9: slice bounds out of range"),
+        ("s.slice(0, 6)", "2:9: slice bounds out of range"),
+        ("s.slice(6, 6)", "2:9: slice bounds out of range"),
+        ("s.slice(2, 1)", "2:9: slice bounds out of range"),
+    ] {
+        fs::write(&path, format!("let s = '中😀abc';\nprint({expr});")).unwrap();
+        success(jx(&build));
+        for output in [jx(&[input]), Command::new(&exe).output().unwrap()] {
+            failure(output, error);
+        }
+        fs::remove_file(&exe).unwrap();
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn string_operations_reject_invalid_types_arity_and_writes() {
+    let dir = workspace("string-type-errors");
+    let path = dir.join("test.jx");
+    let exe = dir.join("app");
+    let input = path.to_str().unwrap();
+    let build = ["build", input, "--aot=strict", "-o", exe.to_str().unwrap()];
+    for (stmt, vm_error, aot_error) in [
+        (
+            "print(s[true]);",
+            "string index must be an integer",
+            "expected I32, got Bool",
+        ),
+        (
+            "s.slice(false, 1);",
+            "slice bounds must be integers",
+            "expected I32, got Bool",
+        ),
+        (
+            "s.slice(0, '1');",
+            "slice bounds must be integers",
+            "expected I32, got String",
+        ),
+        (
+            "s.indexOf(1);",
+            "indexOf expects a string",
+            "expected String, got I32",
+        ),
+        (
+            "s.slice(1);",
+            "'slice' expects 2 arguments, got 1",
+            "'slice' expects 2 arguments, got 1",
+        ),
+        (
+            "s.indexOf('a', 0);",
+            "'indexOf' expects 1 arguments, got 2",
+            "'indexOf' expects 1 arguments, got 2",
+        ),
+        (
+            "[1].slice(0, 1);",
+            "method 'slice' requires a string",
+            "method 'slice' requires a string",
+        ),
+        (
+            "s.missing();",
+            "method 'missing' not found",
+            "method 'missing' not found",
+        ),
+        (
+            "s[0] = 'x';",
+            "cannot assign to string index",
+            "cannot assign to string index",
+        ),
+        (
+            "s[0] -= 1;",
+            "cannot assign to string index",
+            "cannot assign to string index",
+        ),
+    ] {
+        fs::write(&path, format!("let s = '中😀abc'; {stmt}")).unwrap();
+        failure(jx(&[input]), vm_error);
+        failure(jx(&build), aot_error);
+        assert!(!exe.exists());
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn js_string_indices_and_index_of_use_number_semantics() {
+    let dir = workspace("js-string-indices");
+    let path = dir.join("test.js");
+    let input = path.to_str().unwrap();
+    fs::write(
+        &path,
+        r#"
+        let s = "中😀abc";
+        console.log(s[-0], s[2 / 2], s.slice(-0, 4 / 2), s.slice(0, -0) === "", s.indexOf("😀"));
+        let big = "中";
+        for (let i = 0; i < 16; i += 1) big = big + big;
+        let offset = (big + "😀").indexOf("😀");
+        console.log(offset, offset * offset, big.indexOf("x"), big.indexOf(""));
+        "#,
+    )
+    .unwrap();
+    assert_eq!(
+        success(jx(&[input])),
+        "中 😀 中😀 true 1\n65536 4294967296 -1 0\n"
+    );
+    for arg in ["1.5", "-0.5", "0 / 0", "1 / 0", "-1 / 0"] {
+        for (expr, error) in [
+            (format!("s[{arg}]"), "string index must be an integer"),
+            (
+                format!("s.slice({arg}, 2)"),
+                "slice bounds must be integers",
+            ),
+            (
+                format!("s.slice(0, {arg})"),
+                "slice bounds must be integers",
+            ),
+        ] {
+            fs::write(&path, format!("let s = '中😀'; console.log({expr});")).unwrap();
+            failure(jx(&[input]), error);
+        }
+    }
+    for (expr, error) in [
+        ("s[1e100]", "index out of bounds"),
+        ("s.slice(0, 1e100)", "slice bounds out of range"),
+    ] {
+        fs::write(&path, format!("let s = '中😀'; console.log({expr});")).unwrap();
+        failure(jx(&[input]), error);
+    }
+    fs::write(&path, "let s = '中😀'; s[-0] = 'x';").unwrap();
+    failure(jx(&[input]), "cannot assign to string index");
     fs::remove_dir_all(dir).unwrap();
 }
 

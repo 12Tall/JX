@@ -27,6 +27,10 @@ enum Op {
     ReadIndexForUpdate,
     Property(String),
     AssignIndex,
+    MethodCall {
+        name: String,
+        argc: usize,
+    },
     Call {
         name: String,
         argc: usize,
@@ -38,9 +42,9 @@ enum Op {
 type Code = Vec<(Pos, Op)>;
 
 struct Loop {
-    start: usize,
     slots: usize,
     breaks: Vec<usize>,
+    continues: Vec<usize>,
 }
 
 #[derive(Default)]
@@ -107,6 +111,20 @@ impl Compiler {
                 self.expr(scope, target, false);
                 Op::Property(prop.clone())
             }
+            Expression::MethodCall {
+                target,
+                method,
+                args,
+            } => {
+                self.expr(scope, target, false);
+                for arg in args {
+                    self.expr(scope, arg, false);
+                }
+                Op::MethodCall {
+                    name: method.clone(),
+                    argc: args.len(),
+                }
+            }
             Expression::Call(name, args) => match scope.lookup(name, pos) {
                 Err(e) => Op::Fail(e.message),
                 Ok(Some(_)) => Op::Fail(format!("'{name}' is not callable")),
@@ -132,6 +150,37 @@ impl Compiler {
         }
         if scope.slots > parent.slots {
             self.emit(pos, Op::Truncate(parent.slots));
+        }
+    }
+
+    fn compile_loop<'a>(
+        &mut self,
+        pos: Pos,
+        scope: &mut Scope<'a>,
+        test: &Expr,
+        step: Option<&'a Stmt>,
+        body: &[Stmt],
+    ) {
+        let start = self.code.len();
+        self.expr(scope, test, false);
+        let exit = self.emit(pos, Op::JumpUnless(0));
+        self.loops.push(Loop {
+            slots: scope.slots,
+            breaks: vec![exit],
+            continues: Vec::new(),
+        });
+        self.block(pos, scope, body);
+        let current = self.loops.pop().unwrap();
+        // Both normal completion and continue leave the body scope before the step.
+        for jump in current.continues {
+            self.patch(jump);
+        }
+        if let Some(step) = step {
+            self.statement(scope, step);
+        }
+        self.emit(pos, Op::Jump(start));
+        for jump in current.breaks {
+            self.patch(jump);
         }
     }
 
@@ -188,19 +237,24 @@ impl Compiler {
                     self.patch(end);
                 }
             }
-            Statement::While(test, body) => {
-                let start = self.code.len();
-                self.expr(scope, test, false);
-                let exit = self.emit(pos, Op::JumpUnless(0));
-                self.loops.push(Loop {
-                    start,
-                    slots: scope.slots,
-                    breaks: vec![exit],
-                });
-                self.block(pos, scope, body);
-                self.emit(pos, Op::Jump(start));
-                for jump in self.loops.pop().unwrap().breaks {
-                    self.patch(jump);
+            Statement::While(test, body) => self.compile_loop(pos, scope, test, None, body),
+            Statement::For {
+                init,
+                test,
+                step,
+                body,
+            } => {
+                let init = init
+                    .as_deref()
+                    .map(std::slice::from_ref)
+                    .unwrap_or_default();
+                let mut header = Scope::new(Some(scope), &[], init);
+                for stmt in init {
+                    self.statement(&mut header, stmt);
+                }
+                self.compile_loop(pos, &mut header, test, step.as_deref(), body);
+                if header.slots > scope.slots {
+                    self.emit(pos, Op::Truncate(scope.slots));
                 }
             }
             Statement::Break | Statement::Continue => {
@@ -209,13 +263,13 @@ impl Compiler {
                 if scope.slots > current.slots {
                     self.code.push((pos, Op::Truncate(current.slots)));
                 }
-                let target = if matches!(stmt.kind, Statement::Break) {
-                    current.breaks.push(self.code.len());
-                    0
+                let jumps = if matches!(stmt.kind, Statement::Break) {
+                    &mut current.breaks
                 } else {
-                    current.start
+                    &mut current.continues
                 };
-                self.emit(pos, Op::Jump(target));
+                jumps.push(self.code.len());
+                self.emit(pos, Op::Jump(0));
             }
             Statement::Return(expr) => {
                 self.expr(scope, expr, true);
@@ -355,10 +409,10 @@ impl Vm {
                 }
                 Op::ReadIndexForUpdate => {
                     // Retain the destination, but only an owned old value crosses the RHS.
-                    let [arr, idx] = &stack[stack.len() - 2..] else {
+                    let [target, idx] = &stack[stack.len() - 2..] else {
                         unreachable!("index update needs a target and index");
                     };
-                    let old = arr.index(idx, *pos)?;
+                    let old = target.index_for_update(idx, *pos)?;
                     stack.push(old);
                 }
                 Op::Property(prop) => {
@@ -377,6 +431,11 @@ impl Vm {
                         .map(|v| v.to_string())
                         .collect::<Vec<_>>();
                     writeln!(out, "{}", fields.join(" ")).map_err(|e| pos.error(e.to_string()))?;
+                }
+                Op::MethodCall { name, argc } => {
+                    let args = stack.split_off(stack.len() - argc);
+                    let target = stack.pop().unwrap();
+                    stack.push(target.call_method(name, args, self.mode, *pos)?);
                 }
                 Op::Fail(message) => return Err(pos.error(message.clone())),
                 Op::Call { name, argc, tail } => {

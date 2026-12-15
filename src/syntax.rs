@@ -33,6 +33,12 @@ pub enum Statement {
     Block(Vec<Stmt>),
     If(Expr, Vec<Stmt>, Vec<Stmt>),
     While(Expr, Vec<Stmt>),
+    For {
+        init: Option<Box<Stmt>>,
+        test: Expr,
+        step: Option<Box<Stmt>>,
+        body: Vec<Stmt>,
+    },
     Return(Expr),
     Break,
     Continue,
@@ -46,6 +52,7 @@ fn returns(stmts: &[Stmt]) -> bool {
         Statement::Return(_) => true,
         Statement::Block(body) => returns(body),
         Statement::If(_, yes, no) => returns(yes) && returns(no),
+        Statement::While(..) | Statement::For { .. } => false,
         _ => false,
     })
 }
@@ -67,6 +74,11 @@ pub enum Expression {
     Array(Vec<Expr>),
     Index(Box<Expr>, Box<Expr>),
     Property(Box<Expr>, String),
+    MethodCall {
+        target: Box<Expr>,
+        method: String,
+        args: Vec<Expr>,
+    },
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -158,6 +170,7 @@ impl<'a> Parser<'a> {
                 | "if"
                 | "else"
                 | "while"
+                | "for"
                 | "break"
                 | "continue"
                 | "undefined"
@@ -170,20 +183,13 @@ impl<'a> Parser<'a> {
         Ok(name.clone())
     }
 
-    fn parse_type(&mut self) -> Result<Type> {
-        if self.depth >= NESTING_LIMIT {
-            return Err(self.peek().pos.error("type nesting limit exceeded"));
-        }
-        self.depth += 1;
-        let ty = self.parse_type_inner();
-        self.depth -= 1;
-        ty
-    }
-
-    fn parse_type_inner(&mut self) -> Result<Type> {
+    fn parse_type(&mut self, depth: usize) -> Result<(Type, usize)> {
         let pos = self.peek().pos;
-        if self.take("[") {
-            let elem_ty = self.parse_type()?;
+        if depth >= NESTING_LIMIT {
+            return Err(pos.error("type nesting limit exceeded"));
+        }
+        let (mut ty, mut height) = if self.take("[") {
+            let (elem_ty, height) = self.parse_type(depth + 1)?;
             self.expect(";")?;
             let len_pos = self.peek().pos;
             let Kind::Number(s) = &self.peek().kind else {
@@ -194,16 +200,28 @@ impl<'a> Parser<'a> {
                 .map_err(|_| len_pos.error("invalid array length"))?;
             self.bump();
             self.expect("]")?;
-            return Ok(Type::Array(Box::new(elem_ty), len));
+            (Type::Array(Box::new(elem_ty), len), height + 1)
+        } else {
+            let name = self.name()?;
+            let ty = match name.as_str() {
+                "i32" | "int32" => Type::I32,
+                "f64" | "float64" => Type::Number,
+                "bool" => Type::Bool,
+                "string" => Type::String,
+                _ => return Err(pos.error(format!("unknown type '{name}'"))),
+            };
+            (ty, 1)
+        };
+        while self.take("[") {
+            // A suffix wraps the entire type, including any nested fixed array.
+            if depth + height >= NESTING_LIMIT {
+                return Err(self.last.pos.error("type nesting limit exceeded"));
+            }
+            self.expect("]")?;
+            ty = Type::DynArray(Box::new(ty));
+            height += 1;
         }
-        let name = self.name()?;
-        match name.as_str() {
-            "i32" | "int32" => Ok(Type::I32),
-            "f64" | "float64" => Ok(Type::Number),
-            "bool" => Ok(Type::Bool),
-            "string" => Ok(Type::String),
-            _ => Err(pos.error(format!("unknown type '{name}'"))),
-        }
+        Ok((ty, height))
     }
 
     fn annotation(&mut self) -> Result<Type> {
@@ -213,7 +231,7 @@ impl<'a> Parser<'a> {
         if self.mode == Mode::Js {
             return Err(self.error("type annotations require a .jx file"));
         }
-        self.parse_type()
+        self.parse_type(0).map(|(ty, _)| ty)
     }
 
     fn param(&mut self) -> Result<Param> {
@@ -332,6 +350,47 @@ impl<'a> Parser<'a> {
             let body = self.control_body()?;
             self.loops -= 1;
             Statement::While(test, body)
+        } else if self.take("for") {
+            self.expect("(")?;
+            let init = if self.take(";") {
+                None
+            } else {
+                let pos = self.peek().pos;
+                let kind = if self.take("let") || self.take("const") {
+                    self.declaration()?
+                } else {
+                    self.expression_statement()?
+                };
+                self.expect(";")?;
+                Some(Box::new(Stmt { pos, kind }))
+            };
+            let test = if self.take(";") {
+                Expr {
+                    pos,
+                    kind: Expression::Literal(Value::Bool(true)),
+                }
+            } else {
+                let test = self.expr(0)?;
+                self.expect(";")?;
+                test
+            };
+            let step = if self.take(")") {
+                None
+            } else {
+                let pos = self.peek().pos;
+                let kind = self.expression_statement()?;
+                self.expect(")")?;
+                Some(Box::new(Stmt { pos, kind }))
+            };
+            self.loops += 1;
+            let body = self.control_body()?;
+            self.loops -= 1;
+            Statement::For {
+                init,
+                test,
+                step,
+                body,
+            }
         } else if self.take("return") {
             let Some(ref result) = self.function_result else {
                 return Err(pos.error("return outside a function"));
@@ -361,11 +420,35 @@ impl<'a> Parser<'a> {
                 Statement::Continue
             }
         } else if self.take("let") || self.take("const") {
-            let mutable = matches!(&self.last.kind, Kind::Word(s) if s == "let");
-            let var = self.param()?;
-            self.expect("=")?;
-            Statement::Define(var, mutable, self.expr(0)?)
-        } else if self.take("print") || self.take("console") {
+            self.declaration()?
+        } else {
+            self.expression_statement()?
+        };
+        if !matches!(
+            kind,
+            Statement::Function(..)
+                | Statement::Block(_)
+                | Statement::If(..)
+                | Statement::While(..)
+                | Statement::For { .. }
+        ) && !self.take(";")
+            && !matches!(self.peek().kind, Kind::End | Kind::Symbol("}"))
+            && self.peek().pos.line == self.last.pos.line
+        {
+            return Err(self.error("expected ';' or newline"));
+        }
+        Ok(Stmt { pos, kind })
+    }
+
+    fn declaration(&mut self) -> Result<Statement> {
+        let mutable = matches!(&self.last.kind, Kind::Word(s) if s == "let");
+        let var = self.param()?;
+        self.expect("=")?;
+        Ok(Statement::Define(var, mutable, self.expr(0)?))
+    }
+
+    fn expression_statement(&mut self) -> Result<Statement> {
+        Ok(if self.take("print") || self.take("console") {
             if matches!(&self.last.kind, Kind::Word(s) if s == "console") {
                 self.expect(".")?;
                 self.expect("log")?;
@@ -412,20 +495,7 @@ impl<'a> Parser<'a> {
             } else {
                 Statement::Evaluate(expr)
             }
-        };
-        if !matches!(
-            kind,
-            Statement::Function(..)
-                | Statement::Block(_)
-                | Statement::If(..)
-                | Statement::While(..)
-        ) && !self.take(";")
-            && !matches!(self.peek().kind, Kind::End | Kind::Symbol("}"))
-            && self.peek().pos.line == self.last.pos.line
-        {
-            return Err(self.error("expected ';' or newline"));
-        }
-        Ok(Stmt { pos, kind })
+        })
     }
 
     fn args(&mut self) -> Result<(Vec<Expr>, usize)> {
@@ -567,12 +637,23 @@ impl<'a> Parser<'a> {
                     kind: Expression::Index(Box::new(current), Box::new(index)),
                 };
             } else if self.take(".") {
-                height = Self::nest_expr(suffix_pos, height)?;
                 let name = self.name()?;
-                let prop_pos = self.last.pos;
+                let member_pos = self.last.pos;
+                let kind = if self.take("(") {
+                    let (args, args_height) = self.args()?;
+                    height = Self::nest_expr(member_pos, height.max(args_height))?;
+                    Expression::MethodCall {
+                        target: Box::new(current),
+                        method: name,
+                        args,
+                    }
+                } else {
+                    height = Self::nest_expr(suffix_pos, height)?;
+                    Expression::Property(Box::new(current), name)
+                };
                 current = Expr {
-                    pos: prop_pos,
-                    kind: Expression::Property(Box::new(current), name),
+                    pos: member_pos,
+                    kind,
                 };
             } else {
                 break;
@@ -639,16 +720,44 @@ mod tests {
     #[test]
     fn bounds_array_type_nesting() {
         parse(&array_definition(10), Mode::Jx).unwrap();
-        assert_nesting_error(&array_definition(10_000), "type nesting limit exceeded");
+        parse(&format!("let a: i32{} = [];", "[]".repeat(63)), Mode::Jx).unwrap();
+        parse(
+            &format!(
+                "let a: [i32{}; 0]{} = [];",
+                "[]".repeat(31),
+                "[]".repeat(31)
+            ),
+            Mode::Jx,
+        )
+        .unwrap();
+        for source in [
+            array_definition(10_000),
+            format!("let a: i32{} = [];", "[]".repeat(10_000)),
+            format!(
+                "let a: [i32{}; 0]{} = [];",
+                "[]".repeat(31),
+                "[]".repeat(32)
+            ),
+            format!("let a: [i32{}; 0] = [];", "[]".repeat(63)),
+        ] {
+            assert_nesting_error(&source, "type nesting limit exceeded");
+        }
     }
 
     #[test]
     fn bounds_postfix_nesting() {
-        let source = format!("a{};", "[0]".repeat(10));
-        parse(&source, Mode::Jx).unwrap();
+        for source in [
+            format!("a{};", "[0]".repeat(10)),
+            format!("a{};", ".pop()".repeat(63)),
+            format!("a.push(b{});", ".pop()".repeat(62)),
+        ] {
+            parse(&source, Mode::Jx).unwrap();
+        }
         for source in [
             format!("a{};", "[0]".repeat(10_000)),
             format!("a{};", ".length".repeat(10_000)),
+            format!("a{};", ".pop()".repeat(10_000)),
+            format!("a.push(b{});", ".pop()".repeat(63)),
             format!("(a{}){};", "[0]".repeat(40), ".length".repeat(40)),
             format!("{}0{};", "f(".repeat(100), ")".repeat(100)),
         ] {
