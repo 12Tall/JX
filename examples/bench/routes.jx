@@ -1,0 +1,38 @@
+// Compute weighted Manhattan distances along 512 eight-stop delivery routes.
+class Stop(x: i32, y: i32, cost: i32 = 1)
+
+fn distance({x, y, cost}: Stop, [a, b]: [i32; 2], weight: i32 = cost): i32 {
+    const dx = x > a ? x - a : a - x
+    const dy = y > b ? y - b : b - y
+    return (dx + dy) * weight
+}
+
+let fees: i32[] = []
+for zone, i in "北🌏南🌙东☀西⭐" {
+    fees.push(zone == "🌏" ? 9 : 1 + i % 4)
+}
+let total = 0
+let longest = 0
+let express = 0
+let checksum = 0
+for route in 0..512 {
+    let stops: Stop[] = []
+    for cost, i in fees {
+        const n = route * 8 + i
+        stops.push(Stop((n * 31 + i * i) % 97, (n * 47 + route) % 89, cost))
+    }
+    let last = [0, 0]
+    let score = 0
+    for stop in stops {
+        score += distance(stop, last)
+        last = [stop.x, stop.y]
+    }
+    for {cost, x: east}, i in stops {
+        if cost < 4 { continue }
+        express += (east + i) % 13
+    }
+    total += score
+    if score > longest { longest = score }
+    checksum = (checksum * 37 + score + express) % 1000003
+}
+print(total, longest, express, checksum)

@@ -1,0 +1,17 @@
+class Animal(name: string, age: i32 = 1) {
+    speak() => "动物叫声"
+    describe() => `${name}（${age} 岁）：${speak()}`
+    birthday() { age++; return this }
+}
+
+class Dog(breed: string) : Animal {
+    override speak() => "汪汪"
+    original() => super.speak()
+}
+
+class Puppy(name: string) : Dog(name, breed: "田园犬", age: 0)
+
+const dog = Dog("旺财", "金毛")
+const puppy = Puppy("小白")
+print(dog.describe(), dog.original())
+print(puppy.birthday().describe(), puppy.breed)

@@ -2,7 +2,7 @@ use std::fmt;
 use std::iter::Peekable;
 use std::str::Chars;
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Pos {
     pub line: usize,
     pub col: usize,
@@ -48,6 +48,9 @@ pub enum Kind {
 pub struct Token {
     pub kind: Kind,
     pub pos: Pos,
+    // For statement boundaries, a line break inside a token doesn't count.
+    pub end_line: usize,
+    pub end_col: usize, // Exclusive, for detecting adjacent tokens.
 }
 
 struct Lexer<'a> {
@@ -128,7 +131,8 @@ impl Lexer<'_> {
 
         let mut text = first.to_string();
         self.digits(&mut text, 10, true)?;
-        if self.take('.') {
+        if self.chars.peek() == Some(&'.') && self.chars.clone().nth(1) != Some('.') {
+            self.bump();
             text.push('.');
             self.digits(&mut text, 10, false)?;
         }
@@ -187,6 +191,8 @@ impl Lexer<'_> {
         Ok(Token {
             kind: Kind::Template { text, tail },
             pos,
+            end_line: self.pos.line,
+            end_col: self.pos.col,
         })
     }
 
@@ -204,6 +210,8 @@ impl Lexer<'_> {
                 return Ok(Token {
                     kind: Kind::End,
                     pos,
+                    end_line: pos.line,
+                    end_col: pos.col,
                 });
             };
             let kind = match c {
@@ -252,6 +260,13 @@ impl Lexer<'_> {
                     ',' => ",",
                     ':' => ":",
                     '?' => "?",
+                    '.' if self.take('.') => {
+                        if self.take('.') {
+                            "..."
+                        } else {
+                            ".."
+                        }
+                    }
                     '.' => ".",
                     '+' if self.take('+') => "++",
                     '-' if self.take('-') => "--",
@@ -292,6 +307,7 @@ impl Lexer<'_> {
                     }
                     '<' if self.take('=') => "<=",
                     '<' => "<",
+                    '=' if self.take('>') => "=>",
                     // Normalize both spellings to the same strict comparison.
                     '=' if self.take('=') => {
                         self.take('=');
@@ -306,7 +322,12 @@ impl Lexer<'_> {
                     _ => return Err(pos.error(format!("unexpected character {c:?}"))),
                 }),
             };
-            return Ok(Token { kind, pos });
+            return Ok(Token {
+                kind,
+                pos,
+                end_line: self.pos.line,
+                end_col: self.pos.col,
+            });
         }
     }
 }
@@ -367,6 +388,56 @@ mod tests {
             [
                 "&=", "&", "|=", "|", "^=", "^", "~", "<<=", "<<", "<=", "<", ">>>=", ">>>", ">>=",
                 ">>", ">=", ">", ">>>", ">=", "<<", "<="
+            ]
+        );
+    }
+
+    #[test]
+    fn arrow_is_a_single_symbol() {
+        let tokens = lex("=> = > ==> ===> =>=").unwrap();
+        let symbols: Vec<_> = tokens[..tokens.len() - 1]
+            .iter()
+            .map(|token| match token.kind {
+                Kind::Symbol(op) => op,
+                _ => panic!("unexpected token: {token:?}"),
+            })
+            .collect();
+        assert_eq!(symbols, ["=>", "=", ">", "===", ">", "===", ">", "=>", "="]);
+    }
+
+    #[test]
+    fn range_dots_do_not_become_decimal_points() {
+        let tokens =
+            lex("1. 1..3 1..name 1.5..3 start..end 0x1..3 obj.method() ...Engine").unwrap();
+        let kinds: Vec<_> = tokens.into_iter().map(|token| token.kind).collect();
+        use Kind::{End, Number, RadixInt, Symbol, Word};
+        assert_eq!(
+            kinds,
+            [
+                Number("1.".into()),
+                Number("1".into()),
+                Symbol(".."),
+                Number("3".into()),
+                Number("1".into()),
+                Symbol(".."),
+                Word("name".into()),
+                Number("1.5".into()),
+                Symbol(".."),
+                Number("3".into()),
+                Word("start".into()),
+                Symbol(".."),
+                Word("end".into()),
+                RadixInt(1),
+                Symbol(".."),
+                Number("3".into()),
+                Word("obj".into()),
+                Symbol("."),
+                Word("method".into()),
+                Symbol("("),
+                Symbol(")"),
+                Symbol("..."),
+                Word("Engine".into()),
+                End,
             ]
         );
     }

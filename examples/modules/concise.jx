@@ -1,0 +1,12 @@
+import { pair } from "./pairs"
+
+fn isEven(n: i32): bool => (n & 1) == 0
+
+let i = 0
+while i < 3 {
+    const {x, y} = pair(i, i + 1)
+    if isEven(x) {
+        print(`${x} → ${y}`)
+    }
+    i++
+}

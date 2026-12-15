@@ -1,0 +1,36 @@
+// Run this exact file in both JX and Node.js.
+function addIf(a, b, enabled) {
+    if (enabled) {
+        return a + b;
+    }
+    return a;
+}
+
+function isMarked(n) {
+    return n % 5 < 2;
+}
+
+function triangular(n) {
+    if (n === 0) {
+        return 0;
+    }
+    return n + triangular(n - 1);
+}
+
+let total = 0;
+let labelLength = 0;
+let checksum = 0;
+let label = "";
+for (let n = 0; n < 8192; n++) {
+    const marked = isMarked(n);
+    const weight = triangular(n % 17);
+    // Reuse the same unannotated function at alternating i32 and string call sites.
+    const units = addIf(n % 97, weight, marked);
+    const prefix = addIf("job", "-hot", marked);
+    const score = addIf(units, 2 * weight + 1, !marked);
+    label = addIf(prefix, "-ok", !marked);
+    total += score;
+    labelLength += label.length;
+    checksum = (checksum * 31 + score + label.length) % 1000003;
+}
+console.log(total, labelLength, checksum, label);

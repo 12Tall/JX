@@ -1,0 +1,9 @@
+class User(name: string, age: i32 = 18)
+fn label({name, age}: User): string => `${name}（${age}）`
+
+const users = [User("张三"), User("小李", age: 21)]
+for user in users { print(label(user)) }
+for {name: who, age}, i in users { print(i, who, age) }
+for [x, y] in [[1, 2], [3, 4]] { print(x + y) }
+for n, i in 10..13 { print(i, n) }
+for ch, i in "甲🙂乙" { print(i, ch) }

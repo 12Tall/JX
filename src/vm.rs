@@ -1,4 +1,7 @@
 //! Stack bytecode for the interpreter. JX calls use explicit frames, not the Rust call stack.
+mod dispatch;
+mod named;
+use crate::inheritance::{self, Classes};
 use crate::lexer::{Pos, Result};
 use crate::module::{Module, ModuleError, ModuleGraph, ModuleResult};
 use crate::scope::Scope;
@@ -6,7 +9,9 @@ use crate::syntax::{
     Expr, Expression, Param, Pattern, PatternKind, Program, RecordKind, Statement, Stmt, SwitchArm,
     TypeRef, parse,
 };
-use crate::value::{ArrayConstraintUndo, StructDef, StructId, Type, Value};
+use crate::value::{ArrayConstraintUndo, BinaryOp, Cursor, StructDef, StructId, Type, Value};
+use dispatch::MethodSite;
+use named::{NamedArgs, NamedStack};
 use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -33,22 +38,26 @@ fn resolve_type(
 
 // Assign IDs to all declarations before resolving their fields. Keep the new
 // definitions separate until this submission has passed name resolution.
-fn collect_structs(program: &[Stmt], existing: &Structs, base: usize) -> Result<Structs> {
+fn collect_structs(
+    program: &[Stmt],
+    existing: &Structs,
+    base: usize,
+    parents: &HashMap<String, crate::syntax::Parent>,
+    implements: &HashMap<String, Vec<(String, Pos)>>,
+) -> Result<Structs> {
     let mut ids = HashMap::new();
     let mut declarations = Vec::new();
     for stmt in program {
-        if let Statement::StructDecl(name, fields) = &stmt.kind {
+        if let Statement::StructDecl(name, fields, kind) = &stmt.kind {
             let id = StructId(base + declarations.len());
             if existing.contains_key(name) || ids.insert(name.as_str(), id).is_some() {
-                return Err(stmt
-                    .pos
-                    .error(format!("struct '{name}' is already defined")));
+                return Err(stmt.kind.duplicate_name(name, stmt.pos));
             }
-            declarations.push((name, fields, stmt.pos));
+            declarations.push((name, fields, stmt.pos, kind));
         }
     }
     let mut defs = Vec::new();
-    for (name, fields, _) in &declarations {
+    for (name, fields, _, kind) in &declarations {
         let fields = fields
             .iter()
             .map(|field| {
@@ -61,7 +70,34 @@ fn collect_structs(program: &[Stmt], existing: &Structs, base: usize) -> Result<
                 Ok((field.name.clone(), ty))
             })
             .collect::<Result<_>>()?;
-        defs.push(StructDef::new(ids[name.as_str()], (*name).clone(), fields));
+        let mut def = StructDef::new(ids[name.as_str()], (*name).clone(), fields);
+        def.is_interface = **kind == crate::syntax::RecordDecl::Interface;
+        // Keep the immediate class first for super; interface IDs are cast
+        // targets only. Imported definitions include private ancestors.
+        let mut interfaces = Vec::new();
+        let mut current = name.as_str();
+        loop {
+            for (interface, pos) in implements.get(current).into_iter().flatten() {
+                let id = ids
+                    .get(interface.as_str())
+                    .copied()
+                    .or_else(|| existing.get(interface).map(|def| def.id))
+                    .ok_or_else(|| pos.error(format!("unknown interface '{interface}'")))?;
+                interfaces.push(id);
+            }
+            let Some(parent) = parents.get(current) else {
+                break;
+            };
+            if let Some(foreign) = existing.get(&parent.name) {
+                def.ancestors.push(foreign.id);
+                def.ancestors.extend_from_slice(&foreign.ancestors);
+                break;
+            }
+            def.ancestors.push(ids[parent.name.as_str()]);
+            current = &parent.name;
+        }
+        def.ancestors.extend(interfaces);
+        defs.push(def);
     }
 
     // A directly required struct, including one inside a nonempty fixed array,
@@ -94,8 +130,11 @@ fn collect_structs(program: &[Stmt], existing: &Structs, base: usize) -> Result<
         }
     }
     if let Some(i) = required.iter().position(|&count| count != 0) {
-        let (name, _, pos) = declarations[i];
-        return Err(pos.error(format!("struct '{name}' has a required field cycle")));
+        let (name, _, pos, kind) = declarations[i];
+        return Err(pos.error(format!(
+            "{} '{name}' has a required field cycle",
+            kind.keyword()
+        )));
     }
     Ok(defs
         .into_iter()
@@ -132,33 +171,20 @@ impl Resolver<'_> {
                 self.expr(yes)?;
                 self.expr(no)?;
             }
-            Expression::Call(_, args) | Expression::Array(args) | Expression::Template(args) => {
-                self.exprs(args)?
-            }
-            Expression::MethodCall { target, args, .. } => {
-                self.expr(target)?;
-                self.exprs(args)?;
-            }
+            Expression::Call(_, args) => self.exprs(&mut args.values)?,
+            Expression::Array(args) | Expression::Template(args) => self.exprs(args)?,
+            Expression::MethodCall { args, .. } => self.exprs(&mut args.values)?,
             Expression::Record(kind, fields) => {
                 if let RecordKind::Named(name) = kind {
                     let def = self
                         .lookup(name)
                         .ok_or_else(|| expr.pos.error(format!("unknown struct '{name}'")))?;
-                    let mut seen = vec![false; def.field_names().len()];
-                    for field in &*fields {
-                        let slot = def.slot(&field.name).ok_or_else(|| {
-                            field
-                                .pos
-                                .error(format!("unknown field '{}' in struct '{name}'", field.name))
-                        })?;
-                        seen[slot] = true; // Duplicates were rejected by the parser.
-                    }
-                    if let Some(slot) = seen.iter().position(|present| !present) {
-                        let field = &def.field_names()[slot];
+                    if def.is_interface {
                         return Err(expr
                             .pos
-                            .error(format!("missing field '{field}' in struct '{name}'")));
+                            .error(format!("cannot construct interface '{name}'")));
                     }
+                    crate::syntax::check_fields(def, name, fields, expr.pos)?;
                     *kind = RecordKind::Struct(Rc::clone(def));
                 }
                 for field in fields {
@@ -239,6 +265,15 @@ impl Resolver<'_> {
                     self.statements(&mut arm.body)?;
                 }
             }
+            Statement::ForIn {
+                source, end, body, ..
+            } => {
+                self.expr(source)?;
+                if let Some(end) = end {
+                    self.expr(end)?;
+                }
+                self.statements(body)?;
+            }
             Statement::For {
                 init,
                 test,
@@ -263,15 +298,25 @@ enum Op {
     Push(Value),
     Local(usize),
     Global(String),
-    DefineGlobal(String),
+    GlobalSlot(usize, usize),
+    DefineGlobal(usize),
     SetGlobal(String),
+    SetGlobalSlot(usize),
     SetLocal(usize, Type),
     Cast(Type),
     Unary(&'static str),
-    Binary(&'static str),
+    LocalUnary(usize, &'static str),
+    Binary(BinaryOp),
+    LocalBinaryInt(usize, BinaryOp, i32),
+    LocalBinaryLocal(usize, BinaryOp, usize),
     JumpUnless(usize),
+    JumpUnlessLocalInt(usize, BinaryOp, i32, usize),
+    JumpUnlessLocalLocal(usize, BinaryOp, usize, usize),
     JumpCase(usize),
     Jump(usize),
+    IterStart { range: bool },
+    IterNext { indexed: bool, exit: usize },
+    EndIters(usize),
     Truncate(usize),
     Discard,
     Print(usize),
@@ -285,19 +330,28 @@ enum Op {
     Index,
     ReadIndexForUpdate,
     Property(String),
+    LocalProperty(usize, String),
+    LocalField(usize, usize),
+    AssignLocalField(usize, usize),
     ReadPropertyForUpdate(String),
     AssignProperty(String),
     AssignIndex,
-    MethodCall {
-        name: String,
-        argc: usize,
-    },
-    Call {
-        name: String,
-        argc: usize,
-        tail: bool,
-    },
+    MethodCall(Box<MethodSite>),
+    Call(Box<CallSite>),
+    DeferOptional(usize), // move supplied optional arguments past pattern locals
+    Default(usize, usize), // parameter slot, jump past its initializer
+    Source(usize),        // diagnostic module of an inherited default expression
     Return,
+}
+
+// Keep the alias for diagnostics even when the defining function is known.
+// Calls occupy just one pointer in the instruction stream.
+struct CallSite {
+    name: String,
+    argc: usize,
+    named: Option<Box<NamedArgs>>,
+    tail: bool,
+    target: Option<(usize, usize)>, // defining module, function slot
 }
 
 type Code = Vec<(Pos, Op)>;
@@ -316,15 +370,24 @@ enum LoopTest<'a> {
 struct Compiler<'a> {
     code: Code,
     controls: Vec<Control>,
+    iter_depth: usize,
     imports: &'a Imports,
+    layouts: &'a HashMap<StructId, &'a StructDef>,
+    super_class: Option<StructId>,
 }
 
 impl Compiler<'_> {
-    fn new(imports: &Imports) -> Compiler<'_> {
+    fn new<'a>(
+        imports: &'a Imports,
+        layouts: &'a HashMap<StructId, &'a StructDef>,
+    ) -> Compiler<'a> {
         Compiler {
             code: Vec::new(),
             controls: Vec::new(),
+            iter_depth: 0,
             imports,
+            layouts,
+            super_class: None,
         }
     }
 
@@ -337,9 +400,55 @@ impl Compiler<'_> {
     fn patch(&mut self, at: usize) {
         let end = self.code.len();
         match &mut self.code[at].1 {
-            Op::JumpUnless(target) | Op::JumpCase(target) | Op::Jump(target) => *target = end,
+            Op::JumpUnless(target)
+            | Op::IterNext { exit: target, .. }
+            | Op::Default(_, target)
+            | Op::JumpUnlessLocalInt(.., target)
+            | Op::JumpUnlessLocalLocal(.., target)
+            | Op::JumpCase(target)
+            | Op::Jump(target) => *target = end,
             _ => unreachable!("not a jump"),
         }
+    }
+
+    fn branch_unless(&mut self, scope: &Scope, test: &Expr, pos: Pos) -> usize {
+        let start = self.code.len();
+        self.expr(scope, test, false);
+        // A comparison returns a bool or fails at its own operator. For all
+        // other expressions retain the condition's separate bool check and span.
+        use BinaryOp::{Eq, Ge, Gt, Le, Lt, Ne};
+        let comparison = |op: BinaryOp| matches!(op, Eq | Ne | Lt | Le | Gt | Ge);
+        let branch = match &self.code[start..] {
+            [(_, Op::LocalBinaryInt(i, cmp, n))] if comparison(*cmp) => {
+                Op::JumpUnlessLocalInt(*i, *cmp, *n, 0)
+            }
+            [(_, Op::LocalBinaryLocal(i, cmp, j))] if comparison(*cmp) => {
+                Op::JumpUnlessLocalLocal(*i, *cmp, *j, 0)
+            }
+            _ => return self.emit(pos, Op::JumpUnless(0)),
+        };
+        self.code[start].1 = branch;
+        start
+    }
+
+    // An explicit nominal local (including `this`) is checked on every
+    // bind and assignment. Subclasses retain all parent field slots. A
+    // missing or dynamic field must still go through the normal lookup.
+    fn local_property(
+        &self,
+        scope: &Scope,
+        target: &Expr,
+        name: &str,
+    ) -> Option<(usize, Option<usize>)> {
+        let Expression::Name(receiver) = &target.kind else {
+            return None;
+        };
+        let local = scope.lookup(receiver, target.pos).ok()??;
+        let slot = match local.ty {
+            Type::Struct(id) => self.layouts.get(&id).and_then(|def| def.slot(name)),
+            _ => None,
+        };
+        Some((local.index, slot))
     }
 
     fn expr(&mut self, scope: &Scope, expr: &Expr, tail: bool) {
@@ -352,17 +461,40 @@ impl Compiler<'_> {
                 Err(e) => Op::Fail(e.message),
             },
             Expression::Unary(op, e) => {
-                self.expr(scope, e, false);
-                Op::Unary(op)
+                if let Expression::Name(name) = &e.kind
+                    && let Ok(Some(local)) = scope.lookup(name, e.pos)
+                {
+                    Op::LocalUnary(local.index, op)
+                } else {
+                    self.expr(scope, e, false);
+                    Op::Unary(op)
+                }
             }
             Expression::Binary(op, a, b) => {
+                let op = BinaryOp::decode(op);
+                let start = self.code.len();
                 self.expr(scope, a, false);
                 self.expr(scope, b, false);
-                Op::Binary(op)
+                // Fuse only when the *entire* operand pair is two pure loads.
+                // In particular, never fold the last branch of a conditional.
+                let fused = match &self.code[start..] {
+                    [(_, Op::Local(i)), (_, Op::Push(Value::Int(n)))] => {
+                        Some(Op::LocalBinaryInt(*i, op, *n))
+                    }
+                    [(_, Op::Local(i)), (_, Op::Local(j))] => {
+                        Some(Op::LocalBinaryLocal(*i, op, *j))
+                    }
+                    _ => None,
+                };
+                if let Some(fused) = fused {
+                    self.code.truncate(start);
+                    fused
+                } else {
+                    Op::Binary(op)
+                }
             }
             Expression::Choose(test, yes, no) => {
-                self.expr(scope, test, false);
-                let branch = self.emit(pos, Op::JumpUnless(0));
+                let branch = self.branch_unless(scope, test, pos);
                 self.expr(scope, yes, tail);
                 let end = self.emit(pos, Op::Jump(0));
                 self.patch(branch);
@@ -409,38 +541,49 @@ impl Compiler<'_> {
                 self.expr(scope, idx, false);
                 Op::Index
             }
-            Expression::Property(target, prop) => {
-                self.expr(scope, target, false);
-                Op::Property(prop.clone())
-            }
-            Expression::MethodCall {
-                target,
-                method,
-                args,
-            } => {
-                self.expr(scope, target, false);
-                for arg in args {
-                    self.expr(scope, arg, false);
-                }
-                Op::MethodCall {
-                    name: method.clone(),
-                    argc: args.len(),
-                }
-            }
-            Expression::Call(name, args) => match scope.lookup(name, pos) {
-                Err(e) => Op::Fail(e.message),
-                Ok(Some(_)) => Op::Fail(format!("'{name}' is not callable")),
-                Ok(None) => {
-                    for arg in args {
-                        self.expr(scope, arg, false);
-                    }
-                    Op::Call {
-                        name: name.clone(),
-                        argc: args.len(),
-                        tail,
-                    }
+            Expression::Property(target, prop) => match self.local_property(scope, target, prop) {
+                Some((i, Some(slot))) => Op::LocalField(i, slot),
+                Some((i, None)) => Op::LocalProperty(i, prop.clone()),
+                None => {
+                    self.expr(scope, target, false);
+                    Op::Property(prop.clone())
                 }
             },
+            Expression::MethodCall { method: name, args } | Expression::Call(name, args) => {
+                let method = matches!(expr.kind, Expression::MethodCall { .. });
+                if !method {
+                    let failure = match scope.lookup(name, pos) {
+                        Err(e) => Some(e.message),
+                        Ok(Some(_)) => Some(format!("'{name}' is not callable")),
+                        Ok(None) => None,
+                    };
+                    if let Some(message) = failure {
+                        self.emit(pos, Op::Fail(message));
+                        return;
+                    }
+                }
+                // For methods values[0] evaluates the receiver exactly once,
+                // before any argument can mutate or rebind it.
+                for arg in &args.values {
+                    self.expr(scope, arg, false);
+                }
+                let parent = name.strip_prefix("#super.");
+                let site = CallSite {
+                    name: parent.unwrap_or(name).to_owned(),
+                    argc: args.values.len(),
+                    named: NamedArgs::new(&args.named),
+                    tail,
+                    target: None,
+                };
+                if method {
+                    Op::MethodCall(Box::new(MethodSite::new(
+                        site,
+                        parent.and(self.super_class),
+                    )))
+                } else {
+                    Op::Call(Box::new(site))
+                }
+            }
         };
         self.emit(pos, op);
     }
@@ -481,8 +624,7 @@ impl Compiler<'_> {
             continues: Some(Vec::new()),
         };
         if let LoopTest::Before(test) = test {
-            self.expr(scope, test, false);
-            control.breaks.push(self.emit(pos, Op::JumpUnless(0)));
+            control.breaks.push(self.branch_unless(scope, test, pos));
         }
         self.controls.push(control);
         self.block(pos, scope, body)?;
@@ -496,13 +638,65 @@ impl Compiler<'_> {
             self.statement(scope, step)?;
         }
         if let LoopTest::After(test) = test {
-            self.expr(scope, test, false);
-            current.breaks.push(self.emit(test.pos, Op::JumpUnless(0)));
+            current
+                .breaks
+                .push(self.branch_unless(scope, test, test.pos));
         }
         self.emit(pos, Op::Jump(start));
         for jump in current.breaks {
             self.patch(jump);
         }
+        Ok(())
+    }
+
+    fn compile_for_in(
+        &mut self,
+        scope: &Scope,
+        source: &Expr,
+        end: Option<&Expr>,
+        indexed: bool,
+        body: &[Stmt],
+    ) -> Result<()> {
+        let pos = source.pos;
+        self.expr(scope, source, false);
+        if let Some(end) = end {
+            self.expr(scope, end, false);
+        }
+        self.emit(
+            pos,
+            Op::IterStart {
+                range: end.is_some(),
+            },
+        );
+        let next = self.emit(pos, Op::IterNext { indexed, exit: 0 });
+        self.controls.push(Control {
+            slots: scope.slots,
+            breaks: vec![next],
+            continues: Some(Vec::new()),
+        });
+        // The hidden inputs are recreated on every step. The parser prepends
+        // ordinary declarations so pattern reads share the usual checks.
+        let mut header = Scope::new(Some(scope), &[]);
+        header.define("#item", Type::Dynamic, false);
+        if indexed {
+            header.define("#index", Type::I32, false);
+        }
+        let mut iteration = Scope::new(Some(&header), body);
+        self.iter_depth += 1;
+        for stmt in body {
+            self.statement(&mut iteration, stmt)?;
+        }
+        self.iter_depth -= 1;
+        let control = self.controls.pop().unwrap();
+        self.emit(pos, Op::Truncate(scope.slots));
+        for jump in control.continues.unwrap() {
+            self.patch(jump);
+        }
+        self.emit(pos, Op::Jump(next));
+        for jump in control.breaks {
+            self.patch(jump);
+        }
+        self.emit(pos, Op::EndIters(1));
         Ok(())
     }
 
@@ -591,7 +785,7 @@ impl Compiler<'_> {
                 }
                 self.expr(scope, rhs, false);
                 if let Some(update) = update {
-                    self.emit(update.op_pos, Op::Binary(update.op));
+                    self.emit(update.op_pos, Op::Binary(BinaryOp::decode(update.op)));
                 }
                 self.emit(pos, Op::AssignIndex);
             }
@@ -602,20 +796,30 @@ impl Compiler<'_> {
                 rhs,
                 update,
             } => {
-                self.expr(scope, target, false);
-                if update.is_some() {
-                    self.emit(*access_pos, Op::ReadPropertyForUpdate(name.clone()));
-                }
+                // The RHS may mutate this object but cannot rebind a local
+                // in its caller. Read the original field before any RHS code.
+                let store = if let Some((i, Some(slot))) = self.local_property(scope, target, name)
+                {
+                    if update.is_some() {
+                        self.emit(*access_pos, Op::LocalField(i, slot));
+                    }
+                    Op::AssignLocalField(i, slot)
+                } else {
+                    self.expr(scope, target, false);
+                    if update.is_some() {
+                        self.emit(*access_pos, Op::ReadPropertyForUpdate(name.clone()));
+                    }
+                    Op::AssignProperty(name.clone())
+                };
                 self.expr(scope, rhs, false);
                 if let Some((op, op_pos)) = update {
-                    self.emit(*op_pos, Op::Binary(op));
+                    self.emit(*op_pos, Op::Binary(BinaryOp::decode(op)));
                 }
-                self.emit(*access_pos, Op::AssignProperty(name.clone()));
+                self.emit(*access_pos, store);
             }
             Statement::Block(body) => self.block(pos, scope, body)?,
             Statement::If(test, yes, no) => {
-                self.expr(scope, test, false);
-                let branch = self.emit(pos, Op::JumpUnless(0));
+                let branch = self.branch_unless(scope, test, pos);
                 self.block(pos, scope, yes)?;
                 if no.is_empty() {
                     self.patch(branch);
@@ -633,6 +837,14 @@ impl Compiler<'_> {
                 self.compile_loop(pos, scope, LoopTest::After(test), None, body)?;
             }
             Statement::Switch(value, arms) => self.compile_switch(pos, scope, value, arms)?,
+            Statement::ForIn {
+                source,
+                end,
+                indexed,
+                body,
+            } => {
+                self.compile_for_in(scope, source, end.as_ref(), *indexed, body)?;
+            }
             Statement::For {
                 init,
                 test,
@@ -678,6 +890,11 @@ impl Compiler<'_> {
                 self.emit(pos, Op::Jump(0));
             }
             Statement::Return(expr) => {
+                // A tail call can replace this frame before Op::Return. Drop its
+                // cursors now, without removing any locals used by the expression.
+                if self.iter_depth != 0 {
+                    self.emit(pos, Op::EndIters(self.iter_depth));
+                }
                 self.expr(scope, expr, true);
                 self.emit(pos, Op::Return);
             }
@@ -701,7 +918,11 @@ fn read_only_import(name: &str, pos: Pos) -> crate::lexer::Error {
 }
 
 struct Function {
+    names: Vec<String>,
     params: Vec<Type>,
+    // Leading dynamic parameters never require conversion or array constraints.
+    first_typed: usize,
+    patterned: bool,
     result: Type,
     code: Code,
     // A call jumps directly to its first omitted parameter, or past the
@@ -711,31 +932,62 @@ struct Function {
 }
 
 impl Function {
+    fn entry_at(&self, prefix: usize) -> usize {
+        if self.patterned {
+            // Required patterns must run even when all arguments are explicit.
+            0
+        } else if prefix == self.params.len() {
+            self.body_entry
+        } else {
+            let required = self.params.len() - self.default_entries.len();
+            self.default_entries[prefix - required]
+        }
+    }
+
     fn entry(&self, name: &str, argc: usize, pos: Pos) -> Result<usize> {
         let total = self.params.len();
-        if argc == total {
-            return Ok(self.body_entry);
-        }
         let required = total - self.default_entries.len();
-        if (required..total).contains(&argc) {
-            return Ok(self.default_entries[argc - required]);
+        if (required..=total).contains(&argc) {
+            return Ok(self.entry_at(argc));
         }
-        let count = if required == total {
-            total.to_string()
-        } else {
-            format!("{required} to {total}")
-        };
-        Err(pos.error(format!("'{name}' expects {count} arguments, got {argc}")))
+        Err(Param::call_arity_error(
+            name,
+            &self.names,
+            required,
+            argc,
+            pos,
+        ))
     }
 }
 
 struct Binding {
+    name: String,
     ty: Type,
     mutable: bool,
     value: Option<Value>,
 }
 
-type Globals = HashMap<String, Binding>;
+impl Binding {
+    fn read(&self, pos: Pos) -> Result<&Value> {
+        self.value.as_ref().ok_or_else(|| {
+            pos.error(format!(
+                "cannot access '{}' before initialization",
+                self.name
+            ))
+        })
+    }
+
+    fn assign(&mut self, value: Value, pos: Pos, undo: &mut ArrayConstraintUndo) -> Result<()> {
+        self.read(pos)?;
+        if !self.mutable {
+            return Err(pos.error(format!("cannot assign to const '{}'", self.name)));
+        }
+        self.value = Some(value.cast(&self.ty, pos, undo)?);
+        Ok(())
+    }
+}
+
+type Globals = Vec<Binding>;
 // Local binding -> (defining module, exported name). Exports are local
 // declarations, so even a renamed import needs only one lookup.
 type Imports = HashMap<String, (usize, String)>;
@@ -744,8 +996,11 @@ struct Namespace {
     source: String,
     imports: Imports,
     exports: HashSet<String>,
-    functions: HashMap<String, Function>,
+    global_slots: HashMap<String, usize>,
+    functions: HashMap<String, usize>,
+    bodies: Vec<Function>,
     structs: Structs,
+    classes: Classes,
 }
 
 impl Namespace {
@@ -754,13 +1009,17 @@ impl Namespace {
             source,
             imports: Imports::new(),
             exports: HashSet::new(),
+            global_slots: HashMap::new(),
             functions: HashMap::new(),
+            bodies: Vec::new(),
             structs: Structs::new(),
+            classes: Classes::default(),
         }
     }
 
     fn contains(&self, name: &str) -> bool {
         self.imports.contains_key(name)
+            || self.global_slots.contains_key(name)
             || self.functions.contains_key(name)
             || self.structs.contains_key(name)
     }
@@ -775,6 +1034,7 @@ impl Namespace {
 
 struct Prepared {
     namespace: Namespace,
+    methods: HashMap<StructId, Methods>,
     globals: Globals,
     init: Code,
 }
@@ -784,8 +1044,38 @@ struct Prepared {
 // borrow compiled functions while executing writes to any module's globals.
 const SESSION: usize = 0;
 
+#[derive(Clone, Copy)]
+enum MethodTarget {
+    Body(usize),      // function slot within the declaring module
+    Component(usize), // private field slot; continue on that instance
+}
+
+struct Methods {
+    module: usize,
+    parent: Option<StructId>,
+    slots: HashMap<String, MethodTarget>,
+}
+
+impl Methods {
+    fn find<'a>(
+        &'a self,
+        name: &str,
+        table: impl Fn(StructId) -> Option<&'a Self>,
+    ) -> Option<(usize, MethodTarget)> {
+        let mut current = self;
+        loop {
+            if let Some(target) = current.slots.get(name) {
+                return Some((current.module, *target));
+            }
+            current = table(current.parent?)?;
+        }
+    }
+}
+
 pub struct Vm {
     modules: Vec<Namespace>,
+    // Indexed by nominal identity, not by the caller's spelling or imports.
+    methods: HashMap<StructId, Methods>,
     globals: Vec<Globals>,
     loaded: HashMap<PathBuf, usize>,
     next_struct: usize,
@@ -796,6 +1086,7 @@ impl Default for Vm {
     fn default() -> Self {
         Self {
             modules: vec![Namespace::new("<eval>".into())],
+            methods: HashMap::new(),
             globals: vec![Globals::new()],
             loaded: HashMap::new(),
             next_struct: 0,
@@ -807,9 +1098,13 @@ impl Default for Vm {
 struct Frame<'a> {
     code: &'a Code,
     module: usize,
+    source: usize,
     pc: usize,
     base: usize,
-    result: Type,
+    result: &'a Type,
+    // A typed interface bridge can tail-call a dynamic implementation. Its
+    // return conversion must still run at the original source location.
+    deferred_return: Option<(usize, Pos)>,
 }
 
 impl Vm {
@@ -832,7 +1127,7 @@ impl Vm {
                 undo.restore(
                     self.globals
                         .iter()
-                        .flat_map(|globals| globals.values())
+                        .flatten()
                         .filter_map(|binding| Some((binding.value.as_ref()?, &binding.ty))),
                 );
                 err
@@ -850,55 +1145,61 @@ impl Vm {
         let mut frame = Frame {
             code,
             module,
+            source: module,
             pc: 0,
             base: 0,
-            result: Type::Dynamic,
+            result: &Type::Dynamic,
+            deferred_return: None,
         };
         let mut callers = Vec::new();
         let mut stack: Vec<Value> = Vec::new();
+        let mut named = NamedStack::default();
+        let mut cursors = Vec::new();
         // Each frame holds arguments, live locals, then temporary expression values.
         while let Some((pos, op)) = frame.code.get(frame.pc) {
             frame.pc += 1;
-            *active = frame.module;
-            let namespace = &self.modules[frame.module];
             match op {
                 Op::Push(v) => stack.push(v.clone()),
                 Op::Local(i) => stack.push(stack[frame.base + i].clone()),
                 Op::Global(name) => {
+                    let namespace = &self.modules[frame.module];
                     let (module, original) = namespace.definition(frame.module, name);
-                    let binding = self.globals[module]
+                    let slot = self.modules[module]
+                        .global_slots
                         .get(original)
                         .ok_or_else(|| pos.error(format!("unknown variable '{name}'")))?;
-                    let value = binding.value.as_ref().ok_or_else(|| {
-                        pos.error(format!("cannot access '{name}' before initialization"))
-                    })?;
-                    stack.push(value.clone());
+                    stack.push(self.globals[module][*slot].read(*pos)?.clone());
                 }
-                Op::DefineGlobal(name) => {
-                    let binding = self.globals[frame.module].get_mut(name).unwrap();
+                Op::GlobalSlot(module, slot) => {
+                    stack.push(self.globals[*module][*slot].read(*pos)?.clone());
+                }
+                Op::DefineGlobal(slot) => {
+                    let binding = &mut self.globals[frame.module][*slot];
                     binding.value = Some(stack.pop().unwrap().cast(&binding.ty, *pos, undo)?);
                 }
                 Op::SetGlobal(name) => {
+                    let namespace = &self.modules[frame.module];
                     // A function defined in an earlier REPL submission may
                     // refer to a name that only later became an import.
                     if namespace.imports.contains_key(name) {
                         return Err(read_only_import(name, *pos));
                     }
-                    let binding = self.globals[frame.module]
-                        .get_mut(name)
+                    let slot = namespace
+                        .global_slots
+                        .get(name)
                         .ok_or_else(|| pos.error(format!("unknown variable '{name}'")))?;
-                    if binding.value.is_none() {
-                        return Err(
-                            pos.error(format!("cannot access '{name}' before initialization"))
-                        );
-                    }
-                    if !binding.mutable {
-                        return Err(pos.error(format!("cannot assign to const '{name}'")));
-                    }
-                    binding.value = Some(stack.pop().unwrap().cast(&binding.ty, *pos, undo)?);
+                    self.globals[frame.module][*slot].assign(stack.pop().unwrap(), *pos, undo)?;
+                }
+                Op::SetGlobalSlot(slot) => {
+                    self.globals[frame.module][*slot].assign(stack.pop().unwrap(), *pos, undo)?;
                 }
                 Op::SetLocal(index, ty) => {
-                    stack[frame.base + index] = stack.pop().unwrap().cast(ty, *pos, undo)?;
+                    let value = stack.pop().unwrap();
+                    stack[frame.base + index] = if matches!(ty, Type::Dynamic) {
+                        value
+                    } else {
+                        value.cast(ty, *pos, undo)?
+                    };
                 }
                 Op::Cast(ty) => {
                     let value = stack.pop().unwrap().cast(ty, *pos, undo)?;
@@ -908,14 +1209,39 @@ impl Vm {
                     let x = stack.pop().unwrap();
                     stack.push(x.unary(op, *pos)?);
                 }
+                Op::LocalUnary(i, op) => {
+                    stack.push(stack[frame.base + i].unary(op, *pos)?);
+                }
                 Op::Binary(op) => {
                     let rhs = stack.pop().unwrap();
                     let lhs = stack.pop().unwrap();
-                    stack.push(lhs.binary(op, &rhs, *pos)?);
+                    stack.push(lhs.binary(*op, &rhs, *pos)?);
+                }
+                Op::LocalBinaryInt(slot, op, n) => {
+                    let lhs = &stack[frame.base + slot];
+                    stack.push(lhs.binary(*op, &Value::Int(*n), *pos)?);
+                }
+                Op::LocalBinaryLocal(i, op, j) => {
+                    let lhs = &stack[frame.base + i];
+                    let rhs = &stack[frame.base + j];
+                    stack.push(lhs.binary(*op, rhs, *pos)?);
                 }
                 Op::Jump(ip) => frame.pc = *ip,
                 Op::JumpUnless(ip) => {
                     if !stack.pop().unwrap().boolean(*pos)? {
+                        frame.pc = *ip;
+                    }
+                }
+                Op::JumpUnlessLocalInt(i, op, n, ip) => {
+                    let lhs = &stack[frame.base + i];
+                    if !lhs.binary(*op, &Value::Int(*n), *pos)?.boolean(*pos)? {
+                        frame.pc = *ip;
+                    }
+                }
+                Op::JumpUnlessLocalLocal(i, op, j, ip) => {
+                    let lhs = &stack[frame.base + i];
+                    let rhs = &stack[frame.base + j];
+                    if !lhs.binary(*op, rhs, *pos)?.boolean(*pos)? {
                         frame.pc = *ip;
                     }
                 }
@@ -926,6 +1252,26 @@ impl Vm {
                         frame.pc = *ip;
                     }
                 }
+                Op::IterStart { range } => {
+                    let end = range.then(|| stack.pop().unwrap());
+                    let source = stack.pop().unwrap();
+                    cursors.push((Cursor::new(source, end, *pos)?, 0usize));
+                }
+                Op::IterNext { indexed, exit } => {
+                    let (cursor, index) = cursors.last_mut().unwrap();
+                    if let Some(value) = cursor.next() {
+                        stack.push(value);
+                        if *indexed {
+                            let i = i32::try_from(*index)
+                                .map_err(|_| pos.error("iteration index exceeds i32"))?;
+                            stack.push(Value::Int(i));
+                            *index += 1;
+                        }
+                    } else {
+                        frame.pc = *exit;
+                    }
+                }
+                Op::EndIters(count) => cursors.truncate(cursors.len() - count),
                 Op::Truncate(slots) => stack.truncate(frame.base + slots),
                 Op::Discard => {
                     stack.pop().unwrap();
@@ -996,6 +1342,16 @@ impl Vm {
                     let obj = stack.pop().unwrap();
                     stack.push(obj.property(prop, *pos)?);
                 }
+                Op::LocalProperty(i, prop) => {
+                    stack.push(stack[frame.base + i].property(prop, *pos)?);
+                }
+                Op::LocalField(i, slot) => {
+                    stack.push(stack[frame.base + i].field_at(*slot));
+                }
+                Op::AssignLocalField(i, slot) => {
+                    let val = stack.pop().unwrap();
+                    stack[frame.base + i].set_field_at(*slot, val, *pos, undo)?;
+                }
                 Op::ReadPropertyForUpdate(prop) => {
                     let old = stack.last().unwrap().property_for_update(prop, *pos)?;
                     stack.push(old);
@@ -1018,88 +1374,205 @@ impl Vm {
                         .collect::<Vec<_>>();
                     writeln!(out, "{}", fields.join(" ")).map_err(|e| pos.error(e.to_string()))?;
                 }
-                Op::MethodCall { name, argc } => {
-                    let args = stack.split_off(stack.len() - argc);
-                    let target = stack.pop().unwrap();
-                    stack.push(target.call_method(name, args, *pos, undo)?);
-                }
                 Op::Fail(message) => return Err(pos.error(message.clone())),
-                Op::Call { name, argc, tail } => {
-                    // A declared function, binding or import shadows the builtin.
-                    if name == "String"
-                        && !namespace.contains(name)
-                        && !self.globals[frame.module].contains_key(name)
-                    {
-                        if *argc != 1 {
-                            return Err(pos.error("String expects one argument"));
+                Op::DeferOptional(required) => {
+                    named.defer_optional(&mut stack, frame.base, *required, callers.len());
+                }
+                Op::Source(id) => {
+                    frame.source = *id;
+                    *active = *id;
+                }
+                Op::Default(slot, end) => {
+                    if let Some(value) = named.take(callers.len(), *slot) {
+                        stack.push(value);
+                        frame.pc = *end;
+                    }
+                }
+                Op::Call(_) | Op::MethodCall(_) => {
+                    let site = match op {
+                        Op::Call(site) => site.as_ref(),
+                        Op::MethodCall(method) => &method.call,
+                        _ => unreachable!(),
+                    };
+                    let (module, slot) = if let Some(target) = site.target {
+                        target
+                    } else if let Op::MethodCall(method) = op {
+                        let base = stack.len() - site.argc;
+                        let name = &site.name;
+                        if let Some(target) =
+                            method.lookup(&self.methods, self.next_run, &mut stack[base], *pos)?
+                        {
+                            target
+                        } else {
+                            if site.named.is_some() {
+                                return Err(pos.error(format!(
+                                    "method '{name}' does not accept named arguments"
+                                )));
+                            }
+                            let args = stack.split_off(base + 1);
+                            let target = stack.pop().unwrap();
+                            stack.push(target.call_method(name, args, *pos, undo)?);
+                            continue;
                         }
-                        let value = stack.pop().unwrap();
-                        stack.push(value.into_text());
-                        continue;
-                    }
-                    let (module, original) = namespace.definition(frame.module, name);
-                    let f = self.modules[module]
-                        .functions
-                        .get(original)
-                        .ok_or_else(|| pos.error(format!("unknown function '{name}'")))?;
-                    let pc = f.entry(name, *argc, *pos)?;
-                    // Do not skip the caller's result check when types differ.
-                    let reuse_frame = *tail && f.result == frame.result;
-                    if !reuse_frame && callers.len() >= 1024 {
-                        return Err(pos.error("call depth exceeded"));
-                    }
-                    let mut base = stack.len() - argc;
-                    Value::cast_many(&mut stack[base..], f.params[..*argc].iter(), *pos, undo)?;
+                    } else {
+                        // Unresolved names can become imports or shadow the builtin
+                        // in a later REPL submission. Never cache a transient binding.
+                        let namespace = &self.modules[frame.module];
+                        let name = &site.name;
+                        if name == "#String" || (name == "String" && !namespace.contains(name)) {
+                            if site.named.is_some() {
+                                return Err(pos.error("String does not accept named arguments"));
+                            }
+                            if site.argc != 1 {
+                                return Err(pos.error("String expects one argument"));
+                            }
+                            let value = stack.pop().unwrap();
+                            stack.push(value.into_text());
+                            continue;
+                        }
+                        let (module, original) = namespace.definition(frame.module, name);
+                        let slot = self.modules[module]
+                            .functions
+                            .get(original)
+                            .ok_or_else(|| pos.error(format!("unknown function '{name}'")))?;
+                        (module, *slot)
+                    };
+                    let f = &self.modules[module].bodies[slot];
+                    // A dynamic tail callee adds no conversion. Carry the
+                    // caller's check instead of leaving a stack of bridges.
+                    // A subsequent identical typed check supersedes it; two
+                    // different concrete checks still need separate frames.
+                    let deferred_return = if site.tail && f.result == Type::Dynamic {
+                        frame.deferred_return.or_else(|| {
+                            if *frame.result == Type::Dynamic {
+                                return None;
+                            }
+                            match frame.code.get(frame.pc) {
+                                Some((pos, Op::Return)) => Some((frame.source, *pos)),
+                                _ => None,
+                            }
+                        })
+                    } else {
+                        None
+                    };
+                    let reuse_frame =
+                        site.tail && (&f.result == frame.result || deferred_return.is_some());
+                    let result = if deferred_return.is_some() {
+                        frame.result
+                    } else {
+                        &f.result
+                    };
+                    let depth = callers.len() + usize::from(!reuse_frame);
+                    let mut base = stack.len() - site.argc;
+                    let pc = if let Some(labels) = &site.named {
+                        let slots = labels.bind(site, f, *pos)?;
+                        if depth > 1024 {
+                            return Err(pos.error("call depth exceeded"));
+                        }
+                        named.arrange(&mut stack, &slots, f, depth, *pos, undo)?
+                    } else {
+                        let pc = f.entry(&site.name, site.argc, *pos)?;
+                        if depth > 1024 {
+                            return Err(pos.error("call depth exceeded"));
+                        }
+                        if site.argc > f.first_typed {
+                            Value::cast_many(
+                                &mut stack[base + f.first_typed..],
+                                f.params[f.first_typed..site.argc].iter(),
+                                *pos,
+                                undo,
+                            )?;
+                        }
+                        pc
+                    };
                     if reuse_frame {
                         stack.drain(frame.base..base);
                         base = frame.base;
                     } else {
                         callers.push(frame);
                     }
+                    // Attribute errors to the callee only after all argument
+                    // checks have succeeded. Keep its module through return casts.
+                    *active = module;
                     frame = Frame {
                         code: &f.code,
                         module,
+                        source: module,
                         pc,
                         base,
-                        result: f.result.clone(),
+                        result,
+                        deferred_return,
                     };
                 }
                 Op::Return => {
-                    let value = stack.pop().unwrap().cast(&frame.result, *pos, undo)?;
+                    let mut value = stack.pop().unwrap();
+                    if !matches!(frame.result, Type::Dynamic) {
+                        let (module, at) = frame.deferred_return.unwrap_or((frame.source, *pos));
+                        *active = module;
+                        value = value.cast(frame.result, at, undo)?;
+                    }
                     stack.truncate(frame.base);
                     stack.push(value);
                     frame = callers.pop().unwrap();
+                    *active = frame.source;
                 }
             }
         }
-        debug_assert!(callers.is_empty() && stack.is_empty());
+        debug_assert!(callers.is_empty() && stack.is_empty() && cursors.is_empty());
         Ok(())
     }
 
     fn prepare(
         &mut self,
-        module: Module,
+        mut module: Module,
         staged: &HashMap<PathBuf, usize>,
         echo: bool,
     ) -> ModuleResult<Prepared> {
+        let dependency_id =
+            |path: &Path| staged.get(path).or_else(|| self.loaded.get(path)).copied();
+        let session_classes = module
+            .path
+            .is_none()
+            .then_some(&self.modules[SESSION].classes);
+        let session_string = session_classes.is_some() && self.modules[SESSION].contains("String");
+        let classes = inheritance::link(&mut module, session_classes, session_string, |path| {
+            dependency_id(path).map(|id| &self.modules[id].classes)
+        })?;
         let Module {
             path,
             source,
             imports,
             exports,
+            parents,
+            components: _,
+            mut forwards,
+            interfaces: _,
+            implements,
+            hidden,
             mut body,
         } = module;
         let mut namespace = Namespace::new(source);
+        namespace.classes = classes;
         namespace.exports = exports;
         let mut globals = Globals::new();
         let session = path.is_none().then(|| &self.modules[SESSION]);
-        let session_contains = |name: &str| {
-            session.is_some_and(|scope| {
-                scope.contains(name) || self.globals[SESSION].contains_key(name)
-            })
-        };
+        let session_contains = |name: &str| session.is_some_and(|scope| scope.contains(name));
+        let global_base = session.map_or(0, |_| self.globals[SESSION].len());
         let located = |e| ModuleError::new(&namespace.source, e);
 
+        let mut lexical = HashMap::new();
+        for (alias, source, original) in hidden {
+            if source == path.as_deref().unwrap_or(Path::new("")) {
+                lexical.insert(alias, original);
+                continue;
+            }
+            let target = dependency_id(&source).expect("inherited binding belongs to a dependency");
+            let dependency = &self.modules[target];
+            if let Some(def) = dependency.structs.get(&original) {
+                namespace.structs.insert(alias.clone(), Rc::clone(def));
+            }
+            namespace.imports.insert(alias, (target, original));
+        }
         for import in imports {
             let target = staged
                 .get(&import.target)
@@ -1133,22 +1606,20 @@ impl Vm {
                 .declared_names()
                 .find(|name| session_contains(name))
             {
-                let prefix = if matches!(stmt.kind, Statement::StructDecl(..)) {
-                    "struct "
-                } else {
-                    ""
-                };
-                return Err(located(
-                    stmt.pos
-                        .error(format!("{prefix}'{name}' is already defined")),
-                ));
+                return Err(located(stmt.kind.duplicate_name(name, stmt.pos)));
             }
         }
 
         let mut visible_structs = session.map_or_else(Structs::new, |scope| scope.structs.clone());
         visible_structs.extend(namespace.structs.clone());
-        let structs =
-            collect_structs(&body, &visible_structs, self.next_struct).map_err(located)?;
+        let structs = collect_structs(
+            &body,
+            &visible_structs,
+            self.next_struct,
+            &parents,
+            &implements,
+        )
+        .map_err(located)?;
         self.next_struct += structs.len();
         Resolver {
             existing: &visible_structs,
@@ -1160,27 +1631,103 @@ impl Vm {
 
         let mut visible_imports = session.map_or_else(Imports::new, |scope| scope.imports.clone());
         visible_imports.extend(namespace.imports.clone());
-        let mut init = Compiler::new(&visible_imports);
+        let layouts = visible_structs
+            .values()
+            .chain(namespace.structs.values())
+            .map(|def| (def.id, def.as_ref()))
+            .collect();
+        let mut init = Compiler::new(&visible_imports, &layouts);
+        let owner = if session.is_some() {
+            SESSION
+        } else {
+            self.modules.len()
+        };
+        let mut methods = HashMap::new();
+        let mut declare = |name: String, ty, mutable| {
+            let slot = global_base + globals.len();
+            namespace.global_slots.insert(name.clone(), slot);
+            globals.push(Binding {
+                name,
+                ty,
+                mutable,
+                value: None,
+            });
+            Op::DefineGlobal(slot)
+        };
         for stmt in body {
             let pos = stmt.pos;
             match stmt.kind {
+                Statement::StructDecl(name, _, crate::syntax::RecordDecl::Class) => {
+                    methods.insert(
+                        namespace.structs[&name].id,
+                        Methods {
+                            module: owner,
+                            parent: parents
+                                .get(&name)
+                                .map(|_| namespace.structs[&name].ancestors[0]),
+                            slots: forwards
+                                .remove(&name)
+                                .into_iter()
+                                .flatten()
+                                .map(|(method, field)| {
+                                    let slot = namespace.structs[&name]
+                                        .slot(&field)
+                                        .expect("linked component field");
+                                    (method, MethodTarget::Component(slot))
+                                })
+                                .collect(),
+                        },
+                    );
+                }
                 Statement::StructDecl(..) => {}
                 Statement::Function(name, params, result, body) => {
-                    let mut compiler = Compiler::new(&visible_imports);
+                    let mut compiler = Compiler::new(&visible_imports, &layouts);
+                    if let Some((class, _)) = name.strip_prefix('#').and_then(|s| s.split_once('.'))
+                    {
+                        compiler.super_class = parents
+                            .get(class)
+                            .map(|_| namespace.structs[class].ancestors[0]);
+                    }
                     let required = Param::required_count(&params);
                     let mut param_scope = Scope::with_params(
-                        params.iter().map(|p| (p.name.as_str(), p.ty.clone())),
+                        params[..required]
+                            .iter()
+                            .map(|p| (p.name.as_str(), p.ty.clone())),
                         required,
                     );
-                    let mut default_entries = Vec::with_capacity(params.len() - required);
+                    let patterned = params.iter().any(|p| p.pattern.is_some());
+                    if patterned && required < params.len() {
+                        compiler.emit(pos, Op::DeferOptional(required));
+                    }
+                    for p in &params[..required] {
+                        if let Some(pattern) = &p.pattern {
+                            compiler.destructure(&param_scope, pattern, &p.pattern_source());
+                            for binding in &pattern.bindings {
+                                param_scope.define(&binding.name, Type::Dynamic, true);
+                            }
+                        }
+                    }
                     for p in &params[required..] {
+                        param_scope.reserve_param(&p.name, p.ty.clone());
+                    }
+                    let mut default_entries = Vec::with_capacity(params.len() - required);
+                    for (slot, p) in params.iter().enumerate().skip(required) {
                         let default = p.default.as_ref().unwrap();
-                        default_entries.push(compiler.code.len());
+                        let entry = compiler.emit(default.pos, Op::Default(slot, 0));
+                        default_entries.push(entry);
+                        if let Some(source) = &p.default_source {
+                            let id = dependency_id(source).expect("linked parent module");
+                            compiler.emit(default.pos, Op::Source(id));
+                        }
                         // Each default leaves its value at the next parameter slot.
                         compiler.expr(&param_scope, default, false);
                         if p.ty != Type::Dynamic {
                             compiler.emit(default.pos, Op::Cast(p.ty.clone()));
                         }
+                        if p.default_source.is_some() {
+                            compiler.emit(default.pos, Op::Source(owner));
+                        }
+                        compiler.patch(entry);
                         param_scope.initialize_param(&p.name);
                     }
                     let body_entry = compiler.code.len();
@@ -1192,43 +1739,44 @@ impl Vm {
                         compiler.emit(pos, Op::Push(Value::Undefined));
                         compiler.emit(pos, Op::Return);
                     }
-                    namespace.functions.insert(
-                        name,
-                        Function {
-                            params: params.into_iter().map(|p| p.ty).collect(),
-                            result,
-                            code: compiler.code,
-                            default_entries,
-                            body_entry,
-                        },
-                    );
+                    let slot = session.map_or(0, |s| s.bodies.len()) + namespace.bodies.len();
+                    // Methods share function bodies but are never free functions
+                    // or module exports. The receiver determines the method table.
+                    if let Some((class, method)) =
+                        name.strip_prefix('#').and_then(|s| s.split_once('.'))
+                    {
+                        let id = namespace.structs[class].id;
+                        methods
+                            .get_mut(&id)
+                            .expect("class precedes its methods")
+                            .slots
+                            .insert(method.to_owned(), MethodTarget::Body(slot));
+                    } else {
+                        namespace.functions.insert(name, slot);
+                    }
+                    let first_typed = params.iter().take_while(|p| p.ty == Type::Dynamic).count();
+                    let (names, params) = params.into_iter().map(|p| (p.name, p.ty)).unzip();
+                    namespace.bodies.push(Function {
+                        names,
+                        first_typed,
+                        patterned,
+                        params,
+                        result,
+                        code: compiler.code,
+                        default_entries,
+                        body_entry,
+                    });
                 }
                 Statement::Define(p, mutable, expr) => {
                     init.expr(&Scope::default(), &expr, false);
-                    init.emit(pos, Op::DefineGlobal(p.name.clone()));
-                    globals.insert(
-                        p.name,
-                        Binding {
-                            ty: p.ty,
-                            mutable,
-                            value: None,
-                        },
-                    );
+                    init.emit(pos, declare(p.name, p.ty, mutable));
                 }
                 Statement::DefinePattern(pattern, mutable, rhs) => {
                     init.destructure(&Scope::default(), &pattern, &rhs);
                     // Reads ran in source order. Pop the resulting values into
                     // their untyped global slots; the RHS itself is not a binding.
                     for binding in pattern.bindings.into_iter().rev() {
-                        init.emit(binding.pos, Op::DefineGlobal(binding.name.clone()));
-                        globals.insert(
-                            binding.name,
-                            Binding {
-                                ty: Type::Dynamic,
-                                mutable,
-                                value: None,
-                            },
-                        );
+                        init.emit(binding.pos, declare(binding.name, Type::Dynamic, mutable));
                     }
                 }
                 Statement::Evaluate(expr) if echo => {
@@ -1240,10 +1788,95 @@ impl Vm {
                     .map_err(located)?,
             }
         }
+        // Dependencies are already staged, and all local declarations (including
+        // forward references) now have stable slots. Do not resolve missing names
+        // or diagnose wrong arity here: calls in untaken branches must stay lazy.
+        let stable_slots = session.map_or(&namespace.global_slots, |s| &s.global_slots);
+        for (pos, op) in init
+            .code
+            .iter_mut()
+            .chain(namespace.bodies.iter_mut().flat_map(|f| &mut f.code))
+        {
+            // Only now, after lexical slot resolution, is it safe to restore
+            // the original spelling of a global shadowed by a child parameter.
+            if !lexical.is_empty() {
+                let binding = match op {
+                    Op::Global(name) => Some(name),
+                    Op::Call(site) => Some(&mut site.name),
+                    _ => None,
+                };
+                if let Some(name) = binding
+                    && let Some(original) = lexical.get(name)
+                {
+                    name.clone_from(original);
+                }
+            }
+            match op {
+                Op::MethodCall(method) => {
+                    let Some(parent) = method.parent else {
+                        continue;
+                    };
+                    let site = &mut method.call;
+                    // Bind lexically, not from the dynamic receiver: an inherited
+                    // override must not redispatch super back to itself.
+                    let table = |id| methods.get(&id).or_else(|| self.methods.get(&id));
+                    let target = table(parent)
+                        .and_then(|t| t.find(&site.name, table))
+                        .ok_or_else(|| {
+                            located(pos.error(format!("unknown parent method '{}'", site.name)))
+                        })?;
+                    if let (module, MethodTarget::Body(slot)) = target {
+                        site.target = Some((module, slot));
+                    }
+                }
+                Op::Call(site) => {
+                    if namespace
+                        .structs
+                        .get(&site.name)
+                        .or_else(|| visible_structs.get(&site.name))
+                        .is_some_and(|def| def.is_interface)
+                    {
+                        return Err(located(
+                            pos.error(format!("cannot construct interface '{}'", site.name)),
+                        ));
+                    }
+                    site.target = if let Some((id, original)) = visible_imports.get(&site.name) {
+                        self.modules[*id]
+                            .functions
+                            .get(original)
+                            .map(|&slot| (*id, slot))
+                    } else {
+                        namespace
+                            .functions
+                            .get(&site.name)
+                            .or_else(|| session?.functions.get(&site.name))
+                            .map(|&slot| (owner, slot))
+                    };
+                }
+                // A failed REPL line can keep a function but discard its new
+                // globals. Only link committed names or permanent file slots.
+                Op::Global(name) => {
+                    let (id, slot) = match visible_imports.get(name) {
+                        Some((id, original)) => (*id, self.modules[*id].global_slots.get(original)),
+                        None => (owner, stable_slots.get(name)),
+                    };
+                    if let Some(&slot) = slot {
+                        *op = Op::GlobalSlot(id, slot);
+                    }
+                }
+                Op::SetGlobal(name) => {
+                    if let Some(&slot) = stable_slots.get(name) {
+                        *op = Op::SetGlobalSlot(slot);
+                    }
+                }
+                _ => {}
+            }
+        }
         Ok(Prepared {
-            namespace,
-            globals,
             init: init.code,
+            namespace,
+            methods,
+            globals,
         })
     }
 
@@ -1273,6 +1906,7 @@ impl Vm {
             if let Some(path) = path {
                 staged.insert(path.clone(), self.modules.len());
                 files.push((path, prepared.init));
+                self.methods.extend(prepared.methods);
                 self.modules.push(prepared.namespace);
                 self.globals.push(prepared.globals);
             } else {
@@ -1292,6 +1926,7 @@ impl Vm {
     }
 
     fn truncate_modules(&mut self, len: usize) {
+        self.methods.retain(|_, table| table.module < len);
         self.modules.truncate(len);
         self.globals.truncate(len);
     }
@@ -1304,6 +1939,7 @@ impl Vm {
     ) -> ModuleResult<()> {
         let Prepared {
             namespace,
+            methods,
             globals,
             init,
         } = entry;
@@ -1317,27 +1953,48 @@ impl Vm {
                 .keys()
                 .chain(namespace.structs.keys())
                 .chain(namespace.functions.keys())
-                .chain(globals.keys())
                 .cloned()
                 .collect()
         };
+        let staged_methods: Vec<_> = if has_imports {
+            methods.keys().copied().collect()
+        } else {
+            Vec::new()
+        };
+        self.methods.extend(methods);
         let scope = &mut self.modules[SESSION];
         scope.source = namespace.source;
         scope.imports.extend(namespace.imports);
+        let previous_functions = scope.bodies.len();
         scope.functions.extend(namespace.functions);
+        scope.bodies.extend(namespace.bodies);
         scope.structs.extend(namespace.structs);
+        scope.classes.extend(namespace.classes);
+        let previous_globals = self.globals[SESSION].len();
+        scope.global_slots.extend(namespace.global_slots);
         self.globals[SESSION].extend(globals);
         self.run(SESSION, &init, out, |vm| {
             let scope = &mut vm.modules[SESSION];
             let globals = &mut vm.globals[SESSION];
+            if has_imports {
+                for id in staged_methods {
+                    vm.methods.remove(&id);
+                }
+                scope.bodies.truncate(previous_functions);
+                globals.truncate(previous_globals);
+            }
             for name in rollback {
                 scope.imports.remove(&name);
                 scope.functions.remove(&name);
                 scope.structs.remove(&name);
-                globals.remove(&name);
+                scope.classes.remove(&name);
             }
-            // Do not reserve the name of a declaration whose initializer failed.
-            globals.retain(|_, binding| binding.value.is_some());
+            // Definitions run in slot order, so any uninitialized declarations
+            // form a suffix. Never move a previously committed slot.
+            while globals.last().is_some_and(|b| b.value.is_none()) {
+                globals.pop();
+            }
+            scope.global_slots.retain(|_, slot| *slot < globals.len());
         })
     }
 
@@ -1377,6 +2034,125 @@ mod tests {
     }
 
     #[test]
+    fn polymorphic_method_cache_projects_each_receiver_and_handles_eviction() {
+        let mut vm = Vm::default();
+        let src = r#"
+class Counter(n:i32) { add(x:i32) { n+=x; return n } }
+class A(...Counter(10))
+class B(...A)
+class C:B
+class D:C { override add(x)=>super.add(x)+100 }
+class E(...D)
+const a=A()
+const second=A()
+let items=[a,second,B(),C(),D(),E(),Counter(10),a]
+fn apply(o) => o.add(x:1)
+for pass in 0..3 { for item in items { print(apply(item)) } }
+"#;
+        assert_eq!(
+            run(&mut vm, src).unwrap(),
+            "11\n11\n11\n11\n111\n111\n11\n12\n13\n12\n12\n12\n112\n112\n12\n14\n15\n13\n13\n13\n113\n113\n13\n16\n"
+        );
+    }
+
+    #[test]
+    fn warmed_methods_cannot_reuse_rolled_back_session_bodies() {
+        let dir = Fixture::new();
+        dir.write("dep.jx", "export const marker=1");
+        let mut vm = Vm::default();
+        let mut out = Vec::new();
+        let mut line = |s| submit(&mut vm, &dir, s, &mut out);
+        line("let saved=0; fn read(obj)=>obj.get(x:2)").unwrap();
+        let err = line(
+            "import {marker} from './dep'; class Temp { get(x)=>x+3 }; \
+             saved=Temp(); print(read(saved),read(saved)); missing()",
+        )
+        .unwrap_err();
+        assert!(err.error.message.contains("unknown function 'missing'"));
+        line("class Temp { get(y=1,x=4)=>x+y+100 }").unwrap();
+        let err = line("print(read(saved))").unwrap_err();
+        assert!(
+            err.error
+                .message
+                .contains("method 'get' does not accept named arguments"),
+            "{err}"
+        );
+        line("print(read(Temp()))").unwrap();
+        assert_eq!(out, b"5 5\n103\n");
+    }
+
+    #[test]
+    fn cached_named_slots_recheck_labels_required_prefix_and_parameter_types() {
+        let mut vm = Vm::default();
+        let output = run(
+            &mut vm,
+            r#"
+class A { get(x:i32,y:i32=1)=>10*x+y }
+class B { get(y:i32=3,x:i32=7)=>10*x+y }
+class C { get(x:i32,y:i32)=>10*x+y }
+class D { get(x:string, y:i32=2)=>y }
+class E { get(z:i32)=>z }
+fn call(o)=>o.get(x:4)
+print(call(A()),call(B()),call(A()))
+"#,
+        )
+        .unwrap();
+        assert_eq!(output, "41 43 41\n");
+        for (source, message) in [
+            ("call(C())", "missing required argument 'y'"),
+            ("call(D())", "expected string"),
+            ("call(E())", "unknown argument 'x'"),
+        ] {
+            let err = run(&mut vm, source).unwrap_err();
+            assert!(err.message.contains(message), "{err:?}");
+        }
+    }
+
+    #[test]
+    fn local_field_slots_preserve_casts_old_values_and_dynamic_lookups() {
+        let mut vm = Vm::default();
+        let output = run(
+            &mut vm,
+            r#"
+class Base(n:i32,rows:i32[]=[])
+class Child(s:string):Base
+const child=Child(4,"v")
+fn mutate(x:Base):i32 { x.n=100;return 3 }
+fn update(x:Base) {x.n+=mutate(x);return x.n}
+fn assign(x:Base,n) { x.n=n }
+fn save(x:Base,r) {x.rows=r}
+fn prop(x)=>x.n
+fn bad(a=b.n,b:Base=child)=>a
+print(update(child),child.n,prop({n:"ok"}),prop({}),prop(child))
+let row=[]
+save(child,row)
+print(row.push(7),child.rows)
+"#,
+        )
+        .unwrap();
+        assert_eq!(output, "7 7 ok undefined 7\n1 [7]\n");
+        let ns = &vm.modules[SESSION];
+        let ops = &ns.bodies[ns.functions["update"]].code;
+        assert!(ops.iter().any(|(_, op)| matches!(op, Op::LocalField(0, 0))));
+        assert!(
+            ops.iter()
+                .any(|(_, op)| matches!(op, Op::AssignLocalField(0, 0)))
+        );
+        for (src, message) in [
+            ("assign(child,false)", "expected an in-range i32"),
+            ("row.push(false)", "expected an in-range i32"),
+            ("bad()", "before initialization"),
+        ] {
+            let err = run(&mut vm, src).unwrap_err();
+            assert!(err.message.contains(message), "{err:?}");
+        }
+        assert_eq!(
+            run(&mut vm, "print(child.n,child.rows)").unwrap(),
+            "7 [7]\n"
+        );
+    }
+
+    #[test]
     fn repl_destructuring_only_publishes_user_declarations() {
         let mut vm = Vm::default();
         let mut out = Vec::new();
@@ -1385,7 +2161,8 @@ mod tests {
         assert!(vm.eval("const [c,d] = [3];", true, &mut out).is_err());
         let globals = &vm.globals[SESSION];
         assert_eq!(globals.len(), 2);
-        assert!(globals.contains_key("a") && globals.contains_key("b"));
+        let slots = &vm.modules[SESSION].global_slots;
+        assert!(slots.contains_key("a") && slots.contains_key("b"));
         assert!(out.is_empty());
     }
 
@@ -1543,6 +2320,165 @@ mod tests {
         assert!(submit(&mut vm, &fixture, "temp", &mut out).is_err());
         submit(&mut vm, &fixture, "import {n, extra} from './good'; import {failure} from './bad'; print(n, extra, failure);", &mut out).unwrap();
         assert_eq!(out, b"init\n3 4 8\n");
+    }
+
+    #[test]
+    fn failed_repl_globals_do_not_alias_reused_slots_or_late_imports() {
+        let fixture = Fixture::new();
+        fixture.write(
+            "dep.jx",
+            "export let value = 41; export fn inc() { value++; return value; }",
+        );
+        let mut vm = Vm::default();
+        let mut out = Vec::new();
+        let mut line = |s| submit(&mut vm, &fixture, s, &mut out);
+        line("let stable = 1").unwrap();
+        let err = line(
+            "fn read() => late + stable\nfn write() { late = 0; }\n\
+                        let [a,b] = [2,3]; let late = read(); let never = 0",
+        )
+        .unwrap_err();
+        assert_eq!(
+            err.error.message,
+            "cannot access 'late' before initialization"
+        );
+        line("let reused = 99; let never = 4; stable++").unwrap();
+        assert_eq!(
+            line("read()").unwrap_err().error.message,
+            "unknown variable 'late'"
+        );
+        line("import {value as late} from './dep'; let temp = 7; missing()").unwrap_err();
+        assert_eq!(
+            line("write()").unwrap_err().error.message,
+            "unknown variable 'late'"
+        );
+        line("import {value as late, inc} from './dep'; let temp = 8").unwrap();
+        line("fn linked() => late + stable\nprint(read(), inc(), linked(), a, b, reused, never, temp)").unwrap();
+        assert_eq!(
+            line("write()").unwrap_err().error.message,
+            "cannot assign to read-only import 'late'"
+        );
+        assert_eq!(out, b"43 42 44 2 3 99 4 8\n");
+    }
+
+    #[test]
+    fn linked_slots_and_call_boundaries_report_the_correct_module() {
+        let fixture = Fixture::new();
+        let dep = fixture.write("dep.jx", "export fn check(a, n: i32): i32 { return a; }");
+        let mut vm = Vm::default();
+        let mut out = Vec::new();
+        for (code, message, in_dep) in [
+            ("check(1, false)", "expected an in-range i32 integer", false),
+            ("check(false, 1)", "expected an in-range i32 integer", true),
+            (
+                "check(1, 1); print(late); let late = 1",
+                "cannot access 'late' before initialization",
+                false,
+            ),
+            (
+                "late = 1; let late = 2",
+                "cannot access 'late' before initialization",
+                false,
+            ),
+            ("const x = 1; x = 2", "cannot assign to const 'x'", false),
+        ] {
+            let entry = fixture.write(
+                "entry.jx",
+                &format!("import {{check}} from './dep'; {code}"),
+            );
+            let err = vm
+                .execute_graph(ModuleGraph::from_file(&entry).unwrap(), false, &mut out)
+                .unwrap_err();
+            assert_eq!(err.error.message, message);
+            let source = if in_dep { &dep } else { &entry };
+            assert_eq!(
+                err.source,
+                source.canonicalize().unwrap().display().to_string()
+            );
+        }
+    }
+
+    #[test]
+    fn linked_calls_survive_session_growth_and_failed_imports_do_not_pin_late_names() {
+        let fixture = Fixture::new();
+        fixture.write("a.jx", "export fn f(n = 2) => 10 + n");
+        fixture.write("b.jx", "export fn f(n = 3) => 20 + n");
+        let mut vm = Vm::default();
+        let mut out = Vec::new();
+        let mut run = |s| submit(&mut vm, &fixture, s, &mut out);
+        run("fn late() => alias()\nfn first() => 1\nfn show() => String(42)").unwrap();
+        run("print(show())").unwrap();
+        let err = run("import {f as alias} from './a'; fn temp() => alias(); print(late(), temp()); missing()").unwrap_err();
+        assert_eq!(err.error.message, "unknown function 'missing'");
+        let err = run("late()").unwrap_err();
+        assert_eq!(err.error.message, "unknown function 'alias'");
+        run(
+            "import {f as alias} from './b'; fn temp() => first() + alias(); fn String(n) => n + 1",
+        )
+        .unwrap();
+        run("fn next() => temp() + 1\nprint(late(), temp(), next(), show())").unwrap();
+        let err = run("alias(1, 2)").unwrap_err();
+        assert_eq!(err.error.message, "'alias' expects 0 to 1 arguments, got 2");
+        // A failure with no imports keeps completed declarations, including functions.
+        run("fn kept() => next(); missing()").unwrap_err();
+        run("print(kept())").unwrap();
+        assert_eq!(out, b"42\n12 12\n23 24 25 43\n25\n");
+    }
+
+    #[test]
+    fn local_unary_operators_keep_checks_and_lazy_operands() {
+        let mut vm = Vm::default();
+        let got = run(
+            &mut vm,
+            "fn neg(x)=>-x\nfn invert(x)=>~x\nfn flip(x)=>!x\n\
+             fn lazy(a=false ? !b : true,b=false)=>a\n\
+             print(neg(2),neg(1.5),invert(0),flip(true),lazy())",
+        )
+        .unwrap();
+        assert_eq!(got, "-2 -1.5 -1 false true\n");
+        for (call, at, message) in [
+            ("neg(-2147483648)", "1:12", "i32 overflow"),
+            (
+                "invert(true)",
+                "2:15",
+                "bitwise operators require i32 operands",
+            ),
+            ("flip(0)", "3:13", "expected bool"),
+        ] {
+            let err = run(&mut vm, call).unwrap_err();
+            assert_eq!(err.pos.to_string(), at);
+            assert_eq!(err.message, message);
+        }
+    }
+
+    #[test]
+    fn fused_local_operations_preserve_dynamic_types_lazy_branches_and_positions() {
+        let mut vm = Vm::default();
+        let mut out = Vec::new();
+        vm.eval(
+            "fn combine(x, y) => x + y\nfn step(x) => x + 1\n\
+             fn select(ok, x, y) => (ok ? x : y) + 1\n\
+             fn scale(x, y) => x / y\nfn same(x, y) => x == y\n\
+             fn lazy(a = false ? b + 1 : 9, b = 0) => a\n\
+             let list = [1]; print(combine('a', 'b'), combine(1.5, 2), step(0.25), scale(3, 2));\n\
+             print(same(list, list), same(list, [1]), same(1, 1.0), lazy());\n\
+             print(select(true, 2, 2147483647), select(false, 2147483647, 3))",
+            false,
+            &mut out,
+        )
+        .unwrap();
+        assert_eq!(out, b"ab 3.5 1.25 1.5\ntrue false true 9\n3 4\n");
+        for (call, message) in [
+            ("step(2147483647)", "i32 overflow"),
+            (
+                "step('s')",
+                "string concatenation requires two strings; use String(value)",
+            ),
+        ] {
+            let err = vm.eval(call, false, &mut out).unwrap_err().error;
+            assert_eq!(err.pos.to_string(), "2:17");
+            assert_eq!(err.message, message);
+        }
     }
 
     #[test]
@@ -1713,6 +2649,51 @@ mod tests {
         )
         .unwrap();
         assert_eq!(out, b"1 1 1 1 9\n");
+    }
+
+    #[test]
+    fn dynamic_prefix_does_not_skip_typed_arguments_or_omitted_defaults() {
+        let mut vm = Vm::default();
+        run(
+            &mut vm,
+            "let shared = []; fn test(a, b: i32[] = a, c: i32 = 1) => b.push(c)",
+        )
+        .unwrap();
+        let err = run(&mut vm, "test(shared, shared, false)").unwrap_err();
+        assert_eq!(err.message, "expected an in-range i32 integer");
+        run(&mut vm, "const strings: string[] = shared").unwrap();
+        assert_eq!(
+            run(
+                &mut vm,
+                "let arr = []; print(test(arr), test(arr, arr, 2), arr)"
+            )
+            .unwrap(),
+            "1 2 [1, 2]\n"
+        );
+        assert!(run(&mut vm, "test(strings)").is_err());
+    }
+
+    #[test]
+    fn comparison_branches_preserve_positions_and_do_not_capture_partial_tests() {
+        let mut vm = Vm::default();
+        let result = run(
+            &mut vm,
+            "fn test(x,y) => x < y ? 1 : 2\n\
+            fn pick(flag,x,y) => (flag ? x : y) ? 7 : 9\n\
+            fn count(n) { let i = 0; do { i++ } while (i < n); while i < 4 { i++ } return i; }\n\
+            print(test(1.5,2), test(2,1), pick(true, true, 0), pick(false, 0, false), count(2))",
+        )
+        .unwrap();
+        assert_eq!(result, "1 2 7 9 4\n");
+        let err = run(&mut vm, "test('s',1)").unwrap_err();
+        assert_eq!(
+            (err.message.as_str(), err.pos.to_string().as_str()),
+            ("expected a number", "1:19")
+        );
+        assert_eq!(
+            run(&mut vm, "pick(false, true, 0)").unwrap_err().message,
+            "expected bool"
+        );
     }
 
     #[test]

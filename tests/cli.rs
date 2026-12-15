@@ -8,12 +8,30 @@ use std::process::{Command, Output, Stdio};
 // Keep language suites under one test binary: release.py verifies its complete result.
 #[path = "cli/bitwise.rs"]
 mod bitwise;
+#[path = "cli/classes.rs"]
+mod classes;
+#[path = "cli/composition.rs"]
+mod composition;
+#[path = "cli/concise.rs"]
+mod concise;
 #[path = "cli/control.rs"]
 mod control;
 #[path = "cli/defaults.rs"]
 mod defaults;
 #[path = "cli/destructuring.rs"]
 mod destructuring;
+#[path = "cli/formatter.rs"]
+mod formatter;
+#[path = "cli/inference.rs"]
+mod inference;
+#[path = "cli/inheritance.rs"]
+mod inheritance;
+#[path = "cli/interfaces.rs"]
+mod interfaces;
+#[path = "cli/iteration.rs"]
+mod iteration;
+#[path = "cli/methods.rs"]
+mod methods;
 #[path = "cli/operators.rs"]
 mod operators;
 
@@ -177,6 +195,17 @@ check --version --v
 check source.jx sour
 check source.jx run sour
 check source.jx build s
+check fmt fm
+check source.jx fmt sour
+check source.jx fmt --write sour
+check_none fmt some
+check_none fmt source.jx sour
+check --interactive fmt source.jx --int
+check --migrate fmt --mig
+check --types fmt --ty
+check --all fmt --al
+check --fix fmt --fi
+check --write fmt --wr
 check_none some
 check_none run some
 check_none build some
@@ -452,7 +481,7 @@ fn function_calls_preserve_earlier_values_and_check_returns() {
     );
     failure(
         jx(&["-e", "function f(x) {return x;} f();"]),
-        "expects 1 arguments",
+        "'f' expects 1 argument, got 0",
     );
 }
 
@@ -746,7 +775,7 @@ fn native_and_vm_agree_on_recursive_calls() {
     for (invalid, expected) in [
         (
             "function f(n: i32): i32 { return f(n, 1); }",
-            "wrong number of arguments for 'f'",
+            "'f' expects 1 argument, got 2",
         ),
         (
             "function f(n: i32): i32 { return f(false); }",
@@ -1846,8 +1875,8 @@ fn jx_struct_diagnostics_match_and_strict_aot_never_publishes_invalid_programs()
     }
     for (source, expected) in [
         (
-            "struct P {} fn id(p) { return p; } print(id(P {}));",
-            "signature",
+            "struct P {} fn id(p) { return p; } print(id(true ? P {} : false));",
+            "expected matching struct type",
         ),
         ("struct P { x: f64 } print(P { x: 1 });", "signature"),
         (
@@ -2167,7 +2196,10 @@ fn strict_aot_checks_all_modules_before_publishing() {
     let build = ["build", "main.jx", "--aot=strict", "-o", "app"];
     let app = dir.join("app");
     for (source, expected) in [
-        ("export fn run() { return 5; }", "strict AOT requires"),
+        (
+            "export fn run() { if true { return 5; } }",
+            "strict AOT requires",
+        ),
         (
             "const a = b; const b = a; export fn run(): i32 { return a; }",
             "add a type annotation",

@@ -1,61 +1,63 @@
 //! Keep the argument storage of each trampoline local to its recursive cycle.
-use super::{Expr, Expression, Signature, Statement, Stmt, Symbol, Symbols};
+use super::{Definitions, Expression, FunctionDecl, Linked, Owner};
+use crate::syntax::visit_returns;
 
-fn visit_returns(body: &[Stmt], visit: &mut impl FnMut(&str)) {
-    fn tail(expr: &Expr, visit: &mut impl FnMut(&str)) {
-        match &expr.kind {
-            Expression::Call(name, _) => visit(name),
-            Expression::Choose(_, yes, no) => {
-                tail(yes, visit);
-                tail(no, visit);
-            }
-            _ => {}
-        }
-    }
-    for stmt in body {
-        match &stmt.kind {
-            Statement::Return(expr) => tail(expr, visit),
-            Statement::If(_, yes, no) => {
-                visit_returns(yes, visit);
-                visit_returns(no, visit);
-            }
-            Statement::Block(body)
-            | Statement::While(_, body)
-            | Statement::DoWhile(_, body)
-            | Statement::For { body, .. } => visit_returns(body, visit),
-            Statement::Switch(_, arms) => {
-                for arm in arms {
-                    visit_returns(&arm.body, visit);
-                }
-            }
-            _ => {}
-        }
-    }
-}
-
-// The module graph is acyclic, so recursive groups cannot span modules.
-// Iterate over the call graph (unbounded depth), unlike the bounded syntax tree.
-pub(super) fn group_cycles<'a>(
-    functions: &mut [Signature],
-    base: usize,
-    bodies: impl Iterator<Item = &'a [Stmt]>,
-    symbols: &Symbols,
-    groups: &mut Vec<Vec<usize>>,
+// Method dispatch may call back into an importing module via a specialized
+// parameter. Iterate over the whole call graph, whose depth is not bounded
+// like the syntax tree.
+pub(super) fn group_cycles(
+    defs: &mut Definitions,
+    modules: &[Linked],
+    declarations: &[FunctionDecl],
 ) {
-    let local = &mut functions[base..];
-    let n = local.len();
+    let n = defs.functions.len();
     let mut edges = vec![Vec::new(); n];
     let mut incoming = vec![Vec::new(); n];
-    for (i, body) in bodies.enumerate() {
-        visit_returns(body, &mut |name| {
-            if let Some(Symbol::Function(id)) = symbols.get(name).map(|b| b.symbol)
-                && id >= base
-                && local[id - base].result == local[i].result
-            {
-                edges[i].push(id - base);
-                incoming[id - base].push(i);
-            }
+    for (i, sig) in defs
+        .functions
+        .iter()
+        .enumerate()
+        .filter(|(_, f)| !f.template)
+    {
+        let ctx = modules[sig.module].context(defs, Owner::Function(i));
+        if sig.unit {
+            continue;
+        }
+        let mut pending = Vec::new();
+        visit_returns(declarations[sig.decl].body, &mut |expr| {
+            pending.push(expr);
         });
+        while let Some(expr) = pending.pop() {
+            let id = match &expr.kind {
+                Expression::Call(name, _) => ctx.target(name, expr),
+                Expression::MethodCall { .. } => {
+                    if let Some(id) = ctx.dispatch(expr) {
+                        let dispatch = &defs.dispatches[id];
+                        if dispatch.sig.result == sig.result {
+                            for arm in &dispatch.arms {
+                                let target = arm.target;
+                                if defs.functions[target].result == sig.result {
+                                    edges[i].push(target);
+                                    incoming[target].push(i);
+                                }
+                            }
+                        }
+                    }
+                    ctx.site(expr)
+                }
+                Expression::Choose(_, yes, no) => {
+                    pending.extend([yes.as_ref(), no.as_ref()]);
+                    None
+                }
+                _ => None,
+            };
+            if let Some(id) = id
+                && defs.functions[id].result == sig.result
+            {
+                edges[i].push(id);
+                incoming[id].push(i);
+            }
+        }
     }
 
     // Kosaraju: finish order, then components on the reversed graph.
@@ -89,9 +91,9 @@ pub(super) fn group_cycles<'a>(
         // prevent rustc from optimizing the recursive call into a jump.
         if component.len() > 1 || edges[start].contains(&start) {
             for &i in &component {
-                local[i].tail_group = Some(groups.len());
+                defs.functions[i].tail_group = Some(defs.tail_groups.len());
             }
-            groups.push(component.into_iter().map(|i| base + i).collect());
+            defs.tail_groups.push(component);
         }
     }
 }

@@ -1,0 +1,37 @@
+// Eight independent stock bins. Keep shared identity through two chained calls.
+class Bin(stock: i32, sold: i32 = 0, missed: i32 = 0, cents: i32 = 0) {
+    restock(stock: i32) {
+        this.stock += stock
+        return this
+    }
+    fill(request: i32, price: i32 = 11) {
+        const quantity = request < stock ? request : stock
+        stock -= quantity
+        sold += quantity
+        missed += request - quantity
+        cents += quantity * price
+        return this
+    }
+    score() => sold + 5 * missed + cents + stock
+}
+
+const bins: Bin[] = []
+for i in 0..8 { bins.push(Bin(3 + i)) }
+let checksum = 0
+for n in 0..16384 {
+    const bin = bins[(n * 5 + 3) % 8]
+    const delivery = (n * 17 + 1) % 13
+    const request = 1 + (n * 23 + 2) % 12
+    const price = 9 + n % 7
+    const score = bin.restock(delivery).fill(price: price, request: request).score()
+    checksum = (checksum * 31 + score) % 1000003
+}
+let units = 0
+let missed = 0
+let cents = 0
+for b in bins {
+    units += b.sold
+    missed += b.missed
+    cents += b.cents
+}
+print(units, missed, cents, bins[0].stock, checksum)

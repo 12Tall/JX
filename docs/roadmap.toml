@@ -67,3 +67,70 @@ import_aliases_preserve_live_bindings_types_and_read_only_access = "具名导入
 "bitwise::integer_literals_and_bitwise_operators_agree_in_vm_and_native" = "二、八、十六进制整数、数字分隔符和七种位运算的 VM / AOT 一致性"
 "bitwise::compound_bitwise_writes_capture_each_target_and_old_value_once" = "六种复合位运算赋值，目标只求值一次"
 "bitwise::shifts_check_counts_only_when_executed_and_preserve_evaluation_order" = "移位次数范围检查、惰性求值和错误定位"
+
+["简洁语法：函数、导入与条件"]
+"concise::expression_functions_export_defaults_and_tail_calls_without_semicolons" = "单表达式函数、跨模块默认参数、尾调用和独立成行的无分号导入"
+"concise::bare_conditions_distinguish_blocks_from_struct_values" = "if 和 while 省略外层括号，区分结构体与块"
+"concise::parenthesized_conditions_preserve_single_statement_bodies" = "保留旧式括号条件和单语句主体"
+"concise::repl_continues_expression_bodies_and_bare_conditions" = "REPL 支持跨行表达式函数和无括号条件"
+
+["简洁语法：class 与命名参数"]
+"classes::class_imports_share_type_constructor_and_defaults_in_the_defining_module" = "导入别名保留 class 类型、构造入口、共享引用和定义模块的默认值"
+"classes::named_arguments_run_in_source_order_before_sparse_nested_defaults" = "按源码顺序求值显式实参，再按需计算省略的默认值"
+"classes::named_tail_recursion_and_default_prologues_do_not_grow_frames" = "命名尾调用支持跳过中间默认参数及深度互递归"
+"classes::repl_rebinds_named_calls_after_failed_class_import" = "REPL 支持跨行构造、失败回滚与重新导入"
+
+["简洁语法：遍历与单层解构"]
+"iteration::ranges_evaluate_endpoints_once_and_keep_the_index_independent" = "半开整数区间、边界求值顺序、可选零基索引"
+"iteration::iteration_reads_live_elements_but_ignores_growth_and_stops_on_shrink" = "数组按初始长度上限逐项读取并响应缩短"
+"iteration::iteration_reuses_patterns_and_preserves_unicode_scalar_indices" = "循环元素支持单层数组、对象解构，字符串按 Unicode 标量遍历"
+"iteration::nested_iteration_switch_and_tail_returns_release_only_their_own_cursors" = "嵌套遍历与 switch、continue、break、尾调用的作用域清理"
+"iteration::parameter_patterns_feed_defaults_named_arguments_and_tail_calls" = "必选位置参数解构、后续命名实参和默认表达式的 VM / AOT 一致性"
+
+["简洁语法：按调用点推断"]
+"inference::one_body_specializes_by_call_not_first_value" = "同一函数分别推断整数和字符串，不锁定首次调用类型或改写源码"
+"inference::imported_instances_keep_definition_globals_and_nominal_types" = "导入别名、定义模块的全局变量及不同来源的同名类型"
+"inference::recursive_results_and_tail_groups_are_per_instance" = "递归返回类型和不同参数组合之间的尾调用循环"
+"inference::defaults_patterns_and_named_arguments_preserve_order_and_laziness" = "推断保留解构、默认值及命名参数的求值顺序"
+"inference::strict_inference_rejects_unresolved_and_conflicting_signatures" = "类型冲突、无法收敛及不支持的严格构建不生成产物"
+
+["类体与实例方法"]
+"methods::methods_share_instance_identity_and_respect_lexical_shadowing" = "this、字段遮蔽、隐式方法调用和链式调用保留实例身份"
+"methods::receiver_is_evaluated_once_before_arguments_and_lazy_defaults" = "接收者求值一次，显式实参依源码顺序，默认值按需计算"
+"methods::methods_dispatch_by_nominal_type_across_aliases_and_private_factories" = "实例受定义模块与名义类型约束，可通过导入别名与工厂访问"
+"methods::methods_infer_each_call_and_reuse_frames_for_tail_cycles" = "实例方法按调用点推断，支持相互尾调用"
+"methods::repl_methods_survive_growth_and_rolled_back_classes_do_not_alias_new_slots" = "REPL 跨行类声明、失败回滚和槽位复用隔离"
+
+["单继承与重写"]
+"inheritance::automatic_constructors_group_required_before_defaults_without_reordering_calls" = "父子必选和默认参数分组、调用处求值顺序"
+"inheritance::explicit_parent_arguments_run_once_and_do_not_redeclare_fields" = "显式转发、默认值和继承字段唯一性"
+"inheritance::lexical_super_and_dynamic_this_share_one_instance_across_three_levels" = "多级重写、super 选择父类实现并保留 this"
+"inheritance::parent_parameters_dispatch_on_the_concrete_class_and_preserve_identity" = "按实参类选择方法、严格 AOT 生成具体实现"
+"inheritance::inherited_private_types_defaults_and_methods_keep_their_definition_module" = "继承字段类型、默认表达式与父类方法保留定义模块"
+"inheritance::inheritance_diagnostics_reject_cycles_duplicates_bad_overrides_and_forwarding" = "拒绝继承环、重复字段、错误重写和非法转发"
+
+["接口与多态"]
+"interfaces::interface_calls_mix_direct_receivers_and_runtime_arrays" = "同一接口函数接收具体实例或混合数组元素"
+"interfaces::multiple_contracts_accept_shared_signatures_and_forward_declarations" = "多接口、共享方法、前向声明与实例身份"
+"interfaces::interface_array_writes_keep_identity_and_observe_live_replacements" = "动态与定长接口数组、实时元素替换、共享修改"
+"interfaces::parent_interface_and_super_share_state_without_slicing" = "父类、接口、super 访问同一实例的状态"
+"interfaces::exported_interfaces_keep_private_types_and_defining_module_state" = "接口导出、私有类型、跨模块实现及状态"
+"interfaces::interface_contract_errors_prevent_initialization_and_artifacts" = "拒绝缺失方法、签名不匹配与接口冲突"
+
+["自动组合"]
+"composition::explicit_conflict_resolution_and_automatic_forwarding_work_together" = "方法自动转发与显式消解同名冲突"
+"composition::repeated_components_and_outer_objects_have_independent_state" = "重复组件的别名和每个外层对象的独立状态"
+"composition::component_creation_order_does_not_add_constructor_arguments" = "构造参数、按序独立初始化和默认值"
+"composition::mixed_parent_and_interface_dispatch_enters_the_right_instance" = "组合、继承、接口和 super 共同分派"
+"composition::ordinary_composition_stays_public_and_auto_components_are_not_bases" = "普通字段公开，自动组件隐藏且不建立继承关系"
+"composition::invalid_components_are_rejected_before_user_code_or_build_output" = "在初始化前检查组合环、别名、构造实参和方法冲突"
+
+["源码工具：jx fmt"]
+"formatter::preview_reports_locations_and_write_is_explicit_and_idempotent" = "默认预览行列及前后差异，显式写入，重复执行无额外修改"
+"formatter::preserves_multiline_literals_comments_numbers_and_line_endings" = "保留字面量、嵌套模板、注释与换行符"
+"formatter::separators_distinguish_empty_bodies_for_headers_and_continuations" = "保留必要的语句、控制流和跨行表达式分隔符"
+"formatter::ambiguous_conditions_keep_disambiguating_semicolons" = "旧式条件歧义中保留有语义作用的分号"
+"formatter::fix_and_migrate_are_distinct_and_class_conversion_is_only_advice" = "区分安全纠错、等价迁移和仅建议的 class 转换"
+"formatter::interactive_selection_needs_write_and_quit_or_eof_discards_all" = "按行确认，取消或输入结束时不写入任何选项"
+"formatter::type_hints_use_call_sites_without_running_or_narrowing_the_program" = "显示调用点推断，不执行源程序、不插入类型标注"
+"formatter::refuses_stale_source_after_confirmation" = "确认期间原文变化时拒绝覆盖"

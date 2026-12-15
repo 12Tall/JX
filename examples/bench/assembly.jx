@@ -1,0 +1,45 @@
+// Four independent lines assemble kits from one frame and one cover each.
+class PartBin(limit: i32, count: i32) {
+    stock(delta: i32): i32 {
+        const next = count + delta
+        count = next < 0 ? 0 : (next > limit ? limit : next)
+        return count
+    }
+}
+
+class Production(total: i32 = 0) {
+    record(units: i32): i32 {
+        total += units
+        return total
+    }
+}
+
+class AssemblyLine(capacity: i32, seed: i32, ...PartBin(capacity, seed) as frames, ...PartBin(limit: capacity + 4, count: seed + 2) as covers, ...Production) {
+    // Resolve the stock conflict explicitly; record forwards automatically.
+    stock(delta: i32): i32 => frames.stock(delta)
+    coverStock(): i32 => covers.stock(0)
+
+    assemble(frameDelivery: i32, coverDelivery: i32, demand: i32): i32 {
+        const frameCount = this.stock(frameDelivery)
+        const coverCount = covers.stock(coverDelivery)
+        const pairs = frameCount < coverCount ? frameCount : coverCount
+        const built = pairs < demand ? pairs : demand
+        frames.stock(-built)
+        covers.stock(-built)
+        return built
+    }
+}
+
+const lines: AssemblyLine[] = [AssemblyLine(19, 3), AssemblyLine(19, 3), AssemblyLine(23, 7), AssemblyLine(26, 5)]
+let unfilled = 0
+let checksum = 0
+for n in 0..16384 {
+    const line = lines[(n * 3 + 1) % 4]
+    const demand = 1 + (n * 11 + 1) % 15
+    const built = line.assemble((n * 13 + 5) % 17, (n * 7 + 3) % 19, demand)
+    const total = line.record(built)
+    unfilled += demand - built
+    checksum = (checksum * 31 + total + 3 * built) % 1000003
+}
+for line in lines { print(line.record(0), line.stock(0), line.coverStock()) }
+print(unfilled, checksum)

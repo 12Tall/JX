@@ -1,0 +1,27 @@
+// 4,095 nodes. Retain leaf references for updates outside the tree traversal.
+struct Node { value: i32, children: Node[] }
+const leaves: Node[] = []
+
+fn grow(id: i32, depth: i32): Node {
+    const node = Node { value: id % 97, children: [] }
+    if depth == 0 {
+        leaves.push(node)
+    } else {
+        node.children.push(grow(2 * id, depth - 1))
+        node.children.push(grow(2 * id + 1, depth - 1))
+    }
+    return node
+}
+
+fn score(node: Node): i32 {
+    const {value, children} = node
+    if children.length == 0 { return value }
+    return (value + score(children[0]) * 3 + score(children[1]) * 5) % 1_000_003
+}
+
+const root = grow(1, 11)
+const before = score(root)
+for (let i = leaves.length - 1; i >= 0; i--) {
+    if i % 3 == 0 { leaves[i].value += i % 31 }
+}
+print(leaves.length, before, score(root), root.children[0] !== root.children[1])

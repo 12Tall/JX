@@ -1,0 +1,28 @@
+// Route 16,384 jobs to the earliest available of four workers (ties by index).
+class Job(id: i32, ready: i32 = id * 3, duration: i32 = 2 + id * 17 % 23, urgent: bool = false)
+
+fn finish(job: Job, available: i32, setup: i32 = 1, extra: i32 = 0): i32 {
+    const start = job.ready > available ? job.ready : available
+    return start + setup + job.duration + extra
+}
+
+let free = [0, 0, 0, 0]
+let late = 0
+let backlog = 0
+let checksum = 0
+for (let id = 0; id < 16384; id++) {
+    const job = id % 11 == 0
+        ? Job(id, urgent: true, duration: 5 + id % 7)
+        : Job(urgent: id % 13 == 0, id: id)
+    let best = 0
+    for (let i = 1; i < free.length; i++) {
+        if free[i] < free[best] { best = i }
+    }
+    const wait = free[best] > job.ready ? free[best] - job.ready : 0
+    const done = finish(job, extra: job.urgent ? 0 : job.id % 3, available: free[best])
+    free[best] = done
+    backlog += wait
+    if job.urgent { if wait > 5 { late++ } }
+    checksum = (checksum * 31 + done * 4 + best) % 1000003
+}
+print(late, backlog, checksum, free[0], free[1], free[2], free[3])

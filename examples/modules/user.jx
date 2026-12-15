@@ -1,0 +1,7 @@
+export class User(name: string, age: i32 = 18, active: bool = true)
+
+export fn describe(user: User, prefix: string = "用户", showAge: bool = true): string {
+    const {name, age, active} = user
+    const detail = showAge ? `${name}（${age}）` : name
+    return `${prefix}：${detail} · ${active ? "启用" : "停用"}`
+}

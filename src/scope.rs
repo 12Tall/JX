@@ -50,6 +50,10 @@ impl<'a> Scope<'a> {
         scope
     }
 
+    pub fn reserve_param(&mut self, name: &'a str, ty: Type) {
+        self.bind(name, ty, true, false);
+    }
+
     pub fn initialize_param(&mut self, name: &str) {
         self.names
             .get_mut(name)

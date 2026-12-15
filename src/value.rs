@@ -1,4 +1,6 @@
+mod iter;
 use crate::lexer::{Pos, Result};
+pub(crate) use iter::Cursor;
 use std::{
     cell::{Ref, RefCell},
     collections::{HashMap, HashSet},
@@ -19,13 +21,18 @@ pub enum Type {
     Struct(StructId),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct StructId(pub usize);
+
+pub const COMPONENT_PREFIX: &str = "#component:";
 
 #[derive(Debug)]
 pub struct StructDef {
     pub id: StructId,
     pub name: String,
+    pub is_interface: bool,
+    // Nominal class chain followed by implemented interface IDs (VM casts).
+    pub ancestors: Vec<StructId>,
     fields: FieldNames,
     types: Vec<Type>,
 }
@@ -36,9 +43,15 @@ impl StructDef {
         Self {
             id,
             name,
+            is_interface: false,
+            ancestors: Vec::new(),
             fields: FieldNames::new(names),
             types,
         }
+    }
+
+    fn is_a(&self, expected: StructId) -> bool {
+        self.id == expected || self.ancestors.contains(&expected)
     }
 
     pub fn slot(&self, name: &str) -> Option<usize> {
@@ -85,6 +98,81 @@ impl BuiltinMethod {
     }
 }
 
+// Decode the parser's spelling once when emitting VM bytecode, not on every
+// visit to the instruction. The operands still select integer or dynamic rules.
+#[derive(Clone, Copy, PartialEq)]
+pub enum BinaryOp {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Rem,
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    And,
+    Or,
+    Xor,
+    Shl,
+    Shr,
+    Ushr,
+}
+
+impl BinaryOp {
+    pub fn decode(op: &str) -> Self {
+        match op {
+            "+" => Self::Add,
+            "-" => Self::Sub,
+            "*" => Self::Mul,
+            "/" => Self::Div,
+            "%" => Self::Rem,
+            "===" => Self::Eq,
+            "!==" => Self::Ne,
+            "<" => Self::Lt,
+            "<=" => Self::Le,
+            ">" => Self::Gt,
+            ">=" => Self::Ge,
+            "&" => Self::And,
+            "|" => Self::Or,
+            "^" => Self::Xor,
+            "<<" => Self::Shl,
+            ">>" => Self::Shr,
+            ">>>" => Self::Ushr,
+            _ => unreachable!("unexpected binary operator {op}"),
+        }
+    }
+
+    #[inline]
+    fn integers(self, x: i32, y: i32, pos: Pos) -> Result<Value> {
+        use Value::{Bool, Int, Number};
+        let checked = match self {
+            Self::Add => x.checked_add(y),
+            Self::Sub => x.checked_sub(y),
+            Self::Mul => x.checked_mul(y),
+            Self::Div => return Ok(Number(f64::from(x) / f64::from(y))),
+            Self::Rem if y == 0 => return Err(pos.error("remainder by zero")),
+            Self::Rem => x.checked_rem(y),
+            Self::Eq => return Ok(Bool(x == y)),
+            Self::Ne => return Ok(Bool(x != y)),
+            Self::Lt => return Ok(Bool(x < y)),
+            Self::Le => return Ok(Bool(x <= y)),
+            Self::Gt => return Ok(Bool(x > y)),
+            Self::Ge => return Ok(Bool(x >= y)),
+            Self::And => return Ok(Int(x & y)),
+            Self::Or => return Ok(Int(x | y)),
+            Self::Xor => return Ok(Int(x ^ y)),
+            _ if y as u32 >= i32::BITS => return Err(pos.error("shift count must be in 0..31")),
+            Self::Shl => return Ok(Int(x << y)),
+            Self::Shr => return Ok(Int(x >> y)),
+            Self::Ushr => return Ok(Int(((x as u32) >> y) as i32)),
+        };
+        checked.map(Int).ok_or_else(|| pos.error("i32 overflow"))
+    }
+}
+
 #[derive(Clone, Debug)]
 pub enum Value {
     Undefined,
@@ -106,18 +194,41 @@ struct FieldNames {
 }
 
 impl FieldNames {
+    // Small objects only need their ordered names. Promote to a hash index
+    // once, keeping the same field slots when a dynamic object grows.
+    const LINEAR_LIMIT: usize = 8;
+
     fn new(names: Vec<String>) -> Self {
-        let indices = names.iter().cloned().zip(0..).collect();
-        Self { names, indices }
+        let mut fields = Self {
+            names,
+            indices: HashMap::new(),
+        };
+        if fields.names.len() > Self::LINEAR_LIMIT {
+            fields.build_index();
+        }
+        fields
+    }
+
+    fn build_index(&mut self) {
+        self.indices = self.names.iter().cloned().zip(0..).collect();
     }
 
     fn slot(&self, name: &str) -> Option<usize> {
-        self.indices.get(name).copied()
+        if self.names.len() <= Self::LINEAR_LIMIT {
+            self.names.iter().rposition(|field| field == name)
+        } else {
+            self.indices.get(name).copied()
+        }
     }
 
     fn append(&mut self, name: &str) {
-        self.indices.insert(name.to_owned(), self.names.len());
+        let slot = self.names.len();
         self.names.push(name.to_owned());
+        if slot == Self::LINEAR_LIMIT {
+            self.build_index();
+        } else if slot > Self::LINEAR_LIMIT {
+            self.indices.insert(name.to_owned(), slot);
+        }
     }
 }
 
@@ -289,18 +400,31 @@ impl ContainerRef {
 
     fn fmt_item(
         &self,
-        index: usize,
+        index: &mut usize,
         f: &mut fmt::Formatter<'_>,
     ) -> std::result::Result<Option<Value>, fmt::Error> {
+        let first = *index == 0;
+        // Skip private slots only while formatting. Traversal for cycle
+        // detection, constraint rollback and destruction must see all edges.
+        if let Self::Object(object) = self {
+            let data = object.borrow();
+            let names = &data.fields().names;
+            while names
+                .get(*index)
+                .is_some_and(|n| n.starts_with(COMPONENT_PREFIX))
+            {
+                *index += 1;
+            }
+        }
         let children = self.children();
-        let Some(item) = children.get(index) else {
+        let Some(item) = children.get(*index) else {
             return Ok(None);
         };
-        if index != 0 {
+        if !first {
             f.write_str(", ")?;
         }
         if let Self::Object(object) = self {
-            write!(f, "{}: ", object.borrow().fields().names[index])?;
+            write!(f, "{}: ", object.borrow().fields().names[*index])?;
         }
         Ok(Some(item.clone()))
     }
@@ -311,7 +435,7 @@ fn fmt_container(root: ContainerRef, f: &mut fmt::Formatter<'_>) -> fmt::Result 
     // Retain only the next slot per ancestor, without holding RefCell borrows.
     let mut frames = vec![(root, 0)];
     while let Some((container, index)) = frames.last_mut() {
-        let Some(item) = container.fmt_item(*index, f)? else {
+        let Some(item) = container.fmt_item(index, f)? else {
             container.fmt_close(f)?;
             frames.pop();
             continue;
@@ -426,11 +550,17 @@ impl ArrayConstraintUndo {
     }
 }
 
+type StagedArray = (ArrayRef, ArrayData);
+
 /// Stage casts for one type boundary. Drop the plan on error; no shared array
-/// changes until every conversion at the boundary has been checked.
+/// changes until every conversion at the boundary has been checked. Allocate
+/// an index only when a second distinct array needs conversion.
 #[derive(Default)]
-struct CastPlan {
-    arrays: HashMap<*const RefCell<ArrayData>, (ArrayRef, ArrayData)>,
+enum CastPlan {
+    #[default]
+    Empty,
+    One(StagedArray),
+    Many(HashMap<*const RefCell<ArrayData>, StagedArray>),
 }
 
 impl CastPlan {
@@ -450,7 +580,7 @@ impl CastPlan {
                 self.plan_array(&arr, elem_ty, ArrayKind::Dynamic, pos)?;
                 Ok(Value::Array(arr))
             }
-            (Type::Struct(id), Value::Object(object)) if matches!(&object.borrow().layout, ObjectLayout::Struct(def) if def.id == *id) => {
+            (Type::Struct(id), Value::Object(object)) if matches!(&object.borrow().layout, ObjectLayout::Struct(def) if def.is_a(*id)) => {
                 Ok(Value::Object(object))
             }
             (Type::Struct(_), _) => Err(pos.error("expected matching struct type")),
@@ -480,9 +610,12 @@ impl CastPlan {
         }
         let id = Rc::as_ptr(arr);
         let constraint = data.constraint.as_ref().or_else(|| {
-            self.arrays
-                .get(&id)
-                .and_then(|(_, staged)| staged.constraint.as_ref())
+            let staged = match self {
+                Self::One(entry) if Rc::as_ptr(&entry.0) == id => Some(&*entry),
+                Self::Many(arrays) => arrays.get(&id),
+                _ => None,
+            };
+            staged.and_then(|(_, data)| data.constraint.as_ref())
         });
         if let Some(existing) = constraint {
             if existing.kind != kind {
@@ -507,27 +640,41 @@ impl CastPlan {
             .iter()
             .map(|item| self.convert(item.clone(), elem_ty, pos))
             .collect::<Result<Vec<_>>>()?;
-        self.arrays.insert(
-            id,
-            (
-                Rc::clone(arr),
-                ArrayData {
-                    created_in: data.created_in,
-                    elements,
-                    constraint: Some(ArrayConstraint {
-                        element_type: elem_ty.clone(),
-                        kind,
-                    }),
-                },
-            ),
+        let entry = (
+            Rc::clone(arr),
+            ArrayData {
+                created_in: data.created_in,
+                elements,
+                constraint: Some(ArrayConstraint {
+                    element_type: elem_ty.clone(),
+                    kind,
+                }),
+            },
         );
+        match self {
+            Self::Empty => *self = Self::One(entry),
+            Self::Many(arrays) => {
+                arrays.insert(id, entry);
+            }
+            Self::One(_) => {
+                let Self::One(first) = std::mem::take(self) else {
+                    unreachable!()
+                };
+                *self = Self::Many(HashMap::from([(Rc::as_ptr(&first.0), first), (id, entry)]));
+            }
+        }
         Ok(())
     }
 
     fn commit(self, undo: &mut ArrayConstraintUndo) {
-        for (arr, data) in self.arrays.into_values() {
+        let mut install = |(arr, data): StagedArray| {
             let previous = arr.replace(data);
             undo.record(&arr, &previous);
+        };
+        match self {
+            Self::Empty => (),
+            Self::One(entry) => install(entry),
+            Self::Many(arrays) => arrays.into_values().for_each(install),
         }
     }
 }
@@ -575,22 +722,50 @@ impl Value {
 
     pub fn structure(
         def: Rc<StructDef>,
-        fields: impl Iterator<Item = (usize, Pos, Self)>,
+        mut fields: impl Iterator<Item = (usize, Pos, Self)>,
         undo: &mut ArrayConstraintUndo,
     ) -> Result<Self> {
         let mut values = vec![Self::Undefined; def.types.len()];
-        let mut plan = CastPlan::default();
-        for (slot, pos, value) in fields {
-            values[slot] = plan.convert(value, &def.types[slot], pos)?;
+        for (slot, pos, value) in fields.by_ref() {
+            if value.cast_is_noop(&def.types[slot]) {
+                values[slot] = value;
+            } else {
+                // Stage the whole suffix in input order so shared arrays see
+                // a single boundary and no conversion commits on error.
+                let mut plan = CastPlan::default();
+                values[slot] = plan.convert(value, &def.types[slot], pos)?;
+                for (slot, pos, value) in fields {
+                    values[slot] = plan.convert(value, &def.types[slot], pos)?;
+                }
+                plan.commit(undo);
+                break;
+            }
         }
-        plan.commit(undo);
         Ok(Self::Object(Rc::new(RefCell::new(ObjectData {
             layout: ObjectLayout::Struct(def),
             values,
         }))))
     }
 
+    fn cast_is_noop(&self, ty: &Type) -> bool {
+        match (self, ty) {
+            (_, Type::Dynamic)
+            | (Self::Int(_), Type::I32)
+            | (Self::Number(_), Type::Number)
+            | (Self::Bool(_), Type::Bool)
+            | (Self::Text(_), Type::String) => true,
+            (Self::Object(object), Type::Struct(id)) => {
+                matches!(&object.borrow().layout, ObjectLayout::Struct(def) if def.is_a(*id))
+            }
+            // Typed arrays still need the plan's constraint checks.
+            _ => false,
+        }
+    }
+
     pub fn cast(self, ty: &Type, pos: Pos, undo: &mut ArrayConstraintUndo) -> Result<Self> {
+        if self.cast_is_noop(ty) {
+            return Ok(self);
+        }
         let mut plan = CastPlan::default();
         let value = plan.convert(self, ty, pos)?;
         plan.commit(undo);
@@ -600,11 +775,22 @@ impl Value {
     /// Convert all arguments as one boundary, including constraints on shared arrays.
     pub fn cast_many<'a>(
         values: &mut [Self],
-        types: impl ExactSizeIterator<Item = &'a Type>,
+        mut types: impl ExactSizeIterator<Item = &'a Type>,
         pos: Pos,
         undo: &mut ArrayConstraintUndo,
     ) -> Result<()> {
         assert_eq!(values.len(), types.len());
+        // Leave the matching prefix untouched. Stage the remaining arguments
+        // together so a later error cannot partially convert any of them.
+        let Some((start, ty)) = types
+            .by_ref()
+            .enumerate()
+            .find(|&(i, ty)| !values[i].cast_is_noop(ty))
+        else {
+            return Ok(());
+        };
+        let values = &mut values[start..];
+        let types = std::iter::once(ty).chain(types);
         let mut plan = CastPlan::default();
         let converted = values
             .iter()
@@ -697,12 +883,14 @@ impl Value {
     }
 
     fn reaches_container(&self, target: ContainerId) -> bool {
-        let Some(root) = ContainerRef::of(self) else {
+        let Some(mut container) = ContainerRef::of(self) else {
             return false;
         };
-        let mut visited = HashSet::from([root.id()]);
-        let mut pending = vec![root];
-        while let Some(container) = pending.pop() {
+        // Existing graphs are acyclic: no descendant can revisit the root.
+        // Flat records and scalar arrays need no worklist or visited allocation.
+        let mut visited = HashSet::new();
+        let mut pending = Vec::new();
+        loop {
             if container.id() == target {
                 return true;
             }
@@ -711,8 +899,11 @@ impl Value {
                     pending.push(child);
                 }
             }
+            let Some(next) = pending.pop() else {
+                return false;
+            };
+            container = next;
         }
-        false
     }
 
     fn missing_property(prop: &str, pos: Pos) -> crate::lexer::Error {
@@ -726,6 +917,15 @@ impl Value {
             None if matches!(data.layout, ObjectLayout::Dynamic(_)) => Ok(Self::Undefined),
             None => Err(Self::missing_property(prop, pos)),
         }
+    }
+
+    // Only for slots linked to a checked nominal receiver. Derived layouts
+    // preserve every slot of their parent prefix, including private ones.
+    pub fn field_at(&self, slot: usize) -> Self {
+        let Self::Object(object) = self else {
+            unreachable!()
+        };
+        object.borrow().values[slot].clone()
     }
 
     pub fn property(&self, prop: &str, pos: Pos) -> Result<Self> {
@@ -760,36 +960,51 @@ impl Value {
         undo: &mut ArrayConstraintUndo,
     ) -> Result<()> {
         let object = self.property_assignment_target(prop, pos)?;
-        let (slot, ty) = {
-            let data = object.borrow();
-            let slot = data.fields().slot(prop);
-            let ty = match &data.layout {
-                ObjectLayout::Struct(def) => {
-                    let slot = slot.ok_or_else(|| Self::missing_property(prop, pos))?;
-                    Some(def.types[slot].clone())
-                }
-                ObjectLayout::Dynamic(_) => None,
-            };
-            (slot, ty)
+        let slot = object.borrow().fields().slot(prop);
+        if let Some(slot) = slot {
+            return self.set_field_at(slot, value, pos, undo);
+        }
+        if !matches!(object.borrow().layout, ObjectLayout::Dynamic(_)) {
+            return Err(Self::missing_property(prop, pos));
+        }
+        value.check_property_cycle(object, pos)?;
+        let mut data = object.borrow_mut();
+        let ObjectLayout::Dynamic(fields) = &mut data.layout else {
+            unreachable!()
         };
-        if value.reaches_container(ContainerId::Object(Rc::as_ptr(object))) {
+        fields.append(prop);
+        data.values.push(value);
+        Ok(())
+    }
+
+    fn check_property_cycle(&self, object: &ObjectRef, pos: Pos) -> Result<()> {
+        if matches!(self, Self::Array(_) | Self::Object(_))
+            && self.reaches_container(ContainerId::Object(Rc::as_ptr(object)))
+        {
             return Err(pos.error("property assignment would create a cycle"));
         }
-        let value = if let Some(ty) = ty {
-            value.cast(&ty, pos, undo)?
-        } else {
-            value
+        Ok(())
+    }
+
+    pub fn set_field_at(
+        &self,
+        slot: usize,
+        value: Self,
+        pos: Pos,
+        undo: &mut ArrayConstraintUndo,
+    ) -> Result<()> {
+        let Self::Object(object) = self else {
+            unreachable!()
         };
+        // No mutable borrow across graph traversal. After the cycle check,
+        // converting this value cannot access the destination through an alias.
+        value.check_property_cycle(object, pos)?;
         let mut data = object.borrow_mut();
-        if let Some(slot) = slot {
-            data.values[slot] = value;
-        } else {
-            let ObjectLayout::Dynamic(fields) = &mut data.layout else {
-                unreachable!()
-            };
-            fields.append(prop);
-            data.values.push(value);
-        }
+        let value = match &data.layout {
+            ObjectLayout::Struct(def) => value.cast(&def.types[slot], pos, undo)?,
+            ObjectLayout::Dynamic(_) => value,
+        };
+        data.values[slot] = value;
         Ok(())
     }
 
@@ -797,6 +1012,15 @@ impl Value {
         i32::try_from(len)
             .map(Self::Int)
             .map_err(|_| pos.error("length out of range"))
+    }
+
+    pub fn struct_id(&self) -> Option<StructId> {
+        if let Self::Object(obj) = self
+            && let ObjectLayout::Struct(def) = &obj.borrow().layout
+        {
+            return Some(def.id);
+        }
+        None
     }
 
     pub fn call_method(
@@ -924,12 +1148,21 @@ impl Value {
         }
     }
 
-    pub fn binary(&self, op: &str, rhs: &Self, pos: Pos) -> Result<Self> {
-        use Value::*;
-        if matches!(op, "===" | "!==") {
-            return Ok(Bool(self.strict_eq(rhs) == (op == "===")));
+    #[inline]
+    pub fn binary(&self, op: BinaryOp, rhs: &Self, pos: Pos) -> Result<Self> {
+        if let (Self::Int(x), Self::Int(y)) = (self, rhs) {
+            return op.integers(*x, *y, pos);
         }
-        if op == "+" && (matches!(self, Text(_)) || matches!(rhs, Text(_))) {
+        self.dynamic_binary(op, rhs, pos)
+    }
+
+    fn dynamic_binary(&self, op: BinaryOp, rhs: &Self, pos: Pos) -> Result<Self> {
+        use BinaryOp::*;
+        use Value::*;
+        if matches!(op, Eq | Ne) {
+            return Ok(Bool(self.strict_eq(rhs) == (op == Eq)));
+        }
+        if op == Add && (matches!(self, Text(_)) || matches!(rhs, Text(_))) {
             let (Text(a), Text(b)) = (self, rhs) else {
                 return Err(
                     pos.error("string concatenation requires two strings; use String(value)")
@@ -937,48 +1170,21 @@ impl Value {
             };
             return Ok(Text(format!("{a}{b}").into()));
         }
-        if matches!(op, "&" | "|" | "^" | "<<" | ">>" | ">>>") {
-            let (Int(x), Int(y)) = (self, rhs) else {
-                return Err(pos.error("bitwise operators require i32 operands"));
-            };
-            return Ok(Int(match op {
-                "&" => x & y,
-                "|" => x | y,
-                "^" => x ^ y,
-                _ if (*y as u32) >= i32::BITS => {
-                    return Err(pos.error("shift count must be in 0..31"));
-                }
-                "<<" => x << y,
-                ">>" => x >> y,
-                ">>>" => ((*x as u32) >> y) as i32,
-                _ => unreachable!(),
-            }));
-        }
-        if let (Int(x), Int(y)) = (self, rhs) {
-            let checked = match op {
-                "+" => Some(x.checked_add(*y)),
-                "-" => Some(x.checked_sub(*y)),
-                "*" => Some(x.checked_mul(*y)),
-                "%" if *y == 0 => return Err(pos.error("remainder by zero")),
-                "%" => Some(x.checked_rem(*y)),
-                _ => None,
-            };
-            if let Some(r) = checked {
-                return r.map(Int).ok_or_else(|| pos.error("i32 overflow"));
-            }
+        if matches!(op, And | Or | Xor | Shl | Shr | Ushr) {
+            return Err(pos.error("bitwise operators require i32 operands"));
         }
         let (x, y) = (self.number(pos)?, rhs.number(pos)?);
         Ok(match op {
-            "+" => Number(x + y),
-            "-" => Number(x - y),
-            "*" => Number(x * y),
-            "/" => Number(x / y),
-            "%" => Number(x % y),
-            "<" => Bool(x < y),
-            "<=" => Bool(x <= y),
-            ">" => Bool(x > y),
-            ">=" => Bool(x >= y),
-            _ => return Err(pos.error("unsupported binary operation")),
+            Add => Number(x + y),
+            Sub => Number(x - y),
+            Mul => Number(x * y),
+            Div => Number(x / y),
+            Rem => Number(x % y),
+            Lt => Bool(x < y),
+            Le => Bool(x <= y),
+            Gt => Bool(x > y),
+            Ge => Bool(x >= y),
+            _ => unreachable!("equality and bitwise operations handled above"),
         })
     }
 }
@@ -989,6 +1195,50 @@ mod tests {
 
     const POS: Pos = Pos { line: 1, col: 1 };
     const ZERO: Value = Value::Int(0);
+
+    #[test]
+    fn field_index_promotion_preserves_order_aliases_and_missing_fields() {
+        let mut undo = ArrayConstraintUndo::default();
+        let names: Vec<_> = (0..FieldNames::LINEAR_LIMIT + 2)
+            .map(|i| format!("字段{i}"))
+            .collect();
+        let values = (0..names.len())
+            .map(|i| Value::Int(i as i32))
+            .collect::<Vec<_>>();
+        let object = Value::object(Vec::new(), Vec::new());
+        let alias = object.clone();
+        for (i, name) in names.iter().enumerate() {
+            assert_eq!(object.property(name, POS).unwrap(), Value::Undefined);
+            object
+                .set_property(name, values[i].clone(), POS, &mut undo)
+                .unwrap();
+            for j in 0..=i {
+                assert_eq!(alias.property(&names[j], POS).unwrap(), values[j]);
+            }
+        }
+        let full = Value::object(names.clone(), values);
+        assert_eq!(full.to_string(), object.to_string());
+        alias
+            .set_property(&names[0], Value::Int(99), POS, &mut undo)
+            .unwrap();
+        assert_eq!(object.property(&names[0], POS).unwrap(), Value::Int(99));
+        assert!(
+            alias
+                .set_property("self", object.clone(), POS, &mut undo)
+                .is_err()
+        );
+        assert_eq!(object.property("self", POS).unwrap(), Value::Undefined);
+
+        let def = StructDef::new(
+            StructId(1),
+            "Wide".into(),
+            names.iter().map(|s| (s.clone(), Type::I32)).collect(),
+        );
+        for (i, name) in names.iter().enumerate() {
+            assert_eq!(def.slot(name), Some(i));
+        }
+        assert_eq!(def.slot("other"), None);
+    }
 
     #[test]
     fn deep_array_formats_and_drops_iteratively() {
@@ -1030,6 +1280,160 @@ mod tests {
             &mut ArrayConstraintUndo::default(),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn matching_casts_preserve_values_and_skip_dynamic_array_constraints() {
+        let def = node_def();
+        let array = Value::array(vec![Value::Number(3.0)]);
+        let object = node(&def, Value::array(vec![]));
+        let original = [
+            array,
+            Value::Undefined,
+            Value::Int(1),
+            Value::Number(-0.0),
+            Value::Bool(true),
+            Value::Text("text".into()),
+            object,
+        ];
+        let types = [
+            Type::Dynamic,
+            Type::Dynamic,
+            Type::I32,
+            Type::Number,
+            Type::Bool,
+            Type::String,
+            Type::Struct(def.id),
+        ];
+        let mut undo = ArrayConstraintUndo::new(1);
+        let mut values = original.clone();
+        Value::cast_many(&mut values, types.iter(), POS, &mut undo).unwrap();
+        assert_eq!(values, original);
+        assert!(matches!(values[3], Value::Number(n) if n.is_sign_negative()));
+        let Value::Array(array) = &values[0] else {
+            unreachable!()
+        };
+        assert!(array.borrow().constraint.is_none());
+        for (value, ty) in values.into_iter().zip(&types) {
+            assert_eq!(value.clone().cast(ty, POS, &mut undo).unwrap(), value);
+        }
+        assert!(undo.entries.is_empty());
+
+        let other = Type::Struct(StructId(def.id.0 + 1));
+        let error = original[6]
+            .clone()
+            .cast(&other, POS, &mut undo)
+            .unwrap_err();
+        assert_eq!(error.message, "expected matching struct type");
+    }
+
+    #[test]
+    fn cast_many_stages_conversions_across_shared_arguments() {
+        let array = Value::array(vec![Value::Number(3.0)]);
+        let mut values = [
+            Value::Bool(true),
+            Value::Int(2),
+            array.clone(),
+            array.clone(),
+        ];
+        let integers = Type::DynArray(Box::new(Type::I32));
+        let mut types = [
+            Type::Bool,
+            Type::Number,
+            integers.clone(),
+            Type::DynArray(Box::new(Type::Number)),
+        ];
+        let mut undo = ArrayConstraintUndo::new(1);
+        let error = Value::cast_many(&mut values, types.iter(), POS, &mut undo).unwrap_err();
+        assert_eq!(
+            error.message,
+            "incompatible array element type: already I32, requested Number"
+        );
+        assert_eq!(
+            values,
+            [
+                Value::Bool(true),
+                Value::Int(2),
+                array.clone(),
+                array.clone()
+            ]
+        );
+        assert_eq!(array.index(&ZERO, POS).unwrap(), Value::Number(3.0));
+        assert!(undo.entries.is_empty());
+
+        types[3] = integers;
+        Value::cast_many(&mut values, types.iter(), POS, &mut undo).unwrap();
+        assert_eq!(
+            values,
+            [
+                Value::Bool(true),
+                Value::Number(2.0),
+                array.clone(),
+                array.clone()
+            ]
+        );
+        assert_eq!(array.index(&ZERO, POS).unwrap(), Value::Int(3));
+        assert_eq!(undo.entries.len(), 1);
+        let Value::Array(data) = &array else {
+            unreachable!()
+        };
+        assert!(data.borrow().constraint.is_some());
+        undo.restore([(&array, &Type::Dynamic)].into_iter());
+        assert!(data.borrow().constraint.is_none());
+        assert_eq!(array.index(&ZERO, POS).unwrap(), Value::Int(3));
+    }
+
+    #[test]
+    fn structure_keeps_array_casts_atomic_after_plan_promotion() {
+        let integers = Type::DynArray(Box::new(Type::I32));
+        let numbers = Type::DynArray(Box::new(Type::Number));
+        let def = Rc::new(StructDef::new(
+            StructId(0),
+            "Record".into(),
+            vec![
+                ("conflict".into(), numbers),
+                ("other".into(), integers.clone()),
+                ("first".into(), integers),
+                ("flag".into(), Type::Bool),
+            ],
+        ));
+        let first = Value::array(vec![Value::Number(3.0)]);
+        let other = Value::array(vec![Value::Number(4.0)]);
+        let mut undo = ArrayConstraintUndo::new(1);
+        let fields = || {
+            [
+                (3, POS, Value::Bool(true)),
+                (2, POS, first.clone()),
+                (1, POS, other.clone()),
+            ]
+            .into_iter()
+        };
+        let error = Value::structure(
+            Rc::clone(&def),
+            fields().chain([(0, POS, first.clone())]),
+            &mut undo,
+        )
+        .unwrap_err();
+        assert_eq!(
+            error.message,
+            "incompatible array element type: already I32, requested Number"
+        );
+        assert_eq!(first.index(&ZERO, POS).unwrap(), Value::Number(3.0));
+        assert_eq!(other.index(&ZERO, POS).unwrap(), Value::Number(4.0));
+        for value in [&first, &other] {
+            let Value::Array(data) = value else {
+                unreachable!()
+            };
+            assert!(data.borrow().constraint.is_none());
+        }
+        assert!(undo.entries.is_empty());
+        let extra = Value::array(vec![Value::Number(5.0)]);
+        let record = Value::structure(def, fields().chain([(0, POS, extra)]), &mut undo).unwrap();
+        assert_eq!(record.property("first", POS).unwrap(), first);
+        assert_eq!(record.property("other", POS).unwrap(), other);
+        assert_eq!(first.index(&ZERO, POS).unwrap(), Value::Int(3));
+        assert_eq!(other.index(&ZERO, POS).unwrap(), Value::Int(4));
+        assert_eq!(undo.entries.len(), 3);
     }
 
     #[test]

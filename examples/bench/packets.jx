@@ -1,0 +1,33 @@
+// Shared with Node. Generate deterministic 32-bit words, classify and mix payloads.
+let state = 0x1357_9BDF;
+let checksum = 0;
+let accepted = 0;
+let balance = 0;
+let n = 0;
+do {
+    n++;
+    state ^= state << 13;
+    state ^= state >>> 17;
+    state ^= state << 5;
+    const channel = state >>> 30;
+    let payload = state & 0xFFFF;
+    switch (channel) {
+        case 0:
+            continue;
+        case 1:
+            payload &= ~0b1111_0000;
+            // Fall through: channels 1 and 2 both mark the low byte.
+        case 2:
+            payload |= 0o17;
+            break;
+        default:
+            payload >>>= 3;
+    }
+    accepted++;
+    let delta = payload;
+    delta <<= 16;
+    delta >>= 24;
+    balance += delta;
+    checksum = ((checksum << 5) | (checksum >>> 27)) ^ payload;
+} while (n < 65_536);
+console.log(accepted, balance, checksum, state);

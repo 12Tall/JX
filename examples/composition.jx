@@ -1,0 +1,16 @@
+class Engine(power: i32) {
+    start() => `启动 ${power} kW`
+}
+
+class GPS {
+    navigate() => "开始导航"
+}
+
+class Car(power: i32, ...Engine(power) as front, ...Engine(150) as rear, ...GPS) {
+    start() => front.start()
+    startRear() => rear.start()
+}
+
+const car = Car(200)
+print(car.start(), car.startRear())
+print(car.navigate())

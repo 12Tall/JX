@@ -1,3 +1,5 @@
+mod formatter;
+mod inheritance;
 mod lexer;
 mod module;
 mod native;
@@ -20,6 +22,8 @@ const USAGE: &str = "JX — Linux x86-64 MVP
   jx [run] FILE                   run a .jx source file
   jx -e SOURCE                    evaluate JX source
   jx build FILE -o OUT [--aot=strict]  compile a static .jx subset (rustc + musl)
+  jx fmt FILE [--write] [--interactive] [--fix] [--types] [--migrate] [--all]
+                                  preview changes unless --write is given
   jx update [--check]             update this executable or just check for updates
   jx completions bash             print the Bash completion script
   jx --version";
@@ -32,7 +36,7 @@ _jx() {
     COMPREPLY=()
 
     if (( COMP_CWORD == 1 )); then
-        words='repl run build update completions -e --help -h --version -V'
+        words='repl run build fmt update completions -e --help -h --version -V'
         files=source
     else
         case "${COMP_WORDS[1]}" in
@@ -52,6 +56,14 @@ _jx() {
                 ;;
             run)
                 if (( COMP_CWORD == 2 )); then files=source; fi
+                ;;
+            fmt)
+                words='--write --interactive --fix --types --migrate --all --help'
+                files=source
+                local arg
+                for arg in "${COMP_WORDS[@]:2:COMP_CWORD-2}"; do
+                    if [[ $arg != -* ]]; then files=; break; fi
+                done
                 ;;
             update)
                 if (( COMP_CWORD == 2 )); then words=--check; fi
@@ -99,6 +111,8 @@ fn build(args: &[String]) -> Result<(), String> {
     }
     let output = output.ok_or("build requires -o OUT")?;
     let graph = ModuleGraph::from_file(Path::new(path)).map_err(|e| e.to_string())?;
+    let mut graph = graph;
+    inheritance::link_graph(&mut graph).map_err(|e| e.to_string())?;
     let code = native::generate(&graph).map_err(|e| e.to_string())?;
     native::build(&code, Path::new(output)).map_err(|e| format!("{output}: {e}"))
 }
@@ -129,6 +143,7 @@ fn cli(args: &[String]) -> Result<(), String> {
             Ok(())
         }
         Some("build") => build(&args[1..]),
+        Some("fmt") => formatter::run(&args[1..]),
         Some("update") => update::run(&args[1..]),
         Some("completions") => completions(&args[1..]),
         Some("-e") if args.len() == 2 => Vm::default()

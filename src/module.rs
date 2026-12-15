@@ -14,7 +14,7 @@ pub struct ModuleError {
 
 // Paths may contain newlines or terminal escapes. Only escape diagnostic
 // labels, never the paths used to resolve imports or identify modules.
-fn diagnostic_text(text: &str) -> String {
+pub(crate) fn diagnostic_text(text: &str) -> String {
     let mut label = String::with_capacity(text.len());
     for ch in text.chars() {
         if ch.is_control() {
@@ -62,6 +62,17 @@ pub struct Module {
     pub source: String,
     pub imports: Vec<Import>,
     pub exports: HashSet<String>,
+    pub parents: HashMap<String, crate::syntax::Parent>,
+    pub components: HashMap<String, crate::syntax::Composition>,
+    // Declaring class -> method -> private receiver field. Inheritance
+    // follows the same parent chain as for ordinary method implementations.
+    pub forwards: HashMap<String, HashMap<String, String>>,
+    pub interfaces: HashMap<String, Vec<crate::syntax::InterfaceMethod>>,
+    // Direct nominal implementations after resolving the colon list.
+    pub implements: HashMap<String, Vec<(String, Pos)>>,
+    // Compiler-only bindings for inherited annotations and defaults. These
+    // names cannot be spelled by source code and are never re-exported.
+    pub hidden: Vec<(String, PathBuf, String)>,
     pub body: Vec<crate::syntax::Stmt>,
 }
 
@@ -91,6 +102,12 @@ impl Pending {
                 source,
                 imports: Vec::new(),
                 exports: program.exports,
+                parents: program.parents,
+                components: program.components,
+                forwards: HashMap::new(),
+                interfaces: program.interfaces,
+                implements: HashMap::new(),
+                hidden: Vec::new(),
                 body: program.body,
             },
             base,
@@ -122,7 +139,7 @@ impl Pending {
 
 const SOURCE_EXT: &str = "jx";
 
-fn is_source_path(path: &Path) -> bool {
+pub(crate) fn is_source_path(path: &Path) -> bool {
     path.extension().is_some_and(|ext| ext == SOURCE_EXT)
 }
 

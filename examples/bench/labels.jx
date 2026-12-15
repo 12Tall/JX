@@ -1,0 +1,25 @@
+// Shared with Node. All indexed text is in the BMP so positions agree with UTF-16.
+const names = ["杭州", "München", "東京", "Αθήνα"];
+const counts = [0, 0, 0, 0];
+let 字符数 = 0;
+let matches = 0;
+let last = "";
+for (let n = 0; n < 8_192; n++) {
+    const slot = (n * 7 + 1) % names.length;
+    const line = `${names[slot]}:${n % 97}/` + String(n);
+    const colon = line.indexOf(":");
+    const slash = line.indexOf("/");
+    const city = line.slice(0, colon);
+    const code = line.slice(colon + 1, slash);
+    const tail = line[slash + 1];
+    if (city == names[slot]) {
+        counts[slot] += code.length;
+    }
+    if (tail == "3") {
+        matches++;
+    }
+    字符数 += line.length;
+    last = `${city}-${code}-${tail}`;
+}
+const [a, b, c, d] = counts;
+console.log(`🏷 ${last}`, 字符数, matches, a, b, c, d);

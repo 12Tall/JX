@@ -1,0 +1,17 @@
+class Counter(value: i32 = 0) {
+    set(value: i32) {
+        this.value = value
+        return this
+    }
+    add(n: i32 = 1) {
+        value += n
+        return this
+    }
+    double() => add(value)
+    get() => value
+}
+
+const counter = Counter()
+const same = counter.set(20).add().double()
+print(same == counter, counter.get()) // true 42
+print(Counter(1).add(n: 2).get())     // 3

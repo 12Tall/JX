@@ -179,7 +179,7 @@ fn invalid_patterns_values_and_writes() {
         ("let a = [0]; [a[0]] = [1];", "invalid assignment target"),
         ("let a = 0; [a] += [1];", "invalid assignment target"),
         ("let a = 0; [a] = [1] print(a);", "expected ';' or newline"),
-        ("fn f([a]) { return a; }", "expected identifier"),
+        ("fn f([a, a]) { return a; }", "duplicate parameter 'a'"),
         ("export let [a] = [1];", "expected identifier"),
         ("for (let [a] = [1]; false;) {}", "expected identifier"),
         (

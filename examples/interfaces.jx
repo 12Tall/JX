@@ -1,0 +1,25 @@
+interface Speaker {
+    speak(): string
+}
+
+interface Named {
+    label(): string
+}
+
+class Dog(name: string) : Speaker, Named {
+    speak() => "汪汪"
+    label() => name
+}
+
+class Cat : Speaker {
+    speak() => "喵喵"
+}
+
+fn greet(who: Speaker) => who.speak()
+
+const dog = Dog("旺财")
+print(dog.label(), greet(dog))
+let group: Speaker[] = [dog, Cat()]
+for member in group {
+    print(greet(member))
+}

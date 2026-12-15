@@ -1,0 +1,8 @@
+// The same source runs in the VM and builds as a standalone ELF.
+fn add(a, b) => a + b
+fn twice(x) => add(x, x)
+fn sum(n, acc = 0) => n == 0 ? acc : sum(n - 1, acc + n)
+
+print(add(2, 3), add("J", "X"), add(4, 5))
+print(twice(21), twice("好"))
+print(sum(100))

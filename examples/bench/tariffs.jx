@@ -1,0 +1,48 @@
+// Quote three electricity plans for each of 65,536 usage records (cents, whole kWh).
+class Tariff(connection: i32, lowRate: i32 = 11) {
+    energy(units: i32, peak: i32): i32 {
+        const low = units < 128 ? units : 128
+        const high = units > 320 ? units - 320 : 0
+        const middle = units - low - high
+        return low * this.lowRate + middle * (this.lowRate + 5) + high * (this.lowRate + 12)
+    }
+    bill(units: i32, peak: i32): i32 {
+        return this.connection + this.energy(units, peak)
+    }
+}
+
+class PeakTariff(peakRate: i32) : Tariff {
+    override energy(units: i32, peak: i32): i32 {
+        return super.energy(units, peak) + peak * this.peakRate
+    }
+}
+
+class SaverTariff(connection: i32, peakRate: i32, lowRate: i32 = 9, credit: i32 = 4) : PeakTariff(connection, peakRate, lowRate: lowRate) {
+    override energy(units: i32, peak: i32): i32 {
+        const offPeak = units - peak
+        const eligible = offPeak < 96 ? offPeak : 96
+        return super.energy(units, peak) - eligible * this.credit
+    }
+}
+
+const basic = Tariff(145)
+const peakPlan = PeakTariff(95, 5) // Inherits connection and the default lowRate.
+const saver = SaverTariff(125, 8)
+let basicTotal = 0
+let peakTotal = 0
+let saverTotal = 0
+let maxSaver = 0
+let checksum = 0
+for n in 0..65536 {
+    const units = (n * 73 + 19) % 641
+    const peak = (n * 29 + 7) % (units + 1)
+    const a = basic.bill(units, peak)
+    const b = peakPlan.bill(units, peak)
+    const c = saver.bill(units, peak)
+    basicTotal += a
+    peakTotal += b
+    saverTotal += c
+    if c > maxSaver { maxSaver = c }
+    checksum = (checksum * 31 + a + 3 * b + 7 * c) % 1000003
+}
+print(basicTotal, peakTotal, saverTotal, maxSaver, checksum)

@@ -1,0 +1,42 @@
+interface Meter {
+    sample(x: i32): i32
+}
+
+class SumMeter(total: i32) : Meter {
+    sample(x: i32): i32 {
+        this.total += x
+        return this.total
+    }
+}
+
+class GainMeter(total: i32, gain: i32) : Meter {
+    sample(x: i32): i32 {
+        this.total += x * this.gain
+        return this.total
+    }
+}
+
+class PulseMeter(total: i32) : Meter {
+    sample(x: i32): i32 {
+        const pulse = x % 7
+        this.total += pulse * pulse
+        return this.total
+    }
+}
+
+fn sample(m: Meter, x: i32): i32 => m.sample(x)
+
+// A few calls with concrete receivers, separate from the hot loop.
+const probe = SumMeter(3).sample(11) + 3 * GainMeter(5, 3).sample(13) + 7 * PulseMeter(7).sample(17)
+let meters: Meter[] = [SumMeter(3), GainMeter(5, 3), PulseMeter(7)]
+let checksum = 0
+for n in 0..65536 {
+    const slot = (n * 7 + n % 5) % 3
+    const x = 1 + (n * 17 + 11) % 97
+    const y = 1 + (n * 29 + 7) % 89
+    const first = meters[slot].sample(x)
+    const second = sample(meters[slot], y)
+    checksum = (checksum * 31 + first + 3 * second) % 1000003
+}
+// Zero contributes nothing to any accumulator.
+print(probe, sample(meters[0], 0), sample(meters[1], 0), sample(meters[2], 0), checksum)

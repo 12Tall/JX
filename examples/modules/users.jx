@@ -1,0 +1,7 @@
+import { User as Member, describe } from "./user"
+
+const member: Member = Member("张三", active: false)
+print(describe(member))
+const alias = member
+alias.active = true
+print(describe(member, showAge: false))

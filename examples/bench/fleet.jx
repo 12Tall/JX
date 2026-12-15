@@ -1,0 +1,73 @@
+// Dispatch delivery vans; costs are in cents and distances in whole km.
+class Trip(km: i32, crates: i32, stops: i32 = 1)
+
+interface DispatchUnit {
+    dispatch(trip: Trip): i32
+    distance(): i32
+    delivered(): i32
+}
+
+class Odometer(km: i32 = 0) {
+    advance(delta: i32): i32 {
+        km += delta
+        return km
+    }
+}
+
+class CargoLog(crates: i32 = 0) {
+    record(load: i32): i32 {
+        crates += load
+        return crates
+    }
+    delivered(): i32 => crates
+}
+
+class Van(inspectionEvery: i32 = 340, ...Odometer as lifetime, ...Odometer as sinceInspection, ...CargoLog) : DispatchUnit {
+    // Both meters offer advance; the van updates them together. CargoLog's
+    // record and delivered are forwarded automatically, including via the interface.
+    advance(km: i32): i32 {
+        lifetime.advance(km)
+        if sinceInspection.advance(km) >= inspectionEvery {
+            sinceInspection.advance(-inspectionEvery)
+            return 750
+        }
+        return 0
+    }
+
+    distance(): i32 => lifetime.km
+    inspectionDistance(): i32 => sinceInspection.km
+    roadCost(trip: Trip): i32 => trip.km * 22 + trip.crates * 3
+
+    dispatch(trip: Trip): i32 {
+        const inspectionCost = this.advance(trip.km)
+        this.record(trip.crates)
+        return this.roadCost(trip) + inspectionCost
+    }
+}
+
+class HybridVan : Van {
+    override roadCost(trip: Trip): i32 => super.roadCost(trip) - trip.stops * 18
+}
+
+class ChilledHybrid : HybridVan {
+    override roadCost(trip: Trip): i32 => super.roadCost(trip) + trip.km * 5 + trip.stops * 12
+}
+
+// The depot retains a concrete handle to the first van on the dispatch board.
+const depotVan = Van()
+const fleet: DispatchUnit[] = [depotVan, HybridVan(inspectionEvery: 390), ChilledHybrid(),
+    Van(inspectionEvery: 420), ChilledHybrid(inspectionEvery: 450), HybridVan()]
+let cents = 0
+let digest = 0
+// Even at 3,123 cents per trip the total fits i32; the digest step stays below 33M.
+for n in 0..20480 {
+    const slot = (5 * n + 2 * (n % 11)) % 6
+    const km = 12 + (37 * n + 9) % 72
+    const crates = 5 + (17 * n + 3) % 40
+    const trip = n % 4 == 0 ? Trip(km, crates) : Trip(stops: 2 + n % 3, crates: crates, km: km)
+    const bill = fleet[slot].dispatch(trip: trip)
+    cents += bill
+    digest = (31 * digest + bill + fleet[slot].distance()) % 1000003
+}
+for unit in fleet { print(unit.distance(), unit.delivered()) }
+print(cents, depotVan.inspectionDistance(), digest)

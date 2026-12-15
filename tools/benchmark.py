@@ -10,19 +10,94 @@ import statistics
 import subprocess
 import tempfile
 import time
+from dataclasses import dataclass
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 JX = ROOT / "target/x86_64-unknown-linux-musl/release/jx"
 EXAMPLES = ROOT / "examples"
-# Label, JX input, Node input, independently expected stdout.
+
+
+@dataclass(frozen=True)
+class Case:
+    label: str
+    source: str
+    expected: str
+    features: tuple[str, ...]
+    node: str | None = None  # None means both runtimes read the very same file.
+    aot: bool = False
+
+
+# Each implementation must match this contract, not just the other engine.
+# The larger cases have independent reference computations in test_benchmark.py.
 CASES = [
-    ("hello · 相同源码", "hello.jx", "hello.jx", "你好，世界！\n42\n"),
-    ("answer · 类型化函数", "answer.jx", "node/answer.js", "JX 42\n"),
-    ("fib(28) · 相同源码", "fib.jx", "fib.jx", "317811\n"),
-    ("奇偶判断 · 相同循环源码", "tail_loop.jx", "tail_loop.jx", "true\n"),
-    ("奇偶判断 · 类型化循环", "loop.jx", "tail_loop.jx", "true\n"),
-    ("奇偶判断 · 尾调用 / 循环", "tail.jx", "tail_loop.jx", "true\n"),
+    Case("hello · 相同源码", "hello.jx", "你好，世界！\n42\n", ("startup", "strings", "ternary")),
+    Case("answer · 类型化函数", "answer.jx", "JX 42\n", ("startup", "typed-functions"),
+         node="node/answer.js", aot=True),
+    Case("fib(28) · 相同源码", "fib.jx", "317811\n", ("recursion",), aot=True),
+    Case("奇偶判断 · 相同循环源码", "tail_loop.jx", "true\n", ("while", "bool"), aot=True),
+    Case("奇偶判断 · 类型化循环", "loop.jx", "true\n", ("while", "i32"),
+         node="tail_loop.jx", aot=True),
+    Case("奇偶判断 · 尾调用 / 循环", "tail.jx", "true\n", ("mutual-tail-calls", "ternary"),
+         node="tail_loop.jx", aot=True),
+    Case("分组处理 · 65,536 个 32 位字", "bench/packets.jx", "48924 224179 -388625355 2137352651\n",
+         ("bitwise", "radix-literals", "compound-updates", "do-while", "switch", "fallthrough",
+          "continue", "break"), aot=True),
+    Case("多语标签 · 8,192 条", "bench/labels.jx", "🏷 東京-43-8 96344 1111 3883 3883 3884 3884\n",
+         ("unicode", "templates", "String", "indexOf", "slice", "indexing", "fixed-arrays",
+          "array-destructuring"), aot=True),
+    Case("测站统计 · 20,000 条", "bench/telemetry.jx", "北站 true 17142 2858 7913.125 true 19998\n",
+         ("dynamic-objects", "object-destructuring", "aliases", "identity", "undefined", "f64",
+          "division", "defaults")),
+    Case("二维滤波 · 24×24×12 轮", "bench/stencil.jx", "651041 117 128 119 0\n",
+         ("expression-functions", "bare-conditions", "nested-arrays", "dynamic-arrays", "push",
+          "pop", "destructuring-swap", "for"), node="node/stencil.js", aot=True),
+    Case("二叉树 · 4,095 个节点", "bench/tree.jx", "2048 245711 123936 true\n",
+         ("recursive-struct", "recursion", "object-destructuring", "identity", "aliases",
+          "postfix-decrement", "early-return"), node="node/tree.js", aot=True),
+    Case("订单结算 · 10,000 单", "bench/orders/main.jx",
+         "created 10000 shipped 9231 cancelled 769 line_reads 131122\n"
+         "quoted_net_cents 327602044\n"
+         "shipped_gross_cents 306130934 discount_cents 3650469 freight_cents 2947689\n"
+         "shipped_weight_10g 3461741 payable_cents 305428154 peak_cents 78018 checksum 570175\n",
+         ("modules", "diamond-imports", "import-aliases", "live-bindings", "struct", "shorthand",
+          "defaults", "object-destructuring", "field-updates", "switch"),
+         node="bench/orders/main.mjs", aot=True),
+    Case("任务分配模拟 · 16,384 个任务", "bench/schedule.jx",
+         "2634 80051602 255465 58926 58931 58930 58922\n",
+         ("class", "named-arguments", "defaults", "field-reads", "fixed-arrays", "for"),
+         node="node/schedule.js", aot=True),
+    Case("配送路线 · 512 条 × 8 站", "bench/routes.jx", "1238974 2709 9231 243225\n",
+         ("for-in", "half-open-range", "iteration-index", "unicode", "loop-destructuring",
+          "parameter-destructuring", "class", "dynamic-arrays", "defaults", "continue"),
+         node="node/routes.js", aot=True),
+    Case("调用点推断 · 8,192 轮", "bench/inference.jx", "1025697 52430 869275 job-hot\n",
+         ("call-site-inference", "unannotated-parameters", "unannotated-returns",
+          "i32", "string", "bool", "recursion"), aot=True),
+    Case("库存流水 · 8 个货位 × 2,048 轮", "bench/inventory.jx", "94198 12290 1130357 12 821460\n",
+         ("instance-methods", "implicit-fields", "this", "method-chaining", "named-arguments",
+          "class", "dynamic-arrays", "for-in", "call-site-inference"),
+         node="node/inventory.js", aot=True),
+    Case("阶梯电价 · 65,536 条 × 3 套费率", "bench/tariffs.jx",
+         "344073987 393192252 365906917 15711 615653\n",
+         ("class", "single-inheritance", "override", "super", "inherited-constructor-parameters",
+          "explicit-constructor-forwarding", "this", "i32"), node="node/tariffs.js", aot=True),
+    Case("仪表采样 · 65,536 轮 × 2 次", "bench/meters.jx",
+         "258 2053568 6160061 568557 266988\n",
+         ("interface", "runtime-dispatch", "interface-arrays", "interface-parameters",
+          "concrete-calls", "field-updates", "i32"), node="node/meters.js", aot=True),
+    Case("装配线模拟 · 4 条线 × 4,096 次", "bench/assembly.jx",
+         "24589 6 1\n24562 8 21\n25831 4 16\n26720 4 9\n29367 596060\n",
+         ("class", "automatic-composition", "component-initializers", "component-aliases",
+          "method-conflict-resolution", "method-forwarding", "independent-instances", "i32"),
+         node="node/assembly.js", aot=True),
+    Case("配送车队 · 6 辆车共 20,480 趟", "bench/fleet.jx",
+         "164361 85248\n161070 82024\n163280 85322\n159874 81860\n163687 85430\n160536 81876\n"
+         "26034565 141 570189\n",
+         ("class", "single-inheritance", "override", "super", "interface-arrays",
+          "runtime-dispatch", "automatic-composition", "method-conflict-resolution",
+          "field-updates", "aliases", "named-arguments", "defaults", "half-open-range",
+          "for-in", "allocation-in-loop", "i32"), node="node/fleet.js", aot=True),
 ]
 
 
@@ -98,21 +173,24 @@ def benchmark(runs=12):
         try:
             # All measured programs inherit the same single logical CPU.
             os.sched_setaffinity(0, {min(affinity)})
-            for label, jx_file, node_file, expected in CASES:
+            for case in CASES:
+                node_file = case.node or case.source
                 commands = {
-                    "vm": [JX, EXAMPLES / jx_file],
+                    "vm": [JX, EXAMPLES / case.source],
                     "node": [node, EXAMPLES / node_file],
                 }
                 build = None
-                if jx_file in ("answer.jx", "loop.jx", "tail.jx"):
-                    build = [JX, "build", EXAMPLES / jx_file, "--aot=strict", "-o", native]
+                if case.aot:
+                    build = [JX, "build", EXAMPLES / case.source, "--aot=strict", "-o", native]
                     commands["aot"] = [native]
-                samples = sample(commands, expected, runs, build)
+                samples = sample(commands, case.expected, runs, build)
                 report["cases"].append({
-                    "label": label,
-                    "jx_file": jx_file,
+                    "label": case.label,
+                    "jx_file": case.source,
                     "node_file": node_file,
-                    "stdout": expected,
+                    "same_source": case.node is None,
+                    "features": list(case.features),
+                    "stdout": case.expected,
                     "samples_ms": samples,
                     "median_ms": {key: statistics.median(times) for key, times in samples.items()},
                 })
@@ -141,10 +219,14 @@ def markdown(report):
     rows += [
         "",
         f"- 每项先校验 1 次，再轮换顺序采样 {report['runs']} 次，逐次校验输出。表中为新进程从启动到退出的耗时中位数，含 I/O；比值小于 1 表示 VM 用时更短。",
-        "- 严格 AOT 每轮重新编译（含 rustc 和链接）并首次运行产物。合计列取每轮两段耗时之和的中位数。`—` 表示该示例不支持严格 AOT。",
+        "- 严格 AOT 每轮重新编译（含 rustc 和链接）并首次运行产物。合计列取每轮两段耗时之和的中位数。`—` 表示该示例不计严格 AOT。",
         "- `hello` 和 `answer` 主要测启动与输出。VM 和 Node.js 均直接运行源码，没有单独的离线编译步骤。",
-        "- `hello`、`fib(28)` 和未标注循环各用同一份源码。整数运算在 JX 中用 i32，Node.js 用 Number；编译器可能优化常量输入，耗时不代表单步开销。",
-        "- 奇偶判断的输入均为一百万。只有最后一行比较相互尾调用和循环，不能把该行差异单独归因于引擎。",
+        "- `hello`、`fib(28)`、未标注循环、分组处理、多语标签、测站统计和调用点推断各用同一份源码。标签只对基本多文种平面内的文本取索引，避免 UTF-16 与 Unicode 标量位置不同。",
+        "- 奇偶判断的输入均为一百万；尾调用一行对照等价循环。二维滤波、二叉树与订单结算使用相同输入和算法，分别用两种语言实现；订单使用不同的模块加载器和对象表示。",
+        "- 库存流水用同样的补货、出库和计价规则，JX 使用命名方法实参，Node.js 使用选项对象。",
+        "- 阶梯电价对每条用量分别计算三套账单，JX 与 Node.js 使用相同的三档电价、峰时加价和谷时抵扣规则。",
+        "- 配送车队使用相同的派车、行程成本与里程巡检规则；JX 通过接口派发并自动转发货物台账方法，Node.js 显式转发。",
+        "- JX 整数用 i32，Node.js 用 Number。编译器可能优化常量输入，耗时不代表单步开销，不能把不同实现的差异单独归因于引擎。",
         "- 结果只适用于本次环境，不代表常驻进程的稳态吞吐量。",
     ]
     return "\n".join(rows) + "\n"

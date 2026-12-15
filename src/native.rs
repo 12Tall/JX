@@ -1,30 +1,76 @@
 //! Strict MVP backend: emit typed Rust and use the host Rust
 //! toolchain to produce a Linux/musl ELF. No JX source or VM in the output.
+mod hints;
+mod infer;
+mod inherit;
+mod poly;
 mod tail;
 
 use crate::lexer::{Pos, Result};
 use crate::module::{Module, ModuleError, ModuleGraph, ModuleResult};
 use crate::scope::{Local, Scope as SlotScope};
 use crate::syntax::{
-    Expr, Expression, NESTING_LIMIT, Param, Pattern, PatternKind, RecordKind, Statement, Stmt,
+    CallArgs, Expr, Expression, NESTING_LIMIT, Param, Pattern, PatternKind, RecordDecl, RecordKind,
+    Statement, Stmt, bind_named,
 };
 use crate::value::{ArrayMethod, BuiltinMethod, StringMethod, StructDef, StructId, Type, Value};
-use std::collections::{HashMap, HashSet};
+use std::cell::RefCell;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::fs;
 use std::io::{self, Write};
 use std::path::Path;
 use std::process::{self, Command, Stdio};
 
+struct FunctionDecl<'a> {
+    name: &'a str,
+    params: &'a [Param],
+    body: &'a [Stmt],
+    pos: Pos,
+}
+
+// Inherited defaults from different files can have identical positions in
+// the same body. Use AST identity (never dereferenced), plus the instance.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Owner {
+    Module(usize),
+    Function(usize),
+}
+
+type Sites = HashMap<(Owner, *const Expr), usize>;
+
+#[derive(Clone)]
 struct Signature {
     module: usize,
+    decl: usize,
+    // The declaring class stays fixed when the receiver is specialized.
+    method_of: Option<StructId>,
+    template: bool,
+    // Supplied unannotated optional arguments need not match their defaults.
+    supplied: HashSet<usize>,
+    // A reassigned nominal parameter keeps its declared bound instead of
+    // narrowing to the incoming layout. Shadowed names are conservative here.
+    rebound: HashSet<usize>,
+    inferred_result: bool,
+    // A statement-only method has no JX value type. In particular it cannot
+    // contribute a type to inference just because Rust represents it with ().
+    unit: bool,
     params: Vec<Type>,
+    param_names: Vec<String>,
     required: usize,
     result: Type,
+    // A class annotation may admit several layouts. Emission still requires
+    // one exact result layout per specialization, proved by its return paths.
+    result_bound: Option<Type>,
     tail_group: Option<usize>,
 }
 
 impl Signature {
+    fn specializes_input(&self, defs: &Definitions, i: usize) -> bool {
+        self.params[i] == Type::Dynamic
+            || !self.rebound.contains(&i) && defs.open_class(&self.params[i])
+    }
+
     fn param_type(&self, i: usize) -> String {
         let ty = rust_type(&self.params[i]);
         if i < self.required {
@@ -37,6 +83,7 @@ impl Signature {
 
 struct Global {
     ty: Option<Type>, // Filled in before lowering any function body.
+    class_bound: Option<Type>,
     annotated: bool,
     mutable: bool,
 }
@@ -82,8 +129,21 @@ impl<'a> Scope<'a> {
 #[derive(Clone, Copy)]
 enum Symbol {
     Function(usize),
-    Struct(StructId),
+    Struct {
+        id: StructId,
+        constructor: Option<usize>,
+    },
     Global(usize),
+}
+
+impl Symbol {
+    fn function_id(self) -> Option<usize> {
+        match self {
+            Self::Function(id) => Some(id),
+            Self::Struct { constructor, .. } => constructor,
+            Self::Global(_) => None,
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -97,9 +157,26 @@ type Symbols<'a> = HashMap<&'a str, Binding>;
 #[derive(Default)]
 struct Definitions {
     functions: Vec<Signature>,
+    // Specializations of direct calls, and all resolved instance method calls.
+    sites: Sites,
+    dispatch_sites: Sites,
+    dispatches: Vec<poly::Dispatch>,
+    interfaces: HashSet<StructId>,
+    interface_methods: HashMap<(StructId, String), usize>,
+    contracts: Vec<poly::Contract>,
+    implements: HashMap<StructId, HashSet<StructId>>,
+    // Record virtual helpers referenced by emitted bodies, not by inference.
+    virtual_fields: RefCell<HashSet<(usize, usize)>>,
+    used_dispatches: RefCell<BTreeSet<(usize, Option<usize>)>>,
     tail_groups: Vec<Vec<usize>>,
     // IDs index the entire graph, not the spelling or the importing module.
     structs: Vec<StructDef>,
+    // An entry even for a class with no methods; plain structs keep their
+    // existing builtin-method diagnostics.
+    class_methods: HashMap<usize, HashMap<String, usize>>,
+    forwards: HashMap<StructId, HashMap<String, String>>,
+    parents: HashMap<StructId, StructId>,
+    classes_with_children: HashSet<StructId>,
     globals: Vec<Global>,
 }
 
@@ -108,17 +185,50 @@ struct Context<'a> {
     symbols: &'a Symbols<'a>,
     defs: &'a Definitions,
     inferring_globals: bool,
+    owner: Owner,
     tail_group: Option<usize>,
 }
 
 impl Context<'_> {
+    fn target(&self, name: &str, expr: &Expr) -> Option<usize> {
+        let id = self.symbols.get(name)?.symbol.function_id()?;
+        self.specialization(id, expr)
+    }
+
+    fn specialization(&self, decl: usize, expr: &Expr) -> Option<usize> {
+        self.site(expr)
+            .filter(|&id| self.defs.functions[id].decl == decl)
+            .or_else(|| (!self.defs.functions[decl].template).then_some(decl))
+    }
+
+    fn site(&self, expr: &Expr) -> Option<usize> {
+        self.defs
+            .sites
+            .get(&(self.owner, expr as *const Expr))
+            .copied()
+    }
+
+    fn dispatch(&self, expr: &Expr) -> Option<usize> {
+        self.defs
+            .dispatch_sites
+            .get(&(self.owner, expr as *const Expr))
+            .copied()
+    }
+
+    fn result_hint<'a>(&self, result: &'a Type) -> Option<&'a Type> {
+        match self.owner {
+            Owner::Function(id) if self.defs.functions[id].inferred_result => None,
+            _ => Some(result),
+        }
+    }
+
     fn location(&self, pos: Pos) -> String {
         // Emit a Rust string literal, including when the path needs escaping.
         format!("{:?}", format!("{}:{pos}", self.source))
     }
 
     fn field(&self, id: StructId, name: &str, pos: Pos) -> Result<(usize, &Type)> {
-        let def = &self.defs.structs[id.0];
+        let def = &self.defs.structs[poly::layout(id).0];
         let slot = def.slot(name).ok_or_else(|| missing_property(name, pos))?;
         Ok((slot, &def.field_types()[slot]))
     }
@@ -127,7 +237,7 @@ impl Context<'_> {
 fn resolve_type(symbols: &Symbols, ty: &Type, pos: Pos) -> Result<Type> {
     Ok(match ty {
         Type::Named(name) => match symbols.get(name.as_str()).map(|b| b.symbol) {
-            Some(Symbol::Struct(id)) => Type::Struct(id),
+            Some(Symbol::Struct { id, .. }) => Type::Struct(id),
             _ => return Err(pos.error(format!("unknown type '{name}'"))),
         },
         Type::Array(elem, len) => Type::Array(Box::new(resolve_type(symbols, elem, pos)?), *len),
@@ -192,6 +302,7 @@ fn rust_type(ty: &Type) -> String {
         Type::String => "Rc<str>".into(),
         Type::Array(elem, len) => format!("Array<{}, {len}>", rust_type(elem)),
         Type::DynArray(elem) => format!("DynArray<{}>", rust_type(elem)),
+        Type::Struct(_) if poly::bound_id(ty).is_some() => "Poly".into(),
         Type::Struct(StructId(id)) => format!("S{id}"),
         _ => unreachable!("only resolved static types can be emitted"),
     }
@@ -275,9 +386,15 @@ fn lower_binary(
     pos: Pos,
     ctx: &Context,
 ) -> Result<(Type, String)> {
-    // Distinct static types (including different StructIds) cannot share an
-    // instance. Preserve both operand evaluations even in this case.
+    // Distinct exact layouts cannot share an instance, but two nominal
+    // views (or a view and an exact layout) may point to the same object.
     if matches!(op, "===" | "!==") && ty != other {
+        if matches!((&ty, &other), (Type::Struct(_), Type::Struct(_)))
+            && (poly::bound_id(&ty).is_some() || poly::bound_id(&other).is_some())
+        {
+            let not = if op == "!==" { "!" } else { "" };
+            return Ok((Type::Bool, format!("{not}same_node(&({a}), &({b}))")));
+        }
         return Ok((
             Type::Bool,
             format!("{{ let _ = {a}; let _ = {b}; {} }}", op == "!=="),
@@ -354,7 +471,16 @@ fn lower_property(
     match (ty, prop) {
         (Type::Struct(id), _) => {
             let (slot, ty) = ctx.field(*id, prop, pos)?;
-            Ok((ty.clone(), format!("({target}).get_f{slot}()")))
+            let text = if id != &poly::layout(*id) {
+                let bound = poly::layout(*id).0;
+                if !ctx.inferring_globals {
+                    ctx.defs.virtual_fields.borrow_mut().insert((bound, slot));
+                }
+                format!("get_b{bound}_f{slot}(&({target}))")
+            } else {
+                format!("({target}).get_f{slot}()")
+            };
+            Ok((ty.clone(), text))
         }
         (Type::Array(..) | Type::DynArray(_), "length") => Ok((
             Type::I32,
@@ -389,7 +515,18 @@ fn lower_pattern(
         for (binding, item) in pattern.bindings.iter().zip(items) {
             let name = binding.assignment_target.as_deref().unwrap();
             let local = vars.lookup(name, binding.pos)?;
-            let expected = if let Some(var) = &local {
+            let expected = if let Some(field) = name.strip_prefix("#this.") {
+                // Implicit fields were resolved before introducing write
+                // temporaries. Never take a hint from a same-named global.
+                let Some(Local {
+                    ty: Type::Struct(id),
+                    ..
+                }) = vars.lookup("#this", binding.pos)?
+                else {
+                    unreachable!("field pattern belongs to a method")
+                };
+                Some(ctx.field(id, field, binding.pos)?.1)
+            } else if let Some(var) = &local {
                 vars.annotated(var.index).then_some(&var.ty)
             } else if let Some(Symbol::Global(id)) = ctx.symbols.get(name).map(|b| b.symbol) {
                 let global = &ctx.defs.globals[id];
@@ -433,38 +570,100 @@ fn lower(expr: &Expr, vars: &Scope, ctx: &Context) -> Result<(Type, String)> {
     lower_expected(expr, vars, ctx, None)
 }
 
-fn lower_call_args(
+fn is_component_field(name: &str) -> bool {
+    name.starts_with(crate::value::COMPONENT_PREFIX)
+}
+
+fn unknown_call(
+    defs: &Definitions,
+    symbols: &Symbols,
     name: &str,
-    args: &[Expr],
+    pos: Pos,
+) -> crate::lexer::Error {
+    if matches!(symbols.get(name).map(|b| b.symbol), Some(Symbol::Struct { id, .. }) if defs.interfaces.contains(&id))
+    {
+        pos.error(format!("cannot construct interface '{name}'"))
+    } else {
+        pos.error(format!("unknown function '{name}' in strict AOT"))
+    }
+}
+
+fn call_slots(name: &str, args: &CallArgs, f: &Signature, pos: Pos) -> Result<Vec<usize>> {
+    let got = args.values.len();
+    if args.named.is_empty() {
+        if !(f.required..=f.params.len()).contains(&got) {
+            return Err(Param::call_arity_error(
+                name,
+                &f.param_names,
+                f.required,
+                got,
+                pos,
+            ));
+        }
+        return Ok((0..got).collect());
+    }
+    bind_named(name, &f.param_names, f.required, got, &args.named, pos)
+}
+
+enum Callee<'a> {
+    Direct(&'a str),
+    Method(&'a str, (Type, String)),
+    Virtual(&'a str, (Type, String), &'a [Type]),
+}
+
+fn lower_call(
+    callee: Callee,
+    args: &CallArgs,
     f: &Signature,
     pos: Pos,
     vars: &Scope,
     ctx: &Context,
-) -> Result<Vec<String>> {
-    let total = f.params.len();
-    if !(f.required..=total).contains(&args.len()) {
-        return Err(if f.required == total {
-            pos.error(format!("wrong number of arguments for '{name}'"))
+    invoke: impl FnOnce(&str) -> String,
+) -> Result<String> {
+    let (name, mut receiver, hints) = match callee {
+        Callee::Direct(name) => (name, None, &ctx.defs.functions[f.decl].params[..]),
+        Callee::Method(name, receiver) => {
+            (name, Some(receiver), &ctx.defs.functions[f.decl].params[..])
+        }
+        Callee::Virtual(name, receiver, hints) => (name, Some(receiver), hints),
+    };
+    let binding = call_slots(name, args, f, pos)?;
+    let named = !args.named.is_empty();
+    let mut slots = vec![String::from("None"); f.params.len()];
+    let mut values = String::new();
+    let mut temps = String::new();
+    for (i, (arg, slot)) in args.values.iter().zip(binding).enumerate() {
+        let expected = &f.params[slot];
+        let (actual, text) = if let Some(value) = receiver.take() {
+            // The receiver was already lowered to select its nominal method.
+            value
         } else {
-            pos.error(format!(
-                "'{name}' expects {} to {total} arguments, got {}",
-                f.required,
-                args.len()
-            ))
-        });
-    }
-    let mut values = Vec::with_capacity(total);
-    for (i, (arg, expected)) in args.iter().zip(&f.params).enumerate() {
-        let (actual, text) = lower_expected(arg, vars, ctx, Some(expected))?;
-        require(&actual, expected, pos)?;
-        values.push(if i < f.required {
+            let hint = (hints[slot] != Type::Dynamic).then_some(expected);
+            lower_expr(arg, vars, ctx, hint, Some(pos))?
+        };
+        let text = ctx.defs.convert(&actual, expected, text, pos)?;
+        let value = if named {
+            // The tuple evaluates in source order before any temp is bound,
+            // including the receiver and arguments with nested named calls.
+            write!(values, "{text},").unwrap();
+            let temp = format!("arg{i}");
+            write!(temps, "{temp},").unwrap();
+            temp
+        } else {
             text
+        };
+        slots[slot] = if slot < f.required {
+            value
         } else {
-            format!("Some({text})")
-        });
+            format!("Some({value})")
+        };
     }
-    values.extend((args.len()..total).map(|_| "None".into()));
-    Ok(values)
+    let call = invoke(&slots.join(","));
+    Ok(if named {
+        format!("{{ let ({temps}) = ({values}); {call} }}")
+    } else {
+        call
+    })
 }
 
 fn lower_expected(
@@ -474,6 +673,34 @@ fn lower_expected(
     expected: Option<&Type>,
 ) -> Result<(Type, String)> {
     lower_expr(expr, vars, ctx, expected, None)
+}
+
+// A fixed Rust layout is not proof of a VM constraint: [typed_row] is
+// initially unconstrained even when typed_row has a dynamic-array type.
+fn constrained_target(expr: &Expr, vars: &Scope, ctx: &Context) -> Result<bool> {
+    Ok(match &expr.kind {
+        Expression::Name(name) => match vars.lookup(name, expr.pos)? {
+            Some(v) => vars.annotated(v.index),
+            None => matches!(ctx.symbols.get(name.as_str()).map(|b| b.symbol),
+                Some(Symbol::Global(id)) if ctx.defs.globals[id].annotated),
+        },
+        Expression::Property(..) => true, // Strict record fields always have types.
+        Expression::Call(name, _) => ctx
+            .target(name, expr)
+            .is_some_and(|id| !ctx.defs.functions[id].inferred_result),
+        Expression::MethodCall { .. } => {
+            ctx.site(expr)
+                .is_some_and(|id| !ctx.defs.functions[id].inferred_result)
+                || ctx
+                    .dispatch(expr)
+                    .is_some_and(|id| !ctx.defs.dispatches[id].sig.inferred_result)
+        }
+        Expression::Index(base, _) => constrained_target(base, vars, ctx)?,
+        Expression::Choose(_, a, b) => {
+            constrained_target(a, vars, ctx)? && constrained_target(b, vars, ctx)?
+        }
+        _ => false,
+    })
 }
 
 fn lower_array_write_value(
@@ -490,8 +717,10 @@ fn lower_array_write_value(
     if matches!(leaf, Type::Struct(_)) {
         // The VM casts the entire element at the write or push site.
         let (actual, text) = lower_expr(expr, vars, ctx, Some(expected), Some(pos))?;
-        require_cast(&actual, expected, pos)?;
-        Ok(text)
+        if !ctx.defs.accepts(&actual, expected) {
+            require_cast(&actual, expected, pos)?;
+        }
+        ctx.defs.convert(&actual, expected, text, pos)
     } else {
         let (actual, text) = lower_expected(expr, vars, ctx, Some(expected))?;
         require(&actual, expected, expr.pos)?;
@@ -533,13 +762,18 @@ fn lower_expr(
                     return Err(pos.error("strict AOT does not support dynamic object literals"));
                 }
             };
-            let Some(Symbol::Struct(id)) = ctx.symbols.get(name.as_str()).map(|b| b.symbol) else {
+            let Some(Symbol::Struct { id, .. }) = ctx.symbols.get(name.as_str()).map(|b| b.symbol)
+            else {
                 return Err(pos.error(format!("unknown struct '{name}'")));
             };
+            if ctx.defs.interfaces.contains(&id) {
+                return Err(pos.error(format!("cannot construct interface '{name}'")));
+            }
+            let def = &ctx.defs.structs[id.0];
+            crate::syntax::require_component_initializers(def, name, fields, pos)?;
             if ctx.inferring_globals {
                 return Ok((Type::Struct(id), String::new()));
             }
-            let def = &ctx.defs.structs[id.0];
             let mut slots = Vec::with_capacity(fields.len());
             let mut initializers = vec![None; def.field_names().len()];
             for (i, field) in fields.iter().enumerate() {
@@ -563,7 +797,10 @@ fn lower_expr(
                 let expected = &def.field_types()[slot];
                 let (actual, value) =
                     lower_expr(&field.value, vars, ctx, Some(expected), Some(field.pos))?;
-                require_cast(&actual, expected, field.pos)?;
+                if !ctx.defs.accepts(&actual, expected) {
+                    require_cast(&actual, expected, field.pos)?;
+                }
+                let value = ctx.defs.convert(&actual, expected, value, field.pos)?;
                 writeln!(text, "let t{i} = {value};").unwrap();
             }
             let id_num = id.0;
@@ -637,8 +874,13 @@ fn lower_expr(
             require(&cond, &Type::Bool, pos)?;
             let (ty, a) = lower_expr(yes, vars, ctx, expected, cast_pos)?;
             let (other, b) = lower_expr(no, vars, ctx, expected, cast_pos)?;
-            require(&other, &ty, pos)?;
-            (ty, format!("(if {test} {{ {a} }} else {{ {b} }})"))
+            let joined = ctx
+                .defs
+                .join_expected(&ty, &other, expected)
+                .unwrap_or_else(|| ty.clone());
+            let a = ctx.defs.convert(&ty, &joined, a, pos)?;
+            let b = ctx.defs.convert(&other, &joined, b, pos)?;
+            (joined, format!("(if {test} {{ {a} }} else {{ {b} }})"))
         }
         Expression::Template(parts) => {
             if ctx.inferring_globals {
@@ -665,13 +907,16 @@ fn lower_expr(
                 // A shadowed call fails while reading the callee, before its arguments.
                 // The parameter's own type says nothing about the result of a
                 // call that can never happen. Pick a contextual result type.
-                let ty = expected.cloned().unwrap_or_else(|| {
-                    match ctx.symbols.get(name.as_str()).map(|b| b.symbol) {
-                        Some(Symbol::Function(id)) => ctx.defs.functions[id].result.clone(),
-                        None if name == "String" => Type::String,
-                        _ => Type::I32,
-                    }
-                });
+                let ty =
+                    expected
+                        .cloned()
+                        .unwrap_or_else(|| match ctx.symbols.get(name.as_str()) {
+                            Some(_) => ctx
+                                .target(name, expr)
+                                .map_or(Type::I32, |id| ctx.defs.functions[id].result.clone()),
+                            None if name == "String" => Type::String,
+                            _ => Type::I32,
+                        });
                 let text = format!(
                     "read_uninitialized::<{}>({}, {name:?})",
                     rust_type(&ty),
@@ -679,8 +924,11 @@ fn lower_expr(
                 );
                 return Ok((ty, text));
             }
-            if name == "String" && !ctx.symbols.contains_key(name.as_str()) {
-                let [arg] = args.as_slice() else {
+            if name == "#String" || (name == "String" && !ctx.symbols.contains_key(name.as_str())) {
+                if !args.named.is_empty() {
+                    return Err(pos.error("String does not accept named arguments"));
+                }
+                let [arg] = args.values.as_slice() else {
                     return Err(pos.error("String expects one argument"));
                 };
                 if ctx.inferring_globals {
@@ -694,19 +942,17 @@ fn lower_expr(
                 };
                 return Ok((Type::String, text));
             }
-            let Some(Symbol::Function(id)) = ctx.symbols.get(name.as_str()).map(|b| b.symbol)
-            else {
-                return Err(pos.error(format!("unknown function '{name}' in strict AOT")));
+            let Some(id) = ctx.target(name, expr) else {
+                return Err(unknown_call(ctx.defs, ctx.symbols, name, pos));
             };
             let f = &ctx.defs.functions[id];
             if ctx.inferring_globals {
                 return Ok((f.result.clone(), String::new()));
             }
-            let values = lower_call_args(name, args, f, pos, vars, ctx)?;
-            (
-                f.result.clone(),
-                format!("m{}_f{id}(env,{})", f.module, values.join(",")),
-            )
+            let text = lower_call(Callee::Direct(name), args, f, pos, vars, ctx, |values| {
+                format!("m{}_f{id}(env,{values})", f.module)
+            })?;
+            (f.result.clone(), text)
         }
         Expression::Array(elements) => {
             let len = elements.len();
@@ -727,16 +973,21 @@ fn lower_expr(
             for elem in elements {
                 let (ty, text) = lower_expr(elem, vars, ctx, expected_elem, cast_pos)?;
                 if let Some(known) = &elem_ty {
-                    // The VM casts nested literals at the enclosing boundary.
-                    if let Some(at) = cast_pos.filter(|_| expected_elem.is_some()) {
-                        require_cast(&ty, known, at)?;
-                    } else {
-                        require(&ty, known, elem.pos)?;
+                    if expected_elem.is_none()
+                        && let Some(joined) = ctx.defs.join(&ty, known)
+                    {
+                        elem_ty = Some(joined);
+                    } else if !ctx.defs.accepts(&ty, known) {
+                        if let Some(at) = cast_pos.filter(|_| expected_elem.is_some()) {
+                            require_cast(&ty, known, at)?;
+                        } else {
+                            require(&ty, known, elem.pos)?;
+                        }
                     }
                 } else {
-                    elem_ty = Some(ty);
+                    elem_ty = Some(ty.clone());
                 }
-                values.push(text);
+                values.push((ty, text, elem.pos));
             }
             let elem_ty = elem_ty.ok_or_else(|| {
                 pos.error("strict AOT requires an element type for an empty array literal; supply an explicit array type")
@@ -749,7 +1000,11 @@ fn lower_expr(
                 )));
             }
             let elem_ty = Box::new(elem_ty);
-            let list = values.join(", ");
+            let list = values
+                .into_iter()
+                .map(|(ty, text, pos)| ctx.defs.convert(&ty, &elem_ty, text, pos))
+                .collect::<Result<Vec<_>>>()?
+                .join(", ");
             if dynamic {
                 let constructor = if len == 0 {
                     format!("DynArray::<{}>", rust_type(&elem_ty))
@@ -782,43 +1037,184 @@ fn lower_expr(
             let (ty, text) = sub(target)?;
             lower_property((&ty, &text), prop, pos, ctx)?
         }
-        Expression::MethodCall {
-            target,
-            method,
+        Expression::MethodCall { method, args } => {
+            lower_method(method, args, expr, vars, ctx, MethodUse::Value)?
+        }
+    })
+}
+
+#[derive(Clone, Copy)]
+enum MethodUse {
+    Value,
+    Discard,
+    Tail(usize),
+}
+
+impl MethodUse {
+    fn complete(self, text: String) -> String {
+        match self {
+            Self::Tail(g) => format!("Tail{g}::Done({text})"),
+            _ => text,
+        }
+    }
+}
+
+fn unit_method_value(method: &str, pos: Pos) -> crate::lexer::Error {
+    pos.error(format!(
+        "strict AOT method '{method}' does not return a value"
+    ))
+}
+
+fn lower_method(
+    method: &str,
+    args: &CallArgs,
+    expr: &Expr,
+    vars: &Scope,
+    ctx: &Context,
+    use_as: MethodUse,
+) -> Result<(Type, String)> {
+    let pos = expr.pos;
+    let display = inherit::display_method(method);
+    // The probe has already selected a concrete method. Its result type can
+    // break an initializer cycle even when the receiver itself is that global.
+    // Actual code generation still evaluates and validates the whole call.
+    let dispatch = ctx.dispatch(expr);
+    if ctx.inferring_globals
+        && let Some(f) = dispatch
+            .map(|id| &ctx.defs.dispatches[id].sig)
+            .or_else(|| ctx.site(expr).map(|id| &ctx.defs.functions[id]))
+    {
+        if f.unit {
+            return Err(unit_method_value(display, pos));
+        }
+        return Ok((f.result.clone(), String::new()));
+    }
+    let [receiver, explicit @ ..] = args.values.as_slice() else {
+        unreachable!("method calls carry a receiver")
+    };
+    let receiver = lower(receiver, vars, ctx)?;
+    if poly::bound_id(&receiver.0).is_some() {
+        let id = dispatch.ok_or_else(|| {
+            pos.error(format!(
+                "strict AOT cannot resolve polymorphic method '{display}'"
+            ))
+        })?;
+        let dispatch = &ctx.defs.dispatches[id];
+        let f = &dispatch.sig;
+        if f.unit && !matches!(use_as, MethodUse::Discard) {
+            return Err(unit_method_value(display, pos));
+        }
+        let text = lower_call(
+            Callee::Virtual(display, receiver, &dispatch.hints),
             args,
-        } => {
-            let (target_ty, target_str) = sub(target)?;
-            let at = ctx.location(pos);
-            let builtin = match BuiltinMethod::resolve(method, args.len(), pos)? {
-                BuiltinMethod::Array(builtin) => builtin,
-                BuiltinMethod::String(builtin) => {
-                    if target_ty != Type::String {
-                        return Err(pos.error(format!("method '{method}' requires a string")));
+            f,
+            pos,
+            vars,
+            ctx,
+            |values| {
+                let group = match use_as {
+                    MethodUse::Tail(group)
+                        if dispatch.arms.iter().any(|arm| {
+                            let callee = &ctx.defs.functions[arm.target];
+                            callee.tail_group == Some(group) && callee.result == f.result
+                        }) =>
+                    {
+                        Some(group)
                     }
-                    let arg = |i: usize, expected: &Type| {
-                        let (ty, text) = sub(&args[i])?;
-                        require(&ty, expected, args[i].pos)?;
-                        Ok(text)
-                    };
-                    return Ok(match builtin {
-                        StringMethod::Slice => {
-                            let start = arg(0, &Type::I32)?;
-                            let end = arg(1, &Type::I32)?;
-                            (
-                                Type::String,
-                                format!("str_slice(&({target_str}), {start}, {end}, {at})"),
-                            )
-                        }
-                        StringMethod::IndexOf => {
-                            let needle = arg(0, &Type::String)?;
-                            (
-                                Type::I32,
-                                format!("str_index_of(&({target_str}), &({needle}), {at})"),
-                            )
-                        }
-                    });
+                    _ => None,
+                };
+                ctx.defs.used_dispatches.borrow_mut().insert((id, group));
+                match group {
+                    Some(group) => format!("dispatch{id}_step{group}(env,{values})"),
+                    None => use_as.complete(format!("dispatch{id}(env,{values})")),
                 }
+            },
+        )?;
+        return Ok((f.result.clone(), text));
+    }
+    if let Type::Struct(layout) = receiver.0
+        && let Some(target) = ctx.defs.method(layout, method, ctx.owner, pos)?
+    {
+        let id = ctx.specialization(target.decl, expr).ok_or_else(|| {
+            pos.error(format!(
+                "strict AOT cannot infer call to method '{display}'"
+            ))
+        })?;
+        let f = &ctx.defs.functions[id];
+        if f.unit && !matches!(use_as, MethodUse::Discard) {
+            return Err(unit_method_value(display, pos));
+        }
+        if ctx.inferring_globals {
+            return Ok((f.result.clone(), String::new()));
+        }
+        let receiver = (
+            Type::Struct(target.receiver),
+            inherit::project_receiver(receiver.1, &target.fields),
+        );
+        let text = lower_call(
+            Callee::Method(display, receiver),
+            args,
+            f,
+            pos,
+            vars,
+            ctx,
+            |values| {
+                if let MethodUse::Tail(group) = use_as
+                    && f.tail_group == Some(group)
+                {
+                    format!("Tail{group}::F{id}({values})")
+                } else {
+                    use_as.complete(format!("m{}_f{id}(env,{values})", f.module))
+                }
+            },
+        )?;
+        return Ok((f.result.clone(), text));
+    }
+    if !args.named.is_empty() {
+        return Err(pos.error(format!("method '{method}' does not accept named arguments")));
+    }
+    let (ty, text) = lower_builtin_method(method, receiver, explicit, pos, vars, ctx)?;
+    Ok((ty, use_as.complete(text)))
+}
+
+fn lower_builtin_method(
+    method: &str,
+    (target_ty, target_str): (Type, String),
+    args: &[Expr],
+    pos: Pos,
+    vars: &Scope,
+    ctx: &Context,
+) -> Result<(Type, String)> {
+    let at = ctx.location(pos);
+    Ok(match BuiltinMethod::resolve(method, args.len(), pos)? {
+        BuiltinMethod::String(builtin) => {
+            if target_ty != Type::String {
+                return Err(pos.error(format!("method '{method}' requires a string")));
+            }
+            let arg = |i: usize, expected: &Type| {
+                let (ty, text) = lower(&args[i], vars, ctx)?;
+                require(&ty, expected, args[i].pos)?;
+                Ok(text)
             };
+            match builtin {
+                StringMethod::Slice => {
+                    let start = arg(0, &Type::I32)?;
+                    let end = arg(1, &Type::I32)?;
+                    (
+                        Type::String,
+                        format!("str_slice(&({target_str}), {start}, {end}, {at})"),
+                    )
+                }
+                StringMethod::IndexOf => {
+                    let needle = arg(0, &Type::String)?;
+                    (
+                        Type::I32,
+                        format!("str_index_of(&({target_str}), &({needle}), {at})"),
+                    )
+                }
+            }
+        }
+        BuiltinMethod::Array(builtin) => {
             let elem_ty = match target_ty {
                 Type::DynArray(elem_ty) => elem_ty,
                 Type::Array(..) => {
@@ -839,8 +1235,8 @@ fn lower_expr(
     })
 }
 
-// All program values and fields have static Rust types. The erased graph
-// handles below are only temporary views for reachability, formatting and drop.
+// The erased graph handles below are temporary views for identity,
+// reachability, formatting and drop, not the storage for nominal dispatch.
 const RUNTIME: &str = r#"
 // Each JX array adds several Rust wrapper types to rustc's drop check.
 // Leave enough room for all 64 JX type levels, including the leaf struct.
@@ -908,6 +1304,13 @@ trait NativeValue: Clone + 'static {
 impl NativeValue for i32 { fn item(&self) -> Item { Item::Int(*self) } }
 impl NativeValue for bool { fn item(&self) -> Item { Item::Bool(*self) } }
 impl NativeValue for Rc<str> { fn item(&self) -> Item { Item::Text(self.clone()) } }
+
+fn same_node<A: NativeValue, B: NativeValue>(a: &A, b: &B) -> bool {
+    match (a.node(), b.node()) {
+        (Some(a), Some(b)) => Rc::ptr_eq(&a, &b),
+        _ => false,
+    }
+}
 
 fn check_write<T: NativeValue, D: Layout>(target: &Cell<D>, value: &T, pos: &str, message: &str) {
     let Some(root) = value.node() else { return };
@@ -995,6 +1398,10 @@ impl<T: NativeValue, const N: usize> Array<T, N> {
         self.0.borrow_mut().data_mut().0[index] = value;
     }
     fn length(&self, pos: &str) -> i32 { check_length(N, pos) }
+    fn iter_len(&self) -> usize { N }
+    fn iter_get(&self, index: usize) -> Option<T> {
+        self.0.borrow().data().0.get(index).cloned()
+    }
 }
 #[derive(Clone)]
 struct DynArray<T: NativeValue>(Cell<Elements<T, Vec<T>>>);
@@ -1011,7 +1418,11 @@ impl<T: NativeValue> DynArray<T> {
         check_write(&self.0, &value, pos, "array assignment would create a cycle");
         self.0.borrow_mut().data_mut().0[index] = value;
     }
-    fn length(&self, pos: &str) -> i32 { check_length(self.0.borrow().data().0.len(), pos) }
+    fn length(&self, pos: &str) -> i32 { check_length(self.iter_len(), pos) }
+    fn iter_len(&self) -> usize { self.0.borrow().data().0.len() }
+    fn iter_get(&self, index: usize) -> Option<T> {
+        self.0.borrow().data().0.get(index).cloned()
+    }
     fn push(&self, value: T, pos: &str) -> i32 {
         let len = self.0.borrow().data().0.len().checked_add(1)
             .unwrap_or_else(|| fail(pos, "length out of range"));
@@ -1050,7 +1461,10 @@ fn str_len(s: &str, pos: &str) -> i32 {
 fn str_index(s: &str, i: i32, pos: &str) -> std::rc::Rc<str> {
     let c = usize::try_from(i).ok().and_then(|i| s.chars().nth(i))
         .unwrap_or_else(|| fail(pos, "index out of bounds"));
-    std::rc::Rc::from(c.encode_utf8(&mut [0; 4]) as &str)
+    char_string(c)
+}
+fn char_string(c: char) -> Rc<str> {
+    Rc::from(c.encode_utf8(&mut [0; 4]) as &str)
 }
 fn str_slice(s: &str, start: i32, end: i32, pos: &str) -> std::rc::Rc<str> {
     if start < 0 || start > end {
@@ -1125,8 +1539,14 @@ fn emit_struct(code: &mut String, def: &StructDef) {
         def.name
     )
     .unwrap();
-    for (slot, name) in def.field_names().iter().enumerate() {
-        writeln!(code, "{slot} => Some(({name:?}, self.f{slot}.item())),").unwrap();
+    for (index, (slot, name)) in def
+        .field_names()
+        .iter()
+        .enumerate()
+        .filter(|(_, name)| !is_component_field(name))
+        .enumerate()
+    {
+        writeln!(code, "{index} => Some(({name:?}, self.f{slot}.item())),").unwrap();
     }
     code.push_str("_ => None,\n}}\nfn edges(&self, pending: &mut Vec<Node>) {\n");
     for (slot, _) in def.field_types().iter().enumerate() {
@@ -1135,24 +1555,35 @@ fn emit_struct(code: &mut String, def: &StructDef) {
     code.push_str("}\n}\n");
 }
 
-// The build command supplies a complete, uncached graph from ModuleGraph::from_file.
-pub fn generate(graph: &ModuleGraph) -> ModuleResult<String> {
-    let mut code = String::from(RUNTIME);
+struct Prepared<'a> {
+    defs: Definitions,
+    modules: Vec<Linked<'a>>,
+    declarations: Vec<FunctionDecl<'a>>,
+}
+
+fn prepare(graph: &ModuleGraph) -> ModuleResult<Prepared<'_>> {
     let mut defs = Definitions::default();
-    let mut linked = HashMap::<&Path, (&str, Symbols)>::new();
+    let mut linked = HashMap::<&Path, usize>::new();
+    let mut modules: Vec<Linked> = Vec::new();
+    let mut declarations = Vec::new();
     for (index, module) in graph.modules.iter().enumerate() {
         let located = |e| ModuleError::new(&module.source, e);
         let mut symbols = Symbols::new();
         for import in &module.imports {
-            let (source, exports) = &linked[import.target.as_path()];
+            let dependency = &modules[linked[import.target.as_path()]];
+            let source = &dependency.module.source;
             for item in &import.names {
-                let binding = exports.get(item.exported.as_str()).ok_or_else(|| {
-                    located(item.pos.error(format!(
-                        "module '{source}' does not export '{}'",
-                        item.exported
-                    )))
-                })?;
-                if matches!(binding.symbol, Symbol::Struct(_)) {
+                let binding = dependency
+                    .symbols
+                    .get(item.exported.as_str())
+                    .filter(|_| dependency.module.exports.contains(&item.exported))
+                    .ok_or_else(|| {
+                        located(item.pos.error(format!(
+                            "module '{source}' does not export '{}'",
+                            item.exported
+                        )))
+                    })?;
+                if matches!(binding.symbol, Symbol::Struct { .. }) {
                     item.check_struct_name().map_err(located)?;
                 }
                 symbols.insert(
@@ -1164,16 +1595,99 @@ pub fn generate(graph: &ModuleGraph) -> ModuleResult<String> {
                 );
             }
         }
-        let mut symbols = defs
-            .emit_module(&mut code, module, index, symbols)
-            .map_err(located)?;
-        symbols.retain(|name, _| module.exports.contains(*name));
+        modules.push(
+            defs.link_module(
+                module,
+                index,
+                symbols,
+                (&linked, &modules),
+                &mut declarations,
+            )
+            .map_err(located)?,
+        );
         if let Some(path) = &module.path {
-            linked.insert(path.as_path(), (&module.source, symbols));
+            linked.insert(path.as_path(), index);
         }
     }
 
+    let constructors = modules
+        .iter()
+        .flat_map(|m| m.symbols.values())
+        .filter_map(|b| {
+            if let Symbol::Struct { constructor, .. } = b.symbol {
+                constructor
+            } else {
+                None
+            }
+        })
+        .collect();
+    defs.normalize_annotations(&constructors);
+    // An importing module may request a new specialization in a dependency.
+    // Resolve the whole graph before computing tail cycles or emitting bodies.
+    infer::resolve(&mut defs, &modules, &declarations)?;
+    tail::group_cycles(&mut defs, &modules, &declarations);
+    for (index, linked) in modules.iter().enumerate() {
+        defs.resolve_globals(index, linked)
+            .map_err(|e| ModuleError::new(&linked.module.source, e))?;
+    }
+    Ok(Prepared {
+        defs,
+        modules,
+        declarations,
+    })
+}
+
+impl Prepared<'_> {
+    fn lower_bodies(&self, code: &mut String) -> ModuleResult<()> {
+        for (id, sig) in self
+            .defs
+            .functions
+            .iter()
+            .enumerate()
+            .filter(|(_, f)| !f.template)
+        {
+            let ctx = self.modules[sig.module].context(&self.defs, Owner::Function(id));
+            let decl = &self.declarations[sig.decl];
+            emit_function(code, &ctx, id, decl.params, decl.body)
+                .map_err(|e| ModuleError::new(ctx.source, e))?;
+        }
+        for (index, linked) in self.modules.iter().enumerate() {
+            self.defs
+                .emit_init(code, index, linked)
+                .map_err(|e| ModuleError::new(&linked.module.source, e))?;
+        }
+        Ok(())
+    }
+}
+
+/// Report strict-AOT observations for the entry of an inheritance-linked graph.
+pub(crate) fn type_hints(graph: &ModuleGraph) -> ModuleResult<Vec<(Pos, String)>> {
+    let prepared = prepare(graph)?;
+    // Inference probes do not validate every expression. Use the same lowering
+    // checks as `generate`, but do not build or run the generated program.
+    let mut scratch = String::new();
+    prepared.lower_bodies(&mut scratch)?;
+    scratch.clear();
+    prepared
+        .defs
+        .emit_dispatches(&mut scratch, &prepared.modules)?;
+    Ok(hints::collect(&prepared))
+}
+
+// The build command supplies a complete, uncached graph from ModuleGraph::from_file.
+pub fn generate(graph: &ModuleGraph) -> ModuleResult<String> {
+    let prepared = prepare(graph)?;
+    let defs = &prepared.defs;
+    let mut code = String::from(RUNTIME);
+    for def in &defs.structs {
+        if !defs.interfaces.contains(&def.id) {
+            emit_struct(&mut code, def);
+        }
+    }
+    prepared.lower_bodies(&mut code)?;
     defs.emit_tail_groups(&mut code);
+    defs.emit_poly(&mut code);
+    defs.emit_dispatches(&mut code, &prepared.modules)?;
 
     // One slot per defining module's declaration; imports never allocate slots.
     // Allocating the entire environment first lets forward reads fail at runtime.
@@ -1195,14 +1709,35 @@ struct GlobalDecl<'a> {
     first: usize,
 }
 
+struct Linked<'a> {
+    module: &'a Module,
+    symbols: Symbols<'a>,
+    first_global: usize,
+    globals: Vec<GlobalDecl<'a>>,
+}
+
+impl Linked<'_> {
+    fn context<'a>(&'a self, defs: &'a Definitions, owner: Owner) -> Context<'a> {
+        Context {
+            source: &self.module.source,
+            symbols: &self.symbols,
+            defs,
+            owner,
+            inferring_globals: false,
+            tail_group: None,
+        }
+    }
+}
+
 impl Definitions {
-    fn emit_module<'a>(
+    fn link_module<'a>(
         &mut self,
-        code: &mut String,
         module: &'a Module,
         index: usize,
         mut symbols: Symbols<'a>,
-    ) -> Result<Symbols<'a>> {
+        dependencies: (&HashMap<&Path, usize>, &[Linked<'a>]),
+        declarations: &mut Vec<FunctionDecl<'a>>,
+    ) -> Result<Linked<'a>> {
         let first_struct = self.structs.len();
         let first_function = self.functions.len();
         let first_global = self.globals.len();
@@ -1213,15 +1748,46 @@ impl Definitions {
         // already checked that the module's declarations and imports are unique.
         for stmt in &module.body {
             let (name, symbol) = match &stmt.kind {
-                Statement::StructDecl(name, fields) => {
+                Statement::StructDecl(name, fields, kind) => {
                     let id = StructId(first_struct + structs.len());
-                    structs.push((name, fields, stmt.pos));
-                    (name, Symbol::Struct(id))
+                    if *kind == RecordDecl::Class {
+                        self.class_methods.insert(id.0, HashMap::new());
+                    }
+                    structs.push((name, fields, stmt.pos, *kind));
+                    (
+                        name,
+                        Symbol::Struct {
+                            id,
+                            constructor: None,
+                        },
+                    )
                 }
                 Statement::Function(name, params, result, body) => {
                     let id = first_function + functions.len();
-                    functions.push((params, result, body, stmt.pos));
-                    (name, Symbol::Function(id))
+                    declarations.push(FunctionDecl {
+                        name: name.strip_prefix('#').unwrap_or(name),
+                        params,
+                        body,
+                        pos: stmt.pos,
+                    });
+                    functions.push((name, params, result, body, stmt.pos));
+                    if inherit::method_name(name, params).is_some() {
+                        // A method is only reachable through its receiver's
+                        // nominal type, never via the module's lexical names.
+                        continue;
+                    }
+                    // Only a class expansion can share a local struct's name.
+                    let symbol = match symbols.get(name.as_str()) {
+                        Some(Binding {
+                            symbol: Symbol::Struct { id: layout, .. },
+                            imported: false,
+                        }) => Symbol::Struct {
+                            id: *layout,
+                            constructor: Some(id),
+                        },
+                        _ => Symbol::Function(id),
+                    };
+                    (name, symbol)
                 }
                 Statement::Define(_, mutable, _) | Statement::DefinePattern(_, mutable, _) => {
                     globals.push(GlobalDecl {
@@ -1240,6 +1806,7 @@ impl Definitions {
                         );
                         self.globals.push(Global {
                             ty: None,
+                            class_bound: None,
                             annotated,
                             mutable: *mutable,
                         });
@@ -1256,62 +1823,148 @@ impl Definitions {
                 },
             );
         }
-        for (i, (name, fields, _)) in structs.iter().enumerate() {
+        inherit::link_hidden(module, &mut symbols, dependencies.0, dependencies.1)?;
+        self.link_parents(module, &symbols)?;
+        self.link_interfaces(module, &symbols, index)?;
+        for (i, (name, fields, _, kind)) in structs.iter().enumerate() {
             let fields = fields
                 .iter()
                 .map(|field| {
+                    if *kind == RecordDecl::Class && field.ty == Type::Dynamic {
+                        return Err(field.pos.error(format!(
+                            "strict AOT requires explicit types for all fields of class '{name}'"
+                        )));
+                    }
                     let ty = resolve_type(&symbols, &field.ty, field.pos)?;
                     Ok((field.name.clone(), ty))
                 })
                 .collect::<Result<_>>()?;
-            self.structs.push(StructDef::new(
-                StructId(first_struct + i),
-                (*name).clone(),
-                fields,
-            ));
+            let id = StructId(first_struct + i);
+            if let Some(forwards) = module.forwards.get(*name) {
+                self.forwards.insert(id, forwards.clone());
+            }
+            self.structs
+                .push(StructDef::new(id, (*name).clone(), fields));
         }
         let new_structs = &self.structs[first_struct..];
         if let Some(i) = required_field_cycle(new_structs, first_struct) {
-            let (name, _, pos) = structs[i];
-            return Err(pos.error(format!("struct '{name}' has a required field cycle")));
+            let (name, _, pos, kind) = structs[i];
+            return Err(pos.error(format!(
+                "{} '{name}' has a required field cycle",
+                kind.keyword()
+            )));
         }
-        for def in new_structs {
-            emit_struct(code, def);
-        }
-        for &(params, result, _, pos) in &functions {
+        let annotation = |ty: &Type, pos| {
+            if *ty == Type::Dynamic {
+                Ok(Type::Dynamic)
+            } else {
+                resolve_type(&symbols, ty, pos)
+            }
+        };
+        for (name, params, result, body, pos) in functions {
+            for default in params.iter().filter_map(|p| p.default.as_deref()) {
+                self.check_default_records(default, &symbols)?;
+            }
             let types = params
                 .iter()
-                .map(|p| resolve_type(&symbols, &p.ty, p.pos))
-                .collect::<Result<_>>()?;
-            let result = resolve_type(&symbols, result, pos)?;
+                .map(|p| annotation(&p.ty, p.pos))
+                .collect::<Result<Vec<_>>>()?;
+            let result = annotation(result, pos)?;
+            let id = self.functions.len();
+            let mut unit = false;
+            let method_of = if let Some(method) = inherit::method_name(name, params) {
+                let Type::Struct(layout) = types[0] else {
+                    unreachable!("method receiver has a resolved class type")
+                };
+                self.class_methods
+                    .get_mut(&layout.0)
+                    .expect("method of a class")
+                    .insert(method.into(), id);
+                if result == Type::Dynamic {
+                    unit = true;
+                    crate::syntax::visit_returns(body, &mut |expr| unit &= empty_return(expr));
+                }
+                Some(layout)
+            } else {
+                None
+            };
             self.functions.push(Signature {
                 module: index,
+                decl: id,
+                method_of,
+                template: types.contains(&Type::Dynamic),
+                supplied: HashSet::new(),
+                rebound: poly::rebound_params(params, body),
+                inferred_result: result == Type::Dynamic && !unit,
+                unit,
                 params: types,
+                param_names: params.iter().map(|p| p.name.clone()).collect(),
                 required: Param::required_count(params),
                 result,
+                result_bound: None,
                 tail_group: None,
             });
         }
-        tail::group_cycles(
-            &mut self.functions,
-            first_function,
-            functions.iter().map(|(_, _, body, _)| body.as_slice()),
-            &symbols,
-            &mut self.tail_groups,
-        );
-        self.resolve_globals(&module.source, &symbols, first_global, &globals)?;
-
-        let ctx = Context {
-            source: &module.source,
-            symbols: &symbols,
-            defs: self,
-            inferring_globals: false,
-            tail_group: None,
-        };
-        for (i, (params, _, body, _)) in functions.into_iter().enumerate() {
-            emit_function(code, &ctx, first_function + i, params, body)?;
+        for decl in &globals {
+            if let Statement::Define(param, _, _) = &decl.stmt.kind
+                && self.globals[decl.first].annotated
+            {
+                self.globals[decl.first].ty =
+                    Some(resolve_type(&symbols, &param.ty, decl.stmt.pos)?);
+            }
         }
+        Ok(Linked {
+            module,
+            symbols,
+            first_global,
+            globals,
+        })
+    }
 
+    // Unannotated optional parameters may be specialized for an explicit
+    // argument only. Keep the VM's eager validation without running defaults.
+    fn check_default_records(&self, expr: &Expr, symbols: &Symbols) -> Result<()> {
+        let mut stack = vec![expr];
+        while let Some(e) = stack.pop() {
+            match &e.kind {
+                Expression::Literal(_) | Expression::Name(_) => {}
+                Expression::Unary(_, a) | Expression::Property(a, _) => stack.push(a),
+                Expression::Binary(_, a, b) | Expression::Index(a, b) => {
+                    stack.extend([b.as_ref(), a.as_ref()])
+                }
+                Expression::Choose(t, a, b) => stack.extend([b.as_ref(), a.as_ref(), t.as_ref()]),
+                Expression::Array(values) | Expression::Template(values) => {
+                    stack.extend(values.iter().rev())
+                }
+                Expression::Call(_, args) | Expression::MethodCall { args, .. } => {
+                    stack.extend(args.values.iter().rev());
+                }
+                Expression::Record(kind, fields) => {
+                    if let RecordKind::Named(name) = kind {
+                        let Some(Symbol::Struct { id, .. }) =
+                            symbols.get(name.as_str()).map(|b| b.symbol)
+                        else {
+                            return Err(e.pos.error(format!("unknown struct '{name}'")));
+                        };
+                        if self.interfaces.contains(&id) {
+                            return Err(e
+                                .pos
+                                .error(format!("cannot construct interface '{name}'")));
+                        }
+                        let def = &self.structs[id.0];
+                        crate::syntax::check_fields(def, name, fields, e.pos)?
+                    }
+                    stack.extend(fields.iter().rev().map(|f| &f.value));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn emit_init(&self, code: &mut String, index: usize, linked: &Linked) -> Result<()> {
+        let ctx = linked.context(self, Owner::Module(index));
+        let symbols = &linked.symbols;
+        let module = linked.module;
         writeln!(code, "fn init_m{index}(env: &Env) {{").unwrap();
         let mut vars = Scope::default();
         for stmt in &module.body {
@@ -1323,9 +1976,13 @@ impl Definitions {
                     };
                     let global = &self.globals[id];
                     let expected = global.ty.as_ref().unwrap();
+                    let hint = global.class_bound.as_ref().unwrap_or(expected);
                     let (ty, text) =
-                        lower_expected(expr, &vars, &ctx, global.annotated.then_some(expected))?;
-                    require(&ty, expected, stmt.pos)?;
+                        lower_expected(expr, &vars, &ctx, global.annotated.then_some(hint))?;
+                    if let Some(bound) = &global.class_bound {
+                        self.require_subtype(&ty, bound, stmt.pos)?;
+                    }
+                    let text = self.convert(&ty, expected, text, stmt.pos)?;
                     writeln!(
                         code,
                         "let value = {text};\n*env.g{id}.borrow_mut() = Some(value);"
@@ -1351,7 +2008,7 @@ impl Definitions {
             }
         }
         code.push_str("}\n");
-        Ok(symbols)
+        Ok(())
     }
 
     fn emit_tail_groups(&self, code: &mut String) {
@@ -1384,13 +2041,10 @@ impl Definitions {
         }
     }
 
-    fn resolve_globals(
-        &mut self,
-        source: &str,
-        symbols: &Symbols,
-        base: usize,
-        declarations: &[GlobalDecl],
-    ) -> Result<()> {
+    fn resolve_globals(&mut self, index: usize, linked: &Linked) -> Result<()> {
+        let declarations = &linked.globals;
+        let base = linked.first_global;
+        let symbols = &linked.symbols;
         // Only static types are resolved here. In particular, an explicitly
         // typed variable or a function's return type can break an inference
         // dependency, but reading its *value* may still fail during init.
@@ -1398,12 +2052,6 @@ impl Definitions {
         let mut owners = Vec::new();
         for (i, decl) in declarations.iter().enumerate() {
             owners.extend(decl.stmt.kind.declared_names().map(|_| i));
-            if let Statement::Define(param, _, _) = &decl.stmt.kind
-                && self.globals[decl.first].annotated
-            {
-                self.globals[decl.first].ty =
-                    Some(resolve_type(symbols, &param.ty, decl.stmt.pos)?);
-            }
         }
         let mut required = vec![0; declarations.len()];
         let mut dependents = vec![Vec::new(); declarations.len()];
@@ -1415,7 +2063,8 @@ impl Definitions {
                 // An empty pattern has no types to infer, but is still emitted.
                 _ => continue,
             };
-            visit_type_dependencies(init, |name| {
+            let ctx = linked.context(self, Owner::Module(index));
+            visit_type_dependencies(init, &ctx, |name| {
                 if let Some(Symbol::Global(id)) = symbols.get(name).map(|b| b.symbol)
                     && id >= base
                     && self.globals[id].ty.is_none()
@@ -1430,11 +2079,8 @@ impl Definitions {
         }
         while let Some(i) = ready.pop() {
             let ctx = Context {
-                source,
-                symbols,
-                defs: self,
                 inferring_globals: true,
-                tail_group: None,
+                ..linked.context(self, Owner::Module(index))
             };
             let decl = &declarations[i];
             let vars = Scope::default();
@@ -1469,7 +2115,7 @@ impl Definitions {
 // A constructor or a known function determines its result type without
 // its fields or arguments. Leave those checks to initializer emission, even
 // when the constructor or call is nested in a larger inferred expression.
-fn visit_type_dependencies(expr: &Expr, mut visit: impl FnMut(&str)) {
+fn visit_type_dependencies(expr: &Expr, ctx: &Context, mut visit: impl FnMut(&str)) {
     let mut pending = vec![expr];
     while let Some(expr) = pending.pop() {
         match &expr.kind {
@@ -1486,9 +2132,12 @@ fn visit_type_dependencies(expr: &Expr, mut visit: impl FnMut(&str)) {
                 pending.extend([test.as_ref(), yes.as_ref(), no.as_ref()]);
             }
             Expression::Array(elements) => pending.extend(elements),
-            Expression::MethodCall { target, args, .. } => {
-                pending.push(target);
-                pending.extend(args);
+            Expression::MethodCall { args, .. } => {
+                // Resolved method signatures suffice during type inference.
+                // Builtins still inspect the receiver and argument types.
+                if ctx.site(expr).is_none() && ctx.dispatch(expr).is_none() {
+                    pending.extend(&args.values);
+                }
             }
         }
     }
@@ -1529,9 +2178,12 @@ fn emit_function(
         };
         write!(code, ", {binding}: {}", sig.param_type(i)).unwrap();
     }
-    let rust_result = sig
-        .tail_group
-        .map_or_else(|| rust_type(&sig.result), |g| format!("Tail{g}"));
+    let rust_result = if sig.unit {
+        "()".into()
+    } else {
+        sig.tail_group
+            .map_or_else(|| rust_type(&sig.result), |g| format!("Tail{g}"))
+    };
     writeln!(code, ") -> {rust_result} {{").unwrap();
 
     let mut param_scope = Scope {
@@ -1544,17 +2196,53 @@ fn emit_function(
         ),
         ..Scope::default()
     };
+    for (i, p) in params.iter().enumerate() {
+        if p.ty == Type::Dynamic {
+            param_scope.inferred.insert(i);
+        }
+    }
+    for p in &params[..sig.required] {
+        if let Some(pattern) = &p.pattern {
+            define_pattern(
+                code,
+                ctx,
+                &mut param_scope,
+                pattern,
+                true,
+                &p.pattern_source(),
+            )?;
+        }
+    }
     for (i, p) in params.iter().enumerate().skip(sig.required) {
+        if sig.supplied.contains(&i) {
+            writeln!(code, "let mut v{i} = p{i}.unwrap();").unwrap();
+            param_scope.layout.initialize_param(&p.name);
+            continue;
+        }
         let default = p.default.as_ref().unwrap();
         let expected = &sig.params[i];
+        let source = p
+            .default_source
+            .as_deref()
+            .map(|path| crate::module::diagnostic_text(&path.to_string_lossy()));
+        let initializer = Context {
+            source: source.as_deref().unwrap_or(ctx.source),
+            ..*ctx
+        };
         let (actual, text) = lower_expr(
             default,
             &param_scope,
-            ctx,
-            Some(expected),
+            &initializer,
+            // A scalar hint can type a lazy TDZ trap, but an inferred array
+            // hint would silently constrain nested array literals.
+            (p.ty != Type::Dynamic || !matches!(expected, Type::Array(..) | Type::DynArray(_)))
+                .then_some(expected),
             Some(default.pos),
         )?;
-        require_cast(&actual, expected, default.pos)?;
+        if !ctx.defs.accepts(&actual, expected) {
+            require_cast(&actual, expected, default.pos)?;
+        }
+        let text = ctx.defs.convert(&actual, expected, text, default.pos)?;
         writeln!(
             code,
             "let mut v{i} = match p{i} {{ Some(value) => value, None => {{ {text} }} }};"
@@ -1566,10 +2254,19 @@ fn emit_function(
     for stmt in body {
         statement(code, ctx, &mut vars, stmt, &sig.result)?;
     }
-    // The parser proves typed functions return on all paths. Rust cannot
-    // infer that from the lowered case guards or first-iteration flags.
-    code.push_str("unreachable!();\n}\n");
+    if !sig.unit {
+        // JX proves value functions return on all paths. Rust cannot infer
+        // that from the lowered case guards or first-iteration flags.
+        code.push_str("unreachable!();\n");
+    }
+    code.push_str("}\n");
     Ok(())
+}
+
+fn empty_return(expr: &Expr) -> bool {
+    // `return;` and a literal `undefined` both reach this backend as the
+    // same operand. Only an entirely statement-only method can discard it.
+    matches!(expr.kind, Expression::Literal(Value::Undefined))
 }
 
 // Produce a typed continuation only in tail position. In particular, calls
@@ -1584,27 +2281,44 @@ fn lower_tail(
     let pos = expr.pos;
     if let Expression::Call(name, args) = &expr.kind
         && vars.lookup(name, pos)?.is_none()
-        && let Some(Symbol::Function(id)) = ctx.symbols.get(name.as_str()).map(|b| b.symbol)
+        && let Some(id) = ctx.target(name, expr)
         && ctx.defs.functions[id].tail_group == Some(group)
     {
-        let args = lower_call_args(name, args, &ctx.defs.functions[id], pos, vars, ctx)?;
-        return Ok((
-            result.clone(),
-            format!("Tail{group}::F{id}({})", args.join(",")),
-        ));
+        let text = lower_call(
+            Callee::Direct(name),
+            args,
+            &ctx.defs.functions[id],
+            pos,
+            vars,
+            ctx,
+            |values| format!("Tail{group}::F{id}({values})"),
+        )?;
+        return Ok((result.clone(), text));
     }
     match &expr.kind {
+        Expression::MethodCall { method, args }
+            if ctx
+                .dispatch(expr)
+                .map(|id| &ctx.defs.dispatches[id].sig)
+                .or_else(|| ctx.site(expr).map(|id| &ctx.defs.functions[id]))
+                .is_some_and(|f| &f.result == result) =>
+        {
+            lower_method(method, args, expr, vars, ctx, MethodUse::Tail(group))
+        }
         Expression::Choose(test, yes, no) => {
             let (cond, test) = lower(test, vars, ctx)?;
             require(&cond, &Type::Bool, pos)?;
-            let (ty, yes) = lower_tail(yes, vars, ctx, result, group)?;
-            let (other, no) = lower_tail(no, vars, ctx, result, group)?;
-            require(&other, &ty, pos)?;
-            Ok((ty, format!("if {test} {{ {yes} }} else {{ {no} }}")))
+            let (_, yes) = lower_tail(yes, vars, ctx, result, group)?;
+            let (_, no) = lower_tail(no, vars, ctx, result, group)?;
+            Ok((
+                result.clone(),
+                format!("if {test} {{ {yes} }} else {{ {no} }}"),
+            ))
         }
         _ => {
-            let (ty, text) = lower_expected(expr, vars, ctx, Some(result))?;
-            Ok((ty, format!("Tail{group}::Done({text})")))
+            let (ty, text) = lower_expected(expr, vars, ctx, ctx.result_hint(result))?;
+            let text = ctx.defs.convert(&ty, result, text, pos)?;
+            Ok((result.clone(), format!("Tail{group}::Done({text})")))
         }
     }
 }
@@ -1622,6 +2336,110 @@ fn block(
         statement(code, ctx, &mut vars, stmt, result)?;
     }
     code.push_str("}\n");
+    Ok(())
+}
+
+// An unindexed range or string needs no counter. Arrays always need a
+// cursor, but it stays private and is only converted to i32 on request.
+fn for_in_scope<'a>(
+    code: &mut String,
+    ctx: &Context,
+    vars: &'a Scope<'a>,
+    source: &Expr,
+    end: Option<&Expr>,
+    indexed: bool,
+) -> Result<Scope<'a>> {
+    let pos = source.pos;
+    let type_error = || {
+        pos.error(if end.is_some() {
+            "range endpoints must be i32"
+        } else {
+            "for in expects an array, string or i32 range"
+        })
+    };
+    let lower_operand = |expr: &Expr| match &expr.kind {
+        // These have no native representation, but their type is already
+        // known to be wrong here. Other expression errors still propagate.
+        Expression::Literal(Value::Number(_) | Value::Undefined | Value::Object(_))
+        | Expression::Record(RecordKind::Object, _) => Err(type_error()),
+        Expression::Array(_) if end.is_some() => Err(type_error()),
+        _ => lower(expr, vars, ctx),
+    };
+    let (source_ty, text) = lower_operand(source)?;
+    writeln!(code, "'jx_exit: {{\nlet iter_source = {text};").unwrap();
+
+    let (item_ty, item) = if let Some(end) = end {
+        if source_ty != Type::I32 {
+            return Err(type_error());
+        }
+        let (end_ty, text) = lower_operand(end)?;
+        if end_ty != Type::I32 {
+            return Err(type_error());
+        }
+        writeln!(code, "let iter_end = {text};").unwrap();
+        for_in_header(code, "iter_source..iter_end", indexed);
+        (Type::I32, "iter_item")
+    } else {
+        match source_ty {
+            Type::Array(elem, _) | Type::DynArray(elem) => {
+                // Range captures the initial length. Clone just the current
+                // element, dropping the RefCell borrow before the body runs.
+                code.push_str(
+                    "'jx_loop: for iter_index in 0..iter_source.iter_len() {\n\
+                     let Some(iter_item) = iter_source.iter_get(iter_index) else { break 'jx_loop; };\n",
+                );
+                (*elem, "iter_item")
+            }
+            Type::String => {
+                for_in_header(code, "iter_source.chars()", indexed);
+                (Type::String, "char_string(iter_item)")
+            }
+            _ => return Err(type_error()),
+        }
+    };
+
+    let mut iteration = Scope::new(Some(vars), &[]);
+    let slot = iteration.define("#item", item_ty, false, false);
+    writeln!(code, "let v{slot} = {item};").unwrap();
+    if indexed {
+        let slot = iteration.define("#index", Type::I32, false, false);
+        writeln!(
+            code,
+            "let v{slot} = i32::try_from(iter_index).unwrap_or_else(|_| fail({}, \"iteration index exceeds i32\"));",
+            ctx.location(pos)
+        )
+        .unwrap();
+    }
+    Ok(iteration)
+}
+
+fn for_in_header(code: &mut String, iterator: &str, indexed: bool) {
+    if indexed {
+        writeln!(
+            code,
+            "'jx_loop: for (iter_index, iter_item) in ({iterator}).enumerate() {{"
+        )
+        .unwrap();
+    } else {
+        writeln!(code, "'jx_loop: for iter_item in {iterator} {{").unwrap();
+    }
+}
+
+fn define_pattern<'a>(
+    code: &mut String,
+    ctx: &Context,
+    vars: &mut Scope<'a>,
+    pattern: &'a Pattern,
+    mutable: bool,
+    rhs: &Expr,
+) -> Result<()> {
+    let (types, text) = lower_pattern(pattern, rhs, vars, ctx)?;
+    code.push_str("let (");
+    for (binding, ty) in pattern.bindings.iter().zip(types) {
+        let index = vars.define(&binding.name, ty, mutable, false);
+        write!(code, "mut v{index},").unwrap();
+    }
+    writeln!(code, ") = {text};").unwrap();
     Ok(())
 }
 
@@ -1643,23 +2461,25 @@ fn statement<'a>(
             let expected = if param.ty == Type::Dynamic {
                 None
             } else {
-                Some(resolve_type(ctx.symbols, &param.ty, *pos)?)
+                Some(
+                    ctx.defs
+                        .annotation_type(resolve_type(ctx.symbols, &param.ty, *pos)?),
+                )
             };
-            let (ty, text) = lower_expected(expr, vars, ctx, expected.as_ref())?;
+            let (mut ty, mut text) = lower_expected(expr, vars, ctx, expected.as_ref())?;
             if let Some(expected) = &expected {
-                require(&ty, expected, *pos)?;
+                if *mutable || !ctx.defs.open_class(expected) {
+                    text = ctx.defs.convert(&ty, expected, text, *pos)?;
+                    ty = expected.clone();
+                } else {
+                    ctx.defs.require_subtype(&ty, expected, *pos)?;
+                }
             }
             let index = vars.define(&param.name, ty, *mutable, expected.is_some());
             code.push_str(&format!("let mut v{index} = {text};\n"));
         }
         Statement::DefinePattern(pattern, mutable, rhs) => {
-            let (types, text) = lower_pattern(pattern, rhs, vars, ctx)?;
-            code.push_str("let (");
-            for (binding, ty) in pattern.bindings.iter().zip(types) {
-                let index = vars.define(&binding.name, ty, *mutable, false);
-                write!(code, "mut v{index},").unwrap();
-            }
-            writeln!(code, ") = {text};").unwrap();
+            define_pattern(code, ctx, vars, pattern, *mutable, rhs)?;
         }
         Statement::Assign(name, expr) => {
             let const_error = || pos.error(format!("cannot assign to const '{name}'"));
@@ -1669,7 +2489,7 @@ fn statement<'a>(
                 }
                 let expected = vars.annotated(var.index).then_some(&var.ty);
                 let (ty, text) = lower_expected(expr, vars, ctx, expected)?;
-                require(&ty, &var.ty, *pos)?;
+                let text = ctx.defs.convert(&ty, &var.ty, text, *pos)?;
                 writeln!(code, "v{} = {text};", var.index).unwrap();
             } else {
                 let unknown = || pos.error(format!("unknown variable '{name}'"));
@@ -1687,7 +2507,7 @@ fn statement<'a>(
                 let expected = global.ty.as_ref().unwrap();
                 let (ty, text) =
                     lower_expected(expr, vars, ctx, global.annotated.then_some(expected))?;
-                require(&ty, expected, *pos)?;
+                let text = ctx.defs.convert(&ty, expected, text, *pos)?;
                 writeln!(
                     code,
                     "set_global(&env.g{id}, {text}, {}, {name:?});",
@@ -1720,18 +2540,26 @@ fn statement<'a>(
             writeln!(code, "{{\nlet target = {target_str};").unwrap();
             let (ty, text) = if let Some((op, at)) = update {
                 // Clone the old field and release the borrow before the RHS runs.
-                writeln!(code, "let old = target.get_f{slot}();").unwrap();
+                let (_, read) =
+                    lower_property((&Type::Struct(id), "target"), name, *access_pos, ctx)?;
+                writeln!(code, "let old = {read};").unwrap();
                 lower_binary(op, (field_ty.clone(), "old".into()), value, *at, ctx)?
             } else {
                 value
             };
-            require_cast(&ty, field_ty, *access_pos)?;
-            writeln!(
-                code,
-                "let value = {text};\ntarget.set_f{slot}(value, {});\n}}",
-                ctx.location(*access_pos)
-            )
-            .unwrap();
+            if !ctx.defs.accepts(&ty, field_ty) {
+                require_cast(&ty, field_ty, *access_pos)?;
+            }
+            let text = ctx.defs.convert(&ty, field_ty, text, *access_pos)?;
+            let at = ctx.location(*access_pos);
+            let set = if id != poly::layout(id) {
+                let bound = poly::layout(id).0;
+                ctx.defs.virtual_fields.borrow_mut().insert((bound, slot));
+                format!("set_b{bound}_f{slot}(&target, value, {at})")
+            } else {
+                format!("target.set_f{slot}(value, {at})")
+            };
+            writeln!(code, "let value = {text};\n{set};\n}}").unwrap();
         }
         Statement::AssignIndex {
             target,
@@ -1745,6 +2573,7 @@ fn statement<'a>(
             }
             let (idx_ty, idx_str) = lower(index, vars, ctx)?;
             require(&idx_ty, &Type::I32, index.pos)?;
+            let fixed = matches!(target_ty, Type::Array(..));
             let (Type::Array(elem_ty, _) | Type::DynArray(elem_ty)) = target_ty else {
                 return Err(target.pos.error("cannot index non-array in strict AOT"));
             };
@@ -1766,7 +2595,24 @@ fn statement<'a>(
                          target.set(index, value, {set_at});\n}}\n"
                 ));
             } else {
-                let val_str = lower_array_write_value(rhs, vars, ctx, &elem_ty, *pos)?;
+                let mut nested = elem_ty.as_ref();
+                while let Type::Array(inner, _) = nested {
+                    nested = inner;
+                }
+                let val_str = if fixed
+                    && matches!(nested, Type::DynArray(_))
+                    && !constrained_target(target, vars, ctx)?
+                {
+                    // An unconstrained destination cannot turn [1] into i32[].
+                    // Require an independently typed RHS or an explicit boundary.
+                    let (actual, text) = lower(rhs, vars, ctx)?;
+                    if actual != *elem_ty {
+                        return Err(pos.error("strict AOT cannot prove the nested array constraint; add an explicit array type"));
+                    }
+                    text
+                } else {
+                    lower_array_write_value(rhs, vars, ctx, &elem_ty, *pos)?
+                };
                 code.push_str(&format!(
                     "({target_str}).set({idx_str}, {val_str}, {set_at});\n"
                 ));
@@ -1867,13 +2713,33 @@ fn statement<'a>(
             block(code, ctx, &header, body, result)?;
             code.push_str("}\n");
         }
+        Statement::ForIn {
+            source,
+            end,
+            indexed,
+            body,
+        } => {
+            let iteration = for_in_scope(code, ctx, vars, source, end.as_ref(), *indexed)?;
+            block(code, ctx, &iteration, body, result)?;
+            code.push_str("}\n}\n");
+        }
+        Statement::Return(expr) if matches!(ctx.owner, Owner::Function(id) if ctx.defs.functions[id].unit) =>
+        {
+            debug_assert!(empty_return(expr));
+            code.push_str("return ();\n");
+        }
         Statement::Return(expr) => {
             let (ty, text) = if let Some(group) = ctx.tail_group {
                 lower_tail(expr, vars, ctx, result, group)?
             } else {
-                lower_expected(expr, vars, ctx, Some(result))?
+                lower_expected(expr, vars, ctx, ctx.result_hint(result))?
             };
-            require(&ty, result, *pos)?;
+            if let Owner::Function(id) = ctx.owner
+                && let Some(bound) = &ctx.defs.functions[id].result_bound
+            {
+                ctx.defs.require_subtype(&ty, bound, *pos)?;
+            }
+            let text = ctx.defs.convert(&ty, result, text, *pos)?;
             writeln!(code, "return {text};").unwrap();
         }
         // Rust resolves these lexically: every breakable construct shadows
@@ -1881,7 +2747,11 @@ fn statement<'a>(
         Statement::Break => code.push_str("break 'jx_exit;\n"),
         Statement::Continue => code.push_str("continue 'jx_loop;\n"),
         Statement::Evaluate(expr) => {
-            let (_, text) = lower(expr, vars, ctx)?;
+            let (_, text) = if let Expression::MethodCall { method, args } = &expr.kind {
+                lower_method(method, args, expr, vars, ctx, MethodUse::Discard)?
+            } else {
+                lower(expr, vars, ctx)?
+            };
             code.push_str(&format!("let _ = {text};\n"));
         }
         Statement::Print(args) if args.is_empty() => code.push_str("println!();\n"),
@@ -1956,6 +2826,777 @@ mod tests {
         let graph =
             ModuleGraph::from_program(program, "test.jx", Path::new(""), |_| false).unwrap();
         generate(&graph)
+    }
+
+    #[test]
+    fn specializations_are_shared_by_argument_types_not_call_order() {
+        let code = generate_source(
+            r#"
+            fn add(a, b) => a + b
+            print(add(1, 2), add("a", "b"), add(b: 4, a: 3), add("甲", "乙"))
+        "#,
+        )
+        .unwrap();
+        assert_eq!(code.matches("fn m0_f").count(), 2);
+        assert!(code.contains("mut v0: i32, mut v1: i32) -> i32"));
+        assert!(code.contains("mut v0: Rc<str>, mut v1: Rc<str>) -> Rc<str>"));
+        assert!(code.contains("v0.clone().checked_add(v1.clone())"));
+        assert!(code.contains("str_concat(&(v0.clone()), &(v1.clone()))"));
+    }
+
+    #[test]
+    fn specialization_limits_are_per_declaration_and_fail_before_rustc() {
+        let mut source = String::from("fn id(x) => x; fn other(x) => x; other(false);");
+        for i in 1..=64 {
+            writeln!(source, "id([{}1]);", "1,".repeat(i - 1)).unwrap();
+        }
+        generate_source(&source).unwrap();
+        source.push_str("id(true)");
+        let err = generate_source(&source).unwrap_err();
+        assert!(
+            err.error
+                .message
+                .contains("specialization limit exceeded for 'id'")
+        );
+    }
+
+    #[test]
+    fn named_calls_keep_source_order_and_bind_constructor_and_tail_slots() {
+        let code = generate_source(
+            r#"
+            fn walk(n: i32, middle: i32 = 3, items: i32[] = []): Pair {
+                return n === 0 ? Pair(items: items, x: n) : walk(items: [], n: n - 1);
+            }
+            class Pair(x: i32, weight: i32 = 1, items: i32[] = [])
+            print(walk(items: [], n: 2).x);
+            "#,
+        )
+        .unwrap();
+        assert!(code.contains(
+            "let (arg0,arg1,) = (v2.clone(),v0.clone(),); m0_f1(env,arg1,None,Some(arg0))"
+        ));
+        assert!(code.contains("let (arg0,arg1,) = (DynArray::<i32>::new(vec![]),check("));
+        assert!(code.contains("Tail0::F0(arg1,None,Some(arg0))"));
+        assert!(code.contains("m0_f0(env,arg1,None,Some(arg0))"));
+    }
+
+    fn generate_importing(
+        lib: crate::syntax::Program,
+        entry: crate::syntax::Program,
+    ) -> ModuleResult<String> {
+        let target = Path::new("lib.jx").to_path_buf();
+        generate(&ModuleGraph {
+            modules: vec![
+                Module {
+                    path: Some(target.clone()),
+                    source: "lib.jx".into(),
+                    imports: vec![],
+                    exports: lib.exports,
+                    parents: Default::default(),
+                    interfaces: Default::default(),
+                    implements: Default::default(),
+                    components: Default::default(),
+                    forwards: Default::default(),
+                    hidden: Default::default(),
+                    body: lib.body,
+                },
+                Module {
+                    path: None,
+                    source: "test.jx".into(),
+                    imports: vec![crate::module::Import {
+                        target,
+                        names: entry.imports.into_iter().next().unwrap().names,
+                    }],
+                    exports: entry.exports,
+                    parents: Default::default(),
+                    interfaces: Default::default(),
+                    implements: Default::default(),
+                    components: Default::default(),
+                    forwards: Default::default(),
+                    hidden: Default::default(),
+                    body: entry.body,
+                },
+            ],
+        })
+    }
+
+    #[test]
+    fn imported_class_alias_is_both_a_type_and_a_constructor() {
+        let lib = parse("export class Pair(x: i32, items: i32[] = [])").unwrap();
+        let entry = parse(
+            r#"
+            import {Pair as Alias} from './lib.jx';
+            fn make(): Alias { return Alias(7, items: []); }
+            const value: Alias = make();
+            print(value.x);
+            "#,
+        )
+        .unwrap();
+        let code = generate_importing(lib, entry).unwrap();
+        assert!(code.contains("fn m1_f1(env: &Env) -> S0"));
+        assert!(code.contains("m0_f0(env,arg0,Some(arg1))"));
+    }
+
+    #[test]
+    fn strict_class_fields_and_builtin_arguments_are_checked() {
+        for (source, message) in [
+            (
+                "class Pair(x, y: i32 = 1)",
+                "strict AOT requires explicit types for all fields of class 'Pair'",
+            ),
+            (
+                "String(value: 1);",
+                "String does not accept named arguments",
+            ),
+            (
+                "struct Pair { x: i32 }\nPair(x: 1);",
+                "unknown function 'Pair' in strict AOT",
+            ),
+        ] {
+            assert_eq!(generate_source(source).unwrap_err().error.message, message);
+        }
+    }
+
+    #[test]
+    fn resolved_method_signatures_do_not_reorder_global_initialization() {
+        let code = generate_source(
+            r#"
+            class Box(x: i32) { read(ignored: i32): i32 => x }
+            const value = box.read(later)
+            const box = Box(7)
+            const later = value
+            "#,
+        )
+        .unwrap();
+        assert!(code.contains("fn m0_f1(env: &Env, mut v0: S0, mut v1: i32) -> i32"));
+        // Inferring types must not reorder initialization or skip the read.
+        let init = code.split_once("fn init_m0").unwrap().1;
+        assert!(init.starts_with("(env: &Env) {\nlet value = m0_f1(env,get_global(&env.g1"));
+        assert!(init.contains("get_global(&env.g2"));
+    }
+
+    #[test]
+    fn methods_without_values_are_statement_only() {
+        let code = generate_source(
+            r#"
+            class Counter(x: i32 = 0) {
+                add(n = 1) { if n == 0 { return; } x += n }
+                get() => x
+            }
+            const c = Counter()
+            c.add(); c.add(n: 2); print(c.get())
+            "#,
+        )
+        .unwrap();
+        assert_eq!(code.matches(") -> () {").count(), 2);
+        assert!(code.contains("return ();"));
+        for (source, expected) in [
+            (
+                "class C { run() {} }\nprint(C().run())",
+                "does not return a value",
+            ),
+            (
+                "class C { run() => undefined }\nconst x = C().run()",
+                "does not return a value",
+            ),
+            (
+                "class C { run(b: bool) { if b { return 1 } return undefined } }\nC().run(true)",
+                "does not support undefined",
+            ),
+            (
+                "fn run() {}\nrun()",
+                "requires a value on every return path",
+            ),
+            ("class C\nC().push(1)", "unknown method 'push'"),
+            (
+                "struct C {}\nC {}.push(1)",
+                "method 'push' requires an array",
+            ),
+        ] {
+            let err = generate_source(source).unwrap_err();
+            assert!(
+                err.error.message.contains(expected),
+                "{}",
+                err.error.message
+            );
+        }
+    }
+
+    #[test]
+    fn deep_method_chains_lower_each_receiver_once() {
+        let chain = ".same()".repeat(NESTING_LIMIT - 1);
+        let source =
+            format!("class C {{ same(): C => this }}\nconst c = C();\nconst end = c{chain};");
+        let code = generate_source(&source).unwrap();
+        assert_eq!(code.matches("m0_f1(env,").count(), NESTING_LIMIT - 1);
+    }
+
+    #[test]
+    fn method_tail_cycle_can_reenter_an_importing_module() {
+        let lib = parse("export fn bounce(x, n: i32): i32 => x.run(n)").unwrap();
+        let entry = parse(
+            r#"
+            import {bounce} from './lib.jx';
+            class Runner { run(n: i32): i32 => n == 0 ? n : bounce(this, n - 1) }
+            print(Runner().run(500000));
+            "#,
+        )
+        .unwrap();
+        let code = generate_importing(lib, entry).unwrap();
+        assert!(code.contains("return Tail0::F2(v0.clone(),v1.clone());"));
+        assert!(code.contains("else { Tail0::F3(v0.clone(),check("));
+        assert!(code.contains("Self::F2(v0,v1) => m1_step2(env,v0,v1)"));
+        assert!(code.contains("Self::F3(v0,v1) => m0_step3(env,v0,v1)"));
+    }
+
+    fn generate_linked(path: &Path) -> ModuleResult<String> {
+        let mut graph = ModuleGraph::from_file(path)?;
+        crate::inheritance::link_graph(&mut graph)?;
+        generate(&graph)
+    }
+
+    #[test]
+    fn inheritance_keeps_identity_lexical_super_and_cross_module_tail_calls() {
+        let fixture = crate::module::tests::Fixture::new();
+        fixture.write("seed.jx", "export class Seed(n: i32)");
+        fixture.write(
+            "base.jx",
+            r#"
+            import {Seed as S} from './seed.jx'
+            let count = 0
+            fn bump(delta: i32): i32 { count += 1; return delta + count }
+            fn seed(): S => S(bump(4))
+            class Private(x: i32 = bump(5))
+            export class Root(value: S = seed(), local: Private = Private(), seen: i32 = count) {
+                speak(prefix: string = "r"): string => prefix + String(value.n)
+                chain(n: i32 = bump(5)): Root { value.n += n; return this }
+                dispatch(): string => speak()
+                step(n: i32, sum: i32 = 0): i32 => n == 0 ? sum : bounce(sum: sum + 1, n: n - 1)
+                bounce(n: i32, sum: i32 = 0): i32 => step(n, sum)
+            }
+            "#,
+        );
+        fixture.write(
+            "middle.jx",
+            r#"
+            import {Root as Alias} from './base.jx'
+            export class Mid : Alias {
+                override speak(prefix: string = "m"): string => super.speak(prefix: prefix) + "M"
+                override bounce(n: i32, sum: i32 = 0): i32 => super.bounce(n, sum: sum)
+            }
+            "#,
+        );
+        let source = fixture.write(
+            "main.jx",
+            r#"
+            import {Root as Animal} from './base.jx'
+            import {Mid as Parent} from './middle.jx'
+            class Dog(extra: i32 = 7) : Parent {
+                override speak(prefix: string = "d"): string => super.speak(prefix: prefix) + "D"
+            }
+            fn greet(who: Animal, suffix: string = "!") => who.dispatch() + suffix
+            fn prefer(who: Animal = Dog()): Animal => who
+            const dog: Animal = Dog()
+            const same = dog.chain(n: 2)
+            print(dog === same, dog.value.n, same.extra, dog.local.x, dog.seen)
+            print(greet(same), greet(Animal()), prefer().extra, prefer(dog) === dog, dog.step(200000))
+            "#,
+        );
+        let code = generate_linked(&source).unwrap();
+        let executable = fixture.0.join("app");
+        build(&code, &executable).unwrap();
+        let output = Command::new(executable).output().unwrap();
+        assert!(output.status.success(), "{:?}", output);
+        assert_eq!(output.stdout, b"true 7 7 7 2\nd7MD! r7! 7 true 200000\n");
+    }
+
+    #[test]
+    fn inheritance_infers_unannotated_overrides_and_omitted_defaults() {
+        let fixture = crate::module::tests::Fixture::new();
+        let source = fixture.write(
+            "inferred.jx",
+            r#"
+            class Base { repeat(value = "B") => value + value }
+            class Derived : Base { override repeat(value = "D") => value + value }
+            print(Derived().repeat(), Derived().repeat(value: 2))
+            "#,
+        );
+        let code = generate_linked(&source).unwrap();
+        assert!(code.contains("v1.clone().checked_add(v1.clone())"));
+        assert!(code.contains("str_concat(&(v1.clone()), &(v1.clone()))"));
+    }
+
+    #[test]
+    fn copied_defaults_at_equal_positions_keep_distinct_specializations() {
+        let fixture = crate::module::tests::Fixture::new();
+        fixture.write(
+            "base.jx",
+            "export fn id(x) => x\nexport class Base(text: string = id('base'))",
+        );
+        let source = fixture.write(
+            "main.jx",
+            "import {Base, id} from './base.jx'\nclass Derived(num: i32 =         id(17)) : Base\nprint(Derived())",
+        );
+        let mut graph = ModuleGraph::from_file(&source).unwrap();
+        crate::inheritance::link_graph(&mut graph).unwrap();
+        let [_, ctor, ..] = graph.modules[1].body.as_slice() else {
+            panic!()
+        };
+        let Statement::Function(_, params, ..) = &ctor.kind else {
+            panic!()
+        };
+        assert_eq!(
+            params[0].default.as_ref().unwrap().pos,
+            params[1].default.as_ref().unwrap().pos
+        );
+        generate(&graph).unwrap();
+    }
+
+    #[test]
+    fn inheritance_joins_parent_layouts_and_rejects_inferred_override_conflicts() {
+        let fixture = crate::module::tests::Fixture::new();
+        let source = fixture.write(
+            "mixed.jx",
+            "class A\nclass B : A\nfn pick(flag: bool): A => flag ? A() : B()\nprint(pick(true))",
+        );
+        let code = generate_linked(&source).unwrap();
+        assert!(code.contains("enum Poly {"));
+        assert!(code.contains("Poly::S0(m0_f0(env,"));
+        assert!(code.contains("Poly::S1(m0_f1(env,"));
+
+        let source = fixture.write(
+            "override.jx",
+            "class A { f() => 1 + 2 }\nclass B : A { override f() => 'x' + 'y' }",
+        );
+        let error = generate_linked(&source).unwrap_err().error;
+        assert_eq!(error.pos.line, 2);
+        assert!(
+            error
+                .message
+                .contains("incompatible return type for override 'f'")
+        );
+    }
+
+    fn run_linked(path: &Path) -> process::Output {
+        let code = generate_linked(path).unwrap();
+        let executable = path.with_extension("aot");
+        build(&code, &executable).unwrap();
+        Command::new(executable).output().unwrap()
+    }
+
+    #[test]
+    fn composition_dispatch_preserves_component_identity_and_callee_signatures() {
+        let fixture = crate::module::tests::Fixture::new();
+        fixture.write(
+            "engine.jx",
+            r#"
+            let counter = 0
+            fn next():i32 { counter += 1; return counter }
+            export interface Meter { read(scale:i32):i32; plus(amount:i32):i32 }
+            export class Engine(power:i32 = next()) {
+                read(scale:i32):i32 => power * scale
+                plus(amount) => power + amount
+                adjust(delta:i32 = next(), extra:i32 = 0) { power += delta + extra }
+                identity() => this
+                sum([a,b]:[i32;2], bonus:i32 = next()):i32 => a + b + power + bonus
+            }
+            export class Turbo(tag:string = "T") : Engine { override read(scale:i32):i32 => 900 }
+            "#,
+        );
+        let source = fixture.write(
+            "main.jx",
+            r#"
+            import {Engine as Motor, Meter, Turbo} from './engine.jx'
+            class Deck(name:string, ...Motor as engine) : Meter {
+                set(p:i32) { engine.power = p }
+            }
+            class Shell(...Deck("inside"))
+            class Wrapped(...Turbo)
+            class WrappedChild : Wrapped { override identity() => super.identity() }
+            class Car(extra:i32) : Deck {
+                override read(scale:i32):i32 => super.read(scale) + 100
+            }
+            let trace = 0
+            fn mark(n:i32):i32 { trace = trace*10+n; return n }
+            fn get():Shell { trace = trace*10+3; return shell }
+            const a = Deck("a")
+            const b = Car("b",7)
+            const shell = Shell()
+            const bases:Deck[] = [a,b]
+            const meters:Meter[] = [a,b]
+            const snapshot = shell.identity()
+            print(a.read(2), b.read(2), bases[1].read(2), meters[0].read(2), meters[1].read(2))
+            print(meters[1].plus(amount:4), shell.read(2), shell.plus(4))
+            get().adjust(extra:mark(2), delta:mark(1))
+            bases[1].adjust()
+            print(trace, shell.sum([1,2]), b.read(2), snapshot.power)
+            bases[0].set(8)
+            print(shell.identity() === snapshot, a.identity() === snapshot, a.read(1))
+            print(a,b,shell,bases)
+            const wrapped = WrappedChild()
+            print(wrapped.read(1), wrapped.identity().tag)
+            "#,
+        );
+        let out = run_linked(&source);
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(out.stdout, b"2 104 104 2 104\n6 6 7\n321 14 112 6\ntrue false 8\nDeck {name: a} Car {name: b, extra: 7} Shell {} [Deck {name: a}, Car {name: b, extra: 7}]\n900 T\n");
+    }
+
+    #[test]
+    fn composition_override_results_use_the_exact_component_receiver() {
+        let fixture = crate::module::tests::Fixture::new();
+        let source = fixture.write(
+            "override.jx",
+            r#"
+            class Core { identity() => this }
+            class Exact : Core
+            class Outer(...Exact)
+            class Derived : Outer { override identity() => Core() }
+            "#,
+        );
+        let error = generate_linked(&source).unwrap_err().error;
+        assert!(
+            error
+                .message
+                .contains("incompatible return type for override 'identity'"),
+            "{error:?}"
+        );
+    }
+
+    #[test]
+    fn composition_direct_and_virtual_tail_steps_project_the_receiver() {
+        let fixture = crate::module::tests::Fixture::new();
+        let source = fixture.write(
+            "tail.jx",
+            r#"
+            interface Step { go(steps:Step[], n:i32):i32 }
+            fn again(steps:Step[], n:i32):i32 => steps[0].go(n:n, steps:steps)
+            fn direct(outer:Outer, n:i32):i32 => outer.run(outer,n)
+            class Core {
+                go(steps:Step[], n:i32):i32 => n==0 ? 23 : again(steps,n-1)
+                run(outer:Outer, n:i32):i32 => n==0 ? 42 : direct(outer,n-1)
+            }
+            class Mid(...Core)
+            class Outer(...Mid) : Step
+            const steps:Step[] = [Outer()]
+            print(again(steps,200000), direct(Outer(),200000))
+            "#,
+        );
+        let out = run_linked(&source);
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(out.stdout, b"23 42\n");
+    }
+
+    #[test]
+    fn composition_hidden_fields_remain_cycle_edges_but_require_constructors() {
+        let fixture = crate::module::tests::Fixture::new();
+        let source = fixture.write(
+            "cycle.jx",
+            r#"
+            class Engine(owners:Car[] = []) { add(owner:Car) { owners.push(owner) } }
+            class Car(n:i32 = 1, ...Engine)
+            const car = Car()
+            car.add(car)
+            "#,
+        );
+        let out = run_linked(&source);
+        assert!(!out.status.success(), "{out:?}");
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("would create a cycle"),
+            "{out:?}"
+        );
+        for statement in [
+            "const value = Car {}",
+            "fn f(x = Child { n: 1 }) => x\nf(1)",
+        ] {
+            let source = fixture.write(
+                "literal.jx",
+                &format!(
+                    "class Engine\nclass Car(n:i32, ...Engine)\nclass Child : Car\n{statement}"
+                ),
+            );
+            let message = generate_linked(&source).unwrap_err().error.message;
+            assert!(message.contains("requires constructor call"), "{message}");
+            assert!(!message.contains("#component:"), "{message}");
+        }
+    }
+
+    #[test]
+    fn composition_forwarding_handles_the_maximum_component_depth() {
+        let fixture = crate::module::tests::Fixture::new();
+        let mut text = String::from("class C0 { value():i32 => 11 }\n");
+        for i in 1..NESTING_LIMIT {
+            writeln!(text, "class C{i}(...C{})", i - 1).unwrap();
+        }
+        writeln!(text, "print(C{}().value())", NESTING_LIMIT - 1).unwrap();
+        let source = fixture.write("depth.jx", &text);
+        let out = run_linked(&source);
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(out.stdout, b"11\n");
+    }
+
+    #[test]
+    fn interface_parameters_specialize_direct_calls_but_keep_runtime_dispatch() {
+        let fixture = crate::module::tests::Fixture::new();
+        let source = fixture.write(
+            "speakers.jx",
+            r#"
+            interface I { value():i32 }
+            class A:I { value()=>1 }
+            class B:I { value()=>2 }
+            fn read(x:I):i32=>x.value()
+            let xs:I[]=[A(),B()]
+            print(read(A()),read(xs[1]))
+        "#,
+        );
+        let code = generate_linked(&source).unwrap();
+        // A and B contribute one constructor and method each. The original
+        // read accepts a tagged value; the specialized read calls A directly.
+        let body = |id| {
+            code.split_once(&format!("fn m0_f{id}(env: &Env,"))
+                .unwrap()
+                .1
+                .split_once("\n}")
+                .unwrap()
+                .0
+        };
+        assert!(body(4).contains("v0: Poly") && body(4).contains("dispatch0("));
+        assert!(body(5).contains("v0: S1") && body(5).contains("m0_f1("));
+        assert!(!body(5).contains("dispatch"));
+    }
+
+    #[test]
+    fn nominal_collections_keep_identity_across_interfaces_parents_and_fields() {
+        let fixture = crate::module::tests::Fixture::new();
+        let source = fixture.write(
+            "mixed.jx",
+            r#"
+            interface Label { label(a:i32, b:i32):string }
+            class Base(n:i32) : Label { label(a,b) => `B${n+a+b}` }
+            class Derived : Base { label(a,b) => `D${n+a+b}` }
+            class Plain(n:i32)
+            class Other : Plain, Label { label(a,b) => `O${n+a+b}` }
+            class Extra : Plain, Label { label(a,b) => `E${n+a+b}` }
+            class Holder(value:Label, parents:Base[])
+            let trace = 0
+            fn mark(n:i32):i32 { trace = trace*10+n; return n }
+            fn from(flag:bool):Label => flag ? Other(3) : Extra(4)
+            fn read(items:Label[]):string => items[0].label(b:mark(2), a:mark(1))
+            fn fixed(items:[Label;2]):string => items[1].label(0,0)
+            fn replace(x:Base):Base { x = Derived(x.n+1); return x }
+            const child = Derived(10)
+            const inferred = [child, Other(20)]
+            print(inferred[1].label(0,0))
+            const box = Holder(child, [Base(1),child])
+            let items:Label[] = [child, Other(20)]
+            let current:Label = items[0]
+            print(read(items:items), trace, fixed([Other(0),child]), child === current)
+            current = from(true)
+            items[0] = current
+            print(items.push(from(false)), items.pop().label(0,0), current === items[0])
+            for item, i in items { print(i, item.label(0,0)) }
+            box.parents[1].n += 5
+            print(box.parents[1].label(0,0), child.n, box.value === box.parents[1], box.value)
+            let base:Base = child
+            base = Base(2)
+            box.value = base
+            print(box.value.label(0,0), base, child, replace(base))
+        "#,
+        );
+        let out = run_linked(&source);
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(out.stdout, b"O20\nD13 21 D10 true\n3 E4 true\n0 O3\n1 O20\nD15 15 true Derived {n: 15}\nB2 Base {n: 2} Derived {n: 15} Derived {n: 3}\n");
+    }
+
+    #[test]
+    fn dispatch_links_private_implementations_and_unannotated_ancestor_methods() {
+        let fixture = crate::module::tests::Fixture::new();
+        fixture.write(
+            "base.jx",
+            r#"
+            export interface Work { run(n:i32):i32; copy(): Work }
+            class Ancestor {
+                run(n) => helper(this, n)
+                seed() => 1
+                copy() => Private()
+            }
+            fn helper(x, n:i32):i32 => n + x.seed()
+            class Private : Ancestor, Work { seed() => 5 }
+            export fn value():Work => Private()
+        "#,
+        );
+        let source = fixture.write(
+            "main.jx",
+            r#"
+            import {Work as Job, value} from './base.jx'
+            class Local : Job { run(n) => n * 2; copy() => this }
+            fn run(x:Job, n:i32):i32 => x.copy().run(n:n)
+            const jobs:Job[] = [value(), Local()]
+            for job in jobs { print(run(n:8, x:job)) }
+        "#,
+        );
+        let out = run_linked(&source);
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(out.stdout, b"13\n16\n");
+    }
+
+    #[test]
+    fn parent_dispatch_uses_the_selected_default_and_infers_unannotated_arguments() {
+        let fixture = crate::module::tests::Fixture::new();
+        let source = fixture.write(
+            "main.jx",
+            r#"
+            class A(v:i32) {
+                format(text='A', add:i32=1) => `${text}:${v+add}`
+                set(x:i32) { v = x }
+            }
+            class B : A { format(text='B', add=2) => `${text}:${v+add}` }
+            const values:A[] = [A(5), B(10)]
+            for item in values {
+                print(item.format(add:3), item.format(text:7), item.format())
+                item.set(0)
+            }
+            print(values)
+        "#,
+        );
+        let out = run_linked(&source);
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(
+            out.stdout,
+            b"A:8 7:6 A:6\nB:13 7:12 B:12\n[A {v: 0}, B {v: 0}]\n"
+        );
+    }
+
+    #[test]
+    fn dispatch_codegen_emits_only_referenced_helper_variants() {
+        let fixture = crate::module::tests::Fixture::new();
+        let source = fixture.write(
+            "dispatch.jx",
+            r#"
+            interface Step { go(n:i32):i32; count(n:i32):i32; unused():i32 }
+            class Counter : Step {
+                go(n:i32):i32 {
+                    if n == 0 { return 7 }
+                    const items:Step[] = [this]
+                    return again(items[0], n-1)
+                }
+                count(n:i32):i32 => n==0 ? 9 : count(n-1)
+                unused():i32 => 11
+            }
+            fn again(s:Step, n:i32):i32 => s.go(n)
+            const items:Step[] = [Counter()]
+            print(again(items[0],200000), items[0].count(200000), Counter().unused())
+            "#,
+        );
+        let code = generate_linked(&source).unwrap();
+        let helpers: Vec<_> = code
+            .lines()
+            .filter_map(|line| line.strip_prefix("fn dispatch"))
+            .map(|signature| signature.split_once('(').unwrap().0)
+            .collect();
+        assert_eq!(helpers.len(), 2, "{helpers:?}");
+        assert!(helpers[0].starts_with("0_step"), "{helpers:?}");
+        assert_eq!(helpers[1], "1");
+        let out = run_linked(&source);
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(out.stdout, b"7 9 11\n");
+    }
+
+    #[test]
+    fn polymorphic_calls_preserve_tail_cycles_and_enforce_signatures_before_rustc() {
+        let fixture = crate::module::tests::Fixture::new();
+        let source = fixture.write(
+            "tail.jx",
+            r#"
+            interface Step { go(n:i32):i32 }
+            class Counter : Step { go(n) => n==0 ? 7 : again(this,n-1) }
+            fn again(s:Step, n:i32):i32 => s.go(n)
+            print(again(Counter(),200000))
+        "#,
+        );
+        let out = run_linked(&source);
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(out.stdout, b"7\n");
+        let source = fixture.write(
+            "bad.jx",
+            r#"
+            interface I { get(x:i32):i32 }
+            class A { get(x) => x > 0 }
+            class B : A, I
+        "#,
+        );
+        // This unused implementation still goes through full body lowering.
+        let err = generate_linked(&source).unwrap_err();
+        assert_eq!(err.error.message, "strict AOT expected I32, got Bool");
+        let source = fixture.write(
+            "alias.jx",
+            r#"
+            interface I { label():i32 }
+            class A : I { label() => 1 }
+            const concrete:A[] = [A()]
+            const erased:I[] = concrete
+        "#,
+        );
+        assert!(generate_linked(&source).is_err());
+    }
+
+    #[test]
+    fn for_in_codegen_uses_lazy_cursors_and_finds_tail_calls() {
+        let code = generate_source(
+            r#"
+            class Pair(x: i32, y: i32)
+            fn walk(n: i32): i32 {
+                for x, i in 0..n {
+                    switch (i) {
+                        case 1: continue;
+                        case 2: break;
+                    }
+                    return walk(n - 1);
+                }
+                return 0;
+            }
+            let n = 9;
+            for n in n..10 { n += 1; print(n); }
+            for {x, y: second}, i in [Pair(1, 2)] { print(x, second, i); }
+            let rows: [i32; 2][] = [[1, 2]];
+            for [a, b], i in rows { rows.pop(); i = 10; print(a, b, i); }
+            for c in 'aé😀' { print(c); }
+            print(walk(n));
+            "#,
+        )
+        .unwrap();
+        assert_eq!(code.matches(".enumerate()").count(), 1);
+        assert_eq!(code.matches("i32::try_from(iter_index)").count(), 3);
+        assert_eq!(code.matches("0..iter_source.iter_len()").count(), 2);
+        assert_eq!(code.matches("iter_source.iter_get(iter_index)").count(), 2);
+        assert!(code.contains("for iter_item in iter_source..iter_end"));
+        assert!(code.contains("for iter_item in iter_source.chars()"));
+        assert!(code.contains("return Tail0::F1("));
+        assert!(code.contains("continue 'jx_loop;"));
+        assert!(code.contains("break 'jx_exit;"));
+    }
+
+    #[test]
+    fn for_in_type_diagnostics_point_at_the_source() {
+        for (source, message) in [
+            (
+                "for n in true {}",
+                "for in expects an array, string or i32 range",
+            ),
+            (
+                "for n in 1.0 {}",
+                "for in expects an array, string or i32 range",
+            ),
+            ("for n in 'x'..2 {}", "range endpoints must be i32"),
+            ("for n in 0..false {}", "range endpoints must be i32"),
+            ("for n in 0..2.5 {}", "range endpoints must be i32"),
+        ] {
+            let error = generate_source(source).unwrap_err().error;
+            assert_eq!(error.message, message);
+            assert_eq!((error.pos.line, error.pos.col), (1, 10));
+        }
+        let error = generate_source("for n in [] {}").unwrap_err().error;
+        assert!(error.message.contains("element type for an empty array"));
     }
 
     #[test]
