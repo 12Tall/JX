@@ -1,0 +1,10 @@
+// VM only: mutual tail calls reuse the current frame.
+function even(n: i32): bool {
+    return n === 0 ? true : odd(n - 1);
+}
+
+function odd(n: i32): bool {
+    return n === 0 ? false : even(n - 1);
+}
+
+print(even(1000000));

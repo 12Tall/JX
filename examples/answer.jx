@@ -1,0 +1,7 @@
+// The VM and the native backend should produce the same output.
+function largerInt(a: i32, b: i32): i32 {
+    return a > b ? a : b;
+}
+
+const 答案: i32 = largerInt(6 * 7, 21);
+print("JX", 答案);

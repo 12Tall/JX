@@ -9,11 +9,40 @@
 
 JX 是一门以 JavaScript 语法为基础的语言，也是一个面向系统工具、并发服务和计算任务的独立运行时。目标是让同一个项目既能直接运行动态脚本，也能把类型明确的代码编译为原生机器码。
 
-> **设计阶段 · 首期目标：Linux x86-64 本机。** 目前没有可运行的 `jx`、安装包或性能实测。下文是设计示例，不是已发布的接口。
+> **MVP · Linux x86-64**：目前可以直接执行一小部分 JavaScript 和 JX、使用交互式 REPL，并把静态子集编译为独立的 Linux 可执行文件。尚不兼容完整 ECMAScript 或 Node.js。
+
+## 快速开始
+
+需要 Rust 1.88+、Cargo、本机链接器和 musl 目标标准库。JX 不依赖第三方 Rust 包。若使用 rustup，首次安装目标后即可离线构建：
+
+```sh
+rustup target add x86_64-unknown-linux-musl
+cargo build --release --locked --offline --target x86_64-unknown-linux-musl
+jx=./target/x86_64-unknown-linux-musl/release/jx
+
+"$jx" examples/hello.js             # 你好，世界！ 和 42
+"$jx" run examples/answer.jx        # JX 42
+"$jx" -e 'print(6 * 7)'             # 42
+"$jx" examples/tail.jx              # true：一百万次相互尾调用
+"$jx" build examples/answer.jx -o target/answer --aot=strict
+./target/answer                     # JX 42，无需安装 JX
+```
+
+执行 `"$jx"` 或 `"$jx" repl` 进入交互模式。支持多行函数；错误会报告行列号，已定义的变量在下一次输入时仍然可用。
+
+```text
+> let n: i32 = 21
+> function twice(x: i32): i32 {
+...     return x * 2;
+... }
+> twice(n)
+42
+> .exit
+```
 
 ## 从脚本到原生程序
 
-下面两个函数都返回较大的值。第一个接受动态输入；第二个只接受 `i32`，编译器可以直接生成机器码，无需等待 JIT 预热。
+下面两个函数都返回较大的值。第一个接受动态输入；第二个明确了参数和返回类型，可以用严格 AOT 编译。
 
 ```typescript
 function larger(a, b) {
@@ -25,19 +54,19 @@ function largerInt(a: i32, b: i32): i32 {
 }
 ```
 
-类型标注是可选的。编译器能证明类型和操作语义时，也可以直接编译未标注的代码。对只能从运行时反馈推测类型的代码，JIT 需要检查假设，失效时正确回退。
+### MVP 的边界
 
-### 命令行草案
+- **语法**：UTF-8 源码、中文标识符、`let` / `const`、赋值、算术、比较、`===` / `!==`、三元表达式、`print` 和 `console.log`。函数在顶层声明，函数体目前只支持一条 `return 表达式`。
+- **文件与 REPL**：使用自研栈式字节码 VM。`.js` 的数字使用浮点表示，不能标注类型；`.jx`、REPL 和 `-e` 的十进制整数字面量限于 `i32`。支持 `i32` / `int32`、`f64` / `float64`、`bool`、`string` 的运行时边界检查。
+- **调用**：VM 复用返回类型相同的尾调用帧，普通调用深度上限为 1024。示例见 [相互尾递归](examples/tail.jx)。
+- **严格 AOT**：`build` 共用 JX 前端，生成有类型的 Rust 代码并调用 `rustc` 链接 musl ELF。支持 `i32`、`bool`、字符串常量、局部类型推断和签名完整的函数。只允许调用已定义的非递归函数，不支持捕获全局变量、浮点、除法或字符串拼接。不能编译时直接报错，不回退到 VM。
+- **输出保护**：`-o` 必填，不覆盖已有文件。重复构建时请指定一个新路径。编译阶段需要 `rustc`，生成的程序运行时不需要 `rustc`、JX 或源文件。
 
-```sh
-jx                                    # 进入 REPL
-jx main.js                            # 运行 JavaScript 源文件
-jx main.jx                            # 运行带 JX 扩展的源文件
-jx build main.jx -o app --aot=strict  # 无法静态编译时报告原因
-jx build main.jx -o app --aot=hybrid  # 为动态部分保留必要的运行时
-```
+运行 `cargo test --locked --offline` 可验证 CLI、异常输入、尾调用和 VM / 原生输出一致性。当前版本用于本机可信输入，没有不可信代码隔离能力。
 
-## 设计方向
+## 后续设计方向
+
+以下为完整目标，不是 MVP 已实现的功能清单。JIT、混合 AOT、并发调度与完整标准库仍待实现。
 
 | 领域 | 目标 |
 | --- | --- |
