@@ -1,0 +1,12 @@
+const READ = 0b001;
+const WRITE = 0b010;
+const EXECUTE = 0b100;
+
+let flags = READ | WRITE;
+flags |= EXECUTE;
+flags &= ~WRITE;
+print(flags, (flags & READ) != 0, (flags & WRITE) != 0); // 5 true false
+
+// Extract the high byte without extending the sign bit.
+const color = 0xFF_33_66_99;
+print(color >>> 24, (color >> 16) & 0xFF); // 255 51

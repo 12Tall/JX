@@ -3,14 +3,15 @@
 # 尚未实现的测试名是预留的验收目标。首个未完成阶段的剩余项成为下一步计划。
 
 ["脚本与交互"]
-run_files_in_both_modes = "直接执行 JavaScript 子集与 JX 文件"
+run_jx_files_directly_and_with_run = "直接或通过 run 执行 .jx 文件"
+rejects_non_jx_source_paths = "拒绝 .js 等非 JX 源文件"
 precedence_unicode_and_lazy_branches = "支持中文标识符、表达式优先级和三元表达式按需求值"
 repl_keeps_bindings_across_multiline_functions_and_errors = "REPL 支持多行函数并在出错后保留已有绑定"
 syntax_errors_precede_execution_and_report_source_positions = "执行前报告语法错误及行列位置"
 
 ["函数与数值语义"]
 function_calls_preserve_earlier_values_and_check_returns = "检查函数参数、返回类型和调用栈上的值"
-js_and_jx_do_not_share_integer_overflow_rules = "区分 JS 浮点数语义与 JX 的 i32 溢出检查"
+checks_integer_overflow_and_retains_f64_arithmetic = "检查 i32 运算溢出，保留显式浮点运算"
 tail_calls_reuse_frames_but_non_tail_calls_are_bounded = "验证百万次相互尾调用及普通调用深度上限"
 
 ["严格 AOT 子集"]
@@ -41,6 +42,28 @@ dynamic_arrays_and_method_chains_agree = "支持 T[] 动态数组、push/pop 方
 native_and_vm_agree_on_unicode_string_operations = "支持 Unicode 标量字符串索引、slice、indexOf 与严格 AOT 拼接"
 
 ["结构体、对象与多文件模块"]
-js_object_literals_share_nested_references_and_allow_new_properties = "支持 JS 动态对象字面量、嵌套引用共享与属性读写"
+dynamic_object_literals_share_nested_references_and_allow_new_properties = "在 .jx 中支持动态对象字面量、嵌套引用共享与属性读写"
 jx_structs_preserve_source_evaluation_order_and_nominal_reference_identity = "支持 JX 静态 struct、源码序构造、名义类型与双端引用身份一致"
 jx_module_diamond_matches_standalone_strict_aot = "支持多文件 import/export、菱形依赖单次初始化与严格 AOT 独立编译"
+
+["严格比较、条件与文本格式化"]
+"operators::short_and_long_equality_are_strict_and_evaluate_left_to_right" = "统一长短相等比较及求值顺序"
+"operators::postfix_updates_evaluate_targets_once_and_follow_for_control_flow" = "后缀更新只求值一次，正确处理循环步进"
+requires_boolean_conditions_and_explicit_string_conversion = "布尔条件与字符串显式转换"
+explicit_string_conversion_and_templates_agree_in_evaluation_order = "显式 String 转换、模板插值与副作用顺序"
+
+["默认参数、快速构造与解构"]
+"defaults::typed_defaults_evaluate_in_order_in_the_defining_module" = "在定义模块按需计算默认参数"
+"operators::shorthand_reads_lexical_bindings_in_source_order" = "对象与结构体字段简写"
+"destructuring::strict_aot_matches_vm_for_typed_fields_arrays_and_side_effects" = "按字段或位置解构、改名与交换赋值"
+import_aliases_preserve_live_bindings_types_and_read_only_access = "具名导入别名保留实时绑定、类型身份和只读限制"
+
+["后测循环和多路分支"]
+"control::do_while_runs_body_first_and_tests_only_on_completion_or_continue" = "do…while 先执行循环体，正确处理 continue 和 break"
+"control::switch_dispatch_order_default_fallthrough_scopes_and_equality" = "switch 按严格相等匹配，支持分支贯穿与 default"
+"control::nested_break_and_continue_target_the_correct_construct_and_clean_locals" = "嵌套循环和 switch 正确跳转并清理局部变量"
+
+["整数位运算与数字字面量"]
+"bitwise::integer_literals_and_bitwise_operators_agree_in_vm_and_native" = "二、八、十六进制整数、数字分隔符和七种位运算的 VM / AOT 一致性"
+"bitwise::compound_bitwise_writes_capture_each_target_and_old_value_once" = "六种复合位运算赋值，目标只求值一次"
+"bitwise::shifts_check_counts_only_when_executed_and_preserve_evaluation_order" = "移位次数范围检查、惰性求值和错误定位"

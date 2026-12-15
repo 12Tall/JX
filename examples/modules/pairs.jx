@@ -1,0 +1,5 @@
+export struct Pair { x: i32, y: i32 }
+
+export fn pair(x: i32 = 0, y: i32 = x): Pair {
+    return Pair { x, y };
+}

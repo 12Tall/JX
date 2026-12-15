@@ -1,4 +1,4 @@
-// Dynamic JavaScript subset: numbers use floating-point arithmetic.
+// Shared syntax: JX checks i32 arithmetic; Node.js uses Number.
 function larger(a, b) {
     return a > b ? a : b;
 }

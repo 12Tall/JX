@@ -1,6 +1,6 @@
 //! Interactive input and paged output for the JX REPL.
 use crate::module::ModuleError;
-use crate::syntax::{Mode, parse};
+use crate::syntax::parse;
 use crate::vm::Vm;
 use std::io::{self, BufRead, IsTerminal, Write};
 
@@ -12,15 +12,22 @@ const HELP: &str = concat!(
     "  let n: i32 = 21;  const label = 'answer';\n",
     "  Types: i32 (int32), f64 (float64), bool, string; annotations are optional.\n",
     "  Arrays: [1, 2], i32[] (dynamic), [i32; 2] (fixed), a[0], a.length.\n",
-    "  Dynamic arrays support push(value) and pop().\n",
+    "  Only arrays constrained as T[] support push(value) and pop().\n",
     "  Strings support .length, .slice(start, end), and .indexOf(text).\n",
-    "  Operators: + - * / %, < <= > >=, === !==, !, and test ? yes : no.\n",
-    "  Use = to assign and += -= *= /= %= to update a mutable binding.\n",
+    "  Use String(n) or `answer: ${n}`; string + needs two strings.\n",
+    "  Operators: + - * / %, < <= > >=, == != (strict, like === !==), !, and test ? yes : no.\n",
+    "  Conditions and ! require bool. Updates: += -= *= /= %= and postfix ++ --.\n",
+    "  Integers: 0b1010, 0o755, 0xFF_FF, 1_000. Bitwise (i32): & | ^ ~ << >> >>>.\n",
+    "  Shifts: 0 to 31; >> sign-extends, >>> zero-fills. Updates: &= |= ^= <<= >>= >>>=.\n",
     "  function twice(x: i32): i32 { return x + x; }\n",
-    "  struct Point { x: i32 }  const p = Point { x: 1 };  p.x += 1;\n",
-    "  import { name } from \"./module\"; (relative to the starting directory).\n",
-    "  A .jx module can export fn, function, struct, const, or let declarations.\n",
-    "  Control flow: if/else, while, for, break, continue, and { blocks }.\n",
+    "  struct Point { x: i32 }  fn point(x: i32 = 0): Point { return Point { x }; }\n",
+    "  Dynamic objects: const obj = { label, n };  obj.extra = point();\n",
+    "  const { x: value } = point();  let [a, b] = [1, 2];  [a, b] = [b, a];\n",
+    "  Objects: const obj = { n }; obj.extra = 1; a missing property is undefined.\n",
+    "  import { name } from \"./module\"; loads .jx relative to the starting directory.\n",
+    "  Rename a live import with { name as alias }. Export fn, function, struct, const or let.\n",
+    "  Control flow: if/else, while, do { ... } while (test); for, break, continue.\n",
+    "  switch (x) { case 1: print(x); break; default: print(0); } (falls through without break)\n",
     "  Comments: // to end of line or /* block comment */.\n",
     "  print(label, twice(n)) or console.log(label, twice(n)).\n",
     "  A bare expression displays its value. Bindings persist in this session.\n",
@@ -523,7 +530,7 @@ pub(crate) fn run() -> io::Result<()> {
                 false
             }
         };
-        let result = match parse(&source, Mode::Jx) {
+        let result = match parse(&source) {
             Err(e) if e.incomplete && !eof => continue,
             Err(e) => Err(ModuleError::new("<repl>", e)),
             Ok(program) if terminal.is_some() => {

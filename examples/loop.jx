@@ -1,4 +1,4 @@
-// Same loop as node/tail.js, with a signature for strict AOT.
+// Same loop as tail_loop.jx, with a signature for strict AOT.
 function even(n: i32): bool {
     let isEven = true;
     while (n > 0) {

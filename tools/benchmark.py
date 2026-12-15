@@ -17,12 +17,12 @@ JX = ROOT / "target/x86_64-unknown-linux-musl/release/jx"
 EXAMPLES = ROOT / "examples"
 # Label, JX input, Node input, independently expected stdout.
 CASES = [
-    ("hello · 同一份 JS", "hello.js", "hello.js", "你好，世界！\n42\n"),
+    ("hello · 相同源码", "hello.jx", "hello.jx", "你好，世界！\n42\n"),
     ("answer · 类型化函数", "answer.jx", "node/answer.js", "JX 42\n"),
-    ("fib(28) · 同一份 JS", "fib.js", "fib.js", "317811\n"),
-    ("奇偶判断 · 同一份 JS 循环", "node/tail.js", "node/tail.js", "true\n"),
-    ("奇偶判断 · 类型化循环", "loop.jx", "node/tail.js", "true\n"),
-    ("奇偶判断 · 尾调用 / 循环", "tail.jx", "node/tail.js", "true\n"),
+    ("fib(28) · 相同源码", "fib.jx", "fib.jx", "317811\n"),
+    ("奇偶判断 · 相同循环源码", "tail_loop.jx", "tail_loop.jx", "true\n"),
+    ("奇偶判断 · 类型化循环", "loop.jx", "tail_loop.jx", "true\n"),
+    ("奇偶判断 · 尾调用 / 循环", "tail.jx", "tail_loop.jx", "true\n"),
 ]
 
 
@@ -143,7 +143,7 @@ def markdown(report):
         f"- 每项先校验 1 次，再轮换顺序采样 {report['runs']} 次，逐次校验输出。表中为新进程从启动到退出的耗时中位数，含 I/O；比值小于 1 表示 VM 用时更短。",
         "- 严格 AOT 每轮重新编译（含 rustc 和链接）并首次运行产物。合计列取每轮两段耗时之和的中位数。`—` 表示该示例不支持严格 AOT。",
         "- `hello` 和 `answer` 主要测启动与输出。VM 和 Node.js 均直接运行源码，没有单独的离线编译步骤。",
-        "- `fib(28)` 和 JS 循环各用同一份源码。类型化循环在 JX 中用 i32，Node.js 用 Number；编译器可能优化常量输入，耗时不代表单步开销。",
+        "- `hello`、`fib(28)` 和未标注循环各用同一份源码。整数运算在 JX 中用 i32，Node.js 用 Number；编译器可能优化常量输入，耗时不代表单步开销。",
         "- 奇偶判断的输入均为一百万。只有最后一行比较相互尾调用和循环，不能把该行差异单独归因于引擎。",
         "- 结果只适用于本次环境，不代表常驻进程的稳态吞吐量。",
     ]

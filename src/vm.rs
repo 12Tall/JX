@@ -3,7 +3,8 @@ use crate::lexer::{Pos, Result};
 use crate::module::{Module, ModuleError, ModuleGraph, ModuleResult};
 use crate::scope::Scope;
 use crate::syntax::{
-    Expr, Expression, Mode, Param, Program, RecordKind, Statement, Stmt, TypeRef, parse,
+    Expr, Expression, Param, Pattern, PatternKind, Program, RecordKind, Statement, Stmt, SwitchArm,
+    TypeRef, parse,
 };
 use crate::value::{ArrayConstraintUndo, StructDef, StructId, Type, Value};
 use std::collections::{HashMap, HashSet};
@@ -131,7 +132,9 @@ impl Resolver<'_> {
                 self.expr(yes)?;
                 self.expr(no)?;
             }
-            Expression::Call(_, args) | Expression::Array(args) => self.exprs(args)?,
+            Expression::Call(_, args) | Expression::Array(args) | Expression::Template(args) => {
+                self.exprs(args)?
+            }
             Expression::MethodCall { target, args, .. } => {
                 self.expr(target)?;
                 self.exprs(args)?;
@@ -187,9 +190,10 @@ impl Resolver<'_> {
                 self.ty(&mut param.ty, stmt.pos)?;
                 self.expr(expr)?;
             }
-            Statement::Assign(_, expr) | Statement::Return(expr) | Statement::Evaluate(expr) => {
-                self.expr(expr)?
-            }
+            Statement::DefinePattern(_, _, expr)
+            | Statement::Assign(_, expr)
+            | Statement::Return(expr)
+            | Statement::Evaluate(expr) => self.expr(expr)?,
             Statement::Print(args) => self.exprs(args)?,
             Statement::AssignIndex {
                 target, index, rhs, ..
@@ -204,7 +208,10 @@ impl Resolver<'_> {
             }
             Statement::Function(_, params, result, body) => {
                 for param in params {
-                    self.ty(&mut param.ty, stmt.pos)?;
+                    self.ty(&mut param.ty, param.pos)?;
+                    if let Some(default) = &mut param.default {
+                        self.expr(default)?;
+                    }
                 }
                 self.ty(result, stmt.pos)?;
                 self.statements(body)?;
@@ -218,6 +225,19 @@ impl Resolver<'_> {
             Statement::While(test, body) => {
                 self.expr(test)?;
                 self.statements(body)?;
+            }
+            Statement::DoWhile(test, body) => {
+                self.statements(body)?;
+                self.expr(test)?;
+            }
+            Statement::Switch(value, arms) => {
+                self.expr(value)?;
+                for arm in arms {
+                    if let Some(test) = &mut arm.test {
+                        self.expr(test)?;
+                    }
+                    self.statements(&mut arm.body)?;
+                }
             }
             Statement::For {
                 init,
@@ -250,14 +270,18 @@ enum Op {
     Unary(&'static str),
     Binary(&'static str),
     JumpUnless(usize),
+    JumpCase(usize),
     Jump(usize),
     Truncate(usize),
     Discard,
     Print(usize),
     Fail(String),
+    ToText,
+    JoinText(usize),
     MakeArray(usize),
     MakeStruct(Rc<StructDef>, Vec<(usize, Pos)>),
     MakeObject(Vec<String>),
+    Destructure(PatternKind, Vec<(Option<String>, Pos)>),
     Index,
     ReadIndexForUpdate,
     Property(String),
@@ -278,15 +302,20 @@ enum Op {
 
 type Code = Vec<(Pos, Op)>;
 
-struct Loop {
+struct Control {
     slots: usize,
     breaks: Vec<usize>,
-    continues: Vec<usize>,
+    continues: Option<Vec<usize>>, // Only loops accept continue.
+}
+
+enum LoopTest<'a> {
+    Before(&'a Expr),
+    After(&'a Expr),
 }
 
 struct Compiler<'a> {
     code: Code,
-    loops: Vec<Loop>,
+    controls: Vec<Control>,
     imports: &'a Imports,
 }
 
@@ -294,7 +323,7 @@ impl Compiler<'_> {
     fn new(imports: &Imports) -> Compiler<'_> {
         Compiler {
             code: Vec::new(),
-            loops: Vec::new(),
+            controls: Vec::new(),
             imports,
         }
     }
@@ -308,7 +337,7 @@ impl Compiler<'_> {
     fn patch(&mut self, at: usize) {
         let end = self.code.len();
         match &mut self.code[at].1 {
-            Op::JumpUnless(target) | Op::Jump(target) => *target = end,
+            Op::JumpUnless(target) | Op::JumpCase(target) | Op::Jump(target) => *target = end,
             _ => unreachable!("not a jump"),
         }
     }
@@ -340,6 +369,16 @@ impl Compiler<'_> {
                 self.expr(scope, no, tail);
                 self.patch(end);
                 return;
+            }
+            Expression::Template(parts) => {
+                for part in parts {
+                    self.expr(scope, part, false);
+                    // Snapshot each value before a later interpolation can mutate it.
+                    if !matches!(&part.kind, Expression::Literal(Value::Text(_))) {
+                        self.emit(part.pos, Op::ToText);
+                    }
+                }
+                Op::JoinText(parts.len())
             }
             Expression::Array(elements) => {
                 for elem in elements {
@@ -406,8 +445,18 @@ impl Compiler<'_> {
         self.emit(pos, op);
     }
 
+    fn destructure(&mut self, scope: &Scope, pattern: &Pattern, rhs: &Expr) {
+        self.expr(scope, rhs, false);
+        let reads = pattern
+            .bindings
+            .iter()
+            .map(|b| (b.field.clone(), b.pos))
+            .collect();
+        self.emit(pattern.pos, Op::Destructure(pattern.kind, reads));
+    }
+
     fn block(&mut self, pos: Pos, parent: &Scope, body: &[Stmt]) -> Result<()> {
-        let mut scope = Scope::new(Some(parent), &[], body);
+        let mut scope = Scope::new(Some(parent), body);
         for stmt in body {
             self.statement(&mut scope, stmt)?;
         }
@@ -421,29 +470,76 @@ impl Compiler<'_> {
         &mut self,
         pos: Pos,
         scope: &mut Scope<'a>,
-        test: &Expr,
+        test: LoopTest<'_>,
         step: Option<&'a Stmt>,
         body: &[Stmt],
     ) -> Result<()> {
         let start = self.code.len();
-        self.expr(scope, test, false);
-        let exit = self.emit(pos, Op::JumpUnless(0));
-        self.loops.push(Loop {
+        let mut control = Control {
             slots: scope.slots,
-            breaks: vec![exit],
-            continues: Vec::new(),
-        });
+            breaks: Vec::new(),
+            continues: Some(Vec::new()),
+        };
+        if let LoopTest::Before(test) = test {
+            self.expr(scope, test, false);
+            control.breaks.push(self.emit(pos, Op::JumpUnless(0)));
+        }
+        self.controls.push(control);
         self.block(pos, scope, body)?;
-        let current = self.loops.pop().unwrap();
-        // Both normal completion and continue leave the body scope before the step.
-        for jump in current.continues {
+        let mut current = self.controls.pop().unwrap();
+        // Both normal completion and continue leave the body scope before
+        // the for step or do-while condition.
+        for jump in current.continues.unwrap() {
             self.patch(jump);
         }
         if let Some(step) = step {
             self.statement(scope, step)?;
         }
+        if let LoopTest::After(test) = test {
+            self.expr(scope, test, false);
+            current.breaks.push(self.emit(test.pos, Op::JumpUnless(0)));
+        }
         self.emit(pos, Op::Jump(start));
         for jump in current.breaks {
+            self.patch(jump);
+        }
+        Ok(())
+    }
+
+    fn compile_switch(
+        &mut self,
+        pos: Pos,
+        scope: &Scope,
+        value: &Expr,
+        arms: &[SwitchArm],
+    ) -> Result<()> {
+        // The discriminant stays on the stack only during dispatch. Every
+        // arm starts with the original stack layout, including on fallthrough.
+        self.expr(scope, value, false);
+        let mut entries = Vec::with_capacity(arms.len());
+        for arm in arms {
+            entries.push(arm.test.as_ref().map(|test| {
+                self.expr(scope, test, false);
+                self.emit(test.pos, Op::JumpCase(0))
+            }));
+        }
+        self.emit(pos, Op::Discard);
+        let fallback = self.emit(pos, Op::Jump(0));
+        let mut has_default = false;
+        self.controls.push(Control {
+            slots: scope.slots,
+            breaks: Vec::new(),
+            continues: None,
+        });
+        for (arm, entry) in arms.iter().zip(entries) {
+            has_default |= entry.is_none();
+            self.patch(entry.unwrap_or(fallback));
+            self.block(pos, scope, &arm.body)?;
+        }
+        if !has_default {
+            self.patch(fallback);
+        }
+        for jump in self.controls.pop().unwrap().breaks {
             self.patch(jump);
         }
         Ok(())
@@ -462,6 +558,12 @@ impl Compiler<'_> {
                     self.emit(pos, Op::Cast(p.ty.clone()));
                 }
                 scope.define(&p.name, p.ty.clone(), *mutable);
+            }
+            Statement::DefinePattern(pattern, mutable, rhs) => {
+                self.destructure(scope, pattern, rhs);
+                for binding in &pattern.bindings {
+                    scope.define(&binding.name, Type::Dynamic, *mutable);
+                }
             }
             Statement::Assign(name, expr) => {
                 self.expr(scope, expr, false);
@@ -524,7 +626,13 @@ impl Compiler<'_> {
                     self.patch(end);
                 }
             }
-            Statement::While(test, body) => self.compile_loop(pos, scope, test, None, body)?,
+            Statement::While(test, body) => {
+                self.compile_loop(pos, scope, LoopTest::Before(test), None, body)?;
+            }
+            Statement::DoWhile(test, body) => {
+                self.compile_loop(pos, scope, LoopTest::After(test), None, body)?;
+            }
+            Statement::Switch(value, arms) => self.compile_switch(pos, scope, value, arms)?,
             Statement::For {
                 init,
                 test,
@@ -535,25 +643,36 @@ impl Compiler<'_> {
                     .as_deref()
                     .map(std::slice::from_ref)
                     .unwrap_or_default();
-                let mut header = Scope::new(Some(scope), &[], init);
+                let mut header = Scope::new(Some(scope), init);
                 for stmt in init {
                     self.statement(&mut header, stmt)?;
                 }
-                self.compile_loop(pos, &mut header, test, step.as_deref(), body)?;
+                self.compile_loop(
+                    pos,
+                    &mut header,
+                    LoopTest::Before(test),
+                    step.as_deref(),
+                    body,
+                )?;
                 if header.slots > scope.slots {
                     self.emit(pos, Op::Truncate(scope.slots));
                 }
             }
             Statement::Break | Statement::Continue => {
                 // These jumps bypass every intervening block's normal cleanup.
-                let current = self.loops.last_mut().unwrap();
+                let is_break = matches!(stmt.kind, Statement::Break);
+                let current = self
+                    .controls
+                    .iter_mut()
+                    .rfind(|target| is_break || target.continues.is_some())
+                    .unwrap();
                 if scope.slots > current.slots {
                     self.code.push((pos, Op::Truncate(current.slots)));
                 }
-                let jumps = if matches!(stmt.kind, Statement::Break) {
+                let jumps = if is_break {
                     &mut current.breaks
                 } else {
-                    &mut current.continues
+                    current.continues.as_mut().unwrap()
                 };
                 jumps.push(self.code.len());
                 self.emit(pos, Op::Jump(0));
@@ -582,9 +701,32 @@ fn read_only_import(name: &str, pos: Pos) -> crate::lexer::Error {
 }
 
 struct Function {
-    params: Vec<Param>,
+    params: Vec<Type>,
     result: Type,
     code: Code,
+    // A call jumps directly to its first omitted parameter, or past the
+    // entire prologue for a full-arity call. No sentinel values on the stack.
+    default_entries: Vec<usize>,
+    body_entry: usize,
+}
+
+impl Function {
+    fn entry(&self, name: &str, argc: usize, pos: Pos) -> Result<usize> {
+        let total = self.params.len();
+        if argc == total {
+            return Ok(self.body_entry);
+        }
+        let required = total - self.default_entries.len();
+        if (required..total).contains(&argc) {
+            return Ok(self.default_entries[argc - required]);
+        }
+        let count = if required == total {
+            total.to_string()
+        } else {
+            format!("{required} to {total}")
+        };
+        Err(pos.error(format!("'{name}' expects {count} arguments, got {argc}")))
+    }
 }
 
 struct Binding {
@@ -594,13 +736,12 @@ struct Binding {
 }
 
 type Globals = HashMap<String, Binding>;
-// A named import is an alias to the same name in its defining module. The
-// target must export a local declaration, so aliases never form chains.
-type Imports = HashMap<String, usize>;
+// Local binding -> (defining module, exported name). Exports are local
+// declarations, so even a renamed import needs only one lookup.
+type Imports = HashMap<String, (usize, String)>;
 
 struct Namespace {
     source: String,
-    mode: Mode,
     imports: Imports,
     exports: HashSet<String>,
     functions: HashMap<String, Function>,
@@ -608,10 +749,9 @@ struct Namespace {
 }
 
 impl Namespace {
-    fn new(source: String, mode: Mode) -> Self {
+    fn new(source: String) -> Self {
         Self {
             source,
-            mode,
             imports: Imports::new(),
             exports: HashSet::new(),
             functions: HashMap::new(),
@@ -625,8 +765,11 @@ impl Namespace {
             || self.structs.contains_key(name)
     }
 
-    fn defining_module(&self, module: usize, name: &str) -> usize {
-        self.imports.get(name).copied().unwrap_or(module)
+    fn definition<'a>(&'a self, module: usize, name: &'a str) -> (usize, &'a str) {
+        match self.imports.get(name) {
+            Some((id, exported)) => (*id, exported),
+            None => (module, name),
+        }
     }
 }
 
@@ -651,7 +794,13 @@ pub struct Vm {
 
 impl Default for Vm {
     fn default() -> Self {
-        Self::new(Mode::Jx)
+        Self {
+            modules: vec![Namespace::new("<eval>".into())],
+            globals: vec![Globals::new()],
+            loaded: HashMap::new(),
+            next_struct: 0,
+            next_run: 0,
+        }
     }
 }
 
@@ -664,16 +813,6 @@ struct Frame<'a> {
 }
 
 impl Vm {
-    pub fn new(mode: Mode) -> Self {
-        Self {
-            modules: vec![Namespace::new("<eval>".into(), mode)],
-            globals: vec![Globals::new()],
-            loaded: HashMap::new(),
-            next_struct: 0,
-            next_run: 0,
-        }
-    }
-
     fn run(
         &mut self,
         module: usize,
@@ -726,9 +865,9 @@ impl Vm {
                 Op::Push(v) => stack.push(v.clone()),
                 Op::Local(i) => stack.push(stack[frame.base + i].clone()),
                 Op::Global(name) => {
-                    let module = namespace.defining_module(frame.module, name);
+                    let (module, original) = namespace.definition(frame.module, name);
                     let binding = self.globals[module]
-                        .get(name)
+                        .get(original)
                         .ok_or_else(|| pos.error(format!("unknown variable '{name}'")))?;
                     let value = binding.value.as_ref().ok_or_else(|| {
                         pos.error(format!("cannot access '{name}' before initialization"))
@@ -776,13 +915,34 @@ impl Vm {
                 }
                 Op::Jump(ip) => frame.pc = *ip,
                 Op::JumpUnless(ip) => {
-                    if !stack.pop().unwrap().truthy() {
+                    if !stack.pop().unwrap().boolean(*pos)? {
+                        frame.pc = *ip;
+                    }
+                }
+                Op::JumpCase(ip) => {
+                    let test = stack.pop().unwrap();
+                    if stack.last().unwrap().strict_eq(&test) {
+                        stack.pop();
                         frame.pc = *ip;
                     }
                 }
                 Op::Truncate(slots) => stack.truncate(frame.base + slots),
                 Op::Discard => {
                     stack.pop().unwrap();
+                }
+                Op::ToText => {
+                    let value = stack.pop().unwrap();
+                    stack.push(value.into_text());
+                }
+                Op::JoinText(count) => {
+                    let mut text = String::new();
+                    for value in stack.drain(stack.len() - count..) {
+                        let Value::Text(part) = value else {
+                            unreachable!("template parts are strings")
+                        };
+                        text.push_str(&part);
+                    }
+                    stack.push(Value::Text(text.into()));
                 }
                 Op::MakeArray(count) => {
                     let elements = stack.drain(stack.len() - count..).collect();
@@ -801,6 +961,24 @@ impl Vm {
                     let values = stack.split_off(stack.len() - names.len());
                     stack.push(Value::object(names.clone(), values));
                 }
+                Op::Destructure(kind, reads) => {
+                    let rhs = stack.pop().unwrap();
+                    if !matches!(
+                        (kind, &rhs),
+                        (PatternKind::Array, Value::Array(_))
+                            | (PatternKind::Object, Value::Object(_))
+                    ) {
+                        return Err(pos.error(kind.expected()));
+                    }
+                    for (i, (field, at)) in reads.iter().enumerate() {
+                        let value = if let Some(field) = field {
+                            rhs.property(field, *at)?
+                        } else {
+                            rhs.index(&Value::Number(i as f64), *at)?
+                        };
+                        stack.push(value);
+                    }
+                }
                 Op::Index => {
                     let idx = stack.pop().unwrap();
                     let arr = stack.pop().unwrap();
@@ -816,14 +994,10 @@ impl Vm {
                 }
                 Op::Property(prop) => {
                     let obj = stack.pop().unwrap();
-                    stack.push(obj.property(prop, namespace.mode, *pos)?);
+                    stack.push(obj.property(prop, *pos)?);
                 }
                 Op::ReadPropertyForUpdate(prop) => {
-                    let old =
-                        stack
-                            .last()
-                            .unwrap()
-                            .property_for_update(prop, namespace.mode, *pos)?;
+                    let old = stack.last().unwrap().property_for_update(prop, *pos)?;
                     stack.push(old);
                 }
                 Op::AssignProperty(prop) => {
@@ -847,33 +1021,35 @@ impl Vm {
                 Op::MethodCall { name, argc } => {
                     let args = stack.split_off(stack.len() - argc);
                     let target = stack.pop().unwrap();
-                    stack.push(target.call_method(name, args, namespace.mode, *pos, undo)?);
+                    stack.push(target.call_method(name, args, *pos, undo)?);
                 }
                 Op::Fail(message) => return Err(pos.error(message.clone())),
                 Op::Call { name, argc, tail } => {
-                    let module = namespace.defining_module(frame.module, name);
+                    // A declared function, binding or import shadows the builtin.
+                    if name == "String"
+                        && !namespace.contains(name)
+                        && !self.globals[frame.module].contains_key(name)
+                    {
+                        if *argc != 1 {
+                            return Err(pos.error("String expects one argument"));
+                        }
+                        let value = stack.pop().unwrap();
+                        stack.push(value.into_text());
+                        continue;
+                    }
+                    let (module, original) = namespace.definition(frame.module, name);
                     let f = self.modules[module]
                         .functions
-                        .get(name)
+                        .get(original)
                         .ok_or_else(|| pos.error(format!("unknown function '{name}'")))?;
-                    if f.params.len() != *argc {
-                        return Err(pos.error(format!(
-                            "'{name}' expects {} arguments, got {argc}",
-                            f.params.len()
-                        )));
-                    }
+                    let pc = f.entry(name, *argc, *pos)?;
                     // Do not skip the caller's result check when types differ.
                     let reuse_frame = *tail && f.result == frame.result;
                     if !reuse_frame && callers.len() >= 1024 {
                         return Err(pos.error("call depth exceeded"));
                     }
                     let mut base = stack.len() - argc;
-                    Value::cast_many(
-                        &mut stack[base..],
-                        f.params.iter().map(|p| &p.ty),
-                        *pos,
-                        undo,
-                    )?;
+                    Value::cast_many(&mut stack[base..], f.params[..*argc].iter(), *pos, undo)?;
                     if reuse_frame {
                         stack.drain(frame.base..base);
                         base = frame.base;
@@ -883,7 +1059,7 @@ impl Vm {
                     frame = Frame {
                         code: &f.code,
                         module,
-                        pc: 0,
+                        pc,
                         base,
                         result: f.result.clone(),
                     };
@@ -909,12 +1085,11 @@ impl Vm {
         let Module {
             path,
             source,
-            mode,
             imports,
             exports,
             mut body,
         } = module;
-        let mut namespace = Namespace::new(source, mode);
+        let mut namespace = Namespace::new(source);
         namespace.exports = exports;
         let mut globals = Globals::new();
         let session = path.is_none().then(|| &self.modules[SESSION]);
@@ -933,27 +1108,30 @@ impl Vm {
                 .expect("module graph puts dependencies first");
             let dependency = &self.modules[target];
             for item in import.names {
-                let name = item.name;
-                if session_contains(&name) {
+                if session_contains(&item.name) {
                     return Err(located(
-                        item.pos.error(format!("'{name}' is already defined")),
+                        item.pos
+                            .error(format!("'{}' is already defined", item.name)),
                     ));
                 }
-                if !dependency.exports.contains(&name) {
+                if !dependency.exports.contains(&item.exported) {
                     return Err(located(item.pos.error(format!(
-                        "module '{}' does not export '{name}'",
-                        dependency.source
+                        "module '{}' does not export '{}'",
+                        dependency.source, item.exported
                     ))));
                 }
-                if let Some(def) = dependency.structs.get(&name) {
-                    namespace.structs.insert(name.clone(), Rc::clone(def));
+                if let Some(def) = dependency.structs.get(&item.exported) {
+                    item.check_struct_name().map_err(located)?;
+                    namespace.structs.insert(item.name.clone(), Rc::clone(def));
                 }
-                namespace.imports.insert(name, target);
+                namespace.imports.insert(item.name, (target, item.exported));
             }
         }
         for stmt in &body {
-            if let Some(name) = stmt.kind.declared_name()
-                && session_contains(name)
+            if let Some(name) = stmt
+                .kind
+                .declared_names()
+                .find(|name| session_contains(name))
             {
                 let prefix = if matches!(stmt.kind, Statement::StructDecl(..)) {
                     "struct "
@@ -981,12 +1159,7 @@ impl Vm {
         namespace.structs.extend(structs);
 
         let mut visible_imports = session.map_or_else(Imports::new, |scope| scope.imports.clone());
-        visible_imports.extend(
-            namespace
-                .imports
-                .iter()
-                .map(|(name, &id)| (name.clone(), id)),
-        );
+        visible_imports.extend(namespace.imports.clone());
         let mut init = Compiler::new(&visible_imports);
         for stmt in body {
             let pos = stmt.pos;
@@ -994,7 +1167,24 @@ impl Vm {
                 Statement::StructDecl(..) => {}
                 Statement::Function(name, params, result, body) => {
                     let mut compiler = Compiler::new(&visible_imports);
-                    let mut scope = Scope::new(None, &params, &body);
+                    let required = Param::required_count(&params);
+                    let mut param_scope = Scope::with_params(
+                        params.iter().map(|p| (p.name.as_str(), p.ty.clone())),
+                        required,
+                    );
+                    let mut default_entries = Vec::with_capacity(params.len() - required);
+                    for p in &params[required..] {
+                        let default = p.default.as_ref().unwrap();
+                        default_entries.push(compiler.code.len());
+                        // Each default leaves its value at the next parameter slot.
+                        compiler.expr(&param_scope, default, false);
+                        if p.ty != Type::Dynamic {
+                            compiler.emit(default.pos, Op::Cast(p.ty.clone()));
+                        }
+                        param_scope.initialize_param(&p.name);
+                    }
+                    let body_entry = compiler.code.len();
+                    let mut scope = Scope::new(Some(&param_scope), &body);
                     for inner in &body {
                         compiler.statement(&mut scope, inner).map_err(located)?;
                     }
@@ -1005,9 +1195,11 @@ impl Vm {
                     namespace.functions.insert(
                         name,
                         Function {
-                            params,
+                            params: params.into_iter().map(|p| p.ty).collect(),
                             result,
                             code: compiler.code,
+                            default_entries,
+                            body_entry,
                         },
                     );
                 }
@@ -1022,6 +1214,22 @@ impl Vm {
                             value: None,
                         },
                     );
+                }
+                Statement::DefinePattern(pattern, mutable, rhs) => {
+                    init.destructure(&Scope::default(), &pattern, &rhs);
+                    // Reads ran in source order. Pop the resulting values into
+                    // their untyped global slots; the RHS itself is not a binding.
+                    for binding in pattern.bindings.into_iter().rev() {
+                        init.emit(binding.pos, Op::DefineGlobal(binding.name.clone()));
+                        globals.insert(
+                            binding.name,
+                            Binding {
+                                ty: Type::Dynamic,
+                                mutable,
+                                value: None,
+                            },
+                        );
+                    }
                 }
                 Statement::Evaluate(expr) if echo => {
                     init.expr(&Scope::default(), &expr, false);
@@ -1141,16 +1349,14 @@ impl Vm {
         echo: bool,
         out: &mut impl Write,
     ) -> ModuleResult<()> {
-        let graph =
-            ModuleGraph::from_program(program, source, base, self.modules[SESSION].mode, |path| {
-                self.loaded.contains_key(path)
-            })?;
+        let graph = ModuleGraph::from_program(program, source, base, |path| {
+            self.loaded.contains_key(path)
+        })?;
         self.execute_graph(graph, echo, out)
     }
 
     pub fn eval(&mut self, source: &str, echo: bool, out: &mut impl Write) -> ModuleResult<()> {
-        let program =
-            parse(source, self.modules[SESSION].mode).map_err(|e| ModuleError::new("<eval>", e))?;
+        let program = parse(source).map_err(|e| ModuleError::new("<eval>", e))?;
         let base = if program.imports.is_empty() {
             PathBuf::new()
         } else {
@@ -1166,8 +1372,21 @@ mod tests {
     use crate::module::tests::Fixture;
 
     fn submit(vm: &mut Vm, fixture: &Fixture, source: &str, out: &mut Vec<u8>) -> ModuleResult<()> {
-        let program = parse(source, Mode::Jx).map_err(|e| ModuleError::new("<repl>", e))?;
+        let program = parse(source).map_err(|e| ModuleError::new("<repl>", e))?;
         vm.execute_submission(program, "<repl>", &fixture.0, true, out)
+    }
+
+    #[test]
+    fn repl_destructuring_only_publishes_user_declarations() {
+        let mut vm = Vm::default();
+        let mut out = Vec::new();
+        vm.eval("let [a,b] = [1,2];", true, &mut out).unwrap();
+        vm.eval("[a,b] = [b,a];", true, &mut out).unwrap();
+        assert!(vm.eval("const [c,d] = [3];", true, &mut out).is_err());
+        let globals = &vm.globals[SESSION];
+        assert_eq!(globals.len(), 2);
+        assert!(globals.contains_key("a") && globals.contains_key("b"));
+        assert!(out.is_empty());
     }
 
     #[test]
@@ -1256,12 +1475,12 @@ mod tests {
     #[test]
     fn cross_module_frames_report_the_defining_source() {
         let fixture = Fixture::new();
-        let bad = fixture.write("bad.js", "export function die() {\n  return missing;\n}");
+        let bad = fixture.write("bad.jx", "export function die() {\n  return missing;\n}");
         fixture.write(
-            "proxy.js",
+            "proxy.jx",
             "import {die} from './bad'; export function call() { return die(); }",
         );
-        let entry = fixture.write("main.js", "import {call} from './proxy'; print(call());");
+        let entry = fixture.write("main.jx", "import {call} from './proxy'; print(call());");
         let mut out = Vec::new();
         let err = Vm::default()
             .execute_graph(ModuleGraph::from_file(&entry).unwrap(), false, &mut out)
@@ -1610,8 +1829,8 @@ mod tests {
     }
 
     #[test]
-    fn js_compound_property_update_keeps_target_and_old_value_before_rhs() {
-        let mut vm = Vm::new(Mode::Js);
+    fn dynamic_property_update_keeps_target_and_old_value_before_rhs() {
+        let mut vm = Vm::default();
         let output = run(
             &mut vm,
             r#"

@@ -8,17 +8,16 @@ mod update;
 mod value;
 mod vm;
 
-use module::{ModuleGraph, file_mode};
+use module::ModuleGraph;
 use std::env;
 use std::io;
 use std::path::Path;
 use std::process::ExitCode;
-use syntax::Mode;
 use vm::Vm;
 
 const USAGE: &str = "JX — Linux x86-64 MVP
   jx [repl]                       interactive JX, .exit to quit
-  jx [run] FILE                   run a .js or .jx source file
+  jx [run] FILE                   run a .jx source file
   jx -e SOURCE                    evaluate JX source
   jx build FILE -o OUT [--aot=strict]  compile a static .jx subset (rustc + musl)
   jx update [--check]             update this executable or just check for updates
@@ -48,7 +47,7 @@ _jx() {
                     cur=${cur#=}
                 else
                     words='--aot=strict -o'
-                    if (( COMP_CWORD == 2 )); then files=jx; fi
+                    if (( COMP_CWORD == 2 )); then files=source; fi
                 fi
                 ;;
             run)
@@ -68,8 +67,7 @@ _jx() {
     fi
     if [[ -n $files ]]; then
         while IFS= read -r candidate; do
-            if [[ $files == any || -d $candidate || $candidate == *.jx ||
-                  ( $files == source && $candidate == *.js ) ]]; then
+            if [[ $files == any || -d $candidate || $candidate == *.jx ]]; then
                 COMPREPLY+=("$candidate")
             fi
         done < <(compgen -f -- "$cur")
@@ -100,9 +98,6 @@ fn build(args: &[String]) -> Result<(), String> {
         }
     }
     let output = output.ok_or("build requires -o OUT")?;
-    if file_mode(Path::new(path)) != Some(Mode::Jx) {
-        return Err("strict AOT requires a .jx file".into());
-    }
     let graph = ModuleGraph::from_file(Path::new(path)).map_err(|e| e.to_string())?;
     let code = native::generate(&graph).map_err(|e| e.to_string())?;
     native::build(&code, Path::new(output)).map_err(|e| format!("{output}: {e}"))

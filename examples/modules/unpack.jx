@@ -1,0 +1,9 @@
+import { pair as makePair } from "./pairs";
+
+const { x, y: height } = makePair(7);
+let [a, b] = [x, height + 1];
+[a, b] = [b, a];
+print(`交换后：${a}, ${b}`); // 交换后：8, 7
+
+({ x: a, y: b } = makePair());
+print(a == 0, b == 0); // true true

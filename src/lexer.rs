@@ -36,8 +36,10 @@ impl Pos {
 #[derive(Debug, PartialEq)]
 pub enum Kind {
     Word(String),
-    Number(String),
+    Number(String), // Decimal text, with separators removed.
+    RadixInt(u32),  // Unsigned bit pattern, also used in fixed array lengths.
     Text(String),
+    Template { text: String, tail: bool },
     Symbol(&'static str),
     End,
 }
@@ -53,10 +55,15 @@ struct Lexer<'a> {
     pos: Pos,
 }
 
+fn is_line_break(c: char) -> bool {
+    matches!(c, '\n' | '\r' | '\u{2028}' | '\u{2029}')
+}
+
 impl Lexer<'_> {
     fn bump(&mut self) -> Option<char> {
         let c = self.chars.next()?;
-        if c == '\n' {
+        // Count CRLF once, at the LF.
+        if is_line_break(c) && !(c == '\r' && self.chars.peek() == Some(&'\n')) {
             self.pos.line += 1;
             self.pos.col = 1;
         } else {
@@ -74,10 +81,69 @@ impl Lexer<'_> {
         }
     }
 
-    fn digits(&mut self, text: &mut String) {
-        while self.chars.peek().is_some_and(char::is_ascii_digit) {
-            text.push(self.bump().unwrap());
+    fn digits(&mut self, text: &mut String, radix: u32, mut has_digit: bool) -> Result<bool> {
+        loop {
+            match self.chars.peek().copied() {
+                Some(c) if c.is_digit(radix) => {
+                    has_digit = true;
+                    text.push(self.bump().unwrap());
+                }
+                Some('_') => {
+                    let pos = self.pos;
+                    self.bump();
+                    if !has_digit || !self.chars.peek().is_some_and(|c| c.is_digit(radix)) {
+                        return Err(pos.error("numeric separator must be between digits"));
+                    }
+                }
+                _ => return Ok(has_digit),
+            }
         }
+    }
+
+    fn number(&mut self, first: char, start: Pos) -> Result<Kind> {
+        let radix = match (first, self.chars.peek().copied()) {
+            ('0', Some('b' | 'B')) => 2,
+            ('0', Some('o' | 'O')) => 8,
+            ('0', Some('x' | 'X')) => 16,
+            _ => 10,
+        };
+        if radix != 10 {
+            self.bump(); // Prefix letter.
+            let mut digits = String::new();
+            let has_digit = self.digits(&mut digits, radix, false)?;
+            if let Some(&c) = self.chars.peek()
+                && (c.is_alphanumeric() || c == '$')
+            {
+                return Err(self.pos.error(format!(
+                    "invalid digit {c:?} in base-{radix} integer literal"
+                )));
+            }
+            if !has_digit {
+                return Err(start.error(format!("expected digits after base-{radix} prefix")));
+            }
+            return u32::from_str_radix(&digits, radix)
+                .map(Kind::RadixInt)
+                .map_err(|_| start.error("integer literal outside unsigned 32-bit range"));
+        }
+
+        let mut text = first.to_string();
+        self.digits(&mut text, 10, true)?;
+        if self.take('.') {
+            text.push('.');
+            self.digits(&mut text, 10, false)?;
+        }
+        if self.take('e') || self.take('E') {
+            text.push('e');
+            if self.take('-') {
+                text.push('-');
+            } else {
+                self.take('+');
+            }
+            if !self.digits(&mut text, 10, false)? {
+                return Err(start.error("invalid number: expected exponent digits"));
+            }
+        }
+        Ok(Kind::Number(text))
     }
 
     fn string(&mut self, quote: char, start: Pos) -> Result<Kind> {
@@ -99,6 +165,38 @@ impl Lexer<'_> {
         Err(start.error("unterminated string"))
     }
 
+    // Called just after the opening backtick or a closing interpolation brace.
+    fn template_part(&mut self, pos: Pos) -> Result<Token> {
+        let mut text = String::new();
+        let tail = loop {
+            match self.bump() {
+                Some('`') => break true,
+                Some('$') if self.take('{') => break false,
+                Some('\\') => match self.bump() {
+                    Some('n') => text.push('\n'),
+                    Some('r') => text.push('\r'),
+                    Some('t') => text.push('\t'),
+                    Some(c @ ('\\' | '`' | '$' | '\'' | '"')) => text.push(c),
+                    Some(_) => return Err(pos.error("invalid template escape")),
+                    None => return Err(Self::unfinished_template(pos)),
+                },
+                Some(c) => text.push(c),
+                None => return Err(Self::unfinished_template(pos)),
+            }
+        };
+        Ok(Token {
+            kind: Kind::Template { text, tail },
+            pos,
+        })
+    }
+
+    fn unfinished_template(pos: Pos) -> Error {
+        Error {
+            incomplete: true,
+            ..pos.error("unterminated template literal")
+        }
+    }
+
     fn token(&mut self) -> Result<Token> {
         loop {
             let pos = self.pos;
@@ -111,7 +209,7 @@ impl Lexer<'_> {
             let kind = match c {
                 c if c.is_whitespace() => continue,
                 '/' if self.take('/') => {
-                    while self.bump().is_some_and(|c| c != '\n') {}
+                    while self.bump().is_some_and(|c| !is_line_break(c)) {}
                     continue;
                 }
                 '/' if self.take('*') => {
@@ -130,24 +228,8 @@ impl Lexer<'_> {
                     continue;
                 }
                 '\'' | '"' => self.string(c, pos)?,
-                '0'..='9' => {
-                    let mut text = c.to_string();
-                    self.digits(&mut text);
-                    if self.take('.') {
-                        text.push('.');
-                        self.digits(&mut text);
-                    }
-                    if self.take('e') || self.take('E') {
-                        text.push('e');
-                        if self.take('-') {
-                            text.push('-');
-                        } else {
-                            self.take('+');
-                        }
-                        self.digits(&mut text);
-                    }
-                    Kind::Number(text)
-                }
+                '`' => return self.template_part(pos),
+                '0'..='9' => self.number(c, pos)?,
                 c if c.is_alphabetic() || c == '_' || c == '$' => {
                     let mut name = c.to_string();
                     while self
@@ -171,9 +253,8 @@ impl Lexer<'_> {
                     ':' => ":",
                     '?' => "?",
                     '.' => ".",
-                    '+' | '-' if self.take(c) => {
-                        return Err(pos.error("unsupported increment or decrement operator"));
-                    }
+                    '+' if self.take('+') => "++",
+                    '-' if self.take('-') => "--",
                     '+' if self.take('=') => "+=",
                     '-' if self.take('=') => "-=",
                     '*' if self.take('=') => "*=",
@@ -184,23 +265,41 @@ impl Lexer<'_> {
                     '*' => "*",
                     '/' => "/",
                     '%' => "%",
-                    '>' if self.take('=') => ">=",
-                    '>' => ">",
-                    '<' if self.take('=') => "<=",
-                    '<' => "<",
-                    '=' if self.take('=') => {
-                        if self.take('=') {
-                            "==="
+                    '&' if self.take('=') => "&=",
+                    '|' if self.take('=') => "|=",
+                    '^' if self.take('=') => "^=",
+                    '&' => "&",
+                    '|' => "|",
+                    '^' => "^",
+                    '~' => "~",
+                    '>' if self.take('>') => {
+                        if self.take('>') {
+                            if self.take('=') { ">>>=" } else { ">>>" }
+                        } else if self.take('=') {
+                            ">>="
                         } else {
-                            return Err(pos.error("use === for strict equality"));
+                            ">>"
                         }
                     }
-                    '!' if self.take('=') => {
+                    '>' if self.take('=') => ">=",
+                    '>' => ">",
+                    '<' if self.take('<') => {
                         if self.take('=') {
-                            "!=="
+                            "<<="
                         } else {
-                            return Err(pos.error("use !== for strict inequality"));
+                            "<<"
                         }
+                    }
+                    '<' if self.take('=') => "<=",
+                    '<' => "<",
+                    // Normalize both spellings to the same strict comparison.
+                    '=' if self.take('=') => {
+                        self.take('=');
+                        "==="
+                    }
+                    '!' if self.take('=') => {
+                        self.take('=');
+                        "!=="
                     }
                     '=' => "=",
                     '!' => "!",
@@ -218,12 +317,73 @@ pub fn lex(source: &str) -> Result<Vec<Token>> {
         pos: Pos { line: 1, col: 1 },
     };
     let mut tokens = Vec::new();
+    // Count braces in the token stream, not raw text: strings, comments and
+    // nested templates can each contain braces of their own.
+    let mut interpolations: Vec<(Pos, usize)> = Vec::new();
     loop {
         let tok = lexer.token()?;
-        let end = tok.kind == Kind::End;
+        match (&tok.kind, interpolations.last_mut()) {
+            (Kind::Template { tail: false, .. }, _) => interpolations.push((tok.pos, 0)),
+            (Kind::Symbol("{"), Some((_, depth))) => *depth += 1,
+            (Kind::Symbol("}"), Some((_, 0))) => {
+                tokens.push(tok);
+                interpolations.pop();
+                let part = lexer.template_part(lexer.pos)?;
+                if matches!(part.kind, Kind::Template { tail: false, .. }) {
+                    interpolations.push((part.pos, 0));
+                }
+                tokens.push(part);
+                continue;
+            }
+            (Kind::Symbol("}"), Some((_, depth))) => *depth -= 1,
+            (Kind::End, Some((pos, _))) => return Err(Lexer::unfinished_template(*pos)),
+            (Kind::End, None) => {
+                tokens.push(tok);
+                return Ok(tokens);
+            }
+            _ => {}
+        }
         tokens.push(tok);
-        if end {
-            return Ok(tokens);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bitwise_symbols_use_longest_match() {
+        let tokens = lex("&= & |= | ^= ^ ~ <<= << <= < >>>= >>> >>= >> >= > >>>>= <<<=").unwrap();
+        let symbols: Vec<_> = tokens
+            .iter()
+            .filter_map(|token| match token.kind {
+                Kind::Symbol(op) => Some(op),
+                Kind::End => None,
+                _ => panic!("unexpected token: {token:?}"),
+            })
+            .collect();
+        assert_eq!(
+            symbols,
+            [
+                "&=", "&", "|=", "|", "^=", "^", "~", "<<=", "<<", "<=", "<", ">>>=", ">>>", ">>=",
+                ">>", ">=", ">", ">>>", ">=", "<<", "<="
+            ]
+        );
+    }
+
+    #[test]
+    fn malformed_numbers_report_the_offending_position() {
+        for (source, col, message) in [
+            ("  1__0", 4, "numeric separator"),
+            ("  0b102", 7, "invalid digit '2' in base-2"),
+            ("  0o", 3, "expected digits"),
+            ("  0x1_0000_0000", 3, "unsigned 32-bit range"),
+            ("  1e+", 3, "expected exponent digits"),
+        ] {
+            let error = lex(source).unwrap_err();
+            assert_eq!((error.pos.line, error.pos.col), (1, col), "{source}");
+            assert!(error.message.contains(message), "{source}: {error:?}");
+            assert!(!error.incomplete, "{source}");
         }
     }
 }

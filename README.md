@@ -9,7 +9,7 @@
 
 JX 是一门独立的编程语言，面向系统工具、并发服务和计算任务。它以 JavaScript 的常用写法为起点，按需保留、裁剪和扩展，并借鉴其他语言的类型、错误处理与资源管理机制。目标是用同一套运行时执行动态脚本，把能静态确定的代码编译为原生机器码。
 
-> **MVP · Linux x86-64**：目前可以直接执行一小部分 JavaScript 和 JX、使用交互式 REPL，并把静态子集编译为独立的 Linux 可执行文件。完整兼容 ECMAScript 或 Node.js 不是设计目标。
+> **MVP · Linux x86-64**：当前源码只接受 `.jx` 源文件，可用交互式 REPL，并把静态子集编译为独立的 Linux 可执行文件。完整兼容 ECMAScript 或 Node.js 不是设计目标。
 
 ## 快速开始
 
@@ -37,10 +37,10 @@ rustup target add x86_64-unknown-linux-musl
 cargo build --release --locked --offline --target x86_64-unknown-linux-musl
 jx=./target/x86_64-unknown-linux-musl/release/jx
 
-"$jx" examples/hello.js             # 你好，世界！ 和 42
+"$jx" examples/hello.jx             # 你好，世界！ 和 42
 "$jx" run examples/answer.jx        # JX 42
 "$jx" -e 'print(6 * 7)'             # 42
-"$jx" examples/node/tail.js         # true：与 Node.js 运行同一份循环代码
+"$jx" examples/tail_loop.jx         # true：与 Node.js 运行同一份循环代码
 "$jx" examples/tail.jx              # true：一百万次相互尾调用
 "$jx" build examples/answer.jx -o target/answer --aot=strict
 ./target/answer                     # JX 42，无需安装 JX
@@ -111,16 +111,30 @@ console.log(even(1000000));
 ./target/points                                     # 42 1 true
 ```
 
-`.js` 支持动态对象字面量和属性读写；`.jx` 使用具名 `struct`，也可用 `fn` 声明函数。两种模式都支持同模式的相对路径导入，拒绝循环依赖。详见[语法说明与操作手册](docs/manual.md)。
+当前源码在同一份 `.jx` 中支持动态对象字面量和具名 `struct`，可用 `fn` 或 `function` 声明函数。模块使用相对路径导入，拒绝循环依赖。详见[语法说明与操作手册](docs/manual.md)。
+
+### 源码新特性（v0.1.3 之后）
+
+用默认参数、字段简写和解构声明即可完成对象构造与取值：
+
+```typescript
+struct Point { x: i32, y: i32 }
+fn point(x: i32 = 0, y: i32 = x): Point { return Point { x, y }; }
+const { x, y: height } = point(7);
+print(`坐标：${x}, ${height}`); // 坐标：7, 7
+```
+
+[完整示例](examples/modules/unpack.jx)演示了导入别名 `import { pair as makePair } from "./pairs";` 和数组交换 `[a, b] = [b, a];`。还支持语句级 `i++`、`i--`。`==`、`!=` 是严格比较短写。**迁移注意**：条件必须为布尔值；字符串与其他类型拼接请用模板或 `String(value)`。
 
 ### MVP 的边界
 
 - **语法**：UTF-8 源码、中文标识符、`let` / `const`、赋值、算术及其复合赋值、比较、`===` / `!==`、三元表达式、`print` 和 `console.log`。
-- **控制流**：顶层声明函数，支持多语句函数体、局部变量、块级作用域、`if` / `else`、`while`、`for`、`break`、`continue` 和提前返回。返回表达式须与 `return` 同行。未标注返回类型的函数可用 `return;` 或自然结束，结果为 `undefined`。标注返回类型时必须保证所有路径返回值，循环按可能执行零次处理。
-- **数组与字符串**：支持定长数组 `[T; N]` 与动态数组 `T[]`（`.push(x)`、`.pop()`）、索引读写、复合赋值、`arr.length`。VM / AOT 使用共享引用语义，`const` 限制绑定重赋值而非元素修改；复合索引赋值的目标和下标只求值一次，越界报 `index out of bounds`。VM 拒绝产生循环引用的写入，共享数组持久保存元素类型与定长/动态约束（类型边界先完整验证再提交），接受有限整数浮点索引（含 `-0`），`.js` 下 `.length` 与 `indexOf` 返回 `Number`。字符串支持 Unicode 标量值 `.length`、`s[i]`、`s.slice(start, end)`、`s.indexOf(sub)` 及严格 AOT `Rc<str>` 拼接与内容比较。解析类型/后缀链受 64 层深度保护，深层无环数组迭代格式化和释放。
-- **文件与 REPL**：使用自研栈式字节码 VM。`.js` 的数字使用浮点表示，不能标注类型；`.jx`、REPL 和 `-e` 的十进制整数字面量限于 `i32`。支持 `i32` / `int32`、`f64` / `float64`、`bool`、`string` 的运行时边界检查。
+- **位运算**：`i32` 支持 `&`、`|`、`^`、`~`、`<<`、`>>`、`>>>` 及相应复合赋值。移位次数限 0 到 31。可写 `0b1010`、`0o755`、`0xFF_FF` 和 `1_000_000`。见[标志位示例](examples/flags.jx)。
+- **控制流**：顶层声明函数，支持多语句函数体、局部变量、块级作用域、`if` / `else`、`switch` / `case`、`while`、`do…while`、`for`、`break`、`continue` 和提前返回。返回表达式须与 `return` 同行。未标注返回类型的函数可用 `return;` 或自然结束，结果为 `undefined`。标注返回类型时必须保证所有路径返回值，`while` 和 `for` 按可能执行零次处理，`do…while` 至少执行一次。
+- **数组与字符串**：支持定长数组 `[T; N]` 与动态数组 `T[]`（`.push(x)`、`.pop()`）、索引读写、复合赋值、`arr.length`。VM / AOT 使用共享引用语义，`const` 限制绑定重赋值而非元素修改；复合索引赋值的目标和下标只求值一次，越界报 `index out of bounds`。VM 拒绝产生循环引用的写入，共享数组持久保存元素类型与定长/动态约束（类型边界先完整验证再提交），接受有限整数浮点索引（含 `-0`），`.length` 与 `indexOf` 返回 `i32`。字符串支持 Unicode 标量值 `.length`、`s[i]`、`s.slice(start, end)`、`s.indexOf(sub)` 及严格 AOT `Rc<str>` 拼接与内容比较。解析类型/后缀链受 64 层深度保护，深层无环数组迭代格式化和释放。
+- **文件与 REPL**：使用自研栈式字节码 VM。不再加载 `.js`。`.jx`、REPL 和 `-e` 的十进制整数字面量限于 `i32`，整数运算检查溢出。支持 `i32` / `int32`、`f64` / `float64`、`bool`、`string` 的运行时边界检查。
 - **调用**：VM 复用返回类型相同的尾调用帧，普通调用深度上限为 1024。示例见 [相互尾递归](examples/tail.jx)。
-- **严格 AOT**：`build` 共用 JX 前端，生成有类型的 Rust 代码并调用 `rustc` 链接 musl ELF。支持 `i32`、`bool`、字符串（`Rc<str>` 拼接、内容比较与 Unicode 标量方法）、定长数组 `[T; N]`、动态数组 `T[]`、局部类型推断、签名完整的函数、静态递归与相互递归、分支和 `while` / `for` 循环。可将多个 `.jx` 模块和结构体编译进同一程序，函数可访问定义模块的顶层绑定。条件必须是 `bool`，而 VM 可按真值判断。不支持 `undefined`、浮点、除法或隐式类型拼接。不能编译时直接报错，不回退到 VM。
+- **严格 AOT**：`build` 共用 JX 前端，生成有类型的 Rust 代码并调用 `rustc` 链接 musl ELF。支持 `i32`、`bool`、字符串（`Rc<str>` 拼接、内容比较与 Unicode 标量方法）、定长数组 `[T; N]`、动态数组 `T[]`、局部类型推断、签名完整的函数、静态递归与相互递归、`if` / `switch` 分支和 `while` / `do…while` / `for` 循环。可将多个 `.jx` 模块和结构体编译进同一程序，函数可访问定义模块的顶层绑定。与 VM 一样，条件必须是 `bool`。不支持 `undefined`、浮点、除法或隐式类型拼接。不能编译时直接报错，不回退到 VM。
 - **输出保护**：`-o` 必填，不覆盖已有文件。重复构建时请指定一个新路径。编译阶段需要 `rustc`，生成的程序运行时不需要 `rustc`、JX 或源文件。
 
 运行 `cargo test --locked --offline` 可验证 CLI、异常输入、尾调用和 VM / 原生输出一致性。当前版本用于本机可信输入，没有不可信代码隔离能力。
@@ -135,12 +149,12 @@ python3 tools/benchmark.py --runs 12 --json target/benchmark.json
 
 | 任务 | JX | Node.js | 主要测量内容 |
 | --- | --- | --- | --- |
-| 问候与比较 | [hello.js](examples/hello.js) | 同一份 JS | 启动、解析和输出 |
+| 问候与比较 | [hello.jx](examples/hello.jx) | 同一份源码 | 启动、解析和输出 |
 | 带类型的函数 | [answer.jx](examples/answer.jx) | [answer.js](examples/node/answer.js) | 对照 VM、Node、AOT 编译、AOT 运行及编译加首次运行 |
-| 递归 `fib(28)` | [fib.js](examples/fib.js) | 同一份 JS | 相同算法，1,028,457 次函数调用 |
-| 百万步 JS 循环 | [tail.js](examples/node/tail.js) | 同一份 JS | 相同 `while` 循环、相同输入 |
-| 类型化循环 | [loop.jx](examples/loop.jx) | [tail.js](examples/node/tail.js) | 相同循环，JX 使用 `i32`；AOT 可能优化常量输入 |
-| 百万步尾调用 | [tail.jx](examples/tail.jx) | [tail.js](examples/node/tail.js) | 相互尾调用与等价循环，实现不同，不能直接归因于引擎 |
+| 递归 `fib(28)` | [fib.jx](examples/fib.jx) | 同一份源码 | 相同算法，1,028,457 次函数调用 |
+| 百万步未标注循环 | [tail_loop.jx](examples/tail_loop.jx) | 同一份源码 | 相同 `while` 循环、相同输入 |
+| 类型化循环 | [loop.jx](examples/loop.jx) | [tail_loop.jx](examples/tail_loop.jx) | 相同循环，JX 使用 `i32`；AOT 可能优化常量输入 |
+| 百万步尾调用 | [tail.jx](examples/tail.jx) | [tail_loop.jx](examples/tail_loop.jx) | 相互尾调用与等价循环，实现不同，不能直接归因于引擎 |
 
 严格 AOT 每轮都重新编译，再运行新产物。编译耗时包含 `rustc` 和链接；合计取每轮「编译 + 首次运行」之和的中位数，而不是两个中位数相加。不支持 AOT 的示例显示 `—`。
 

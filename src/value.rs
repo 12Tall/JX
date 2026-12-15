@@ -1,5 +1,4 @@
 use crate::lexer::{Pos, Result};
-use crate::syntax::Mode;
 use std::{
     cell::{Ref, RefCell},
     collections::{HashMap, HashSet},
@@ -628,14 +627,17 @@ impl Value {
         }
     }
 
-    pub fn truthy(&self) -> bool {
+    pub fn boolean(&self, pos: Pos) -> Result<bool> {
         match self {
-            Self::Undefined => false,
-            Self::Bool(b) => *b,
-            Self::Int(n) => *n != 0,
-            Self::Number(n) => *n != 0.0 && !n.is_nan(),
-            Self::Text(s) => !s.is_empty(),
-            Self::Array(_) | Self::Object(_) => true,
+            Self::Bool(b) => Ok(*b),
+            _ => Err(pos.error("expected bool")),
+        }
+    }
+
+    pub fn into_text(self) -> Self {
+        match self {
+            Self::Text(_) => self,
+            _ => Self::Text(self.to_string().into()),
         }
     }
 
@@ -717,23 +719,23 @@ impl Value {
         pos.error(format!("property '{prop}' not found"))
     }
 
-    fn read_field(object: &ObjectRef, prop: &str, mode: Mode, pos: Pos) -> Result<Self> {
+    fn read_field(object: &ObjectRef, prop: &str, pos: Pos) -> Result<Self> {
         let data = object.borrow();
         match data.fields().slot(prop) {
             Some(slot) => Ok(data.values[slot].clone()),
-            None if mode == Mode::Js => Ok(Self::Undefined),
+            None if matches!(data.layout, ObjectLayout::Dynamic(_)) => Ok(Self::Undefined),
             None => Err(Self::missing_property(prop, pos)),
         }
     }
 
-    pub fn property(&self, prop: &str, mode: Mode, pos: Pos) -> Result<Self> {
+    pub fn property(&self, prop: &str, pos: Pos) -> Result<Self> {
         let len = match (self, prop) {
-            (Self::Object(object), _) => return Self::read_field(object, prop, mode, pos),
+            (Self::Object(object), _) => return Self::read_field(object, prop, pos),
             (Self::Array(arr), "length") => arr.borrow().elements.len(),
             (Self::Text(s), "length") => s.chars().count(),
             _ => return Err(Self::missing_property(prop, pos)),
         };
-        Self::length_value(len, mode, pos)
+        Self::length_value(len, pos)
     }
 
     fn property_assignment_target(&self, prop: &str, pos: Pos) -> Result<&ObjectRef> {
@@ -746,8 +748,8 @@ impl Value {
         }
     }
 
-    pub fn property_for_update(&self, prop: &str, mode: Mode, pos: Pos) -> Result<Self> {
-        Self::read_field(self.property_assignment_target(prop, pos)?, prop, mode, pos)
+    pub fn property_for_update(&self, prop: &str, pos: Pos) -> Result<Self> {
+        Self::read_field(self.property_assignment_target(prop, pos)?, prop, pos)
     }
 
     pub fn set_property(
@@ -791,27 +793,23 @@ impl Value {
         Ok(())
     }
 
-    fn length_value(len: usize, mode: Mode, pos: Pos) -> Result<Self> {
-        match mode {
-            Mode::Js => Ok(Self::Number(len as f64)),
-            Mode::Jx => i32::try_from(len)
-                .map(Self::Int)
-                .map_err(|_| pos.error("length out of range")),
-        }
+    fn length_value(len: usize, pos: Pos) -> Result<Self> {
+        i32::try_from(len)
+            .map(Self::Int)
+            .map_err(|_| pos.error("length out of range"))
     }
 
     pub fn call_method(
         &self,
         name: &str,
         mut args: Vec<Self>,
-        mode: Mode,
         pos: Pos,
         undo: &mut ArrayConstraintUndo,
     ) -> Result<Self> {
         let method = match BuiltinMethod::resolve(name, args.len(), pos)? {
             BuiltinMethod::Array(method) => method,
             BuiltinMethod::String(method) => {
-                return self.call_string_method(name, method, &args, mode, pos);
+                return self.call_string_method(name, method, &args, pos);
             }
         };
         let Self::Array(arr) = self else {
@@ -828,17 +826,17 @@ impl Value {
             Some(ArrayKind::Fixed(_)) => {
                 return Err(pos.error(format!("cannot call '{name}' on a fixed-length array")));
             }
-            None if mode == Mode::Jx => {
+            None => {
                 return Err(pos.error(format!("method '{name}' requires a dynamic array (T[])")));
             }
-            _ => {}
+            Some(ArrayKind::Dynamic) => {}
         }
         match method {
             ArrayMethod::Push => {
                 let new_len = len
                     .checked_add(1)
                     .ok_or_else(|| pos.error("length out of range"))?;
-                let result = Self::length_value(new_len, mode, pos)?;
+                let result = Self::length_value(new_len, pos)?;
                 let val = args.pop().unwrap().prepare_array_element(
                     arr,
                     "array push would create a cycle",
@@ -861,7 +859,6 @@ impl Value {
         name: &str,
         method: StringMethod,
         args: &[Self],
-        mode: Mode,
         pos: Pos,
     ) -> Result<Self> {
         let Self::Text(s) = self else {
@@ -894,13 +891,11 @@ impl Value {
                     return Err(pos.error("indexOf expects a string"));
                 };
                 let offset = s.find(sub.as_ref()).map(|byte| s[..byte].chars().count());
-                match (mode, offset) {
-                    (Mode::Js, Some(i)) => Ok(Self::Number(i as f64)),
-                    (Mode::Js, None) => Ok(Self::Number(-1.0)),
-                    (Mode::Jx, Some(i)) => i32::try_from(i)
+                match offset {
+                    Some(i) => i32::try_from(i)
                         .map(Self::Int)
                         .map_err(|_| pos.error("string position out of range")),
-                    (Mode::Jx, None) => Ok(Self::Int(-1)),
+                    None => Ok(Self::Int(-1)),
                 }
             }
         }
@@ -908,7 +903,9 @@ impl Value {
 
     pub fn unary(&self, op: &str, pos: Pos) -> Result<Self> {
         match (op, self) {
-            ("!", v) => Ok(Self::Bool(!v.truthy())),
+            ("!", v) => Ok(Self::Bool(!v.boolean(pos)?)),
+            ("~", Self::Int(n)) => Ok(Self::Int(!n)),
+            ("~", _) => Err(pos.error("bitwise operators require i32 operands")),
             ("-", Self::Int(n)) => n
                 .checked_neg()
                 .map(Self::Int)
@@ -918,17 +915,44 @@ impl Value {
         }
     }
 
+    pub fn strict_eq(&self, rhs: &Self) -> bool {
+        match (self, rhs) {
+            (Self::Int(i), Self::Number(n)) | (Self::Number(n), Self::Int(i)) => {
+                f64::from(*i) == *n
+            }
+            _ => self == rhs,
+        }
+    }
+
     pub fn binary(&self, op: &str, rhs: &Self, pos: Pos) -> Result<Self> {
         use Value::*;
         if matches!(op, "===" | "!==") {
-            let equal = match (self, rhs) {
-                (Int(i), Number(n)) | (Number(n), Int(i)) => f64::from(*i) == *n,
-                _ => self == rhs,
-            };
-            return Ok(Bool(equal == (op == "===")));
+            return Ok(Bool(self.strict_eq(rhs) == (op == "===")));
         }
         if op == "+" && (matches!(self, Text(_)) || matches!(rhs, Text(_))) {
-            return Ok(Text(format!("{self}{rhs}").into()));
+            let (Text(a), Text(b)) = (self, rhs) else {
+                return Err(
+                    pos.error("string concatenation requires two strings; use String(value)")
+                );
+            };
+            return Ok(Text(format!("{a}{b}").into()));
+        }
+        if matches!(op, "&" | "|" | "^" | "<<" | ">>" | ">>>") {
+            let (Int(x), Int(y)) = (self, rhs) else {
+                return Err(pos.error("bitwise operators require i32 operands"));
+            };
+            return Ok(Int(match op {
+                "&" => x & y,
+                "|" => x | y,
+                "^" => x ^ y,
+                _ if (*y as u32) >= i32::BITS => {
+                    return Err(pos.error("shift count must be in 0..31"));
+                }
+                "<<" => x << y,
+                ">>" => x >> y,
+                ">>>" => ((*x as u32) >> y) as i32,
+                _ => unreachable!(),
+            }));
         }
         if let (Int(x), Int(y)) = (self, rhs) {
             let checked = match op {
@@ -1058,7 +1082,6 @@ mod tests {
             row.call_method(
                 "push",
                 vec![Value::Int(1)],
-                Mode::Jx,
                 POS,
                 &mut ArrayConstraintUndo::default(),
             )
@@ -1080,20 +1103,17 @@ mod tests {
         assert_eq!(error.message, "array assignment would create a cycle");
         assert_eq!(children.index(&ZERO, POS).unwrap(), leaf);
         let error = children
-            .call_method("push", vec![root.clone()], Mode::Jx, POS, &mut undo)
+            .call_method("push", vec![root.clone()], POS, &mut undo)
             .unwrap_err();
         assert_eq!(error.message, "array push would create a cycle");
-        assert_eq!(
-            children.property("length", Mode::Jx, POS).unwrap(),
-            Value::Int(1)
-        );
+        assert_eq!(children.property("length", POS).unwrap(), Value::Int(1));
 
         let rhs = Value::array(vec![root.clone()]);
         let error = root
             .set_property("children", rhs.clone(), POS, &mut undo)
             .unwrap_err();
         assert_eq!(error.message, "property assignment would create a cycle");
-        assert_eq!(root.property("children", Mode::Jx, POS).unwrap(), children);
+        assert_eq!(root.property("children", POS).unwrap(), children);
         // The failed write must not constrain the RHS array either.
         rhs.set_index(&ZERO, Value::Bool(true), POS, &mut undo)
             .unwrap();
@@ -1119,29 +1139,21 @@ mod tests {
     }
 
     #[test]
-    fn push_returns_length_for_the_mode_and_stores_the_cast_value() {
+    fn push_returns_i32_length_and_stores_the_cast_value() {
         let mut undo = ArrayConstraintUndo::default();
-        let js = Value::array(vec![]);
-        let jx = Value::array(vec![])
+        let array = Value::array(vec![])
             .cast(&Type::DynArray(Box::new(Type::I32)), POS, &mut undo)
             .unwrap();
-        for (array, mode, length, item) in [
-            (js, Mode::Js, Value::Number(1.0), Value::Number(7.0)),
-            (jx, Mode::Jx, Value::Int(1), Value::Int(7)),
-        ] {
-            assert_eq!(
-                array
-                    .call_method("push", vec![Value::Number(7.0)], mode, POS, &mut undo)
-                    .unwrap(),
-                length,
-            );
-            assert_eq!(
-                array
-                    .call_method("pop", vec![], mode, POS, &mut undo)
-                    .unwrap(),
-                item
-            );
-        }
+        assert_eq!(
+            array
+                .call_method("push", vec![Value::Number(7.0)], POS, &mut undo)
+                .unwrap(),
+            Value::Int(1),
+        );
+        assert_eq!(
+            array.call_method("pop", vec![], POS, &mut undo).unwrap(),
+            Value::Int(7),
+        );
     }
 
     #[test]

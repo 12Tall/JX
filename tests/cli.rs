@@ -5,6 +5,18 @@ use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
+// Keep language suites under one test binary: release.py verifies its complete result.
+#[path = "cli/bitwise.rs"]
+mod bitwise;
+#[path = "cli/control.rs"]
+mod control;
+#[path = "cli/defaults.rs"]
+mod defaults;
+#[path = "cli/destructuring.rs"]
+mod destructuring;
+#[path = "cli/operators.rs"]
+mod operators;
+
 const JX: &str = env!("CARGO_BIN_EXE_jx");
 
 fn jx(args: &[&str]) -> Output {
@@ -33,6 +45,65 @@ fn workspace(name: &str) -> PathBuf {
         PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("{name}-{}", std::process::id()));
     fs::create_dir(&path).unwrap();
     path
+}
+
+struct Project(PathBuf);
+
+impl Project {
+    fn new(case: &str) -> Self {
+        Self(workspace(&format!("language-{case}")))
+    }
+
+    fn write(&self, file: &str, source: &str) {
+        fs::write(self.0.join(file), source).unwrap();
+    }
+
+    fn jx(&self, args: &[&str]) -> Output {
+        jx_in(&self.0, args)
+    }
+
+    fn run(&self, source: &str) -> Output {
+        self.write("main.jx", source);
+        self.jx(&["run", "main.jx"])
+    }
+
+    fn build(&self) -> Output {
+        self.jx(&["build", "main.jx", "--aot=strict", "-o", "app"])
+    }
+
+    fn app(&self) -> Output {
+        Command::new(self.0.join("app"))
+            .env_clear()
+            .output()
+            .unwrap()
+    }
+
+    fn native(&self) -> Output {
+        success(self.build());
+        let output = self.app();
+        fs::remove_file(self.0.join("app")).unwrap();
+        output
+    }
+
+    fn both(&self) -> Output {
+        let vm = self.jx(&["main.jx"]);
+        let native = self.native();
+        assert_eq!(vm.status, native.status);
+        assert_eq!(vm.stdout, native.stdout);
+        assert_eq!(vm.stderr, native.stderr);
+        native
+    }
+
+    fn rejects_build(&self, expected: &str) {
+        failure(self.build(), expected);
+        assert!(!self.0.join("app").exists());
+    }
+}
+
+impl Drop for Project {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
 }
 
 #[test]
@@ -92,17 +163,30 @@ check() {
         return 1
     fi
 }
+check_none() {
+    COMP_WORDS=(jx "$@")
+    COMP_CWORD=$#
+    _jx
+    if (( ${#COMPREPLY[@]} != 0 )); then
+        printf 'Unexpected candidates for %s: %s\n' "$*" "${COMPREPLY[*]}" >&2
+        return 1
+    fi
+}
 check repl re
 check --version --v
 check source.jx sour
-check 'some file.js' run some
+check source.jx run sour
 check source.jx build s
+check_none some
+check_none run some
+check_none build some
 check --aot=strict build source.jx --a
 check --aot=strict build source.jx --aot=str
 check strict build source.jx --aot =
 check strict build source.jx --aot = str
 check -o build source.jx -o
 check source.txt build source.jx -o source.t
+check 'some file.js' build source.jx -o some
 check --check update --
 check bash completions b
 "#,
@@ -268,8 +352,8 @@ fn update_replaces_the_verified_binary_behind_a_symlink() {
 }
 
 #[test]
-fn run_files_in_both_modes() {
-    assert_eq!(success(jx(&["examples/hello.js"])), "你好，世界！\n42\n");
+fn run_jx_files_directly_and_with_run() {
+    assert_eq!(success(jx(&["examples/hello.jx"])), "你好，世界！\n42\n");
     assert_eq!(success(jx(&["run", "examples/answer.jx"])), "JX 42\n");
     failure(
         jx(&["run", "examples/no-such-file.jx"]),
@@ -278,40 +362,54 @@ fn run_files_in_both_modes() {
 }
 
 #[test]
-fn js_and_jx_do_not_share_integer_overflow_rules() {
-    let dir = workspace("numbers");
-    let path = dir.join("in.js");
-    fs::write(&path, "console.log(2147483647 + 1, 1 / -0, 0 / 0);").unwrap();
-    assert_eq!(
-        success(jx(&[path.to_str().unwrap()])),
-        "2147483648 -Infinity NaN\n"
-    );
-    fs::write(&path, "const n: i32 = 3;").unwrap();
-    failure(
-        jx(&[path.to_str().unwrap()]),
-        "type annotations require a .jx file",
-    );
-    failure(jx(&["-e", "print(2147483647 + 1);"]), "overflow");
-    failure(jx(&["-e", "print(-2147483648 - 1);"]), "overflow");
-    failure(jx(&["-e", "print(9007199254740993);"]), "i32");
-    fs::remove_dir_all(dir).unwrap();
+fn rejects_non_jx_source_paths() {
+    let project = Project::new("source-extension");
+    project.write("legacy.js", "export const n = 42; print(n);");
+    symlink("legacy.js", project.0.join("alias.jx")).unwrap();
+    for path in ["legacy.js", "alias.jx"] {
+        for args in [&[path][..], &["run", path], &["build", path, "-o", "app"]] {
+            let output = project.jx(args);
+            assert!(output.stdout.is_empty());
+            failure(output, "expected a .jx file");
+            assert!(!project.0.join("app").exists());
+        }
+    }
+    for (spec, expected) in [
+        ("./legacy.js", "must use the .jx extension"),
+        ("./legacy", "legacy.jx"),
+        ("./alias", "expected a .jx file"),
+    ] {
+        let source = format!("import {{n}} from '{spec}'; print(n);");
+        let vm = project.run(&source);
+        assert!(vm.stdout.is_empty());
+        failure(vm, expected);
+        project.rejects_build(expected);
+        failure(project.jx(&["-e", &source]), expected);
+    }
 }
 
 #[test]
-fn array_and_string_lengths_follow_mode_arithmetic() {
-    let dir = workspace("length-mode");
-    let path = dir.join("length.js");
-    fs::write(
-        &path,
-        r#"console.log([1].length % [].length, "a".length % "".length, "a".length + 2147483647);"#,
-    )
-    .unwrap();
+fn checks_integer_overflow_and_retains_f64_arithmetic() {
+    let project = Project::new("numbers");
+    for source in [
+        "print(2147483647 + 1);",
+        "let n = -2147483648; print(n - 1);",
+    ] {
+        failure(project.run(source), "i32 overflow");
+        failure(jx(&["-e", source]), "i32 overflow");
+    }
+    failure(jx(&["-e", "print(9007199254740993);"]), "i32");
     assert_eq!(
-        success(jx(&[path.to_str().unwrap()])),
-        "NaN NaN 2147483648\n"
+        success(
+            project
+                .run("let n: f64 = 2147483647; print(n + 1, 2147483647.0 + 1, 1 / -0.0, 0 / 0);")
+        ),
+        "2147483648 2147483648 -Infinity NaN\n"
     );
-    fs::remove_dir_all(dir).unwrap();
+}
 
+#[test]
+fn array_and_string_lengths_use_checked_i32_arithmetic() {
     for (source, expected) in [
         ("print([1].length % [].length);", "remainder by zero"),
         (r#"print("a".length % "".length);"#, "remainder by zero"),
@@ -327,7 +425,7 @@ fn precedence_unicode_and_lazy_branches() {
     let source = r#"
         /* Unicode */ let 数: int32 = 8
         数 = 数 - 3 - 1; // left associative
-        print('结果:' + 数, (2 + 3) * 4, 3 + 2 * 4, !false);
+        print('结果:' + String(数), (2 + 3) * 4, 3 + 2 * 4, !false);
         print(数 === 4 ? 42 : missing(), false ? 1 % 0 : 7);
         print(3.0 / 2, 1e-3, 'a\tb');
     "#;
@@ -411,7 +509,7 @@ fn conditionals_and_early_return() {
         }
         print(classify(-8), classify(0), classify(9), hits);
         if (false) { missing(); } else { print(hits); }
-        function log(x) { if (!x) return; print(x); }
+        function log(x) { if (x == 0) return; print(x); }
         print(log(7) === undefined, log(0) === undefined);
         if (true) if (false) print(1); else print(2);
     "#;
@@ -427,7 +525,7 @@ fn conditionals_and_early_return() {
     failure(
         jx(&[
             "-e",
-            "function f(n): bool { if(n) return 3; return true; } f(1);",
+            "function f(n): bool { if(n != 0) return 3; return true; } f(1);",
         ]),
         "bool",
     );
@@ -437,7 +535,7 @@ fn conditionals_and_early_return() {
 
 #[test]
 fn loops_break_and_continue() {
-    assert_eq!(success(jx(&["examples/node/tail.js"])), "true\n");
+    assert_eq!(success(jx(&["examples/tail_loop.jx"])), "true\n");
     let source = r#"
         let sum = 0;
         let i = 0;
@@ -628,7 +726,7 @@ fn for_loop_scope_and_validation() {
         assert!(!exe.exists());
     }
     fs::write(&path, "for (; 1;) break;").unwrap();
-    assert!(success(jx(&[input])).is_empty());
+    failure(jx(&[input]), "expected bool");
     failure(jx(&build), "expected Bool");
     assert!(!exe.exists());
     failure(
@@ -770,7 +868,9 @@ fn repl_help_is_unpaged_and_preserves_the_session() {
         "Syntax",
         "let n: i32",
         "struct Point",
+        "a missing property is undefined",
         "import { name }",
+        "loads .jx",
         "Keyboard shortcuts",
         "PageUp",
         "q (or Ctrl+C)",
@@ -821,7 +921,7 @@ fn syntax_errors_precede_execution_and_report_source_positions() {
         ("print('abc)", "unterminated string"),
         ("/*", "unterminated block comment"),
         ("print(1 % 0)", "remainder by zero"),
-        ("let x = 5 -- 2", "unsupported"),
+        ("let x = 5 -- 2", "standalone statements or for steps"),
         ("function f() { return\n1; }", "same line"),
         (
             "function f(){return 1;} function g(f){return f();} g(0);",
@@ -1238,23 +1338,31 @@ fn vm_dynamic_array_kind_constraints_are_atomic() {
 }
 
 #[test]
-fn js_array_methods_share_aliases_and_reject_cycles() {
-    let dir = workspace("js-array-methods");
-    let path = dir.join("test.js");
+fn dynamic_array_methods_share_aliases_and_reject_cycles() {
+    let dir = workspace("array-method-aliases");
+    let path = dir.join("test.jx");
     let input = path.to_str().unwrap();
     fs::write(
         &path,
-        "let a = []; const alias = a; print(alias.push(12), a.push(a.pop()), a.length, a.pop(), a);",
+        "let a: i32[] = []; const alias = a; print(alias.push(12), a.push(a.pop()), a.length, a.pop(), a);"
     )
     .unwrap();
     assert_eq!(success(jx(&[input])), "1 1 1 12 []\n");
     for (source, error) in [
-        ("let a = []; a.push(a);", "array push would create a cycle"),
         (
-            "let a = []; a.push([[a]]);",
+            "let a: i32[] = []; a.push(a);",
             "array push would create a cycle",
         ),
-        ("let a = []; a.pop();", "cannot pop an empty array"),
+        (
+            "let a: i32[] = []; a.push([[a]]);",
+            "array push would create a cycle",
+        ),
+        ("let a: i32[] = []; a.pop();", "cannot pop an empty array"),
+        (
+            "let a = []; const alias = a; alias.push(1);",
+            "requires a dynamic array (T[])",
+        ),
+        ("let a = [1]; a.pop();", "requires a dynamic array (T[])"),
     ] {
         fs::write(&path, source).unwrap();
         failure(jx(&[input]), error);
@@ -1263,9 +1371,9 @@ fn js_array_methods_share_aliases_and_reject_cycles() {
 }
 
 #[test]
-fn js_object_literals_share_nested_references_and_allow_new_properties() {
-    let dir = workspace("js-objects");
-    let path = dir.join("test.js");
+fn dynamic_object_literals_share_nested_references_and_allow_new_properties() {
+    let dir = workspace("dynamic-objects");
+    let path = dir.join("test.jx");
     let input = path.to_str().unwrap();
     fs::write(
         &path,
@@ -1297,9 +1405,13 @@ fn js_object_literals_share_nested_references_and_allow_new_properties() {
         )
     );
     let exe = dir.join("app");
+    let source =
+        "const x = 1; const obj = { x }; const {x: alias, missing} = obj; print(alias, missing);";
+    assert_eq!(success(jx(&["-e", source])), "1 undefined\n");
+    fs::write(&path, source).unwrap();
     failure(
         jx(&["build", input, "--aot=strict", "-o", exe.to_str().unwrap()]),
-        "strict AOT requires a .jx file",
+        "strict AOT does not support dynamic object literals",
     );
     assert!(!exe.exists());
     for (source, expected) in [
@@ -1312,7 +1424,7 @@ fn js_object_literals_share_nested_references_and_allow_new_properties() {
             "cannot assign to read-only property 'length'",
         ),
         (
-            "let a = []; let o = { a: a }; a.push(o);",
+            "let a: i32[] = []; let o = { a: a }; a.push(o);",
             "array push would create a cycle",
         ),
         (
@@ -1323,8 +1435,14 @@ fn js_object_literals_share_nested_references_and_allow_new_properties() {
             "let o = {}; o.child = { objects: [o] };",
             "property assignment would create a cycle",
         ),
-        ("struct P {}", "struct declarations require a .jx file"),
-        ("let p = P {};", "struct construction requires a .jx file"),
+        (
+            "struct P {} const p = P {}; print(p.missing);",
+            "property 'missing' not found",
+        ),
+        (
+            "struct P {} const p = P {}; p.missing = 1;",
+            "property 'missing' not found",
+        ),
     ] {
         fs::write(&path, source).unwrap();
         failure(jx(&["run", input]), expected);
@@ -1629,10 +1747,6 @@ fn jx_struct_diagnostics_match_and_strict_aot_never_publishes_invalid_programs()
             "if (false) { struct P {} }",
             "structs must be declared at the top level",
         ),
-        (
-            "let p = { x: 1 };",
-            "anonymous object literals are not supported in .jx files",
-        ),
         ("let p = Missing {};", "unknown struct 'Missing'"),
         (
             "struct P { x: i32 } let p = P { x: 1, x: 2 };",
@@ -1758,6 +1872,59 @@ fn jx_in(dir: &Path, args: &[&str]) -> Output {
 }
 
 #[test]
+fn import_aliases_preserve_live_bindings_types_and_read_only_access() {
+    let dir = workspace("import-aliases");
+    let imports = "import {total as n, total as alias, add as inc} from './lib';\nlet total = 99;";
+    let extra = "print(n, inc(4).x, alias, total);";
+    fs::write(
+        dir.join("lib.jx"),
+        "export let total = 0; export function add(x = 2) { total += x; return {x}; }",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("test.jx"),
+        format!("{imports}\nconst p = inc(); print(p.x);\n{extra}"),
+    )
+    .unwrap();
+    assert_eq!(success(jx_in(&dir, &["test.jx"])), "2\n2 4 6 99\n");
+
+    fs::write(dir.join("lib.jx"), "export let total = 0; export struct Point { x: i32 }\nexport fn add(x: i32 = 2): Point { total += x; return Point { x }; }").unwrap();
+    let main = format!(
+        "{imports}\nimport {{Point as P, Point}} from './lib';\nconst p: P = inc(); const copy: Point = p; print(copy == p, P {{x: 3}}.x);\n{extra}"
+    );
+    let (vm, _) = compare_struct_program(&dir, &main);
+    assert_eq!(success(vm), "true 3\n2 4 6 99\n");
+    for (decl, err) in [
+        (
+            "import {total as t} from './lib'; t++;",
+            "read-only import 't'",
+        ),
+        (
+            "import {missing as t} from './lib';",
+            "does not export 'missing'",
+        ),
+        (
+            "import {total as t, add as t} from './lib';",
+            "duplicate import name 't'",
+        ),
+        (
+            "import {total as t} from './lib'; let t = 1;",
+            "'t' is already defined",
+        ),
+        (
+            "import {Point as i32} from './lib';",
+            "'i32' is a built-in type",
+        ),
+    ] {
+        fs::write(dir.join("test.jx"), decl).unwrap();
+        failure(jx_in(&dir, &["test.jx"]), err);
+        failure(jx_in(&dir, &["build", "test.jx", "-o", "app"]), err);
+        assert!(!dir.join("app").exists());
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn jx_module_diamond_matches_standalone_strict_aot() {
     let dir = workspace("jx-module-diamond");
     let project = dir.join("project");
@@ -1851,11 +2018,11 @@ fn jx_module_diamond_matches_standalone_strict_aot() {
 }
 
 #[test]
-fn js_module_diamond_shares_objects_and_live_bindings() {
-    let dir = workspace("js-module-diamond");
+fn module_diamond_shares_dynamic_objects_and_live_bindings() {
+    let dir = workspace("dynamic-module-diamond");
     fs::create_dir(dir.join("sub")).unwrap();
     fs::write(
-        dir.join("store.js"),
+        dir.join("store.jx"),
         r#"
         print("store");
         export const original = { value: 1 };
@@ -1865,7 +2032,7 @@ fn js_module_diamond_shares_objects_and_live_bindings() {
     )
     .unwrap();
     fs::write(
-        dir.join("sub/left.js"),
+        dir.join("sub/left.jx"),
         r#"
         import {original} from '../store';
         print("left");
@@ -1874,16 +2041,16 @@ fn js_module_diamond_shares_objects_and_live_bindings() {
     )
     .unwrap();
     fs::write(
-        dir.join("right.js"),
+        dir.join("right.jx"),
         r#"
-        import {current, replace} from './sub/../store.js';
+        import {current, replace} from './sub/../store.jx';
         print("right");
         export function swap() { return replace({ previous: current }); }
         "#,
     )
     .unwrap();
     fs::write(
-        dir.join("main.js"),
+        dir.join("main.jx"),
         r#"
         import {getOriginal} from './sub/left';
         import {swap} from './right';
@@ -1896,12 +2063,12 @@ fn js_module_diamond_shares_objects_and_live_bindings() {
     )
     .unwrap();
     assert_eq!(
-        success(jx_in(&dir, &["run", "main.js"])),
+        success(jx_in(&dir, &["run", "main.jx"])),
         "store\nleft\nright\ntrue true false true {value: 3, extra: true}\n"
     );
     failure(
-        jx_in(&dir, &["build", "main.js", "--aot=strict", "-o", "app"]),
-        "strict AOT requires a .jx file",
+        jx_in(&dir, &["build", "main.jx", "--aot=strict", "-o", "app"]),
+        "strict AOT",
     );
     assert!(!dir.join("app").exists());
     fs::remove_dir_all(dir).unwrap();
@@ -1910,87 +2077,75 @@ fn js_module_diamond_shares_objects_and_live_bindings() {
 #[test]
 fn module_graph_and_read_only_import_errors_match() {
     let dir = workspace("module-errors").canonicalize().unwrap();
-    for ext in ["js", "jx"] {
-        fs::write(
-            dir.join(format!("dep.{ext}")),
-            "print('dependency'); export let n = 1; export const c = 2; const hidden = 3;",
-        )
-        .unwrap();
-        fs::write(dir.join(format!("cycle.{ext}")), "import {} from './main';").unwrap();
-    }
-    for (ext, other, annotation) in [("js", "jx", ""), ("jx", "js", ": i32")] {
-        let entry = format!("main.{ext}");
-        let absolute_dep = dir.join(format!("dep.{ext}"));
-        for (source, expected) in [
-            (
-                "import {n} from 'dep';".into(),
-                "must start with './' or '../'",
+    let absolute_dep = dir.join("dep.jx");
+    fs::write(
+        &absolute_dep,
+        "print('dependency'); export let n = 1; export const c = 2; const hidden = 3;",
+    )
+    .unwrap();
+    fs::write(dir.join("cycle.jx"), "import {} from './main';").unwrap();
+    let entry = "main.jx";
+    for (source, expected) in [
+        (
+            "import {n} from 'dep';".into(),
+            "must start with './' or '../'",
+        ),
+        (
+            format!(
+                "import {{n}} from {:?};",
+                absolute_dep.display().to_string()
             ),
-            (
-                format!(
-                    "import {{n}} from {:?};",
-                    absolute_dep.display().to_string()
-                ),
-                "must start with './' or '../'",
-            ),
-            (
-                "import {n} from './absent';".into(),
-                "cannot resolve import './absent'",
-            ),
-            (
-                format!("import {{n}} from './dep.{other}';"),
-                "cross-mode imports are not allowed",
-            ),
-            (
-                "import {} from './cycle';".into(),
-                "circular import detected",
-            ),
-            (
-                "import {hidden} from './dep';".into(),
-                "does not export 'hidden'",
-            ),
-            (
-                "import {n, n} from './dep';".into(),
-                "duplicate import name 'n'",
-            ),
-            (
-                "import {n} from './dep'; let n = 2;".into(),
-                "'n' is already defined",
-            ),
-            (
-                "{ import {n} from './dep'; }".into(),
-                "only allowed at the top level",
-            ),
-            (
-                "{ export let n = 0; }".into(),
-                "only allowed at the top level",
-            ),
-            (
-                "import {n} from './dep'; n = 3;".into(),
-                "cannot assign to read-only import 'n'",
-            ),
-            (
-                format!(
-                    "import {{n}} from './dep'; function f(){annotation} {{ n += 1; return 0; }}"
-                ),
-                "cannot assign to read-only import 'n'",
-            ),
-            (
-                "import {c} from './dep'; c = 3;".into(),
-                "cannot assign to read-only import 'c'",
-            ),
-        ] {
-            fs::write(dir.join(&entry), source).unwrap();
-            let vm = jx_in(&dir, &["run", &entry]);
-            assert!(vm.stdout.is_empty());
-            if ext == "jx" {
-                let aot = jx_in(&dir, &["build", &entry, "--aot=strict", "-o", "app"]);
-                assert_eq!(aot.stderr, vm.stderr);
-                failure(aot, expected);
-                assert!(!dir.join("app").exists());
-            }
-            failure(vm, expected);
-        }
+            "must start with './' or '../'",
+        ),
+        (
+            "import {n} from './absent';".into(),
+            "cannot resolve import './absent'",
+        ),
+        (
+            "import {} from './cycle';".into(),
+            "circular import detected",
+        ),
+        (
+            "import {hidden} from './dep';".into(),
+            "does not export 'hidden'",
+        ),
+        (
+            "import {n, n} from './dep';".into(),
+            "duplicate import name 'n'",
+        ),
+        (
+            "import {n} from './dep'; let n = 2;".into(),
+            "'n' is already defined",
+        ),
+        (
+            "{ import {n} from './dep'; }".into(),
+            "only allowed at the top level",
+        ),
+        (
+            "{ export let n = 0; }".into(),
+            "only allowed at the top level",
+        ),
+        (
+            "import {n} from './dep'; n = 3;".into(),
+            "cannot assign to read-only import 'n'",
+        ),
+        (
+            "import {n} from './dep'; function f(): i32 { n += 1; return 0; }".into(),
+            "cannot assign to read-only import 'n'",
+        ),
+        (
+            "import {c} from './dep'; c = 3;".into(),
+            "cannot assign to read-only import 'c'",
+        ),
+    ] {
+        fs::write(dir.join(entry), source).unwrap();
+        let vm = jx_in(&dir, &["run", entry]);
+        assert!(vm.stdout.is_empty());
+        let aot = jx_in(&dir, &["build", entry, "--aot=strict", "-o", "app"]);
+        assert_eq!(aot.stderr, vm.stderr);
+        failure(aot, expected);
+        assert!(!dir.join("app").exists());
+        failure(vm, expected);
     }
     fs::remove_dir_all(dir).unwrap();
 }
@@ -2240,6 +2395,84 @@ fn repl_can_retry_a_module_that_constrained_a_cached_array_then_failed() {
 }
 
 #[test]
+fn explicit_string_conversion_and_templates_agree_in_evaluation_order() {
+    let dir = workspace("templates");
+    let src = r#"
+        const list = [1];
+        function bump(): i32 { list[0]++; return list[0]; }
+        const msg = `前${list} ${bump()} ${list} ${`嵌套${bump()}`} ${true ? '}' : 'x'}`;
+        print(msg, String(list), String(true), 'n=' + String(42));
+        print(`\${literal} \` {a} ${ /* } */ 1 + 2 }`, `one
+two`, ``.length);
+        struct Point { x: i32 }
+        print(`${Point { x: 9 }.x}`, String('🙂'));
+    "#;
+    let (vm, _) = compare_struct_program(&dir, src);
+    assert_eq!(
+        success(vm),
+        "前[1] 2 [2] 嵌套3 } [3] true n=42\n${literal} ` {a} 3 one\ntwo 0\n9 🙂\n"
+    );
+    let (vm, _) = compare_struct_program(
+        &dir,
+        "fn String(n: i32): i32 { return n + 1; } print(String(1), `${1}`);",
+    );
+    assert_eq!(success(vm), "2 1\n");
+    fs::write(
+        dir.join("test.jx"),
+        "print(`${{x: 7}.x} ${String(undefined)} ${1.5}`);",
+    )
+    .unwrap();
+    assert_eq!(success(jx_in(&dir, &["test.jx"])), "7 undefined 1.5\n");
+    for (source, err) in [
+        ("String();", "String expects one argument"),
+        ("String(1,2);", "String expects one argument"),
+        ("print(`a${1}", "unterminated template"),
+        ("print(`a${}`)", "expected expression"),
+    ] {
+        failure(jx(&["-e", source]), err);
+    }
+    failure(
+        jx(&[
+            "-e",
+            &format!("{}1{}", "`${".repeat(1000), "}`".repeat(1000)),
+        ]),
+        "nesting limit",
+    );
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn requires_boolean_conditions_and_explicit_string_conversion() {
+    let dir = workspace("strict-conditions");
+    for (source, err) in [
+        ("if (1) { print(42); }", "expected bool"),
+        ("while ('x') break;", "expected bool"),
+        ("for (; 0;) print(42);", "expected bool"),
+        ("print([] ? 1 : 0);", "expected bool"),
+        ("print(!0);", "expected bool"),
+        ("print('a' + 1);", "string concatenation"),
+        ("print(false + 'a');", "string concatenation"),
+        ("let s = ''; s += 2;", "string concatenation"),
+    ] {
+        fs::write(dir.join("case.jx"), source).unwrap();
+        let result = jx_in(&dir, &["case.jx"]);
+        assert!(result.stdout.is_empty());
+        failure(result, err);
+        let build = jx_in(&dir, &["build", "case.jx", "-o", "app"]);
+        assert_eq!(build.status.code(), Some(1));
+        assert!(!dir.join("app").exists());
+    }
+    assert_eq!(
+        success(jx(&[
+            "-e",
+            "function yes() {return true;} if(yes()) print(!false); print(false ? !0 : 42);"
+        ])),
+        "true\n42\n"
+    );
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn native_and_vm_agree_on_unicode_string_operations() {
     let dir = workspace("unicode-strings");
     let path = dir.join("test.jx");
@@ -2381,25 +2614,30 @@ fn string_operations_reject_invalid_types_arity_and_writes() {
 }
 
 #[test]
-fn js_string_indices_and_index_of_use_number_semantics() {
-    let dir = workspace("js-string-indices");
-    let path = dir.join("test.js");
+fn string_indices_accept_integral_f64_and_index_of_returns_i32() {
+    let dir = workspace("string-indices");
+    let path = dir.join("test.jx");
     let input = path.to_str().unwrap();
     fs::write(
         &path,
         r#"
         let s = "中😀abc";
-        console.log(s[-0], s[2 / 2], s.slice(-0, 4 / 2), s.slice(0, -0) === "", s.indexOf("😀"));
+        print(s[-0.0], s[2 / 2], s.slice(-0.0, 4 / 2), s.slice(0, -0.0) === "", s.indexOf("😀"));
         let big = "中";
         for (let i = 0; i < 16; i += 1) big = big + big;
         let offset = (big + "😀").indexOf("😀");
-        console.log(offset, offset * offset, big.indexOf("x"), big.indexOf(""));
+        let as_float: f64 = offset;
+        print(offset, as_float * offset, big.indexOf("x"), big.indexOf(""));
         "#,
     )
     .unwrap();
     assert_eq!(
         success(jx(&[input])),
         "中 😀 中😀 true 1\n65536 4294967296 -1 0\n"
+    );
+    failure(
+        jx(&["-e", "print('x'.indexOf('x') + 2147483647 + 1);"]),
+        "i32 overflow",
     );
     for arg in ["1.5", "-0.5", "0 / 0", "1 / 0", "-1 / 0"] {
         for (expr, error) in [
@@ -2647,22 +2885,22 @@ fn failed_array_conversions_leave_no_changes_in_repl() {
 }
 
 #[test]
-fn js_array_number_indices_support_read_write_and_loops() {
-    let dir = workspace("js-array-indices");
-    let path = dir.join("array.js");
+fn integral_f64_array_indices_support_read_write_and_loops() {
+    let dir = workspace("f64-array-indices");
+    let path = dir.join("array.jx");
     let input = path.to_str().unwrap();
     fs::write(
         &path,
         r#"
         const a = [10, 20, 30];
-        a[-0] = 11;
-        let i = 0;
+        a[-0.0] = 11;
+        let i = 0.0;
         while (i < a.length) {
             a[i] += i;
             console.log(a[i]);
             i += 1;
         }
-        console.log(a[-0], a);
+        print(a[-0.0], a);
     "#,
     )
     .unwrap();
@@ -2676,9 +2914,9 @@ fn js_array_number_indices_support_read_write_and_loops() {
 }
 
 #[test]
-fn js_array_number_indices_distinguish_invalid_numbers_from_bounds() {
-    let dir = workspace("js-array-index-errors");
-    let path = dir.join("array.js");
+fn f64_array_indices_distinguish_invalid_numbers_from_bounds() {
+    let dir = workspace("f64-array-index-errors");
+    let path = dir.join("array.jx");
     let input = path.to_str().unwrap();
     for (index, expected) in [
         ("1.5", "array index must be an integer"),

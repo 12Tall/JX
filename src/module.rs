@@ -1,6 +1,6 @@
 //! Source loading and dependency order, shared independently of the backend.
 use crate::lexer::{Error, Pos};
-use crate::syntax::{ImportDecl, ImportName, Mode, Program, parse};
+use crate::syntax::{ImportDecl, ImportName, Program, parse};
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::fs;
@@ -60,7 +60,6 @@ pub struct Import {
 pub struct Module {
     pub path: Option<PathBuf>, // None for a virtual entry.
     pub source: String,
-    pub mode: Mode,
     pub imports: Vec<Import>,
     pub exports: HashSet<String>,
     pub body: Vec<crate::syntax::Stmt>,
@@ -85,18 +84,11 @@ struct Pending {
 }
 
 impl Pending {
-    fn new(
-        program: Program,
-        source: String,
-        path: Option<PathBuf>,
-        base: PathBuf,
-        mode: Mode,
-    ) -> Self {
+    fn new(program: Program, source: String, path: Option<PathBuf>, base: PathBuf) -> Self {
         Self {
             module: Module {
                 path,
                 source,
-                mode,
                 imports: Vec::new(),
                 exports: program.exports,
                 body: program.body,
@@ -106,7 +98,7 @@ impl Pending {
         }
     }
 
-    fn file(path: PathBuf, source: String, mode: Mode) -> ModuleResult<Self> {
+    fn file(path: PathBuf, source: String) -> ModuleResult<Self> {
         let metadata =
             fs::metadata(&path).map_err(|e| ModuleError::at_start(&source, e.to_string()))?;
         if !metadata.is_file() {
@@ -114,7 +106,7 @@ impl Pending {
         }
         let text =
             fs::read_to_string(&path).map_err(|e| ModuleError::at_start(&source, e.to_string()))?;
-        let program = parse(&text, mode).map_err(|e| ModuleError::new(&source, e))?;
+        let program = parse(&text).map_err(|e| ModuleError::new(&source, e))?;
         let base = path
             .parent()
             .expect("canonical file path has a parent")
@@ -124,53 +116,40 @@ impl Pending {
             diagnostic_text(&source),
             Some(path),
             base,
-            mode,
         ))
     }
 }
 
-pub fn file_mode(path: &Path) -> Option<Mode> {
-    match path.extension()?.to_str()? {
-        "js" => Some(Mode::Js),
-        "jx" => Some(Mode::Jx),
-        _ => None,
-    }
+const SOURCE_EXT: &str = "jx";
+
+fn is_source_path(path: &Path) -> bool {
+    path.extension().is_some_and(|ext| ext == SOURCE_EXT)
 }
 
-fn extension(mode: Mode) -> &'static str {
-    match mode {
-        Mode::Js => "js",
-        Mode::Jx => "jx",
-    }
-}
-
-fn resolve_path(base: &Path, spec: &str, mode: Mode) -> Result<PathBuf, String> {
+fn resolve_path(base: &Path, spec: &str) -> Result<PathBuf, String> {
     if !spec.starts_with("./") && !spec.starts_with("../") {
         return Err(format!(
             "import path '{spec}' must start with './' or '../'"
         ));
     }
     let mut path = base.join(spec);
-    let expected = extension(mode);
     if spec.ends_with('/') || matches!(spec.rsplit('/').next(), Some("." | "..")) {
-        return Err(format!("import path '{spec}' must name a .{expected} file"));
+        return Err(format!("import path '{spec}' must name a .jx file"));
     }
-    let wrong_extension = || {
-        format!("import path '{spec}' must use .{expected} (cross-mode imports are not allowed)")
-    };
     match path.extension() {
-        Some(ext) if ext != expected => return Err(wrong_extension()),
+        Some(ext) if ext != SOURCE_EXT => {
+            return Err(format!("import path '{spec}' must use the .jx extension"));
+        }
         Some(_) => {}
         None => {
-            path.set_extension(expected);
+            path.set_extension(SOURCE_EXT);
         }
     }
     let canonical = fs::canonicalize(&path)
         .map_err(|e| format!("cannot resolve import '{spec}' ({}): {e}", path.display()))?;
-    if file_mode(&canonical) != Some(mode) {
+    if !is_source_path(&canonical) {
         return Err(format!(
-            "{}; resolved to {}",
-            wrong_extension(),
+            "import path '{spec}' resolves to {}; expected a .jx file",
             canonical.display()
         ));
     }
@@ -180,32 +159,31 @@ fn resolve_path(base: &Path, spec: &str, mode: Mode) -> Result<PathBuf, String> 
 impl ModuleGraph {
     pub fn from_file(path: &Path) -> ModuleResult<Self> {
         let source = path.display().to_string();
-        let mode = file_mode(path)
-            .ok_or_else(|| ModuleError::at_start(&source, "expected a .js or .jx file"))?;
+        if !is_source_path(path) {
+            return Err(ModuleError::at_start(&source, "expected a .jx file"));
+        }
         let canonical =
             fs::canonicalize(path).map_err(|e| ModuleError::at_start(&source, e.to_string()))?;
-        if file_mode(&canonical) != Some(mode) {
+        if !is_source_path(&canonical) {
             return Err(ModuleError::at_start(
                 &source,
                 format!(
-                    "source path resolves to {}; expected a .{} file",
-                    canonical.display(),
-                    extension(mode)
+                    "source path resolves to {}; expected a .jx file",
+                    canonical.display()
                 ),
             ));
         }
-        Self::load(Pending::file(canonical, source, mode)?, |_| false)
+        Self::load(Pending::file(canonical, source)?, |_| false)
     }
 
     pub fn from_program(
         program: Program,
         source: &str,
         base: &Path,
-        mode: Mode,
         cached: impl Fn(&Path) -> bool,
     ) -> ModuleResult<Self> {
         Self::load(
-            Pending::new(program, source.into(), None, base.into(), mode),
+            Pending::new(program, source.into(), None, base.into()),
             cached,
         )
     }
@@ -226,8 +204,7 @@ impl ModuleGraph {
                 modules.push(finished);
                 continue;
             };
-            let mode = current.module.mode;
-            let target = resolve_path(&current.base, &import.path, mode).map_err(|message| {
+            let target = resolve_path(&current.base, &import.path).map_err(|message| {
                 ModuleError::new(&current.module.source, import.pos.error(message))
             })?;
             current.module.imports.push(Import {
@@ -256,8 +233,7 @@ impl ModuleGraph {
                     states.insert(target, State::Loaded);
                 }
                 None => {
-                    let pending =
-                        Pending::file(target.clone(), target.display().to_string(), mode)?;
+                    let pending = Pending::file(target.clone(), target.display().to_string())?;
                     states.insert(target, State::Visiting(stack.len()));
                     stack.push(pending);
                 }
@@ -306,44 +282,34 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn relative_paths_use_the_importing_file_and_mode() {
+    fn relative_paths_use_the_importing_file_and_default_to_jx() {
         let f = Fixture::new();
-        let jx = f.write("math.jx", "export const n = 7;");
-        let js = f.write("math.js", "export const n = 8;");
-        for (mode, expected) in [(Mode::Jx, &jx), (Mode::Js, &js)] {
-            let ext = extension(mode);
-            for spec in ["../math".into(), format!("../math.{ext}")] {
-                let entry = f.write(
-                    &format!("sub/main.{ext}"),
-                    &format!("import {{n,}} from '{spec}';"),
-                );
-                let graph = ModuleGraph::from_file(&entry).unwrap();
-                assert_eq!(graph.modules.len(), 2);
-                assert_eq!(
-                    graph.modules[0].path.as_ref().unwrap(),
-                    &expected.canonicalize().unwrap()
-                );
-            }
-            let other = if mode == Mode::Jx { "js" } else { "jx" };
-            for spec in [
-                format!("./math.{other}"),
-                "./math.txt".into(),
-                "math".into(),
-                jx.display().to_string(),
-            ] {
-                let program = parse(&format!("\nimport {{n}} from '{spec}';"), mode).unwrap();
-                let err = ModuleGraph::from_program(program, "<test>", &f.0, mode, |_| false)
-                    .err()
-                    .unwrap();
-                assert!(err.to_string().starts_with("<test>:2:1: "));
-                assert!(err.error.message.contains("import path"), "{err}");
-            }
+        let math = f.write("math.jx", "export const n = 7;");
+        f.write("math.js", "export const n = 8;");
+        for spec in ["../math", "../math.jx"] {
+            let entry = f.write("sub/main.jx", &format!("import {{n,}} from '{spec}';"));
+            let graph = ModuleGraph::from_file(&entry).unwrap();
+            assert_eq!(graph.modules.len(), 2);
+            assert_eq!(graph.modules[0].path, Some(math.canonicalize().unwrap()));
+        }
+        for spec in [
+            "./math.js",
+            "./math.txt",
+            "math",
+            &math.display().to_string(),
+        ] {
+            let program = parse(&format!("\nimport {{n}} from '{spec}';")).unwrap();
+            let err = ModuleGraph::from_program(program, "<test>", &f.0, |_| false)
+                .err()
+                .unwrap();
+            assert!(err.to_string().starts_with("<test>:2:1: "));
+            assert!(err.error.message.contains("import path"), "{err}");
         }
     }
 
     #[cfg(unix)]
     #[test]
-    fn deduplicates_symlinks_and_checks_the_canonical_mode() {
+    fn deduplicates_symlinks_and_checks_the_canonical_extension() {
         use std::os::unix::fs::symlink;
         let f = Fixture::new();
         let original = f.write("original.jx", "export const n = 1;");
@@ -354,11 +320,19 @@ pub(crate) mod tests {
         );
         assert_eq!(ModuleGraph::from_file(&main).unwrap().modules.len(), 2);
 
-        let js = f.write("other.js", "export const n = 2;");
-        symlink(js, f.0.join("wrong.jx")).unwrap();
+        let wrong_target = f.write("other.js", "export const n = 2;");
+        let wrong_link = f.0.join("wrong.jx");
+        symlink(wrong_target, &wrong_link).unwrap();
         let main = f.write("main.jx", "import {n} from './wrong';");
-        let err = ModuleGraph::from_file(&main).err().unwrap();
-        assert!(err.error.message.contains("cross-mode"), "{err}");
+        for path in [&main, &wrong_link] {
+            let err = ModuleGraph::from_file(path).err().unwrap();
+            assert!(err.error.message.contains("expected a .jx file"), "{err}");
+            assert!(err.error.message.contains("other.js"), "{err}");
+        }
+        let wrong_name = f.0.join("alias.js");
+        symlink(f.0.join("original.jx"), &wrong_name).unwrap();
+        let err = ModuleGraph::from_file(&wrong_name).err().unwrap();
+        assert!(err.error.message.contains("expected a .jx file"), "{err}");
     }
 
     #[test]
