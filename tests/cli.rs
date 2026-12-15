@@ -1,6 +1,6 @@
 //! Black-box checks of the public CLI. No interpreter internals are used.
 use std::fs;
-use std::io::Write;
+use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
@@ -481,7 +481,6 @@ fn native_and_vm_agree_on_control_flow() {
             "function f(): i32 {return missing();}",
             "unknown function 'missing'",
         ),
-        ("let x = 1; function f(): i32 {return x;}", "captured"),
         ("if (false) {print(undefined);}", "undefined"),
         (
             "function f(n: i32): i32 { if (n > 0) return false; return 0; }",
@@ -508,7 +507,8 @@ fn native_and_vm_agree_on_control_flow() {
             if (total === 0) { return -1; } else { return total; }
         }
         const n = 7;
-        if (n > 0) {print(sum(n), sum(0), n);} else {print(2147483647 + 1);}
+        function readN(): i32 { return n; }
+        if (n > 0) {print(sum(n), sum(0), readN());} else {print(2147483647 + 1);}
         print(even(0), even(1), even(17), even(100));
     "#;
     fs::write(
@@ -599,7 +599,7 @@ fn for_loop_scope_and_validation() {
         (
             "for (let i = 0; i < 1; i += 1) {} print(i);",
             "unknown variable 'i'",
-            "unknown or captured variable 'i'",
+            "unknown variable 'i'",
         ),
         (
             "let i = 3; for (let i = i; false;) {}",
@@ -769,6 +769,8 @@ fn repl_help_is_unpaged_and_preserves_the_session() {
     for expected in [
         "Syntax",
         "let n: i32",
+        "struct Point",
+        "import { name }",
         "Keyboard shortcuts",
         "PageUp",
         "q (or Ctrl+C)",
@@ -1158,6 +1160,43 @@ fn dynamic_array_methods_and_constraints_reject_invalid_programs() {
 }
 
 #[test]
+fn strict_aot_requires_explicit_array_types_for_empty_reassignments() {
+    let dir = workspace("empty-array-reassignment");
+    let input = dir.join("test.jx");
+    let input = input.to_str().unwrap();
+    let exe = dir.join("app");
+    let build = ["build", input, "--aot=strict", "-o", exe.to_str().unwrap()];
+    for source in [
+        "struct Bag { items: i32[] } let a = Bag { items: [] }.items; a = []; print(a.push(1));",
+        "struct Bag { items: i32[][] }
+         { let a = Bag { items: [] }.items; { a = [[]]; print(a[0].push(1)); } }",
+        "let a = [1]; a = []; print(a.push(1));",
+    ] {
+        fs::write(input, source).unwrap();
+        failure(jx(&[input]), "requires a dynamic array (T[])");
+        failure(
+            jx(&build),
+            "requires an element type for an empty array literal",
+        );
+        assert!(!exe.exists());
+    }
+
+    fs::write(
+        input,
+        "let a: i32[] = [1]; a = []; print(a.push(2));
+         { let a: i32[][] = [[1]]; { a = [[]]; print(a[0].push(3)); } }
+         fn reset(a: i32[]): i32 { a = []; return a.push(4); }
+         print(reset(a));",
+    )
+    .unwrap();
+    success(jx(&build));
+    for output in [jx(&[input]), Command::new(&exe).output().unwrap()] {
+        assert_eq!(success(output), "1\n1\n1\n");
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn vm_dynamic_array_kind_constraints_are_atomic() {
     let mut child = Command::new(JX)
         .arg("repl")
@@ -1220,6 +1259,983 @@ fn js_array_methods_share_aliases_and_reject_cycles() {
         fs::write(&path, source).unwrap();
         failure(jx(&[input]), error);
     }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn js_object_literals_share_nested_references_and_allow_new_properties() {
+    let dir = workspace("js-objects");
+    let path = dir.join("test.js");
+    let input = path.to_str().unwrap();
+    fs::write(
+        &path,
+        r#"
+        const saved = { value: 4 };
+        const obj = { fn: [saved], length: 1, };
+        let calls = 0;
+        function target() { calls += 1; return obj; }
+        function index() { calls += 10; return 0; }
+        function rhs() {
+            saved.value = 50;
+            obj.fn[0] = { value: 100 };
+            calls += 100;
+            return 2;
+        }
+        target().fn[index()].value += rhs();
+        obj.length *= 3;
+        obj.added = { old: saved, empty: {} };
+        console.log(calls, saved.value, obj.length, obj.missing, obj.missing === undefined);
+        console.log(obj, obj.added.old === saved, obj.added.old === { value: 6 });
+        "#,
+    )
+    .unwrap();
+    assert_eq!(
+        success(jx(&["run", input])),
+        concat!(
+            "111 6 3 undefined true\n",
+            "{fn: [{value: 100}], length: 3, added: {old: {value: 6}, empty: {}}} true false\n",
+        )
+    );
+    let exe = dir.join("app");
+    failure(
+        jx(&["build", input, "--aot=strict", "-o", exe.to_str().unwrap()]),
+        "strict AOT requires a .jx file",
+    );
+    assert!(!exe.exists());
+    for (source, expected) in [
+        ("const o = { x: 1, x: 2 };", "duplicate field 'x'"),
+        ("const o = {'x': 1};", "expected property name"),
+        ("const o = {}; print(o['x']);", "cannot index non-array"),
+        ("const o = {}; o = {};", "cannot assign to const 'o'"),
+        (
+            "const o = { a: [] }; o.a.length += 1;",
+            "cannot assign to read-only property 'length'",
+        ),
+        (
+            "let a = []; let o = { a: a }; a.push(o);",
+            "array push would create a cycle",
+        ),
+        (
+            "let a = [0]; let o = { a: a }; a[0] = o;",
+            "array assignment would create a cycle",
+        ),
+        (
+            "let o = {}; o.child = { objects: [o] };",
+            "property assignment would create a cycle",
+        ),
+        ("struct P {}", "struct declarations require a .jx file"),
+        ("let p = P {};", "struct construction requires a .jx file"),
+    ] {
+        fs::write(&path, source).unwrap();
+        failure(jx(&["run", input]), expected);
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+fn compare_struct_program(dir: &Path, source: &str) -> (Output, Output) {
+    let path = dir.join("test.jx");
+    let exe = dir.join("app");
+    let input = path.to_str().unwrap();
+    fs::write(&path, source).unwrap();
+    let vm = jx(&["run", input]);
+    success(jx(&[
+        "build",
+        input,
+        "--aot=strict",
+        "-o",
+        exe.to_str().unwrap(),
+    ]));
+    // The generated ELF needs neither JX nor the input file to run.
+    fs::remove_file(&path).unwrap();
+    let native = Command::new(&exe).env_clear().output().unwrap();
+    fs::remove_file(exe).unwrap();
+    assert_eq!(native.status.code(), vm.status.code());
+    assert_eq!(native.stdout, vm.stdout);
+    assert_eq!(native.stderr, vm.stderr);
+    (vm, native)
+}
+
+#[test]
+fn strict_aot_builds_and_runs_at_the_inferred_type_depth_limit() {
+    let dir = workspace("jx-inferred-type-depth");
+    let mut source = String::from("struct Point {}\nconst a0 = Point {};\n");
+    for i in 1..64 {
+        source.push_str(&format!("const a{i} = [a{}];\n", i - 1));
+    }
+    source.push_str("print(a63.length);\n");
+    let (vm, native) = compare_struct_program(&dir, &source);
+    assert_eq!(success(vm), "1\n");
+    assert_eq!(success(native), "1\n");
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn jx_global_initializer_types_do_not_depend_on_constructor_fields_or_call_arguments() {
+    let dir = workspace("jx-global-initializer-types");
+    let (vm, native) = compare_struct_program(
+        &dir,
+        "struct Point { x: i32 }\n\
+         fn id(x: i32): i32 { return x; }\n\
+         const p = Point { x: true ? 1 : p.x };\n\
+         const n = id(false ? n : 2);\n\
+         const points = [Point { x: id(true ? 3 : points[0].x) }];\n\
+         print(p.x, n, points[0].x);",
+    );
+    assert_eq!(success(vm), "1 2 3\n");
+    success(native);
+
+    for (source, error) in [
+        (
+            "struct Point { x: i32 }\nconst p = Point {\n    x: false ? 1 : p.x\n};",
+            "3:20: cannot access 'p' before initialization",
+        ),
+        (
+            "fn id(x: i32): i32 { return x; }\nconst n = id(n);",
+            "2:14: cannot access 'n' before initialization",
+        ),
+    ] {
+        let (vm, native) = compare_struct_program(&dir, source);
+        failure(vm, error);
+        failure(native, error);
+    }
+
+    let path = dir.join("test.jx");
+    let exe = dir.join("app");
+    let input = path.to_str().unwrap();
+    for (source, error) in [
+        (
+            "struct Point { x: i32 }\n\
+             const p = Point { x: true ? 1 : (Point { x: p.x === 0 }).x };",
+            "expected an in-range i32 integer",
+        ),
+        (
+            "fn id(x: i32): i32 { return x; }\n\
+             const n = id(true ? 2 : id(n === 0));",
+            "expected I32, got Bool",
+        ),
+    ] {
+        fs::write(&path, source).unwrap();
+        success(jx(&["run", input]));
+        failure(
+            jx(&["build", input, "--aot=strict", "-o", exe.to_str().unwrap()]),
+            error,
+        );
+        assert!(!exe.exists());
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn jx_structs_preserve_source_evaluation_order_and_nominal_reference_identity() {
+    let dir = workspace("jx-structs");
+    let source = r#"
+        fn next(counter: Counter): i32 {
+            counter.length += 1;
+            return counter.length;
+        }
+        fn pass(p: Point): Point { let alias: Point = p; return alias; }
+        fn pointList(p: Point): Point[] { return [p]; }
+        struct Shape { name: string, origin: Point, points: Point[], fixed: [Point; 2] }
+        struct Counter { length: i32 }
+        const count = Counter { length: 0 };
+        const p: Point = Point { y: next(count), x: next(count), };
+        struct Point { x: i32, y: i32 }
+        struct Other { x: i32, y: i32 }
+        struct Empty {}
+        const shape: Shape = Shape { fixed: [p, pass(p)], points: pointList(p), origin: p, name: "test" };
+        print(shape, count.length);
+        shape.origin.x += 7;
+        shape.fixed[1].y = 5;
+        const fresh = Point { x: 9, y: 5 };
+        print(p, shape.points[0] === p, shape.fixed[1] === p, p === fresh, p !== fresh);
+        print(p !== Other { x: 9, y: 5 }, Empty {}, Empty {} === Empty {});
+
+        struct A { b: B }
+        struct B { links: A[], empty: [B; 0] }
+        struct Node { children: Node[] }
+        const a: A = A { b: B { empty: [], links: [] } };
+        const n = Node { children: (true ? [] : [Node { children: [] }]) };
+        print(a, n.children.length);
+        n.children.push(Node { children: [] });
+        print(n);
+    "#;
+    let (vm, native) = compare_struct_program(&dir, source);
+    assert_eq!(
+        success(vm),
+        concat!(
+            "Shape {name: test, origin: Point {x: 2, y: 1}, points: [Point {x: 2, y: 1}], ",
+            "fixed: [Point {x: 2, y: 1}, Point {x: 2, y: 1}]} 2\n",
+            "Point {x: 9, y: 5} true true false true\n",
+            "true Empty {} false\n",
+            "A {b: B {links: [], empty: []}} 0\n",
+            "Node {children: [Node {children: []}]}\n",
+        )
+    );
+    success(native);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn jx_struct_updates_keep_the_original_target_and_read_the_old_field_before_rhs() {
+    let dir = workspace("jx-struct-updates");
+    let (vm, native) = compare_struct_program(
+        &dir,
+        r#"
+        struct Point { x: i32, label: string }
+        fn target(rows: [Point; 1]): [Point; 1] { print("target"); return rows; }
+        fn index(): i32 { print("index"); return 0; }
+        fn rhs(p: Point, rows: [Point; 1]): i32 {
+            print("rhs");
+            p.x = 99;
+            rows[0] = Point { x: 100, label: "new" };
+            return 2;
+        }
+        const p = Point { x: 10, label: "old" };
+        const rows: [Point; 1] = [p];
+        target(rows)[index()].x += rhs(p, rows);
+        p.x *= 3;
+        p.x %= 5;
+        p.label += "!";
+        print(p, rows[0]);
+        "#,
+    );
+    assert_eq!(
+        success(vm),
+        "target\nindex\nrhs\nPoint {x: 1, label: old!} Point {x: 100, label: new}\n"
+    );
+    success(native);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn jx_struct_runtime_errors_match_for_mixed_cycles_and_failed_updates() {
+    let dir = workspace("jx-struct-runtime-errors");
+    let setup = concat!(
+        "struct Node { children: Node[] }\n",
+        "const leaf = Node { children: [] };\n",
+        "const root = Node { children: [leaf] };\n",
+        "print(root.children.length, root.children[0] === leaf);\n",
+    );
+    for (stmt, error) in [
+        (
+            "leaf.children.push(root);",
+            "5:15: array push would create a cycle",
+        ),
+        (
+            "root.children[0] = root;",
+            "5:1: array assignment would create a cycle",
+        ),
+        (
+            "leaf.children = [root];",
+            "5:6: property assignment would create a cycle",
+        ),
+    ] {
+        let (vm, native) = compare_struct_program(&dir, &format!("{setup}{stmt}"));
+        assert_eq!(vm.stdout, b"1 true\n");
+        failure(vm, error);
+        failure(native, error);
+    }
+    let (vm, native) = compare_struct_program(
+        &dir,
+        "struct Branch { rows: [Branch; 1][] }\n\
+         const leaf = Branch { rows: [] };\n\
+         const fixed: [Branch; 1] = [leaf];\n\
+         const root = Branch { rows: [fixed] };\n\
+         fixed[0] = root;",
+    );
+    failure(vm, "5:1: array assignment would create a cycle");
+    failure(native, "5:1: array assignment would create a cycle");
+
+    for (op, rhs, error) in [("+=", 1, "i32 overflow"), ("%=", 0, "remainder by zero")] {
+        let (vm, native) = compare_struct_program(
+            &dir,
+            &format!(
+                "struct P {{ x: i32 }}\n\
+                 fn rhs(): i32 {{ print(\"rhs\"); return {rhs}; }}\n\
+                 const p = P {{ x: 2147483647 }};\n\
+                 p.x {op} rhs();"
+            ),
+        );
+        assert_eq!(vm.stdout, b"rhs\n");
+        failure(vm, &format!("4:5: {error}"));
+        failure(native, &format!("4:5: {error}"));
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn jx_struct_graphs_format_check_and_release_deep_mixed_containers_iteratively() {
+    let dir = workspace("jx-struct-deep");
+    let (vm, native) = compare_struct_program(
+        &dir,
+        r#"
+        struct Node { children: Node[] }
+        const leaf = Node { children: [] };
+        {
+            let head = leaf;
+            for (let i = 0; i < 50000; i += 1) {
+                head = Node { children: [head] };
+            }
+            // Traverse the deep graph on write, then print and release it.
+            const outer = Node { children: [] };
+            outer.children.push(head);
+            print(outer);
+        }
+        print(leaf);
+        {
+            // A deep shared graph has exponentially many paths, but few nodes.
+            let head = leaf;
+            for (let i = 0; i < 1000; i += 1) {
+                head = Node { children: [head, head] };
+            }
+            const outer = Node { children: [] };
+            print(outer.children.push(head));
+        }
+        print("done");
+        "#,
+    );
+    let expected = format!(
+        "{}Node {{children: []}}{}\nNode {{children: []}}\n1\ndone\n",
+        "Node {children: [".repeat(50001),
+        "]}".repeat(50001),
+    );
+    assert!(success(vm) == expected, "unexpected deep graph output");
+    success(native);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn jx_struct_diagnostics_match_and_strict_aot_never_publishes_invalid_programs() {
+    let dir = workspace("jx-struct-errors");
+    let path = dir.join("test.jx");
+    let exe = dir.join("app");
+    let input = path.to_str().unwrap();
+    let build = ["build", input, "--aot=strict", "-o", exe.to_str().unwrap()];
+    for (source, error) in [
+        ("struct P {} struct P {}", "struct 'P' is already defined"),
+        ("struct P { x: i32, x: i32 }", "duplicate field 'x'"),
+        ("struct P { x: Missing[] }", "unknown type 'Missing'"),
+        ("const p: Missing = 1;", "unknown type 'Missing'"),
+        (
+            "fn f(p: [Missing; 0]): i32 { return 1; }",
+            "unknown type 'Missing'",
+        ),
+        ("fn f(): Missing { return 1; }", "unknown type 'Missing'"),
+        (
+            "struct A { b: [B; 1] } struct B { a: A }",
+            "struct 'A' has a required field cycle",
+        ),
+        (
+            "if (false) { struct P {} }",
+            "structs must be declared at the top level",
+        ),
+        (
+            "let p = { x: 1 };",
+            "anonymous object literals are not supported in .jx files",
+        ),
+        ("let p = Missing {};", "unknown struct 'Missing'"),
+        (
+            "struct P { x: i32 } let p = P { x: 1, x: 2 };",
+            "duplicate field 'x'",
+        ),
+        (
+            "struct P { x: i32 } if (false) { P { y: 1 }; }",
+            "unknown field 'y' in struct 'P'",
+        ),
+        (
+            "struct P { x: i32 } let p = P {};",
+            "missing field 'x' in struct 'P'",
+        ),
+        (
+            "struct P { x: i32 } let p = P { x: false };",
+            "expected an in-range i32 integer",
+        ),
+        (
+            "struct P { x: i32 } let p = P { x: 1 }; p.x = false;",
+            "expected an in-range i32 integer",
+        ),
+        (
+            "struct P { x: [i32; 2] } let p = P { x: [1] };",
+            "expected array of length 2, got 1",
+        ),
+        (
+            "struct P { x: [i32; 1][] } let p = P { x: [] }; p.x = [[false]];",
+            "expected an in-range i32 integer",
+        ),
+        (
+            "struct P {}\nstruct Q {}\nlet xs: P[] = [P {}];\nxs.push(Q {});",
+            "4:4: expected matching struct type",
+        ),
+        (
+            "struct P {}\nstruct Q {}\nlet xs: P[] = [P {}];\nxs[0] = Q {};",
+            "4:1: expected matching struct type",
+        ),
+        (
+            "struct P {}\nstruct Q {}\nlet rows: [P; 1][] = [];\nrows.push([Q {}]);",
+            "4:6: expected matching struct type",
+        ),
+        (
+            "struct P {}\nstruct Q {}\nstruct Box { xs: [P; 1] }\n\
+             const wrong = [Q {}];\nconst box = Box { xs: wrong };",
+            "5:19: expected matching struct type",
+        ),
+        (
+            "struct P {}\nstruct Q {}\nstruct Box { xs: [P; 1][] }\n\
+             const wrong = [[Q {}]];\nconst box = Box { xs: wrong };",
+            "5:19: expected matching struct type",
+        ),
+        (
+            "struct P {} struct Q {} const p: P = Q {};",
+            "expected matching struct type",
+        ),
+        (
+            "struct P {} struct Q {} fn id(p: P): P { return p; } id(Q {});",
+            "expected matching struct type",
+        ),
+        (
+            "struct P {} struct Q {} fn bad(): P { return Q {}; } bad();",
+            "expected matching struct type",
+        ),
+        (
+            "struct P {} const p = P {}; print(p.x);",
+            "property 'x' not found",
+        ),
+        (
+            "struct P {} const p = P {}; p.x = 1;",
+            "property 'x' not found",
+        ),
+        (
+            "struct P {} const p = P {}; p.x += 1;",
+            "property 'x' not found",
+        ),
+        (
+            "struct P {} const p = P {}; p.push(1);",
+            "method 'push' requires an array",
+        ),
+        (
+            "struct P {} let a: P[] = []; a.length = 1;",
+            "cannot assign to read-only property 'length'",
+        ),
+        (
+            "struct P {} const p = P {}; p = P {};",
+            "cannot assign to const 'p'",
+        ),
+    ] {
+        fs::write(&path, source).unwrap();
+        let vm = jx(&["run", input]);
+        let native = jx(&build);
+        assert_eq!(native.stderr, vm.stderr, "{source}");
+        assert!(!String::from_utf8_lossy(&native.stderr).contains("StructId"));
+        failure(vm, error);
+        failure(native, error);
+        assert!(!exe.exists());
+    }
+    for (source, expected) in [
+        (
+            "struct P {} fn id(p) { return p; } print(id(P {}));",
+            "signature",
+        ),
+        ("struct P { x: f64 } print(P { x: 1 });", "signature"),
+        (
+            "struct P {} let p = P {}; p = false; print(p);",
+            "expected matching struct type",
+        ),
+    ] {
+        fs::write(&path, source).unwrap();
+        success(jx(&["run", input]));
+        failure(jx(&build), expected);
+        assert!(!exe.exists());
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+fn jx_in(dir: &Path, args: &[&str]) -> Output {
+    Command::new(JX)
+        .current_dir(dir)
+        .args(args)
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn jx_module_diamond_matches_standalone_strict_aot() {
+    let dir = workspace("jx-module-diamond");
+    let project = dir.join("project");
+    fs::create_dir_all(project.join("sub")).unwrap();
+    fs::write(
+        project.join("common.jx"),
+        r#"
+        print("common");
+        export struct Point { x: i32 }
+        export const SCALE: i32 = 2;
+        export const anchor: Point = Point { x: 4 };
+        export let current = anchor;
+        export let count = 0;
+        let offset = 10;
+        export fn bump(by: i32): i32 { count += by * SCALE; return count + offset; }
+        export fn replace(p: Point): Point { current = p; return current; }
+        "#,
+    )
+    .unwrap();
+    symlink("common.jx", project.join("alias.jx")).unwrap();
+    fs::write(
+        project.join("sub/left.jx"),
+        r#"
+        import {Point, anchor, count, bump} from '../common';
+        print("left", bump(1), count);
+        export struct Box { point: Point, list: Point[] }
+        export fn fromLeft(): Box { return Box { point: anchor, list: [anchor] }; }
+        export fn left(): i32 { return read(); }
+        let offset = 100;
+        fn read(): i32 { return offset; }
+        "#,
+    )
+    .unwrap();
+    fs::write(
+        project.join("right.jx"),
+        r#"
+        import {count, bump} from './alias.jx';
+        print("right", bump(1), count);
+        struct Point { x: i32 }
+        export fn fromRight(): Point { print("other Point"); return Point { x: 4 }; }
+        export fn right(): i32 { return read(); }
+        let offset = 200;
+        fn read(): i32 { return offset; }
+        "#,
+    )
+    .unwrap();
+    fs::write(
+        project.join("main.jx"),
+        r#"
+        import {Box, fromLeft, left} from './sub/left';
+        import {fromRight, right} from './right';
+        import {Point, SCALE, anchor, current, count, bump, replace} from './common.jx';
+        let offset = 300;
+        print("entry", count, left(), right(), offset, SCALE);
+        let box: Box = fromLeft();
+        print(anchor === box.point, current === box.list[0], anchor === fromRight(),
+              anchor === Point { x: 4 }, SCALE === true);
+        anchor.x += 1;
+        const before = current;
+        print(count, bump(2), count, anchor.x, before.x);
+        const next: Point = Point { x: 9 };
+        print(current === anchor, replace(next) === next, current === next,
+              before === current, before === anchor);
+        { let count = 8; count += 1; print(count); }
+        print(count);
+        "#,
+    )
+    .unwrap();
+    let vm = success(jx_in(&dir, &["run", "project/main.jx"]));
+    assert_eq!(
+        vm,
+        concat!(
+            "common\nleft 12 2\nright 14 4\nentry 4 100 200 300 2\nother Point\n",
+            "true true false false false\n4 18 8 5 5\ntrue true true false true\n9\n8\n",
+        )
+    );
+    success(jx_in(
+        &dir,
+        &["build", "project/main.jx", "--aot=strict", "-o", "app"],
+    ));
+    let binary = dir.join("app");
+    assert_eq!(&fs::read(&binary).unwrap()[..4], b"\x7fELF");
+    fs::remove_dir_all(project).unwrap();
+    let elf = Command::new(&binary)
+        .env_clear()
+        .current_dir(&dir)
+        .output()
+        .unwrap();
+    assert_eq!(success(elf), vm);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn js_module_diamond_shares_objects_and_live_bindings() {
+    let dir = workspace("js-module-diamond");
+    fs::create_dir(dir.join("sub")).unwrap();
+    fs::write(
+        dir.join("store.js"),
+        r#"
+        print("store");
+        export const original = { value: 1 };
+        export let current = original;
+        export function replace(next) { current = next; return current; }
+        "#,
+    )
+    .unwrap();
+    fs::write(
+        dir.join("sub/left.js"),
+        r#"
+        import {original} from '../store';
+        print("left");
+        export function getOriginal() { return original; }
+        "#,
+    )
+    .unwrap();
+    fs::write(
+        dir.join("right.js"),
+        r#"
+        import {current, replace} from './sub/../store.js';
+        print("right");
+        export function swap() { return replace({ previous: current }); }
+        "#,
+    )
+    .unwrap();
+    fs::write(
+        dir.join("main.js"),
+        r#"
+        import {getOriginal} from './sub/left';
+        import {swap} from './right';
+        import {current, original} from './store';
+        original.value += 2;
+        original.extra = true;
+        console.log(current === getOriginal(), swap() === current,
+                    current === original, current.previous === original, original);
+        "#,
+    )
+    .unwrap();
+    assert_eq!(
+        success(jx_in(&dir, &["run", "main.js"])),
+        "store\nleft\nright\ntrue true false true {value: 3, extra: true}\n"
+    );
+    failure(
+        jx_in(&dir, &["build", "main.js", "--aot=strict", "-o", "app"]),
+        "strict AOT requires a .jx file",
+    );
+    assert!(!dir.join("app").exists());
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn module_graph_and_read_only_import_errors_match() {
+    let dir = workspace("module-errors").canonicalize().unwrap();
+    for ext in ["js", "jx"] {
+        fs::write(
+            dir.join(format!("dep.{ext}")),
+            "print('dependency'); export let n = 1; export const c = 2; const hidden = 3;",
+        )
+        .unwrap();
+        fs::write(dir.join(format!("cycle.{ext}")), "import {} from './main';").unwrap();
+    }
+    for (ext, other, annotation) in [("js", "jx", ""), ("jx", "js", ": i32")] {
+        let entry = format!("main.{ext}");
+        let absolute_dep = dir.join(format!("dep.{ext}"));
+        for (source, expected) in [
+            (
+                "import {n} from 'dep';".into(),
+                "must start with './' or '../'",
+            ),
+            (
+                format!(
+                    "import {{n}} from {:?};",
+                    absolute_dep.display().to_string()
+                ),
+                "must start with './' or '../'",
+            ),
+            (
+                "import {n} from './absent';".into(),
+                "cannot resolve import './absent'",
+            ),
+            (
+                format!("import {{n}} from './dep.{other}';"),
+                "cross-mode imports are not allowed",
+            ),
+            (
+                "import {} from './cycle';".into(),
+                "circular import detected",
+            ),
+            (
+                "import {hidden} from './dep';".into(),
+                "does not export 'hidden'",
+            ),
+            (
+                "import {n, n} from './dep';".into(),
+                "duplicate import name 'n'",
+            ),
+            (
+                "import {n} from './dep'; let n = 2;".into(),
+                "'n' is already defined",
+            ),
+            (
+                "{ import {n} from './dep'; }".into(),
+                "only allowed at the top level",
+            ),
+            (
+                "{ export let n = 0; }".into(),
+                "only allowed at the top level",
+            ),
+            (
+                "import {n} from './dep'; n = 3;".into(),
+                "cannot assign to read-only import 'n'",
+            ),
+            (
+                format!(
+                    "import {{n}} from './dep'; function f(){annotation} {{ n += 1; return 0; }}"
+                ),
+                "cannot assign to read-only import 'n'",
+            ),
+            (
+                "import {c} from './dep'; c = 3;".into(),
+                "cannot assign to read-only import 'c'",
+            ),
+        ] {
+            fs::write(dir.join(&entry), source).unwrap();
+            let vm = jx_in(&dir, &["run", &entry]);
+            assert!(vm.stdout.is_empty());
+            if ext == "jx" {
+                let aot = jx_in(&dir, &["build", &entry, "--aot=strict", "-o", "app"]);
+                assert_eq!(aot.stderr, vm.stderr);
+                failure(aot, expected);
+                assert!(!dir.join("app").exists());
+            }
+            failure(vm, expected);
+        }
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn strict_aot_checks_all_modules_before_publishing() {
+    let dir = workspace("module-strict-errors");
+    fs::write(
+        dir.join("main.jx"),
+        "import {run} from './lib'; print(run());",
+    )
+    .unwrap();
+    fs::write(dir.join("p.jx"), "export struct Point { x: i32 }").unwrap();
+    fs::write(
+        dir.join("q.jx"),
+        "struct Point { x: i32 } export fn other(): Point { return Point { x: 1 }; }",
+    )
+    .unwrap();
+    let build = ["build", "main.jx", "--aot=strict", "-o", "app"];
+    let app = dir.join("app");
+    for (source, expected) in [
+        ("export fn run() { return 5; }", "strict AOT requires"),
+        (
+            "const a = b; const b = a; export fn run(): i32 { return a; }",
+            "add a type annotation",
+        ),
+        (
+            "export fn run(): f64 { return 5.0; }",
+            "strict AOT requires",
+        ),
+        (
+            "if (false) { fn nested(): i32 { return 1; } }",
+            "functions must be declared at the top level",
+        ),
+        (
+            "import {Point} from './p'; import {other} from './q';\nexport fn run(): i32 { const p: Point = other(); return p.x; }",
+            "expected matching struct type",
+        ),
+    ] {
+        fs::write(dir.join("lib.jx"), source).unwrap();
+        for existing in [false, true] {
+            if existing {
+                fs::write(&app, b"existing output").unwrap();
+            }
+            let aot = jx_in(&dir, &build);
+            let error = String::from_utf8_lossy(&aot.stderr);
+            assert!(
+                error.starts_with(&format!(
+                    "{}:",
+                    dir.join("lib.jx").canonicalize().unwrap().display()
+                )),
+                "{error}"
+            );
+            if expected == "expected matching struct type" {
+                let vm = jx_in(&dir, &["run", "main.jx"]);
+                assert_eq!(aot.stderr, vm.stderr);
+                failure(vm, expected);
+            }
+            failure(aot, expected);
+            if existing {
+                assert_eq!(fs::read(&app).unwrap(), b"existing output");
+                fs::remove_file(&app).unwrap();
+            } else {
+                assert!(!app.exists());
+            }
+        }
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn aot_module_runtime_errors_match_defining_paths_and_init_checks() {
+    let dir = workspace("module-runtime-errors");
+    let lib = dir.join("quoted \"lib\".jx");
+    fs::write(
+        dir.join("main.jx"),
+        "import {fault} from './quoted \"lib\"'; print('entry'); print(fault());",
+    )
+    .unwrap();
+    let app = dir.join("app");
+    for (source, stdout, expected) in [
+        (
+            "print('dep');\nexport fn fault(): i32 { return 5 % 0; }",
+            "dep\nentry\n",
+            "2:35: remainder by zero",
+        ),
+        (
+            "print('dep');\nexport fn fault(): i32 { return value; }\nprint(fault());\nlet value = 7;",
+            "dep\n",
+            "2:33: cannot access 'value' before initialization",
+        ),
+        (
+            "print('dep');\nexport fn fault(): i32 { value = rhs(); return value; }\nprint(fault());\nlet value: i32 = 7;\nfn rhs(): i32 { print('rhs'); return 3; }",
+            "dep\nrhs\n",
+            "2:26: cannot access 'value' before initialization",
+        ),
+        (
+            "print('dep');\nconst early = late;\nconst late = 3;\nexport fn fault(): i32 { return early; }",
+            "dep\n",
+            "2:15: cannot access 'late' before initialization",
+        ),
+    ] {
+        fs::write(&lib, source).unwrap();
+        let vm = jx_in(&dir, &["run", "main.jx"]);
+        success(jx_in(
+            &dir,
+            &["build", "main.jx", "--aot=strict", "-o", "app"],
+        ));
+        fs::remove_file(&lib).unwrap();
+        let aot = Command::new(&app).env_clear().output().unwrap();
+        assert_eq!(aot.stdout, vm.stdout);
+        assert_eq!(aot.stderr, vm.stderr);
+        let located = format!(
+            "{}:{expected}",
+            dir.canonicalize()
+                .unwrap()
+                .join(lib.file_name().unwrap())
+                .display()
+        );
+        assert_eq!(vm.stdout, stdout.as_bytes());
+        failure(vm, &located);
+        failure(aot, &located);
+        fs::remove_file(&app).unwrap();
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn repl_module_cache_survives_failed_imports_without_publishing_names() {
+    let dir = workspace("repl-modules");
+    fs::create_dir(dir.join("sub")).unwrap();
+    fs::write(
+        dir.join("counter.jx"),
+        "print('init'); 99; export let n = 0; export const spare = 42; const hidden = 9;\n\
+         export fn bump(): i32 { n += 1; return n; }",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("sub/wrapper.jx"),
+        "import {bump} from '../counter'; export fn step(): i32 { return bump(); }",
+    )
+    .unwrap();
+    fs::write(dir.join("bad.jx"), "export let bad = 1; missing();").unwrap();
+    assert_eq!(
+        success(jx_in(
+            &dir,
+            &["-e", "import {step} from './sub/wrapper'; print(step());"]
+        )),
+        "init\n1\n"
+    );
+    let mut child = Command::new(JX)
+        .arg("repl")
+        .current_dir(&dir)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(
+            br#"
+let saved = 7
+import {step} from './sub/wrapper';
+import {n} from './sub/../counter.jx';
+print(step(), n, saved)
+import {spare, hidden} from './counter';
+spare
+import {spare} from './counter'; import {bad} from './bad';
+spare
+bad
+print(step(), n, saved)
+import {spare} from './counter'; let temp = 1; missing();
+temp
+import {spare} from './counter';
+print(n, spare, saved)
+.exit
+"#,
+        )
+        .unwrap();
+    let result = child.wait_with_output().unwrap();
+    assert!(result.status.success());
+    assert_eq!(result.stdout, b"init\n1 1 7\n2 2 7\n2 42 7\n");
+    let errors = String::from_utf8(result.stderr).unwrap();
+    let messages = [
+        "does not export 'hidden'",
+        "unknown variable 'spare'",
+        "bad.jx:1:21: unknown function 'missing'",
+        "unknown variable 'spare'",
+        "unknown variable 'bad'",
+        "unknown function 'missing'",
+        "unknown variable 'temp'",
+    ];
+    assert_eq!(errors.lines().count(), messages.len(), "{errors}");
+    for (line, message) in errors.lines().zip(messages) {
+        assert!(line.contains(message), "expected {message:?}, got {line:?}");
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn repl_can_retry_a_module_that_constrained_a_cached_array_then_failed() {
+    let dir = workspace("repl-array-constraint-retry");
+    fs::write(
+        dir.join("shared.jx"),
+        "print('shared init'); export const cache = [];",
+    )
+    .unwrap();
+    let bad = dir.join("bad.jx");
+    let init = "import {cache} from './shared';
+                struct Item { x: i32 }
+                const typed: Item[] = cache;";
+    fs::write(&bad, format!("{init} missing();")).unwrap();
+    let mut child = Command::new(JX)
+        .arg("repl")
+        .current_dir(&dir)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    let mut stderr = BufReader::new(child.stderr.take().unwrap());
+    let mut errors = String::new();
+    for _ in 0..2 {
+        writeln!(input, "import {{}} from './bad';").unwrap();
+        // Synchronize on the diagnostic so neither attempt races the rewrite.
+        stderr.read_line(&mut errors).unwrap();
+    }
+    fs::write(&bad, format!("{init} print(typed.push(Item {{x: 1}}));")).unwrap();
+    writeln!(input, "import {{}} from './bad';\n.exit").unwrap();
+    drop(input);
+    stderr.read_to_string(&mut errors).unwrap();
+    let result = child.wait_with_output().unwrap();
+    assert!(result.status.success());
+    assert_eq!(result.stdout, b"shared init\n1\n", "{errors}");
+    assert_eq!(errors.lines().count(), 2, "{errors}");
+    assert!(
+        errors
+            .lines()
+            .all(|line| line.contains("unknown function 'missing'")),
+        "{errors}"
+    );
     fs::remove_dir_all(dir).unwrap();
 }
 

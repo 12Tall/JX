@@ -58,8 +58,13 @@ def progress(roadmap, passed):
 
 
 def package(out, tag, binary, report, notes):
-    manual = (ROOT / "docs/manual.md").read_bytes()
-    notes = f"{notes.rstrip()}\n\n{manual.decode('utf-8')}"
+    # The working-tree manual follows the source, not the previous stable tag.
+    text = (ROOT / "docs/manual.md").read_text(encoding="utf-8")
+    if not text.startswith("# JX "):
+        raise ValueError("expected a JX manual heading")
+    text = f"# JX {tag} {text.removeprefix('# JX ')}"
+    manual = text.encode("utf-8")
+    notes = f"{notes.rstrip()}\n\n{text}"
     # A fresh directory prevents stale assets from entering a later release.
     out.mkdir()
     name = f"jx-{tag}-linux-x86_64-musl"

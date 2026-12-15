@@ -1,0 +1,7 @@
+export struct Point { x: i32, y: i32 }
+export let created: i32 = 0;
+
+export fn point(x: i32, y: i32): Point {
+    created += 1;
+    return Point { x: x, y: y };
+}

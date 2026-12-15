@@ -1,10 +1,10 @@
 use crate::lexer::{Pos, Result};
 use crate::syntax::Mode;
 use std::{
-    cell::RefCell,
+    cell::{Ref, RefCell},
     collections::{HashMap, HashSet},
     fmt,
-    rc::Rc,
+    rc::{Rc, Weak},
 };
 
 #[derive(Clone, Debug, PartialEq)]
@@ -16,6 +16,43 @@ pub enum Type {
     String,
     Array(Box<Type>, usize),
     DynArray(Box<Type>),
+    Named(String), // Unresolved source annotation; resolved before execution.
+    Struct(StructId),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StructId(pub usize);
+
+#[derive(Debug)]
+pub struct StructDef {
+    pub id: StructId,
+    pub name: String,
+    fields: FieldNames,
+    types: Vec<Type>,
+}
+
+impl StructDef {
+    pub fn new(id: StructId, name: String, fields: Vec<(String, Type)>) -> Self {
+        let (names, types) = fields.into_iter().unzip();
+        Self {
+            id,
+            name,
+            fields: FieldNames::new(names),
+            types,
+        }
+    }
+
+    pub fn slot(&self, name: &str) -> Option<usize> {
+        self.fields.slot(name)
+    }
+
+    pub fn field_names(&self) -> &[String] {
+        &self.fields.names
+    }
+
+    pub fn field_types(&self) -> &[Type] {
+        &self.types
+    }
 }
 
 pub enum ArrayMethod {
@@ -57,9 +94,54 @@ pub enum Value {
     Bool(bool),
     Text(Rc<str>),
     Array(ArrayRef),
+    Object(ObjectRef),
 }
 
 type ArrayRef = Rc<RefCell<ArrayData>>;
+type ObjectRef = Rc<RefCell<ObjectData>>;
+
+#[derive(Debug)]
+struct FieldNames {
+    names: Vec<String>,
+    indices: HashMap<String, usize>,
+}
+
+impl FieldNames {
+    fn new(names: Vec<String>) -> Self {
+        let indices = names.iter().cloned().zip(0..).collect();
+        Self { names, indices }
+    }
+
+    fn slot(&self, name: &str) -> Option<usize> {
+        self.indices.get(name).copied()
+    }
+
+    fn append(&mut self, name: &str) {
+        self.indices.insert(name.to_owned(), self.names.len());
+        self.names.push(name.to_owned());
+    }
+}
+
+#[derive(Debug)]
+enum ObjectLayout {
+    Dynamic(FieldNames),
+    Struct(Rc<StructDef>),
+}
+
+#[derive(Debug)]
+pub struct ObjectData {
+    layout: ObjectLayout,
+    values: Vec<Value>,
+}
+
+impl ObjectData {
+    fn fields(&self) -> &FieldNames {
+        match &self.layout {
+            ObjectLayout::Dynamic(fields) => fields,
+            ObjectLayout::Struct(def) => &def.fields,
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum ArrayKind {
@@ -75,30 +157,82 @@ struct ArrayConstraint {
 
 #[derive(Debug)]
 pub struct ArrayData {
+    created_in: usize,
     elements: Vec<Value>,
     // Once set, the constraint belongs to this object, not to a binding.
     constraint: Option<ArrayConstraint>,
 }
 
-impl Drop for ArrayData {
-    fn drop(&mut self) {
-        fn enqueue(elements: Vec<Value>, pending: &mut Vec<ArrayRef>) {
-            pending.extend(elements.into_iter().filter_map(|value| match value {
-                Value::Array(child) => Some(child),
-                _ => None,
-            }));
-        }
+enum ContainerRef {
+    Array(ArrayRef),
+    Object(ObjectRef),
+}
 
-        let mut pending = Vec::new();
-        enqueue(std::mem::take(&mut self.elements), &mut pending);
-        while let Some(child) = pending.pop() {
-            // Release this edge, but don't drain a node that still has owners.
-            if let Some(child) = Rc::into_inner(child) {
-                let mut data = child.into_inner();
-                // Leave the child empty before its own Drop runs.
-                enqueue(std::mem::take(&mut data.elements), &mut pending);
+#[derive(PartialEq, Eq, Hash)]
+enum ContainerId {
+    Array(*const RefCell<ArrayData>),
+    Object(*const RefCell<ObjectData>),
+}
+
+impl ContainerRef {
+    fn of(value: &Value) -> Option<Self> {
+        match value {
+            Value::Array(array) => Some(Self::Array(Rc::clone(array))),
+            Value::Object(object) => Some(Self::Object(Rc::clone(object))),
+            _ => None,
+        }
+    }
+
+    fn id(&self) -> ContainerId {
+        match self {
+            Self::Array(array) => ContainerId::Array(Rc::as_ptr(array)),
+            Self::Object(object) => ContainerId::Object(Rc::as_ptr(object)),
+        }
+    }
+
+    fn children(&self) -> Ref<'_, [Value]> {
+        match self {
+            Self::Array(array) => Ref::map(array.borrow(), |data| data.elements.as_slice()),
+            Self::Object(object) => Ref::map(object.borrow(), |data| data.values.as_slice()),
+        }
+    }
+
+    // Drain only the last owner, leaving the child empty before its own Drop runs.
+    fn into_children(self) -> Vec<Value> {
+        match self {
+            Self::Array(array) => {
+                Rc::into_inner(array).map(|data| std::mem::take(&mut data.into_inner().elements))
+            }
+            Self::Object(object) => {
+                Rc::into_inner(object).map(|data| std::mem::take(&mut data.into_inner().values))
             }
         }
+        .unwrap_or_default()
+    }
+}
+
+fn drop_children(mut children: Vec<Value>) {
+    let mut pending = Vec::new();
+    loop {
+        pending.extend(children.into_iter().filter_map(|child| match child {
+            Value::Array(array) => Some(ContainerRef::Array(array)),
+            Value::Object(object) => Some(ContainerRef::Object(object)),
+            _ => None,
+        }));
+        let Some(child) = pending.pop() else { break };
+        children = child.into_children();
+    }
+}
+
+impl Drop for ArrayData {
+    fn drop(&mut self) {
+        drop_children(std::mem::take(&mut self.elements));
+    }
+}
+
+impl Drop for ObjectData {
+    fn drop(&mut self) {
+        drop_children(std::mem::take(&mut self.values));
     }
 }
 
@@ -111,6 +245,7 @@ impl PartialEq for Value {
             (Self::Bool(a), Self::Bool(b)) => a == b,
             (Self::Text(a), Self::Text(b)) => a == b,
             (Self::Array(a), Self::Array(b)) => Rc::ptr_eq(a, b),
+            (Self::Object(a), Self::Object(b)) => Rc::ptr_eq(a, b),
             _ => false,
         }
     }
@@ -128,37 +263,168 @@ impl fmt::Display for Value {
             Self::Number(n) => write!(f, "{n}"),
             Self::Bool(b) => write!(f, "{b}"),
             Self::Text(s) => f.write_str(s),
-            Self::Array(arr) => fmt_array(arr, f),
+            Self::Array(_) | Self::Object(_) => fmt_container(ContainerRef::of(self).unwrap(), f),
         }
     }
 }
 
-fn fmt_array(root: &ArrayRef, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-    f.write_str("[")?;
-    // Each frame remembers the next element to visit after a nested array closes.
-    let mut frames = vec![(Rc::clone(root), 0)];
-    while let Some((array, index)) = frames.last_mut() {
-        let data = array.borrow();
-        let Some(item) = data.elements.get(*index) else {
-            drop(data);
-            frames.pop();
-            f.write_str("]")?;
-            continue;
+impl ContainerRef {
+    fn fmt_open(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Array(_) => f.write_str("["),
+            Self::Object(object) => {
+                if let ObjectLayout::Struct(def) = &object.borrow().layout {
+                    write!(f, "{} ", def.name)?;
+                }
+                f.write_str("{")
+            }
+        }
+    }
+
+    fn fmt_close(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Array(_) => "]",
+            Self::Object(_) => "}",
+        })
+    }
+
+    fn fmt_item(
+        &self,
+        index: usize,
+        f: &mut fmt::Formatter<'_>,
+    ) -> std::result::Result<Option<Value>, fmt::Error> {
+        let children = self.children();
+        let Some(item) = children.get(index) else {
+            return Ok(None);
         };
-        if *index != 0 {
+        if index != 0 {
             f.write_str(", ")?;
         }
+        if let Self::Object(object) = self {
+            write!(f, "{}: ", object.borrow().fields().names[index])?;
+        }
+        Ok(Some(item.clone()))
+    }
+}
+
+fn fmt_container(root: ContainerRef, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    root.fmt_open(f)?;
+    // Retain only the next slot per ancestor, without holding RefCell borrows.
+    let mut frames = vec![(root, 0)];
+    while let Some((container, index)) = frames.last_mut() {
+        let Some(item) = container.fmt_item(*index, f)? else {
+            container.fmt_close(f)?;
+            frames.pop();
+            continue;
+        };
         *index += 1;
-        if let Value::Array(child) = item {
-            let child = Rc::clone(child);
-            drop(data);
-            f.write_str("[")?;
+        if let Some(child) = ContainerRef::of(&item) {
+            child.fmt_open(f)?;
             frames.push((child, 0));
         } else {
-            fmt::Display::fmt(item, f)?;
+            fmt::Display::fmt(&item, f)?;
         }
     }
     Ok(())
+}
+
+/// Undo constraints installed on preexisting arrays during one failed VM run,
+/// unless a surviving typed position still requires them. Element writes and
+/// conversions are not rolled back.
+#[derive(Default)]
+pub(crate) struct ArrayConstraintUndo {
+    run_id: usize,
+    entries: Vec<Weak<RefCell<ArrayData>>>,
+}
+
+impl ArrayConstraintUndo {
+    pub(crate) fn new(run_id: usize) -> Self {
+        Self {
+            run_id,
+            entries: Vec::new(),
+        }
+    }
+
+    pub(crate) fn array(&self, elements: Vec<Value>) -> Value {
+        Value::Array(Rc::new(RefCell::new(ArrayData {
+            created_in: self.run_id,
+            elements,
+            constraint: None,
+        })))
+    }
+
+    fn record(&mut self, arr: &ArrayRef, previous: &ArrayData) {
+        // CastPlan only installs new constraints; it never replaces one.
+        debug_assert!(previous.constraint.is_none());
+        // Arrays created by the failed run had no prior state to restore.
+        if previous.created_in != self.run_id {
+            self.entries.push(Rc::downgrade(arr));
+        }
+    }
+
+    pub(crate) fn restore<'a>(self, roots: impl Iterator<Item = (&'a Value, &'a Type)>) {
+        if self.entries.is_empty() {
+            return;
+        }
+
+        fn requires_constraint(ty: &Type) -> bool {
+            matches!(ty, Type::Array(..) | Type::DynArray(_))
+        }
+
+        let mut rollback: HashSet<_> = self.entries.iter().map(Weak::as_ptr).collect();
+        let mut pending: Vec<_> = roots
+            .filter_map(|(value, ty)| Some((ContainerRef::of(value)?, requires_constraint(ty))))
+            .collect();
+        let mut visited = HashSet::new();
+        while let Some((container, required)) = pending.pop() {
+            let kept = match &container {
+                ContainerRef::Array(arr) if required => rollback.remove(&Rc::as_ptr(arr)),
+                _ => false,
+            };
+            // A typed edge may reach an array previously visited through an
+            // untyped alias. Revisit it once to propagate its kept constraint.
+            if !visited.insert(container.id()) && !kept {
+                continue;
+            }
+            match container {
+                ContainerRef::Array(arr) => {
+                    let data = arr.borrow();
+                    // A constraint that will be undone cannot require child
+                    // constraints, but the children are still reachable.
+                    let required = !rollback.contains(&Rc::as_ptr(&arr))
+                        && data.constraint.as_ref().is_some_and(|constraint| {
+                            requires_constraint(&constraint.element_type)
+                        });
+                    pending.extend(
+                        data.elements
+                            .iter()
+                            .filter_map(|child| Some((ContainerRef::of(child)?, required))),
+                    );
+                }
+                ContainerRef::Object(object) => {
+                    let data = object.borrow();
+                    let types = match &data.layout {
+                        ObjectLayout::Struct(def) => def.field_types(),
+                        ObjectLayout::Dynamic(_) => &[],
+                    };
+                    pending.extend(data.values.iter().enumerate().filter_map(|(i, child)| {
+                        Some((
+                            ContainerRef::of(child)?,
+                            types.get(i).is_some_and(requires_constraint),
+                        ))
+                    }));
+                }
+            }
+        }
+
+        for arr in self.entries {
+            if rollback.contains(&arr.as_ptr())
+                && let Some(arr) = arr.upgrade()
+            {
+                arr.borrow_mut().constraint = None;
+            }
+        }
+    }
 }
 
 /// Stage casts for one type boundary. Drop the plan on error; no shared array
@@ -185,6 +451,11 @@ impl CastPlan {
                 self.plan_array(&arr, elem_ty, ArrayKind::Dynamic, pos)?;
                 Ok(Value::Array(arr))
             }
+            (Type::Struct(id), Value::Object(object)) if matches!(&object.borrow().layout, ObjectLayout::Struct(def) if def.id == *id) => {
+                Ok(Value::Object(object))
+            }
+            (Type::Struct(_), _) => Err(pos.error("expected matching struct type")),
+            (Type::Named(name), _) => Err(pos.error(format!("unknown type '{name}'"))),
             (Type::Array(..) | Type::DynArray(_), _) => Err(pos.error("expected array")),
             (Type::I32, _) => Err(pos.error("expected an in-range i32 integer")),
             (Type::Bool, _) => Err(pos.error("expected bool")),
@@ -242,6 +513,7 @@ impl CastPlan {
             (
                 Rc::clone(arr),
                 ArrayData {
+                    created_in: data.created_in,
                     elements,
                     constraint: Some(ArrayConstraint {
                         element_type: elem_ty.clone(),
@@ -253,9 +525,10 @@ impl CastPlan {
         Ok(())
     }
 
-    fn commit(self) {
+    fn commit(self, undo: &mut ArrayConstraintUndo) {
         for (arr, data) in self.arrays.into_values() {
-            *arr.borrow_mut() = data;
+            let previous = arr.replace(data);
+            undo.record(&arr, &previous);
         }
     }
 }
@@ -289,17 +562,39 @@ fn array_item(arr: &ArrayRef, idx: &Value, pos: Pos) -> Result<Value> {
 }
 
 impl Value {
-    pub fn array(elements: Vec<Self>) -> Self {
-        Self::Array(Rc::new(RefCell::new(ArrayData {
-            elements,
-            constraint: None,
+    #[cfg(test)]
+    fn array(elements: Vec<Self>) -> Self {
+        ArrayConstraintUndo::default().array(elements)
+    }
+
+    pub fn object(names: Vec<String>, values: Vec<Self>) -> Self {
+        Self::Object(Rc::new(RefCell::new(ObjectData {
+            layout: ObjectLayout::Dynamic(FieldNames::new(names)),
+            values,
         })))
     }
 
-    pub fn cast(self, ty: &Type, pos: Pos) -> Result<Self> {
+    pub fn structure(
+        def: Rc<StructDef>,
+        fields: impl Iterator<Item = (usize, Pos, Self)>,
+        undo: &mut ArrayConstraintUndo,
+    ) -> Result<Self> {
+        let mut values = vec![Self::Undefined; def.types.len()];
+        let mut plan = CastPlan::default();
+        for (slot, pos, value) in fields {
+            values[slot] = plan.convert(value, &def.types[slot], pos)?;
+        }
+        plan.commit(undo);
+        Ok(Self::Object(Rc::new(RefCell::new(ObjectData {
+            layout: ObjectLayout::Struct(def),
+            values,
+        }))))
+    }
+
+    pub fn cast(self, ty: &Type, pos: Pos, undo: &mut ArrayConstraintUndo) -> Result<Self> {
         let mut plan = CastPlan::default();
         let value = plan.convert(self, ty, pos)?;
-        plan.commit();
+        plan.commit(undo);
         Ok(value)
     }
 
@@ -308,6 +603,7 @@ impl Value {
         values: &mut [Self],
         types: impl ExactSizeIterator<Item = &'a Type>,
         pos: Pos,
+        undo: &mut ArrayConstraintUndo,
     ) -> Result<()> {
         assert_eq!(values.len(), types.len());
         let mut plan = CastPlan::default();
@@ -317,7 +613,7 @@ impl Value {
             .zip(types)
             .map(|(value, ty)| plan.convert(value, ty, pos))
             .collect::<Result<Vec<_>>>()?;
-        plan.commit();
+        plan.commit(undo);
         for (slot, value) in values.iter_mut().zip(converted) {
             *slot = value;
         }
@@ -339,7 +635,7 @@ impl Value {
             Self::Int(n) => *n != 0,
             Self::Number(n) => *n != 0.0 && !n.is_nan(),
             Self::Text(s) => !s.is_empty(),
-            Self::Array(_) => true,
+            Self::Array(_) | Self::Object(_) => true,
         }
     }
 
@@ -366,53 +662,133 @@ impl Value {
         array_item(self.index_assignment_target(pos)?, idx, pos)
     }
 
-    pub fn set_index(&self, idx: &Self, val: Self, pos: Pos) -> Result<()> {
+    pub fn set_index(
+        &self,
+        idx: &Self,
+        val: Self,
+        pos: Pos,
+        undo: &mut ArrayConstraintUndo,
+    ) -> Result<()> {
         let arr = self.index_assignment_target(pos)?;
         let i = checked_index(idx, arr.borrow().elements.len(), pos)?;
-        let val = val.prepare_array_element(arr, "array assignment would create a cycle", pos)?;
+        let val =
+            val.prepare_array_element(arr, "array assignment would create a cycle", pos, undo)?;
         arr.borrow_mut().elements[i] = val;
         Ok(())
     }
 
-    fn prepare_array_element(self, arr: &ArrayRef, cycle_error: &str, pos: Pos) -> Result<Self> {
-        if self.reaches_array(arr) {
+    fn prepare_array_element(
+        self,
+        arr: &ArrayRef,
+        cycle_error: &str,
+        pos: Pos,
+        undo: &mut ArrayConstraintUndo,
+    ) -> Result<Self> {
+        if self.reaches_container(ContainerId::Array(Rc::as_ptr(arr))) {
             return Err(pos.error(cycle_error));
         }
         // Cycle checking above ensures the cast cannot touch the destination.
         match &arr.borrow().constraint {
-            Some(constraint) => self.cast(&constraint.element_type, pos),
+            Some(constraint) => self.cast(&constraint.element_type, pos, undo),
             None => Ok(self),
         }
     }
 
-    fn reaches_array(&self, target: &ArrayRef) -> bool {
-        let Self::Array(root) = self else {
+    fn reaches_container(&self, target: ContainerId) -> bool {
+        let Some(root) = ContainerRef::of(self) else {
             return false;
         };
-        let mut visited = HashSet::from([Rc::as_ptr(root)]);
-        let mut pending = vec![Rc::clone(root)];
-        while let Some(array) = pending.pop() {
-            if Rc::ptr_eq(&array, target) {
+        let mut visited = HashSet::from([root.id()]);
+        let mut pending = vec![root];
+        while let Some(container) = pending.pop() {
+            if container.id() == target {
                 return true;
             }
-            for item in &array.borrow().elements {
-                if let Self::Array(child) = item
-                    && visited.insert(Rc::as_ptr(child))
-                {
-                    pending.push(Rc::clone(child));
+            for child in container.children().iter().filter_map(ContainerRef::of) {
+                if visited.insert(child.id()) {
+                    pending.push(child);
                 }
             }
         }
         false
     }
 
+    fn missing_property(prop: &str, pos: Pos) -> crate::lexer::Error {
+        pos.error(format!("property '{prop}' not found"))
+    }
+
+    fn read_field(object: &ObjectRef, prop: &str, mode: Mode, pos: Pos) -> Result<Self> {
+        let data = object.borrow();
+        match data.fields().slot(prop) {
+            Some(slot) => Ok(data.values[slot].clone()),
+            None if mode == Mode::Js => Ok(Self::Undefined),
+            None => Err(Self::missing_property(prop, pos)),
+        }
+    }
+
     pub fn property(&self, prop: &str, mode: Mode, pos: Pos) -> Result<Self> {
         let len = match (self, prop) {
+            (Self::Object(object), _) => return Self::read_field(object, prop, mode, pos),
             (Self::Array(arr), "length") => arr.borrow().elements.len(),
             (Self::Text(s), "length") => s.chars().count(),
-            _ => return Err(pos.error(format!("property '{prop}' not found"))),
+            _ => return Err(Self::missing_property(prop, pos)),
         };
         Self::length_value(len, mode, pos)
+    }
+
+    fn property_assignment_target(&self, prop: &str, pos: Pos) -> Result<&ObjectRef> {
+        match (self, prop) {
+            (Self::Object(object), _) => Ok(object),
+            (Self::Array(_) | Self::Text(_), "length") => {
+                Err(pos.error("cannot assign to read-only property 'length'"))
+            }
+            _ => Err(Self::missing_property(prop, pos)),
+        }
+    }
+
+    pub fn property_for_update(&self, prop: &str, mode: Mode, pos: Pos) -> Result<Self> {
+        Self::read_field(self.property_assignment_target(prop, pos)?, prop, mode, pos)
+    }
+
+    pub fn set_property(
+        &self,
+        prop: &str,
+        value: Self,
+        pos: Pos,
+        undo: &mut ArrayConstraintUndo,
+    ) -> Result<()> {
+        let object = self.property_assignment_target(prop, pos)?;
+        let (slot, ty) = {
+            let data = object.borrow();
+            let slot = data.fields().slot(prop);
+            let ty = match &data.layout {
+                ObjectLayout::Struct(def) => {
+                    let slot = slot.ok_or_else(|| Self::missing_property(prop, pos))?;
+                    Some(def.types[slot].clone())
+                }
+                ObjectLayout::Dynamic(_) => None,
+            };
+            (slot, ty)
+        };
+        if value.reaches_container(ContainerId::Object(Rc::as_ptr(object))) {
+            return Err(pos.error("property assignment would create a cycle"));
+        }
+        let value = if let Some(ty) = ty {
+            value.cast(&ty, pos, undo)?
+        } else {
+            value
+        };
+        let mut data = object.borrow_mut();
+        if let Some(slot) = slot {
+            data.values[slot] = value;
+        } else {
+            let ObjectLayout::Dynamic(fields) = &mut data.layout else {
+                unreachable!()
+            };
+            fields.append(prop);
+            data.values.push(value);
+        }
+        Ok(())
     }
 
     fn length_value(len: usize, mode: Mode, pos: Pos) -> Result<Self> {
@@ -430,6 +806,7 @@ impl Value {
         mut args: Vec<Self>,
         mode: Mode,
         pos: Pos,
+        undo: &mut ArrayConstraintUndo,
     ) -> Result<Self> {
         let method = match BuiltinMethod::resolve(name, args.len(), pos)? {
             BuiltinMethod::Array(method) => method,
@@ -466,6 +843,7 @@ impl Value {
                     arr,
                     "array push would create a cycle",
                     pos,
+                    undo,
                 )?;
                 arr.borrow_mut().elements.push(val);
                 Ok(result)
@@ -609,6 +987,119 @@ mod tests {
         assert!(weak_leaf.upgrade().is_none());
     }
 
+    fn node_def() -> Rc<StructDef> {
+        let id = StructId(0);
+        Rc::new(StructDef::new(
+            id,
+            "Node".into(),
+            vec![(
+                "children".into(),
+                Type::DynArray(Box::new(Type::Struct(id))),
+            )],
+        ))
+    }
+
+    fn node(def: &Rc<StructDef>, children: Value) -> Value {
+        Value::structure(
+            Rc::clone(def),
+            [(0, POS, children)].into_iter(),
+            &mut ArrayConstraintUndo::default(),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn deep_mixed_graph_formats_and_drops_iteratively() {
+        const DEPTH: usize = 50_000; // A struct and an array at each level.
+        let def = node_def();
+        let mut value = node(&def, Value::array(vec![]));
+        let Value::Object(leaf) = &value else {
+            unreachable!()
+        };
+        let weak_leaf = Rc::downgrade(leaf);
+        for _ in 0..DEPTH {
+            value = node(&def, Value::array(vec![value]));
+        }
+        let output = value.to_string();
+        let prefix = "Node {children: [";
+        let inner = "Node {children: []}";
+        let (opens, rest) = output.split_at(prefix.len() * DEPTH);
+        let (middle, closes) = rest.split_at(inner.len());
+        assert_eq!(opens, prefix.repeat(DEPTH));
+        assert_eq!(middle, inner);
+        assert_eq!(closes, "]}".repeat(DEPTH));
+        drop(value);
+        assert!(weak_leaf.upgrade().is_none());
+        assert_eq!(Rc::strong_count(&def), 1);
+    }
+
+    #[test]
+    fn rollback_follows_deep_roots_and_revisits_arrays_reached_through_typed_edges() {
+        let row = Value::array(vec![]);
+        let rows = Value::array(vec![row.clone()]);
+        let def = Rc::new(StructDef::new(
+            StructId(0),
+            "Holder".into(),
+            vec![(
+                "rows".into(),
+                Type::DynArray(Box::new(Type::DynArray(Box::new(Type::I32)))),
+            )],
+        ));
+        let mut undo = ArrayConstraintUndo::new(1);
+        let mut root =
+            Value::structure(def, [(0, POS, rows.clone())].into_iter(), &mut undo).unwrap();
+        for _ in 0..100_000 {
+            root = undo.array(vec![root]);
+        }
+        // The worklist visits `rows` through the untyped root first, then
+        // through the struct field. Its row must inherit the kept constraint.
+        undo.restore([(&root, &Type::Dynamic), (&rows, &Type::Dynamic)].into_iter());
+        assert_eq!(
+            row.call_method(
+                "push",
+                vec![Value::Int(1)],
+                Mode::Jx,
+                POS,
+                &mut ArrayConstraintUndo::default(),
+            )
+            .unwrap(),
+            Value::Int(1)
+        );
+    }
+
+    #[test]
+    fn mixed_struct_array_writes_reject_cycles_without_mutation() {
+        let def = node_def();
+        let leaf = node(&def, Value::array(vec![]));
+        let children = Value::array(vec![leaf.clone()]);
+        let root = node(&def, children.clone());
+        let mut undo = ArrayConstraintUndo::default();
+        let error = children
+            .set_index(&ZERO, root.clone(), POS, &mut undo)
+            .unwrap_err();
+        assert_eq!(error.message, "array assignment would create a cycle");
+        assert_eq!(children.index(&ZERO, POS).unwrap(), leaf);
+        let error = children
+            .call_method("push", vec![root.clone()], Mode::Jx, POS, &mut undo)
+            .unwrap_err();
+        assert_eq!(error.message, "array push would create a cycle");
+        assert_eq!(
+            children.property("length", Mode::Jx, POS).unwrap(),
+            Value::Int(1)
+        );
+
+        let rhs = Value::array(vec![root.clone()]);
+        let error = root
+            .set_property("children", rhs.clone(), POS, &mut undo)
+            .unwrap_err();
+        assert_eq!(error.message, "property assignment would create a cycle");
+        assert_eq!(root.property("children", Mode::Jx, POS).unwrap(), children);
+        // The failed write must not constrain the RHS array either.
+        rhs.set_index(&ZERO, Value::Bool(true), POS, &mut undo)
+            .unwrap();
+        assert_eq!(rhs.index(&ZERO, POS).unwrap(), Value::Bool(true));
+    }
+
     #[test]
     fn array_format_and_drop_preserve_shared_children() {
         let leaf = Value::array(vec![Value::Int(2), Value::Int(3)]);
@@ -629,9 +1120,10 @@ mod tests {
 
     #[test]
     fn push_returns_length_for_the_mode_and_stores_the_cast_value() {
+        let mut undo = ArrayConstraintUndo::default();
         let js = Value::array(vec![]);
         let jx = Value::array(vec![])
-            .cast(&Type::DynArray(Box::new(Type::I32)), POS)
+            .cast(&Type::DynArray(Box::new(Type::I32)), POS, &mut undo)
             .unwrap();
         for (array, mode, length, item) in [
             (js, Mode::Js, Value::Number(1.0), Value::Number(7.0)),
@@ -639,18 +1131,30 @@ mod tests {
         ] {
             assert_eq!(
                 array
-                    .call_method("push", vec![Value::Number(7.0)], mode, POS)
+                    .call_method("push", vec![Value::Number(7.0)], mode, POS, &mut undo)
                     .unwrap(),
                 length,
             );
-            assert_eq!(array.call_method("pop", vec![], mode, POS).unwrap(), item);
+            assert_eq!(
+                array
+                    .call_method("pop", vec![], mode, POS, &mut undo)
+                    .unwrap(),
+                item
+            );
         }
     }
 
     #[test]
     fn set_index_rejects_direct_cycle_without_mutation() {
         let target = Value::array(vec![Value::Int(7)]);
-        let err = target.set_index(&ZERO, target.clone(), POS).unwrap_err();
+        let err = target
+            .set_index(
+                &ZERO,
+                target.clone(),
+                POS,
+                &mut ArrayConstraintUndo::default(),
+            )
+            .unwrap_err();
         assert_eq!(err.message, "array assignment would create a cycle");
         assert_eq!(target.index(&ZERO, POS).unwrap(), Value::Int(7));
     }
@@ -660,7 +1164,9 @@ mod tests {
         let target = Value::array(vec![Value::Int(7)]);
         let inner = Value::array(vec![target.clone()]);
         let outer = Value::array(vec![inner]);
-        let err = target.set_index(&ZERO, outer, POS).unwrap_err();
+        let err = target
+            .set_index(&ZERO, outer, POS, &mut ArrayConstraintUndo::default())
+            .unwrap_err();
         assert_eq!(err.message, "array assignment would create a cycle");
         assert_eq!(target.index(&ZERO, POS).unwrap(), Value::Int(7));
     }
@@ -670,9 +1176,13 @@ mod tests {
         let leaf = Value::array(vec![Value::Int(7)]);
         let target = Value::array(vec![Value::Undefined, leaf.clone()]);
         let shared = Value::array(vec![leaf.clone(), leaf.clone()]);
-        target.set_index(&ZERO, shared.clone(), POS).unwrap();
+        let mut undo = ArrayConstraintUndo::default();
+        target
+            .set_index(&ZERO, shared.clone(), POS, &mut undo)
+            .unwrap();
         assert_eq!(target.index(&ZERO, POS).unwrap(), shared);
-        leaf.set_index(&ZERO, Value::Int(8), POS).unwrap();
+        leaf.set_index(&ZERO, Value::Int(8), POS, &mut undo)
+            .unwrap();
         for index in [ZERO, Value::Int(1)] {
             let alias = shared.index(&index, POS).unwrap();
             assert_eq!(alias.index(&ZERO, POS).unwrap(), Value::Int(8));

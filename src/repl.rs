@@ -1,5 +1,5 @@
 //! Interactive input and paged output for the JX REPL.
-use crate::report;
+use crate::module::ModuleError;
 use crate::syntax::{Mode, parse};
 use crate::vm::Vm;
 use std::io::{self, BufRead, IsTerminal, Write};
@@ -17,6 +17,9 @@ const HELP: &str = concat!(
     "  Operators: + - * / %, < <= > >=, === !==, !, and test ? yes : no.\n",
     "  Use = to assign and += -= *= /= %= to update a mutable binding.\n",
     "  function twice(x: i32): i32 { return x + x; }\n",
+    "  struct Point { x: i32 }  const p = Point { x: 1 };  p.x += 1;\n",
+    "  import { name } from \"./module\"; (relative to the starting directory).\n",
+    "  A .jx module can export fn, function, struct, const, or let declarations.\n",
     "  Control flow: if/else, while, for, break, continue, and { blocks }.\n",
     "  Comments: // to end of line or /* block comment */.\n",
     "  print(label, twice(n)) or console.log(label, twice(n)).\n",
@@ -474,6 +477,7 @@ impl<W: Write> Drop for PagerScreen<'_, W> {
 }
 
 pub(crate) fn run() -> io::Result<()> {
+    let base = std::env::current_dir()?;
     let mut input = io::stdin().lock();
     let mut output = io::stdout().lock();
     let interactive = input.is_terminal();
@@ -521,20 +525,20 @@ pub(crate) fn run() -> io::Result<()> {
         };
         let result = match parse(&source, Mode::Jx) {
             Err(e) if e.incomplete && !eof => continue,
-            Err(e) => Err(e),
-            Ok(stmts) if terminal.is_some() => {
+            Err(e) => Err(ModuleError::new("<repl>", e)),
+            Ok(program) if terminal.is_some() => {
                 // Capture one submission so the pager can also scroll backwards.
                 // VM output is UTF-8: it writes formatted JX values via writeln!.
                 let mut text = Vec::new();
-                let result = vm.execute(stmts, true, &mut text);
+                let result = vm.execute_submission(program, "<repl>", &base, true, &mut text);
                 let text = std::str::from_utf8(&text).map_err(io::Error::other)?;
                 Pager::show(text, terminal.as_ref(), &mut input, &mut output)?;
                 result
             }
-            Ok(stmts) => vm.execute(stmts, true, &mut output),
+            Ok(program) => vm.execute_submission(program, "<repl>", &base, true, &mut output),
         };
         if let Err(e) = result {
-            eprintln!("{}", report("<repl>", e));
+            eprintln!("{e}");
         }
         if eof {
             break;

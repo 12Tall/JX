@@ -1,45 +1,252 @@
 //! Strict MVP backend: emit typed Rust and use the host Rust
 //! toolchain to produce a Linux/musl ELF. No JX source or VM in the output.
 use crate::lexer::{Pos, Result};
-use crate::scope::Scope;
-use crate::syntax::{Expr, Expression, Param, Statement, Stmt};
-use crate::value::{ArrayMethod, BuiltinMethod, StringMethod, Type, Value};
-use std::collections::HashMap;
+use crate::module::{Module, ModuleError, ModuleGraph, ModuleResult};
+use crate::scope::{Local, Scope as SlotScope};
+use crate::syntax::{Expr, Expression, NESTING_LIMIT, Param, RecordKind, Statement, Stmt};
+use crate::value::{ArrayMethod, BuiltinMethod, StringMethod, StructDef, StructId, Type, Value};
+use std::collections::{HashMap, HashSet};
+use std::fmt::Write as _;
 use std::fs;
 use std::io::{self, Write};
 use std::path::Path;
 use std::process::{self, Command, Stdio};
 
 struct Signature {
-    index: usize,
+    module: usize,
     params: Vec<Type>,
     result: Type,
 }
 
-type Functions = HashMap<String, Signature>;
+struct Global {
+    ty: Option<Type>, // Filled in before lowering any function body.
+    annotated: bool,
+    mutable: bool,
+}
 
-fn rust_type(ty: &Type, pos: Pos) -> Result<String> {
+// Keep the shared lexical slot layout, but track which static slot types are
+// only for code generation and do not correspond to a VM cast boundary.
+#[derive(Default)]
+struct Scope<'a> {
+    layout: SlotScope<'a>,
+    parent: Option<&'a Self>,
+    inferred: HashSet<usize>,
+}
+
+impl<'a> Scope<'a> {
+    fn new(parent: Option<&'a Self>, params: &'a [Param], body: &'a [Stmt]) -> Self {
+        Self {
+            layout: SlotScope::new(parent.map(|s| &s.layout), params, body),
+            parent,
+            inferred: HashSet::new(),
+        }
+    }
+
+    fn define(&mut self, name: &'a str, ty: Type, mutable: bool, annotated: bool) -> usize {
+        let index = self.layout.define(name, ty, mutable);
+        if !annotated {
+            self.inferred.insert(index);
+        }
+        index
+    }
+
+    fn lookup(&self, name: &str, pos: Pos) -> Result<Option<Local>> {
+        self.layout.lookup(name, pos)
+    }
+
+    fn annotated(&self, index: usize) -> bool {
+        match self.parent {
+            Some(parent) if index < parent.layout.slots => parent.annotated(index),
+            _ => !self.inferred.contains(&index),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Symbol {
+    Function(usize),
+    Struct(StructId),
+    Global(usize),
+}
+
+#[derive(Clone, Copy)]
+struct Binding {
+    symbol: Symbol,
+    imported: bool,
+}
+
+type Symbols<'a> = HashMap<&'a str, Binding>;
+
+#[derive(Default)]
+struct Definitions {
+    functions: Vec<Signature>,
+    // IDs index the entire graph, not the spelling or the importing module.
+    structs: Vec<StructDef>,
+    globals: Vec<Global>,
+}
+
+struct Context<'a> {
+    source: &'a str,
+    symbols: &'a Symbols<'a>,
+    defs: &'a Definitions,
+    inferring_globals: bool,
+}
+
+impl Context<'_> {
+    fn location(&self, pos: Pos) -> String {
+        // Emit a Rust string literal, including when the path needs escaping.
+        format!("{:?}", format!("{}:{pos}", self.source))
+    }
+
+    fn field(&self, id: StructId, name: &str, pos: Pos) -> Result<(usize, &Type)> {
+        let def = &self.defs.structs[id.0];
+        let slot = def.slot(name).ok_or_else(|| missing_property(name, pos))?;
+        Ok((slot, &def.field_types()[slot]))
+    }
+}
+
+fn resolve_type(symbols: &Symbols, ty: &Type, pos: Pos) -> Result<Type> {
+    Ok(match ty {
+        Type::Named(name) => match symbols.get(name.as_str()).map(|b| b.symbol) {
+            Some(Symbol::Struct(id)) => Type::Struct(id),
+            _ => return Err(pos.error(format!("unknown type '{name}'"))),
+        },
+        Type::Array(elem, len) => Type::Array(Box::new(resolve_type(symbols, elem, pos)?), *len),
+        Type::DynArray(elem) => Type::DynArray(Box::new(resolve_type(symbols, elem, pos)?)),
+        Type::Dynamic | Type::Number => {
+            return Err(
+                pos.error("strict AOT requires an i32, bool, string, array or struct signature")
+            );
+        }
+        _ => ty.clone(),
+    })
+}
+
+// Only direct fields and nonempty fixed arrays require another struct to
+// exist before construction. Match the VM's constructibility check.
+fn required_field_cycle(defs: &[StructDef], base: usize) -> Option<usize> {
+    let mut required = vec![0; defs.len()];
+    let mut dependents = vec![Vec::new(); defs.len()];
+    for (i, def) in defs.iter().enumerate() {
+        for mut ty in def.field_types() {
+            while let Type::Array(elem, len) = ty {
+                if *len == 0 {
+                    break;
+                }
+                ty = elem;
+            }
+            // Imported structs cannot depend on this module.
+            if let Type::Struct(StructId(id)) = ty
+                && *id >= base
+            {
+                required[i] += 1;
+                dependents[id - base].push(i);
+            }
+        }
+    }
+    let mut ready: Vec<_> = (0..defs.len()).filter(|&i| required[i] == 0).collect();
+    while let Some(id) = ready.pop() {
+        for &parent in &dependents[id] {
+            required[parent] -= 1;
+            if required[parent] == 0 {
+                ready.push(parent);
+            }
+        }
+    }
+    required.iter().position(|&count| count != 0)
+}
+
+// Count every array wrapper and the leaf type, as in the parser.
+fn type_depth(mut ty: &Type) -> usize {
+    let mut depth = 1;
+    while let Type::Array(elem, _) | Type::DynArray(elem) = ty {
+        depth += 1;
+        ty = elem;
+    }
+    depth
+}
+
+fn rust_type(ty: &Type) -> String {
     match ty {
-        Type::I32 => Ok("i32".to_string()),
-        Type::Bool => Ok("bool".to_string()),
-        Type::String => Ok("std::rc::Rc<str>".to_string()),
-        Type::Array(elem, len) => {
-            let inner = rust_type(elem, pos)?;
-            Ok(format!("Array<{inner}, {len}>"))
-        }
-        Type::DynArray(elem) => {
-            let inner = rust_type(elem, pos)?;
-            Ok(format!("DynArray<{inner}>"))
-        }
-        _ => Err(pos.error("strict AOT requires an i32, bool, string or array signature")),
+        Type::I32 => "i32".into(),
+        Type::Bool => "bool".into(),
+        Type::String => "Rc<str>".into(),
+        Type::Array(elem, len) => format!("Array<{}, {len}>", rust_type(elem)),
+        Type::DynArray(elem) => format!("DynArray<{}>", rust_type(elem)),
+        Type::Struct(StructId(id)) => format!("S{id}"),
+        _ => unreachable!("only resolved static types can be emitted"),
+    }
+}
+
+fn missing_property(name: &str, pos: Pos) -> crate::lexer::Error {
+    pos.error(format!("property '{name}' not found"))
+}
+
+fn type_label(ty: &Type) -> String {
+    match ty {
+        Type::I32 => "I32".into(),
+        Type::Bool => "Bool".into(),
+        Type::String => "String".into(),
+        Type::Array(elem, len) => format!("Array({}, {len})", type_label(elem)),
+        Type::DynArray(elem) => format!("DynArray({})", type_label(elem)),
+        Type::Struct(_) => "struct".into(),
+        Type::Dynamic => "Dynamic".into(),
+        Type::Number => "Number".into(),
+        Type::Named(name) => name.clone(),
     }
 }
 
 fn require(actual: &Type, expected: &Type, pos: Pos) -> Result<()> {
-    if actual != expected {
-        return Err(pos.error(format!("strict AOT expected {expected:?}, got {actual:?}")));
+    if actual == expected {
+        return Ok(());
     }
-    Ok(())
+    // A nominal mismatch can also sit under identical array wrappers.
+    let (mut a, mut e) = (actual, expected);
+    loop {
+        match (a, e) {
+            (_, Type::Struct(_)) => return Err(pos.error("expected matching struct type")),
+            (Type::Array(a_elem, a_len), Type::Array(e_elem, e_len)) if a_len == e_len => {
+                (a, e) = (a_elem, e_elem);
+            }
+            (Type::DynArray(a_elem), Type::DynArray(e_elem)) => (a, e) = (a_elem, e_elem),
+            _ => break,
+        }
+    }
+    Err(pos.error(format!(
+        "strict AOT expected {}, got {}",
+        type_label(expected),
+        type_label(actual)
+    )))
+}
+
+fn require_cast(actual: &Type, expected: &Type, pos: Pos) -> Result<()> {
+    if actual == expected {
+        return Ok(());
+    }
+    let message = match (expected, actual) {
+        (Type::I32, _) => "expected an in-range i32 integer",
+        (Type::Bool, _) => "expected bool",
+        (Type::String, _) => "expected string",
+        (Type::Array(elem, n), Type::Array(actual_elem, len)) => {
+            if n != len {
+                return Err(pos.error(format!("expected array of length {n}, got {len}")));
+            }
+            return require_cast(actual_elem, elem, pos);
+        }
+        (Type::DynArray(elem), Type::DynArray(actual_elem)) => {
+            return require_cast(actual_elem, elem, pos);
+        }
+        (Type::Array(elem, _), Type::DynArray(actual_elem))
+        | (Type::DynArray(elem), Type::Array(actual_elem, _)) => {
+            // Strict AOT does not retag aliases, but a mismatched element
+            // type is a cast error independently of the array kind.
+            require_cast(actual_elem, elem, pos)?;
+            return require(actual, expected, pos);
+        }
+        (Type::Array(..) | Type::DynArray(_), _) => "expected array",
+        _ => return require(actual, expected, pos),
+    };
+    Err(pos.error(message))
 }
 
 fn lower_binary(
@@ -47,7 +254,16 @@ fn lower_binary(
     (ty, a): (Type, String),
     (other, b): (Type, String),
     pos: Pos,
+    ctx: &Context,
 ) -> Result<(Type, String)> {
+    // Distinct static types (including different StructIds) cannot share an
+    // instance. Preserve both operand evaluations even in this case.
+    if matches!(op, "===" | "!==") && ty != other {
+        return Ok((
+            Type::Bool,
+            format!("{{ let _ = {a}; let _ = {b}; {} }}", op == "!=="),
+        ));
+    }
     require(&other, &ty, pos)?;
     Ok(match op {
         "===" => (Type::Bool, format!("({a} == {b})")),
@@ -59,31 +275,65 @@ fn lower_binary(
         }
         _ => {
             require(&ty, &Type::I32, pos)?;
+            let at = ctx.location(pos);
             let method = match op {
                 "+" => "checked_add",
                 "-" => "checked_sub",
                 "*" => "checked_mul",
-                "%" => "checked_rem",
+                "%" => return Ok((ty, format!("int_rem({a}, {b}, {at})"))),
                 _ => return Err(pos.error(format!("unsupported strict AOT operator '{op}'"))),
             };
-            (ty, format!("check({a}.{method}({b}), \"{pos}\")"))
+            (ty, format!("check({a}.{method}({b}), {at})"))
         }
     })
 }
 
-fn lower(expr: &Expr, vars: &Scope, functions: &Functions) -> Result<(Type, String)> {
-    lower_expected(expr, vars, functions, None)
+fn lower(expr: &Expr, vars: &Scope, ctx: &Context) -> Result<(Type, String)> {
+    lower_expected(expr, vars, ctx, None)
 }
 
-// Never splice user identifiers, unvalidated operators or unescaped strings into Rust.
 fn lower_expected(
     expr: &Expr,
     vars: &Scope,
-    functions: &Functions,
+    ctx: &Context,
     expected: Option<&Type>,
 ) -> Result<(Type, String)> {
+    lower_expr(expr, vars, ctx, expected, None)
+}
+
+fn lower_array_write_value(
+    expr: &Expr,
+    vars: &Scope,
+    ctx: &Context,
+    expected: &Type,
+    pos: Pos,
+) -> Result<String> {
+    let mut leaf = expected;
+    while let Type::Array(elem, _) | Type::DynArray(elem) = leaf {
+        leaf = elem;
+    }
+    if matches!(leaf, Type::Struct(_)) {
+        // The VM casts the entire element at the write or push site.
+        let (actual, text) = lower_expr(expr, vars, ctx, Some(expected), Some(pos))?;
+        require_cast(&actual, expected, pos)?;
+        Ok(text)
+    } else {
+        let (actual, text) = lower_expected(expr, vars, ctx, Some(expected))?;
+        require(&actual, expected, expr.pos)?;
+        Ok(text)
+    }
+}
+
+// Never splice user identifiers, unvalidated operators or unescaped strings into Rust.
+fn lower_expr(
+    expr: &Expr,
+    vars: &Scope,
+    ctx: &Context,
+    expected: Option<&Type>,
+    cast_pos: Option<Pos>,
+) -> Result<(Type, String)> {
     let pos = expr.pos;
-    let sub = |e: &Expr| lower(e, vars, functions);
+    let sub = |e: &Expr| lower(e, vars, ctx);
     Ok(match &expr.kind {
         Expression::Literal(v) => match v {
             Value::Undefined => return Err(pos.error("strict AOT does not support undefined")),
@@ -96,14 +346,78 @@ fn lower_expected(
             Value::Array(_) => {
                 return Err(pos.error("array literal expressions must be lowered directly"));
             }
+            Value::Object(_) => {
+                return Err(pos.error("strict AOT does not support dynamic object values"));
+            }
         },
+        Expression::Record(kind, fields) => {
+            let name = match kind {
+                RecordKind::Named(name) => name,
+                RecordKind::Struct(def) => &def.name,
+                RecordKind::Object => {
+                    return Err(pos.error("strict AOT does not support dynamic object literals"));
+                }
+            };
+            let Some(Symbol::Struct(id)) = ctx.symbols.get(name.as_str()).map(|b| b.symbol) else {
+                return Err(pos.error(format!("unknown struct '{name}'")));
+            };
+            if ctx.inferring_globals {
+                return Ok((Type::Struct(id), String::new()));
+            }
+            let def = &ctx.defs.structs[id.0];
+            let mut slots = Vec::with_capacity(fields.len());
+            let mut initializers = vec![None; def.field_names().len()];
+            for (i, field) in fields.iter().enumerate() {
+                let slot = def.slot(&field.name).ok_or_else(|| {
+                    field
+                        .pos
+                        .error(format!("unknown field '{}' in struct '{name}'", field.name))
+                })?;
+                if initializers[slot].replace(i).is_some() {
+                    return Err(field.pos.error(format!("duplicate field '{}'", field.name)));
+                }
+                slots.push(slot);
+            }
+            if let Some(slot) = initializers.iter().position(Option::is_none) {
+                let field = &def.field_names()[slot];
+                return Err(pos.error(format!("missing field '{field}' in struct '{name}'")));
+            }
+
+            let mut text = String::from("{\n");
+            for (i, (field, slot)) in fields.iter().zip(slots).enumerate() {
+                let expected = &def.field_types()[slot];
+                let (actual, value) =
+                    lower_expr(&field.value, vars, ctx, Some(expected), Some(field.pos))?;
+                require_cast(&actual, expected, field.pos)?;
+                writeln!(text, "let t{i} = {value};").unwrap();
+            }
+            let id_num = id.0;
+            let fields = initializers
+                .into_iter()
+                .enumerate()
+                .map(|(slot, i)| format!("f{slot}: t{}", i.unwrap()))
+                .collect::<Vec<_>>()
+                .join(", ");
+            write!(
+                text,
+                "S{id_num}(container(S{id_num}Data {{ {fields} }}))\n}}"
+            )
+            .unwrap();
+            (Type::Struct(id), text)
+        }
         Expression::Name(name) => {
-            let v = vars.lookup(name, pos)?.ok_or_else(|| {
-                pos.error(format!(
-                    "unknown or captured variable '{name}' in strict AOT"
-                ))
-            })?;
-            (v.ty.clone(), format!("v{}.clone()", v.index))
+            if let Some(v) = vars.lookup(name, pos)? {
+                (v.ty, format!("v{}.clone()", v.index))
+            } else if let Some(Symbol::Global(id)) =
+                ctx.symbols.get(name.as_str()).map(|b| b.symbol)
+            {
+                (
+                    ctx.defs.globals[id].ty.as_ref().unwrap().clone(),
+                    format!("get_global(&env.g{id}, {}, {name:?})", ctx.location(pos)),
+                )
+            } else {
+                return Err(pos.error(format!("unknown variable '{name}'")));
+            }
         }
         Expression::Unary(op, e) => {
             let (ty, value) = sub(e)?;
@@ -112,15 +426,18 @@ fn lower_expected(
                 (ty, format!("(!{value})"))
             } else {
                 require(&ty, &Type::I32, pos)?;
-                (ty, format!("check({value}.checked_neg(), \"{pos}\")"))
+                (
+                    ty,
+                    format!("check({value}.checked_neg(), {})", ctx.location(pos)),
+                )
             }
         }
-        Expression::Binary(op, lhs, rhs) => lower_binary(op, sub(lhs)?, sub(rhs)?, pos)?,
+        Expression::Binary(op, lhs, rhs) => lower_binary(op, sub(lhs)?, sub(rhs)?, pos, ctx)?,
         Expression::Choose(test, yes, no) => {
             let (cond, test) = sub(test)?;
             require(&cond, &Type::Bool, pos)?;
-            let (ty, a) = lower_expected(yes, vars, functions, expected)?;
-            let (other, b) = lower_expected(no, vars, functions, expected)?;
+            let (ty, a) = lower_expr(yes, vars, ctx, expected, cast_pos)?;
+            let (other, b) = lower_expr(no, vars, ctx, expected, cast_pos)?;
             require(&other, &ty, pos)?;
             (ty, format!("(if {test} {{ {a} }} else {{ {b} }})"))
         }
@@ -128,21 +445,26 @@ fn lower_expected(
             if vars.lookup(name, pos)?.is_some() {
                 return Err(pos.error(format!("'{name}' is not callable")));
             }
-            let f = functions
-                .get(name)
-                .ok_or_else(|| pos.error(format!("unknown function '{name}' in strict AOT")))?;
+            let Some(Symbol::Function(id)) = ctx.symbols.get(name.as_str()).map(|b| b.symbol)
+            else {
+                return Err(pos.error(format!("unknown function '{name}' in strict AOT")));
+            };
+            let f = &ctx.defs.functions[id];
+            if ctx.inferring_globals {
+                return Ok((f.result.clone(), String::new()));
+            }
             if args.len() != f.params.len() {
                 return Err(pos.error(format!("wrong number of arguments for '{name}'")));
             }
-            let mut values = Vec::new();
+            let mut values = vec!["env".into()];
             for (arg, expected) in args.iter().zip(&f.params) {
-                let (actual, text) = lower_expected(arg, vars, functions, Some(expected))?;
-                require(&actual, expected, arg.pos)?;
+                let (actual, text) = lower_expected(arg, vars, ctx, Some(expected))?;
+                require(&actual, expected, pos)?;
                 values.push(text);
             }
             (
                 f.result.clone(),
-                format!("f{}({})", f.index, values.join(",")),
+                format!("m{}_f{id}({})", f.module, values.join(",")),
             )
         }
         Expression::Array(elements) => {
@@ -151,7 +473,9 @@ fn lower_expected(
                 Some(Type::DynArray(elem)) => (Some(elem.as_ref()), true),
                 Some(Type::Array(elem, n)) => {
                     if len != *n {
-                        return Err(pos.error(format!("expected array of length {n}, got {len}")));
+                        return Err(cast_pos
+                            .unwrap_or(pos)
+                            .error(format!("expected array of length {n}, got {len}")));
                     }
                     (Some(elem.as_ref()), false)
                 }
@@ -160,21 +484,34 @@ fn lower_expected(
             let mut elem_ty = expected_elem.cloned();
             let mut values = Vec::with_capacity(len);
             for elem in elements {
-                let (ty, text) = lower_expected(elem, vars, functions, expected_elem)?;
+                let (ty, text) = lower_expr(elem, vars, ctx, expected_elem, cast_pos)?;
                 if let Some(known) = &elem_ty {
-                    require(&ty, known, elem.pos)?;
+                    // The VM casts nested literals at the enclosing boundary.
+                    if let Some(at) = cast_pos.filter(|_| expected_elem.is_some()) {
+                        require_cast(&ty, known, at)?;
+                    } else {
+                        require(&ty, known, elem.pos)?;
+                    }
                 } else {
                     elem_ty = Some(ty);
                 }
                 values.push(text);
             }
-            let elem_ty = Box::new(elem_ty.ok_or_else(|| {
-                pos.error("strict AOT requires an element type for an empty array literal")
-            })?);
+            let elem_ty = elem_ty.ok_or_else(|| {
+                pos.error("strict AOT requires an element type for an empty array literal; supply an explicit array type")
+            })?;
+            // Unlike annotations, literals can build on previously inferred
+            // types and so are not bounded by the parser's syntax depth alone.
+            if type_depth(&elem_ty) >= NESTING_LIMIT {
+                return Err(pos.error(format!(
+                    "strict AOT type nesting limit exceeded (maximum {NESTING_LIMIT} levels)"
+                )));
+            }
+            let elem_ty = Box::new(elem_ty);
             let list = values.join(", ");
             if dynamic {
                 let constructor = if len == 0 {
-                    format!("DynArray::<{}>", rust_type(&elem_ty, pos)?)
+                    format!("DynArray::<{}>", rust_type(&elem_ty))
                 } else {
                     "DynArray".into()
                 };
@@ -184,7 +521,7 @@ fn lower_expected(
                 )
             } else {
                 let constructor = if len == 0 {
-                    format!("Array::<{}, 0>", rust_type(&elem_ty, pos)?)
+                    format!("Array::<{}, 0>", rust_type(&elem_ty))
                 } else {
                     "Array".into()
                 };
@@ -198,34 +535,31 @@ fn lower_expected(
             let (target_ty, target_str) = sub(target)?;
             let (idx_ty, idx_str) = sub(idx)?;
             require(&idx_ty, &Type::I32, idx.pos)?;
+            let at = ctx.location(pos);
             match target_ty {
-                Type::Array(elem_ty, _) | Type::DynArray(elem_ty) => (
-                    *elem_ty,
-                    format!("({target_str}).get({idx_str}, \"{pos}\")"),
-                ),
+                Type::Array(elem_ty, _) | Type::DynArray(elem_ty) => {
+                    (*elem_ty, format!("({target_str}).get({idx_str}, {at})"))
+                }
                 Type::String => (
                     Type::String,
-                    format!("str_index(&({target_str}), {idx_str}, \"{pos}\")"),
+                    format!("str_index(&({target_str}), {idx_str}, {at})"),
                 ),
                 _ => return Err(target.pos.error("cannot index non-array in strict AOT")),
             }
         }
         Expression::Property(target, prop) => {
             let (target_ty, target_str) = sub(target)?;
-            if prop == "length" {
-                match target_ty {
-                    Type::Array(..) | Type::DynArray(_) => {
-                        (Type::I32, format!("({target_str}).length(\"{pos}\")"))
-                    }
-                    Type::String => (Type::I32, format!("str_len(&({target_str}), \"{pos}\")")),
-                    _ => {
-                        return Err(target.pos.error(
-                            "property 'length' only supported on arrays and strings in strict AOT",
-                        ));
-                    }
+            let at = ctx.location(pos);
+            match (target_ty, prop.as_str()) {
+                (Type::Struct(id), _) => {
+                    let (slot, ty) = ctx.field(id, prop, pos)?;
+                    (ty.clone(), format!("({target_str}).get_f{slot}()"))
                 }
-            } else {
-                return Err(pos.error(format!("property '{prop}' not found in strict AOT")));
+                (Type::Array(..) | Type::DynArray(_), "length") => {
+                    (Type::I32, format!("({target_str}).length({at})"))
+                }
+                (Type::String, "length") => (Type::I32, format!("str_len(&({target_str}), {at})")),
+                _ => return Err(missing_property(prop, pos)),
             }
         }
         Expression::MethodCall {
@@ -234,6 +568,7 @@ fn lower_expected(
             args,
         } => {
             let (target_ty, target_str) = sub(target)?;
+            let at = ctx.location(pos);
             let builtin = match BuiltinMethod::resolve(method, args.len(), pos)? {
                 BuiltinMethod::Array(builtin) => builtin,
                 BuiltinMethod::String(builtin) => {
@@ -251,14 +586,14 @@ fn lower_expected(
                             let end = arg(1, &Type::I32)?;
                             (
                                 Type::String,
-                                format!("str_slice(&({target_str}), {start}, {end}, \"{pos}\")"),
+                                format!("str_slice(&({target_str}), {start}, {end}, {at})"),
                             )
                         }
                         StringMethod::IndexOf => {
                             let needle = arg(0, &Type::String)?;
                             (
                                 Type::I32,
-                                format!("str_index_of(&({target_str}), &({needle}), \"{pos}\")"),
+                                format!("str_index_of(&({target_str}), &({needle}), {at})"),
                             )
                         }
                     });
@@ -275,88 +610,215 @@ fn lower_expected(
             };
             match builtin {
                 ArrayMethod::Push => {
-                    let arg = &args[0];
-                    let (ty, text) = lower_expected(arg, vars, functions, Some(&elem_ty))?;
-                    require(&ty, &elem_ty, arg.pos)?;
-                    (Type::I32, format!("({target_str}).push({text}, \"{pos}\")"))
+                    let text = lower_array_write_value(&args[0], vars, ctx, &elem_ty, pos)?;
+                    (Type::I32, format!("({target_str}).push({text}, {at})"))
                 }
-                ArrayMethod::Pop => (*elem_ty, format!("({target_str}).pop(\"{pos}\")")),
+                ArrayMethod::Pop => (*elem_ty, format!("({target_str}).pop({at})")),
             }
         }
     })
 }
 
-pub fn generate(program: &[Stmt]) -> Result<String> {
-    let mut code = String::from(
-        r#"
-#[derive(Clone)]
-struct Array<T, const N: usize>(std::rc::Rc<std::cell::RefCell<[T; N]>>);
-impl<T: Clone, const N: usize> Array<T, N> {
-    fn new(values: [T; N]) -> Self {
-        Self(std::rc::Rc::new(std::cell::RefCell::new(values)))
+// All program values and fields have static Rust types. The erased graph
+// handles below are only temporary views for reachability, formatting and drop.
+const RUNTIME: &str = r#"
+// Each JX array adds several Rust wrapper types to rustc's drop check.
+// Leave enough room for all 64 JX type levels, including the leaf struct.
+#![recursion_limit = "512"]
+use std::{cell::RefCell, collections::HashSet, fmt, marker::PhantomData, rc::Rc};
+
+type Node = Rc<dyn Graph>;
+type Cell<D> = Rc<RefCell<Storage<D>>>;
+
+trait Graph {
+    fn record(&self) -> Option<&'static str>;
+    fn item(&self, index: usize) -> Option<(&'static str, Item)>;
+    fn edges(&self, pending: &mut Vec<Node>);
+    fn drain(&self, pending: &mut Vec<Node>);
+}
+
+trait Layout: 'static {
+    const RECORD: Option<&'static str> = None;
+    fn item(&self, index: usize) -> Option<(&'static str, Item)>;
+    fn edges(&self, pending: &mut Vec<Node>);
+}
+
+struct Storage<D: Layout>(Option<D>);
+impl<D: Layout> Storage<D> {
+    fn data(&self) -> &D { self.0.as_ref().unwrap() }
+    fn data_mut(&mut self) -> &mut D { self.0.as_mut().unwrap() }
+    fn drain(&mut self, pending: &mut Vec<Node>) {
+        if let Some(data) = self.0.take() {
+            // Keep one reference to each child edge while the typed data drops.
+            data.edges(pending);
+        }
     }
+}
+impl<D: Layout> Drop for Storage<D> {
+    fn drop(&mut self) {
+        let mut pending = Vec::new();
+        self.drain(&mut pending);
+        while let Some(node) = pending.pop() {
+            // Single-threaded Rc: only the last owner can empty a node. Its
+            // Storage::drop will then see None, not recurse into descendants.
+            if Rc::strong_count(&node) == 1 {
+                node.drain(&mut pending);
+            }
+        }
+    }
+}
+impl<D: Layout> Graph for RefCell<Storage<D>> {
+    fn record(&self) -> Option<&'static str> { D::RECORD }
+    fn item(&self, index: usize) -> Option<(&'static str, Item)> {
+        self.borrow().data().item(index)
+    }
+    fn edges(&self, pending: &mut Vec<Node>) { self.borrow().data().edges(pending); }
+    fn drain(&self, pending: &mut Vec<Node>) { self.borrow_mut().drain(pending); }
+}
+fn container<D: Layout>(data: D) -> Cell<D> {
+    Rc::new(RefCell::new(Storage(Some(data))))
+}
+
+// Item is only a formatting frame, never the representation of a program value.
+enum Item { Int(i32), Bool(bool), Text(Rc<str>), Node(Node) }
+trait NativeValue: Clone + 'static {
+    fn node(&self) -> Option<Node> { None }
+    fn item(&self) -> Item;
+}
+impl NativeValue for i32 { fn item(&self) -> Item { Item::Int(*self) } }
+impl NativeValue for bool { fn item(&self) -> Item { Item::Bool(*self) } }
+impl NativeValue for Rc<str> { fn item(&self) -> Item { Item::Text(self.clone()) } }
+
+fn check_write<T: NativeValue, D: Layout>(target: &Cell<D>, value: &T, pos: &str, message: &str) {
+    let Some(root) = value.node() else { return };
+    let target = Rc::as_ptr(target).cast::<()>();
+    let mut visited = HashSet::new();
+    let mut pending = vec![root];
+    while let Some(node) = pending.pop() {
+        // Erase vtable metadata: the allocation address identifies any node.
+        let id = Rc::as_ptr(&node).cast::<()>();
+        if id == target { fail(pos, message); }
+        if visited.insert(id) { node.edges(&mut pending); }
+    }
+}
+
+fn open(node: &Node, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    match node.record() {
+        Some(name) => write!(f, "{name} {{"),
+        None => f.write_str("["),
+    }
+}
+fn display(root: Node, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    open(&root, f)?;
+    // One frame per ancestor; no RefCell borrow crosses into a child.
+    let mut frames = vec![(root, 0)];
+    while let Some((node, index)) = frames.last_mut() {
+        let Some((name, item)) = node.item(*index) else {
+            f.write_str(if node.record().is_some() { "}" } else { "]" })?;
+            frames.pop();
+            continue;
+        };
+        if *index != 0 { f.write_str(", ")?; }
+        *index += 1;
+        if node.record().is_some() { write!(f, "{name}: ")?; }
+        match item {
+            Item::Int(x) => write!(f, "{x}")?,
+            Item::Bool(x) => write!(f, "{x}")?,
+            Item::Text(x) => f.write_str(&x)?,
+            Item::Node(child) => {
+                open(&child, f)?;
+                frames.push((child, 0));
+            }
+        }
+    }
+    Ok(())
+}
+
+// Every typed container wrapper has the same graph view and identity semantics.
+macro_rules! container_traits {
+    ([$($params:tt)*] $ty:ty) => {
+        impl<$($params)*> PartialEq for $ty {
+            fn eq(&self, other: &Self) -> bool { Rc::ptr_eq(&self.0, &other.0) }
+        }
+        impl<$($params)*> NativeValue for $ty {
+            fn node(&self) -> Option<Node> { Some(self.0.clone()) }
+            fn item(&self) -> Item { Item::Node(self.0.clone()) }
+        }
+        impl<$($params)*> fmt::Display for $ty {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                display(self.0.clone(), f)
+            }
+        }
+    };
+}
+
+struct Elements<T, A>(A, PhantomData<T>);
+impl<T: NativeValue, A: AsRef<[T]> + 'static> Layout for Elements<T, A> {
+    fn item(&self, index: usize) -> Option<(&'static str, Item)> {
+        self.0.as_ref().get(index).map(|item| ("", item.item()))
+    }
+    fn edges(&self, pending: &mut Vec<Node>) {
+        pending.extend(self.0.as_ref().iter().filter_map(NativeValue::node));
+    }
+}
+#[derive(Clone)]
+struct Array<T: NativeValue, const N: usize>(Cell<Elements<T, [T; N]>>);
+container_traits!([T: NativeValue, const N: usize] Array<T, N>);
+impl<T: NativeValue, const N: usize> Array<T, N> {
+    fn new(values: [T; N]) -> Self { Self(container(Elements(values, PhantomData))) }
     fn get(&self, index: i32, pos: &str) -> T {
-        self.0.borrow()[check_index(index, N, pos)].clone()
+        self.0.borrow().data().0[check_index(index, N, pos)].clone()
     }
     fn set(&self, index: i32, value: T, pos: &str) {
-        self.0.borrow_mut()[check_index(index, N, pos)] = value;
+        let index = check_index(index, N, pos);
+        check_write(&self.0, &value, pos, "array assignment would create a cycle");
+        self.0.borrow_mut().data_mut().0[index] = value;
     }
     fn length(&self, pos: &str) -> i32 { check_length(N, pos) }
 }
-impl<T, const N: usize> PartialEq for Array<T, N> {
-    fn eq(&self, other: &Self) -> bool { std::rc::Rc::ptr_eq(&self.0, &other.0) }
-}
-impl<T: std::fmt::Display, const N: usize> std::fmt::Display for Array<T, N> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        display_array(self.0.borrow().as_slice(), f)
-    }
-}
 #[derive(Clone)]
-struct DynArray<T>(std::rc::Rc<std::cell::RefCell<Vec<T>>>);
-impl<T: Clone> DynArray<T> {
-    fn new(values: Vec<T>) -> Self {
-        Self(std::rc::Rc::new(std::cell::RefCell::new(values)))
-    }
+struct DynArray<T: NativeValue>(Cell<Elements<T, Vec<T>>>);
+container_traits!([T: NativeValue] DynArray<T>);
+impl<T: NativeValue> DynArray<T> {
+    fn new(values: Vec<T>) -> Self { Self(container(Elements(values, PhantomData))) }
     fn get(&self, index: i32, pos: &str) -> T {
-        let values = self.0.borrow();
+        let data = self.0.borrow();
+        let values = &data.data().0;
         values[check_index(index, values.len(), pos)].clone()
     }
     fn set(&self, index: i32, value: T, pos: &str) {
-        let mut values = self.0.borrow_mut();
-        let index = check_index(index, values.len(), pos);
-        values[index] = value;
+        let index = check_index(index, self.0.borrow().data().0.len(), pos);
+        check_write(&self.0, &value, pos, "array assignment would create a cycle");
+        self.0.borrow_mut().data_mut().0[index] = value;
     }
-    fn length(&self, pos: &str) -> i32 { check_length(self.0.borrow().len(), pos) }
+    fn length(&self, pos: &str) -> i32 { check_length(self.0.borrow().data().0.len(), pos) }
     fn push(&self, value: T, pos: &str) -> i32 {
-        let mut values = self.0.borrow_mut();
-        let len = values.len().checked_add(1).unwrap_or_else(|| fail(pos, "length out of range"));
+        let len = self.0.borrow().data().0.len().checked_add(1)
+            .unwrap_or_else(|| fail(pos, "length out of range"));
         let len = check_length(len, pos);
-        values.push(value);
+        check_write(&self.0, &value, pos, "array push would create a cycle");
+        self.0.borrow_mut().data_mut().0.push(value);
         len
     }
     fn pop(&self, pos: &str) -> T {
-        self.0.borrow_mut().pop().unwrap_or_else(|| fail(pos, "cannot pop an empty array"))
+        self.0.borrow_mut().data_mut().0.pop()
+            .unwrap_or_else(|| fail(pos, "cannot pop an empty array"))
     }
-}
-impl<T> PartialEq for DynArray<T> {
-    fn eq(&self, other: &Self) -> bool { std::rc::Rc::ptr_eq(&self.0, &other.0) }
-}
-impl<T: std::fmt::Display> std::fmt::Display for DynArray<T> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        display_array(self.0.borrow().as_slice(), f)
-    }
-}
-fn display_array<T: std::fmt::Display>(values: &[T], f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-    write!(f, "[")?;
-    for (i, value) in values.iter().enumerate() {
-        if i > 0 { write!(f, ", ")?; }
-        write!(f, "{value}")?;
-    }
-    write!(f, "]")
 }
 fn fail(pos: &str, message: &str) -> ! {
     eprintln!("{pos}: {message}");
     std::process::exit(1)
+}
+fn uninitialized(pos: &str, name: &str) -> ! {
+    fail(pos, &format!("cannot access '{name}' before initialization"))
+}
+fn get_global<T: Clone>(slot: &RefCell<Option<T>>, pos: &str, name: &str) -> T {
+    slot.borrow().as_ref().cloned().unwrap_or_else(|| uninitialized(pos, name))
+}
+fn set_global<T>(slot: &RefCell<Option<T>>, value: T, pos: &str, name: &str) {
+    let mut slot = slot.borrow_mut();
+    if slot.is_none() { uninitialized(pos, name); }
+    *slot = Some(value);
 }
 fn check_length(len: usize, pos: &str) -> i32 {
     i32::try_from(len).unwrap_or_else(|_| fail(pos, "length out of range"))
@@ -395,46 +857,343 @@ fn str_concat(a: &str, b: &str) -> std::rc::Rc<str> {
     format!("{a}{b}").into()
 }
 fn check(value: Option<i32>, pos: &str) -> i32 {
-    value.unwrap_or_else(|| {
-        eprintln!("{pos}: i32 overflow or zero divisor");
-        std::process::exit(1)
-    })
+    value.unwrap_or_else(|| fail(pos, "i32 overflow"))
+}
+fn int_rem(a: i32, b: i32, pos: &str) -> i32 {
+    if b == 0 { fail(pos, "remainder by zero"); }
+    check(a.checked_rem(b), pos)
 }
 fn check_index(value: i32, len: usize, pos: &str) -> usize {
-    if value < 0 || (value as usize) >= len {
-        eprintln!("{pos}: index out of bounds");
-        std::process::exit(1)
-    }
+    if value < 0 || (value as usize) >= len { fail(pos, "index out of bounds"); }
     value as usize
 }
-fn main()
-"#,
-    );
-    let mut functions = Functions::new();
-    for stmt in program {
-        if let Statement::Function(name, params, result, _) = &stmt.kind {
-            let index = functions.len();
-            for param in params {
-                rust_type(&param.ty, stmt.pos)?;
+"#;
+
+fn emit_struct(code: &mut String, def: &StructDef) {
+    let StructId(id) = def.id;
+    writeln!(code, "struct S{id}Data {{").unwrap();
+    for (slot, ty) in def.field_types().iter().enumerate() {
+        writeln!(code, "f{slot}: {},", rust_type(ty)).unwrap();
+    }
+    writeln!(
+        code,
+        "}}\n#[derive(Clone)]\nstruct S{id}(Cell<S{id}Data>);\n\
+        container_traits!([] S{id});\nimpl S{id} {{"
+    )
+    .unwrap();
+    for (slot, ty) in def.field_types().iter().enumerate() {
+        let ty = rust_type(ty);
+        writeln!(
+            code,
+            "fn get_f{slot}(&self) -> {ty} {{ self.0.borrow().data().f{slot}.clone() }}\n\
+            fn set_f{slot}(&self, value: {ty}, pos: &str) {{\n\
+                check_write(&self.0, &value, pos, \"property assignment would create a cycle\");\n\
+                self.0.borrow_mut().data_mut().f{slot} = value;\n\
+            }}"
+        )
+        .unwrap();
+    }
+    writeln!(
+        code,
+        "}}\nimpl Layout for S{id}Data {{\nconst RECORD: Option<&'static str> = Some({:?});\n\
+        fn item(&self, index: usize) -> Option<(&'static str, Item)> {{ match index {{",
+        def.name
+    )
+    .unwrap();
+    for (slot, name) in def.field_names().iter().enumerate() {
+        writeln!(code, "{slot} => Some(({name:?}, self.f{slot}.item())),").unwrap();
+    }
+    code.push_str("_ => None,\n}}\nfn edges(&self, pending: &mut Vec<Node>) {\n");
+    for (slot, _) in def.field_types().iter().enumerate() {
+        writeln!(code, "pending.extend(self.f{slot}.node());").unwrap();
+    }
+    code.push_str("}\n}\n");
+}
+
+// The build command supplies a complete, uncached graph from ModuleGraph::from_file.
+pub fn generate(graph: &ModuleGraph) -> ModuleResult<String> {
+    let mut code = String::from(RUNTIME);
+    let mut defs = Definitions::default();
+    let mut linked = HashMap::<&Path, (&str, Symbols)>::new();
+    for (index, module) in graph.modules.iter().enumerate() {
+        let located = |e| ModuleError::new(&module.source, e);
+        let mut symbols = Symbols::new();
+        for import in &module.imports {
+            let (source, exports) = &linked[import.target.as_path()];
+            for item in &import.names {
+                let binding = exports.get(item.name.as_str()).ok_or_else(|| {
+                    located(
+                        item.pos
+                            .error(format!("module '{source}' does not export '{}'", item.name)),
+                    )
+                })?;
+                symbols.insert(
+                    item.name.as_str(),
+                    Binding {
+                        imported: true,
+                        ..*binding
+                    },
+                );
             }
-            rust_type(result, stmt.pos)?;
-            functions.insert(
-                name.clone(),
-                Signature {
-                    index,
-                    result: result.clone(),
-                    params: params.iter().map(|p| p.ty.clone()).collect(),
+        }
+        let mut symbols = defs
+            .emit_module(&mut code, module, index, symbols)
+            .map_err(located)?;
+        symbols.retain(|name, _| module.exports.contains(*name));
+        if let Some(path) = &module.path {
+            linked.insert(path.as_path(), (&module.source, symbols));
+        }
+    }
+
+    // One slot per defining module's declaration; imports never allocate slots.
+    // Allocating the entire environment first lets forward reads fail at runtime.
+    code.push_str("#[derive(Default)]\nstruct Env {\n");
+    for (id, global) in defs.globals.iter().enumerate() {
+        let ty = rust_type(global.ty.as_ref().unwrap());
+        writeln!(code, "g{id}: RefCell<Option<{ty}>>,").unwrap();
+    }
+    code.push_str("}\nfn main() {\nlet env = Env::default();\n");
+    for index in 0..graph.modules.len() {
+        writeln!(code, "init_m{index}(&env);").unwrap();
+    }
+    code.push_str("}\n");
+    Ok(code)
+}
+
+struct GlobalDecl<'a> {
+    param: &'a Param,
+    init: &'a Expr,
+    pos: Pos,
+}
+
+impl Definitions {
+    fn emit_module<'a>(
+        &mut self,
+        code: &mut String,
+        module: &'a Module,
+        index: usize,
+        mut symbols: Symbols<'a>,
+    ) -> Result<Symbols<'a>> {
+        let first_struct = self.structs.len();
+        let first_function = self.functions.len();
+        let first_global = self.globals.len();
+        let mut structs = Vec::new();
+        let mut functions = Vec::new();
+        let mut globals = Vec::new();
+        // Reserve every local symbol before resolving types. The parser has
+        // already checked that the module's declarations and imports are unique.
+        for stmt in &module.body {
+            let (name, symbol) = match &stmt.kind {
+                Statement::StructDecl(name, fields) => {
+                    let id = StructId(first_struct + structs.len());
+                    structs.push((name, fields, stmt.pos));
+                    (name, Symbol::Struct(id))
+                }
+                Statement::Function(name, params, result, body) => {
+                    let id = first_function + functions.len();
+                    functions.push((params, result, body, stmt.pos));
+                    (name, Symbol::Function(id))
+                }
+                Statement::Define(param, mutable, init) => {
+                    let id = self.globals.len();
+                    self.globals.push(Global {
+                        ty: None,
+                        annotated: param.ty != Type::Dynamic,
+                        mutable: *mutable,
+                    });
+                    globals.push(GlobalDecl {
+                        param,
+                        init,
+                        pos: stmt.pos,
+                    });
+                    (&param.name, Symbol::Global(id))
+                }
+                _ => continue,
+            };
+            symbols.insert(
+                name,
+                Binding {
+                    symbol,
+                    imported: false,
                 },
             );
         }
+        for (i, (name, fields, _)) in structs.iter().enumerate() {
+            let fields = fields
+                .iter()
+                .map(|field| {
+                    let ty = resolve_type(&symbols, &field.ty, field.pos)?;
+                    Ok((field.name.clone(), ty))
+                })
+                .collect::<Result<_>>()?;
+            self.structs.push(StructDef::new(
+                StructId(first_struct + i),
+                (*name).clone(),
+                fields,
+            ));
+        }
+        let new_structs = &self.structs[first_struct..];
+        if let Some(i) = required_field_cycle(new_structs, first_struct) {
+            let (name, _, pos) = structs[i];
+            return Err(pos.error(format!("struct '{name}' has a required field cycle")));
+        }
+        for def in new_structs {
+            emit_struct(code, def);
+        }
+        for &(params, result, _, pos) in &functions {
+            self.functions.push(Signature {
+                module: index,
+                params: params
+                    .iter()
+                    .map(|p| resolve_type(&symbols, &p.ty, pos))
+                    .collect::<Result<_>>()?,
+                result: resolve_type(&symbols, result, pos)?,
+            });
+        }
+        self.resolve_globals(&module.source, &symbols, first_global, &globals)?;
+
+        let ctx = Context {
+            source: &module.source,
+            symbols: &symbols,
+            defs: self,
+            inferring_globals: false,
+        };
+        for (i, (params, _, body, _)) in functions.into_iter().enumerate() {
+            let id = first_function + i;
+            let sig = &self.functions[id];
+            let params: Vec<_> = params
+                .iter()
+                .zip(&sig.params)
+                .map(|(p, ty)| Param {
+                    name: p.name.clone(),
+                    ty: ty.clone(),
+                })
+                .collect();
+            write!(code, "fn m{index}_f{id}(env: &Env").unwrap();
+            for (i, ty) in sig.params.iter().enumerate() {
+                write!(code, ", mut v{i}: {}", rust_type(ty)).unwrap();
+            }
+            writeln!(code, ") -> {}", rust_type(&sig.result)).unwrap();
+            block(code, &ctx, None, &params, body, &sig.result)?;
+        }
+
+        writeln!(code, "fn init_m{index}(env: &Env) {{").unwrap();
+        let mut vars = Scope::default();
+        for stmt in &module.body {
+            match &stmt.kind {
+                Statement::StructDecl(..) | Statement::Function(..) => {}
+                Statement::Define(param, _, expr) => {
+                    let Symbol::Global(id) = symbols[param.name.as_str()].symbol else {
+                        unreachable!("top-level variable must have a global slot");
+                    };
+                    let global = &self.globals[id];
+                    let expected = global.ty.as_ref().unwrap();
+                    let (ty, text) =
+                        lower_expected(expr, &vars, &ctx, global.annotated.then_some(expected))?;
+                    require(&ty, expected, stmt.pos)?;
+                    writeln!(
+                        code,
+                        "let value = {text};\n*env.g{id}.borrow_mut() = Some(value);"
+                    )
+                    .unwrap();
+                }
+                _ => statement(code, &ctx, &mut vars, stmt, &Type::Dynamic)?,
+            }
+        }
+        code.push_str("}\n");
+        Ok(symbols)
     }
-    block(&mut code, &functions, None, &[], program, &Type::Dynamic)?;
-    Ok(code)
+
+    fn resolve_globals(
+        &mut self,
+        source: &str,
+        symbols: &Symbols,
+        base: usize,
+        declarations: &[GlobalDecl],
+    ) -> Result<()> {
+        // Only static types are resolved here. In particular, an explicitly
+        // typed variable or a function's return type can break an inference
+        // dependency, but reading its *value* may still fail during init.
+        for (i, decl) in declarations.iter().enumerate() {
+            if self.globals[base + i].annotated {
+                self.globals[base + i].ty = Some(resolve_type(symbols, &decl.param.ty, decl.pos)?);
+            }
+        }
+        let mut required = vec![0; declarations.len()];
+        let mut dependents = vec![Vec::new(); declarations.len()];
+        let mut ready = Vec::new();
+        for (i, decl) in declarations.iter().enumerate() {
+            if self.globals[base + i].ty.is_some() {
+                continue;
+            }
+            visit_type_dependencies(decl.init, |name| {
+                if let Some(Symbol::Global(id)) = symbols.get(name).map(|b| b.symbol)
+                    && id >= base
+                    && self.globals[id].ty.is_none()
+                {
+                    required[i] += 1;
+                    dependents[id - base].push(i);
+                }
+            });
+            if required[i] == 0 {
+                ready.push(i);
+            }
+        }
+        while let Some(i) = ready.pop() {
+            let ctx = Context {
+                source,
+                symbols,
+                defs: self,
+                inferring_globals: true,
+            };
+            let (ty, _) = lower(declarations[i].init, &Scope::default(), &ctx)?;
+            self.globals[base + i].ty = Some(ty);
+            for &parent in &dependents[i] {
+                required[parent] -= 1;
+                if required[parent] == 0 {
+                    ready.push(parent);
+                }
+            }
+        }
+        if let Some(i) = required.iter().position(|&n| n != 0) {
+            let decl = &declarations[i];
+            return Err(decl.pos.error(format!(
+                "strict AOT cannot infer the type of '{}'; add a type annotation",
+                decl.param.name,
+            )));
+        }
+        Ok(())
+    }
+}
+
+// A constructor or a known function determines its result type without
+// its fields or arguments. Leave those checks to initializer emission, even
+// when the constructor or call is nested in a larger inferred expression.
+fn visit_type_dependencies(expr: &Expr, mut visit: impl FnMut(&str)) {
+    let mut pending = vec![expr];
+    while let Some(expr) = pending.pop() {
+        match &expr.kind {
+            Expression::Name(name) => visit(name),
+            Expression::Literal(_) | Expression::Call(..) | Expression::Record(..) => {}
+            Expression::Unary(_, e) | Expression::Property(e, _) => pending.push(e),
+            Expression::Binary(_, lhs, rhs) | Expression::Index(lhs, rhs) => {
+                pending.extend([lhs.as_ref(), rhs.as_ref()]);
+            }
+            Expression::Choose(test, yes, no) => {
+                pending.extend([test.as_ref(), yes.as_ref(), no.as_ref()]);
+            }
+            Expression::Array(elements) => pending.extend(elements),
+            Expression::MethodCall { target, args, .. } => {
+                pending.push(target);
+                pending.extend(args);
+            }
+        }
+    }
 }
 
 fn block(
     code: &mut String,
-    functions: &Functions,
+    ctx: &Context,
     parent: Option<&Scope>,
     params: &[Param],
     body: &[Stmt],
@@ -443,7 +1202,7 @@ fn block(
     let mut vars = Scope::new(parent, params, body);
     code.push_str("{\n");
     for stmt in body {
-        statement(code, functions, &mut vars, stmt, result)?;
+        statement(code, ctx, &mut vars, stmt, result)?;
     }
     code.push_str("}\n");
     Ok(())
@@ -451,46 +1210,102 @@ fn block(
 
 fn statement<'a>(
     code: &mut String,
-    functions: &Functions,
+    ctx: &Context,
     vars: &mut Scope<'a>,
     Stmt { pos, kind }: &'a Stmt,
     result: &Type,
 ) -> Result<()> {
     match kind {
-        Statement::Function(name, params, result, body) => {
-            let sig = &functions[name];
-            let index = sig.index;
-            let mut declarations = Vec::new();
-            for (i, param) in params.iter().enumerate() {
-                declarations.push(format!("mut v{i}: {}", rust_type(&param.ty, *pos)?));
-            }
-            let ret = rust_type(result, *pos)?;
-            code.push_str(&format!(
-                "fn f{index}({}) -> {ret} ",
-                declarations.join(",")
-            ));
-            // Inside function bodies, top-level functions can be called recursively.
-            // Variables in parent scope are not captured (parent is None).
-            block(code, functions, None, params, body, result)?;
+        Statement::StructDecl(..) => {
+            return Err(pos.error("structs must be declared at the top level"));
+        }
+        Statement::Function(..) => {
+            return Err(pos.error("functions must be declared at the top level"));
         }
         Statement::Define(param, mutable, expr) => {
-            let (ty, text) = lower_expected(expr, vars, functions, Some(&param.ty))?;
-            if param.ty != Type::Dynamic {
-                require(&ty, &param.ty, *pos)?;
+            let expected = if param.ty == Type::Dynamic {
+                None
+            } else {
+                Some(resolve_type(ctx.symbols, &param.ty, *pos)?)
+            };
+            let (ty, text) = lower_expected(expr, vars, ctx, expected.as_ref())?;
+            if let Some(expected) = &expected {
+                require(&ty, expected, *pos)?;
             }
-            let index = vars.define(&param.name, ty, *mutable);
+            let index = vars.define(&param.name, ty, *mutable, expected.is_some());
             code.push_str(&format!("let mut v{index} = {text};\n"));
         }
         Statement::Assign(name, expr) => {
-            let var = vars
-                .lookup(name, *pos)?
-                .ok_or_else(|| pos.error(format!("unknown variable '{name}'")))?;
-            if !var.mutable {
-                return Err(pos.error(format!("cannot assign to const '{name}'")));
+            let const_error = || pos.error(format!("cannot assign to const '{name}'"));
+            if let Some(var) = vars.lookup(name, *pos)? {
+                if !var.mutable {
+                    return Err(const_error());
+                }
+                let expected = vars.annotated(var.index).then_some(&var.ty);
+                let (ty, text) = lower_expected(expr, vars, ctx, expected)?;
+                require(&ty, &var.ty, *pos)?;
+                writeln!(code, "v{} = {text};", var.index).unwrap();
+            } else {
+                let unknown = || pos.error(format!("unknown variable '{name}'"));
+                let binding = ctx.symbols.get(name.as_str()).ok_or_else(unknown)?;
+                if binding.imported {
+                    return Err(pos.error(format!("cannot assign to read-only import '{name}'")));
+                }
+                let Symbol::Global(id) = binding.symbol else {
+                    return Err(unknown());
+                };
+                let global = &ctx.defs.globals[id];
+                if !global.mutable {
+                    return Err(const_error());
+                }
+                let expected = global.ty.as_ref().unwrap();
+                let (ty, text) =
+                    lower_expected(expr, vars, ctx, global.annotated.then_some(expected))?;
+                require(&ty, expected, *pos)?;
+                writeln!(
+                    code,
+                    "set_global(&env.g{id}, {text}, {}, {name:?});",
+                    ctx.location(*pos)
+                )
+                .unwrap();
             }
-            let (ty, text) = lower_expected(expr, vars, functions, Some(&var.ty))?;
-            require(&ty, &var.ty, *pos)?;
-            code.push_str(&format!("v{} = {text};\n", var.index));
+        }
+        Statement::AssignProperty {
+            target,
+            name,
+            access_pos,
+            rhs,
+            update,
+        } => {
+            let (target_ty, target_str) = lower(target, vars, ctx)?;
+            let Type::Struct(id) = target_ty else {
+                if name == "length"
+                    && matches!(
+                        target_ty,
+                        Type::Array(..) | Type::DynArray(_) | Type::String
+                    )
+                {
+                    return Err(access_pos.error("cannot assign to read-only property 'length'"));
+                }
+                return Err(missing_property(name, *access_pos));
+            };
+            let (slot, field_ty) = ctx.field(id, name, *access_pos)?;
+            let value = lower_expr(rhs, vars, ctx, Some(field_ty), Some(*access_pos))?;
+            writeln!(code, "{{\nlet target = {target_str};").unwrap();
+            let (ty, text) = if let Some((op, at)) = update {
+                // Clone the old field and release the borrow before the RHS runs.
+                writeln!(code, "let old = target.get_f{slot}();").unwrap();
+                lower_binary(op, (field_ty.clone(), "old".into()), value, *at, ctx)?
+            } else {
+                value
+            };
+            require_cast(&ty, field_ty, *access_pos)?;
+            writeln!(
+                code,
+                "let value = {text};\ntarget.set_f{slot}(value, {});\n}}",
+                ctx.location(*access_pos)
+            )
+            .unwrap();
         }
         Statement::AssignIndex {
             target,
@@ -498,54 +1313,55 @@ fn statement<'a>(
             rhs,
             update,
         } => {
-            let (target_ty, target_str) = lower(target, vars, functions)?;
+            let (target_ty, target_str) = lower(target, vars, ctx)?;
             if target_ty == Type::String {
                 return Err(pos.error("cannot assign to string index"));
             }
-            let (idx_ty, idx_str) = lower(index, vars, functions)?;
+            let (idx_ty, idx_str) = lower(index, vars, ctx)?;
             require(&idx_ty, &Type::I32, index.pos)?;
             let (Type::Array(elem_ty, _) | Type::DynArray(elem_ty)) = target_ty else {
                 return Err(target.pos.error("cannot index non-array in strict AOT"));
             };
-            let value = lower_expected(rhs, vars, functions, Some(&elem_ty))?;
+            let set_at = ctx.location(*pos);
             if let Some(update) = update {
+                let value = lower_expected(rhs, vars, ctx, Some(&elem_ty))?;
                 let (ty, text) = lower_binary(
                     update.op,
                     ((*elem_ty).clone(), "old".into()),
                     value,
                     update.op_pos,
+                    ctx,
                 )?;
                 require(&ty, &elem_ty, update.op_pos)?;
-                let at = update.index_pos;
+                let at = ctx.location(update.index_pos);
                 code.push_str(&format!(
                     "{{\nlet target = {target_str};\nlet index = {idx_str};\n\
-                         let old = target.get(index, \"{at}\");\nlet value = {text};\n\
-                         target.set(index, value, \"{pos}\");\n}}\n"
+                         let old = target.get(index, {at});\nlet value = {text};\n\
+                         target.set(index, value, {set_at});\n}}\n"
                 ));
             } else {
-                let (val_ty, val_str) = value;
-                require(&val_ty, &elem_ty, rhs.pos)?;
+                let val_str = lower_array_write_value(rhs, vars, ctx, &elem_ty, *pos)?;
                 code.push_str(&format!(
-                    "({target_str}).set({idx_str}, {val_str}, \"{pos}\");\n"
+                    "({target_str}).set({idx_str}, {val_str}, {set_at});\n"
                 ));
             }
         }
-        Statement::Block(inner) => block(code, functions, Some(vars), &[], inner, result)?,
+        Statement::Block(inner) => block(code, ctx, Some(vars), &[], inner, result)?,
         Statement::If(test, yes, no) => {
-            let (ty, condition) = lower(test, vars, functions)?;
+            let (ty, condition) = lower(test, vars, ctx)?;
             require(&ty, &Type::Bool, test.pos)?;
             code.push_str(&format!("if {condition} "));
-            block(code, functions, Some(vars), &[], yes, result)?;
+            block(code, ctx, Some(vars), &[], yes, result)?;
             if !no.is_empty() {
                 code.push_str("else ");
-                block(code, functions, Some(vars), &[], no, result)?;
+                block(code, ctx, Some(vars), &[], no, result)?;
             }
         }
         Statement::While(test, inner) => {
-            let (ty, condition) = lower(test, vars, functions)?;
+            let (ty, condition) = lower(test, vars, ctx)?;
             require(&ty, &Type::Bool, test.pos)?;
             code.push_str(&format!("while {condition} "));
-            block(code, functions, Some(vars), &[], inner, result)?;
+            block(code, ctx, Some(vars), &[], inner, result)?;
         }
         Statement::For {
             init,
@@ -560,9 +1376,9 @@ fn statement<'a>(
             let mut header = Scope::new(Some(vars), &[], init);
             code.push_str("{\n");
             for stmt in init {
-                statement(code, functions, &mut header, stmt, result)?;
+                statement(code, ctx, &mut header, stmt, result)?;
             }
-            let (ty, condition) = lower(test, &header, functions)?;
+            let (ty, condition) = lower(test, &header, ctx)?;
             require(&ty, &Type::Bool, test.pos)?;
             if let Some(step) = step {
                 // Re-enter the condition after normal completion or continue.
@@ -570,30 +1386,31 @@ fn statement<'a>(
                 code.push_str(
                     "let mut first = true;\nwhile {\nif first { first = false; } else {\n",
                 );
-                statement(code, functions, &mut header, step, result)?;
+                statement(code, ctx, &mut header, step, result)?;
                 code.push_str(&format!("}}\n{condition}\n}} "));
             } else {
                 code.push_str(&format!("while {condition} "));
             }
-            block(code, functions, Some(&header), &[], body, result)?;
+            block(code, ctx, Some(&header), &[], body, result)?;
             code.push_str("}\n");
         }
         Statement::Return(expr) => {
-            let (ty, text) = lower_expected(expr, vars, functions, Some(result))?;
-            require(&ty, result, expr.pos)?;
+            let (ty, text) = lower_expected(expr, vars, ctx, Some(result))?;
+            require(&ty, result, *pos)?;
             code.push_str(&format!("return {text};\n"));
         }
         Statement::Break => code.push_str("break;\n"),
         Statement::Continue => code.push_str("continue;\n"),
         Statement::Evaluate(expr) => {
-            let (_, text) = lower(expr, vars, functions)?;
+            let (_, text) = lower(expr, vars, ctx)?;
             code.push_str(&format!("let _ = {text};\n"));
         }
+        Statement::Print(args) if args.is_empty() => code.push_str("println!();\n"),
         Statement::Print(args) => {
             let mut formats = Vec::new();
             let mut values = Vec::new();
             for e in args {
-                let (_, s) = lower(e, vars, functions)?;
+                let (_, s) = lower(e, vars, ctx)?;
                 formats.push("{}");
                 values.push(s);
             }
@@ -648,4 +1465,39 @@ pub fn build(code: &str, output: &Path) -> io::Result<()> {
     })();
     fs::remove_dir_all(dir)?;
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::syntax::{Mode, parse};
+
+    fn generate_source(source: &str) -> ModuleResult<String> {
+        let program = parse(source, Mode::Jx).unwrap();
+        let graph =
+            ModuleGraph::from_program(program, "test.jx", Path::new(""), Mode::Jx, |_| false)
+                .unwrap();
+        generate(&graph)
+    }
+
+    #[test]
+    fn inferred_types_obey_the_type_nesting_limit() {
+        for is_local in [false, true] {
+            let mut source = String::from("struct Point {}\n");
+            if is_local {
+                source.push_str("{\n");
+            }
+            source.push_str("const a0 = Point {};\n");
+            let end = if is_local { "}" } else { "" };
+            for i in 1..64 {
+                writeln!(source, "const a{i} = [a{}];", i - 1).unwrap();
+            }
+            generate_source(&format!("{source}{end}")).unwrap();
+            let err = generate_source(&format!("{source}const a64 = [a63];{end}")).unwrap_err();
+            assert_eq!(
+                err.error.message,
+                "strict AOT type nesting limit exceeded (maximum 64 levels)"
+            );
+        }
+    }
 }

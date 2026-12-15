@@ -1,4 +1,5 @@
 mod lexer;
+mod module;
 mod native;
 mod repl;
 mod scope;
@@ -7,12 +8,12 @@ mod update;
 mod value;
 mod vm;
 
-use lexer::Error;
+use module::{ModuleGraph, file_mode};
+use std::env;
 use std::io;
 use std::path::Path;
 use std::process::ExitCode;
-use std::{env, fs};
-use syntax::{Mode, parse};
+use syntax::Mode;
 use vm::Vm;
 
 const USAGE: &str = "JX — Linux x86-64 MVP
@@ -78,24 +79,11 @@ _jx() {
 complete -F _jx jx
 "#;
 
-fn report(name: &str, e: Error) -> String {
-    format!("{name}:{}: {}", e.pos, e.message)
-}
-
-fn run(source: &str, name: &str, mode: Mode) -> Result<(), String> {
-    parse(source, mode)
-        .and_then(|p| Vm::new(mode).execute(p, false, &mut io::stdout().lock()))
-        .map_err(|e| report(name, e))
-}
-
-fn read(path: &str) -> Result<(String, Mode), String> {
-    let mode = match Path::new(path).extension().and_then(|s| s.to_str()) {
-        Some("js") => Mode::Js,
-        Some("jx") => Mode::Jx,
-        _ => return Err(format!("{path}: expected a .js or .jx file")),
-    };
-    let source = fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
-    Ok((source, mode))
+fn run(path: &str) -> Result<(), String> {
+    let graph = ModuleGraph::from_file(Path::new(path)).map_err(|e| e.to_string())?;
+    Vm::default()
+        .execute_graph(graph, false, &mut io::stdout().lock())
+        .map_err(|e| e.to_string())
 }
 
 fn build(args: &[String]) -> Result<(), String> {
@@ -112,13 +100,11 @@ fn build(args: &[String]) -> Result<(), String> {
         }
     }
     let output = output.ok_or("build requires -o OUT")?;
-    let (source, mode) = read(path)?;
-    if mode != Mode::Jx {
+    if file_mode(Path::new(path)) != Some(Mode::Jx) {
         return Err("strict AOT requires a .jx file".into());
     }
-    let code = parse(&source, mode)
-        .and_then(|p| native::generate(&p))
-        .map_err(|e| report(path, e))?;
+    let graph = ModuleGraph::from_file(Path::new(path)).map_err(|e| e.to_string())?;
+    let code = native::generate(&graph).map_err(|e| e.to_string())?;
     native::build(&code, Path::new(output)).map_err(|e| format!("{output}: {e}"))
 }
 
@@ -150,15 +136,11 @@ fn cli(args: &[String]) -> Result<(), String> {
         Some("build") => build(&args[1..]),
         Some("update") => update::run(&args[1..]),
         Some("completions") => completions(&args[1..]),
-        Some("-e") if args.len() == 2 => run(&args[1], "<eval>", Mode::Jx),
-        Some("run") if args.len() == 2 => {
-            let (source, mode) = read(&args[1])?;
-            run(&source, &args[1], mode)
-        }
-        Some(path) if args.len() == 1 && !path.starts_with('-') => {
-            let (source, mode) = read(path)?;
-            run(&source, path, mode)
-        }
+        Some("-e") if args.len() == 2 => Vm::default()
+            .eval(&args[1], false, &mut io::stdout().lock())
+            .map_err(|e| e.to_string()),
+        Some("run") if args.len() == 2 => run(&args[1]),
+        Some(path) if args.len() == 1 && !path.starts_with('-') => run(path),
         _ => Err(USAGE.into()),
     }
 }

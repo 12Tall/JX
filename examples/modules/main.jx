@@ -1,0 +1,6 @@
+import { Point, point, created } from "./geometry";
+
+const p: Point = point(20, 21);
+const alias = p;
+alias.x += 1;
+print(p.x + p.y, created, p === alias); // 42 1 true

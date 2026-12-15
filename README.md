@@ -101,6 +101,18 @@ function even(n: i32): bool {
 console.log(even(1000000));
 ```
 
+### 结构体与多文件模块
+
+以下示例请使用当前源码构建的 JX，已发布的 `v0.1.2` 不含这些语法。[geometry.jx](examples/modules/geometry.jx) 导出结构体 `Point`、构造函数 `point` 和计数器 `created`。[main.jx](examples/modules/main.jx) 通过相对路径导入它们，修改别名的字段，并读取最新计数：
+
+```sh
+"$jx" examples/modules/main.jx                       # 42 1 true
+"$jx" build examples/modules/main.jx -o target/points
+./target/points                                     # 42 1 true
+```
+
+`.js` 支持动态对象字面量和属性读写；`.jx` 使用具名 `struct`，也可用 `fn` 声明函数。两种模式都支持同模式的相对路径导入，拒绝循环依赖。详见[语法说明与操作手册](docs/manual.md)。
+
 ### MVP 的边界
 
 - **语法**：UTF-8 源码、中文标识符、`let` / `const`、赋值、算术及其复合赋值、比较、`===` / `!==`、三元表达式、`print` 和 `console.log`。
@@ -108,7 +120,7 @@ console.log(even(1000000));
 - **数组与字符串**：支持定长数组 `[T; N]` 与动态数组 `T[]`（`.push(x)`、`.pop()`）、索引读写、复合赋值、`arr.length`。VM / AOT 使用共享引用语义，`const` 限制绑定重赋值而非元素修改；复合索引赋值的目标和下标只求值一次，越界报 `index out of bounds`。VM 拒绝产生循环引用的写入，共享数组持久保存元素类型与定长/动态约束（类型边界先完整验证再提交），接受有限整数浮点索引（含 `-0`），`.js` 下 `.length` 与 `indexOf` 返回 `Number`。字符串支持 Unicode 标量值 `.length`、`s[i]`、`s.slice(start, end)`、`s.indexOf(sub)` 及严格 AOT `Rc<str>` 拼接与内容比较。解析类型/后缀链受 64 层深度保护，深层无环数组迭代格式化和释放。
 - **文件与 REPL**：使用自研栈式字节码 VM。`.js` 的数字使用浮点表示，不能标注类型；`.jx`、REPL 和 `-e` 的十进制整数字面量限于 `i32`。支持 `i32` / `int32`、`f64` / `float64`、`bool`、`string` 的运行时边界检查。
 - **调用**：VM 复用返回类型相同的尾调用帧，普通调用深度上限为 1024。示例见 [相互尾递归](examples/tail.jx)。
-- **严格 AOT**：`build` 共用 JX 前端，生成有类型的 Rust 代码并调用 `rustc` 链接 musl ELF。支持 `i32`、`bool`、字符串（`Rc<str>` 拼接、内容比较与 Unicode 标量方法）、定长数组 `[T; N]`、动态数组 `T[]`、局部类型推断、签名完整的函数、静态递归与相互递归、分支和 `while` / `for` 循环。条件必须是 `bool`，而 VM 可按真值判断。不支持捕获全局变量、`undefined`、浮点、除法或隐式类型拼接。不能编译时直接报错，不回退到 VM。
+- **严格 AOT**：`build` 共用 JX 前端，生成有类型的 Rust 代码并调用 `rustc` 链接 musl ELF。支持 `i32`、`bool`、字符串（`Rc<str>` 拼接、内容比较与 Unicode 标量方法）、定长数组 `[T; N]`、动态数组 `T[]`、局部类型推断、签名完整的函数、静态递归与相互递归、分支和 `while` / `for` 循环。可将多个 `.jx` 模块和结构体编译进同一程序，函数可访问定义模块的顶层绑定。条件必须是 `bool`，而 VM 可按真值判断。不支持 `undefined`、浮点、除法或隐式类型拼接。不能编译时直接报错，不回退到 VM。
 - **输出保护**：`-o` 必填，不覆盖已有文件。重复构建时请指定一个新路径。编译阶段需要 `rustc`，生成的程序运行时不需要 `rustc`、JX 或源文件。
 
 运行 `cargo test --locked --offline` 可验证 CLI、异常输入、尾调用和 VM / 原生输出一致性。当前版本用于本机可信输入，没有不可信代码隔离能力。
@@ -138,7 +150,7 @@ python3 tools/benchmark.py --runs 12 --json target/benchmark.json
 
 [工作流](.github/workflows/ci.yml) 对分支推送和 PR 运行格式检查、Clippy、测试、musl 构建、示例对比及打包验证。实际数据见 [Actions 任务摘要](https://github.com/12Tall/JX/actions/workflows/ci.yml) 和 [GitHub Releases](https://github.com/12Tall/JX/releases)。
 
-只有新推送的 `vX.Y.Z` 标签与 `Cargo.toml` 版本一致，且上述检查全部通过，才会发布对应提交。附件包括 Linux x86-64 musl 程序、保留执行权限的 `.tar.gz`、原始样本 `benchmark.json` 和 `SHA256SUMS`。
+只有新推送的 `vX.Y.Z` 标签与 `Cargo.toml` 版本一致，且上述检查全部通过，才会发布对应提交。附件包括 Linux x86-64 musl 程序、保留执行权限并附带 `MANUAL.md` 的 `.tar.gz`、原始样本 `benchmark.json` 和 `SHA256SUMS`。
 
 发布说明按标签提交的[公开验收清单](docs/roadmap.toml)和本次 [CLI 测试](tests/cli.rs)生成。每个键对应一个测试名，通过才计入进度。第一个未完成阶段的剩余项自动列为下一阶段计划。新目标只需加入清单，无需手改历史 Release。
 

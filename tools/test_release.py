@@ -90,8 +90,8 @@ class ReleaseTests(unittest.TestCase):
             binary.write_bytes(b"test binary")
             release.package(out, "v1.2.3", binary, {}, "preview\n")
             notes = (out / "notes.md").read_text(encoding="utf-8")
-            self.assertIn("语法说明与操作手册", notes)
-            self.assertEqual(notes, f"preview\n\n{manual}")
+            self.assertIn("# JX v1.2.3 语法说明与操作手册", notes)
+            self.assertEqual(notes, "preview\n\n" + manual.replace("# JX ", "# JX v1.2.3 ", 1))
 
     def test_bundle_is_scoped_and_checksums_cover_all_downloads(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -105,8 +105,10 @@ class ReleaseTests(unittest.TestCase):
                 self.assertEqual(archive.getnames(), ["jx", "MANUAL.md"])
                 self.assertEqual(archive.extractfile("jx").read(), binary.read_bytes())
                 self.assertTrue(archive.getmember("jx").mode & 0o111)
-                self.assertEqual(archive.extractfile("MANUAL.md").read(),
-                                 (release.ROOT / "docs/manual.md").read_bytes())
+                manual = archive.extractfile("MANUAL.md").read().decode("utf-8")
+                self.assertTrue(manual.startswith("# JX v1.2.3 语法说明与操作手册\n"))
+                self.assertEqual((out / "notes.md").read_text(encoding="utf-8"),
+                                 f"preview\n\n{manual}")
             checksums = (out / "SHA256SUMS").read_text().splitlines()
             self.assertEqual(checksums, [
                 f"{hashlib.sha256((out / file).read_bytes()).hexdigest()}  {file}"

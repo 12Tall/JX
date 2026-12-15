@@ -39,3 +39,8 @@ arrays_indexing_and_bounds_checking = "定长数组字面量、索引读写、.l
 native_and_vm_agree_on_for_loops = "支持 for 循环、作用域隔离及 continue 步进语义"
 dynamic_arrays_and_method_chains_agree = "支持 T[] 动态数组、push/pop 方法与双端一致性"
 native_and_vm_agree_on_unicode_string_operations = "支持 Unicode 标量字符串索引、slice、indexOf 与严格 AOT 拼接"
+
+["结构体、对象与多文件模块"]
+js_object_literals_share_nested_references_and_allow_new_properties = "支持 JS 动态对象字面量、嵌套引用共享与属性读写"
+jx_structs_preserve_source_evaluation_order_and_nominal_reference_identity = "支持 JX 静态 struct、源码序构造、名义类型与双端引用身份一致"
+jx_module_diamond_matches_standalone_strict_aot = "支持多文件 import/export、菱形依赖单次初始化与严格 AOT 独立编译"
