@@ -7,9 +7,9 @@
 
 </div>
 
-JX 是一门以 JavaScript 语法为基础的语言，也是一个面向系统工具、并发服务和计算任务的独立运行时。目标是让同一个项目既能直接运行动态脚本，也能把类型明确的代码编译为原生机器码。
+JX 是一门独立的编程语言，面向系统工具、并发服务和计算任务。它以 JavaScript 的常用写法为起点，按需保留、裁剪和扩展，并借鉴其他语言的类型、错误处理与资源管理机制。目标是用同一套运行时执行动态脚本，把能静态确定的代码编译为原生机器码。
 
-> **MVP · Linux x86-64**：目前可以直接执行一小部分 JavaScript 和 JX、使用交互式 REPL，并把静态子集编译为独立的 Linux 可执行文件。尚不兼容完整 ECMAScript 或 Node.js。
+> **MVP · Linux x86-64**：目前可以直接执行一小部分 JavaScript 和 JX、使用交互式 REPL，并把静态子集编译为独立的 Linux 可执行文件。完整兼容 ECMAScript 或 Node.js 不是设计目标。
 
 ## 快速开始
 
@@ -164,9 +164,9 @@ python3 tools/benchmark.py --runs 12 --json target/benchmark.json
 | 执行 | 自研 VM、GC、调度器与 JIT，支持尾调用、静态编译、混合 AOT 及按需裁剪 |
 | 并发 | 标准异步与显式协程分开，借助轻量任务、独立执行域、原生线程和进程并行工作 |
 | 系统 | POSIX 风格接口、直接 C ABI、位域、紧凑布局，以及受检查的底层内存操作 |
-| 标准库 | 内置 JSON、Protobuf，分阶段提供网络、HTTP 和 RPC 能力 |
+| 标准库 | [标准库与数学库路线图](docs/stdlib-plan.md)：从文件 I/O 与基础数学起步，逐步提供 JSON、Protobuf、网络、RPC 和可选科学计算 |
 
-[阅读 JX 设计纲要](docs/design.md) · 语言语义、内存安全、执行策略、平台边界与验证方法
+[JX 设计纲要](docs/design.md) · [语言设计取舍清单](docs/language-choices.md) · [标准库与数学库计划](docs/stdlib-plan.md)
 
 ## 平台与实现路线
 
