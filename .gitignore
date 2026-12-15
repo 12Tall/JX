@@ -12,6 +12,7 @@
 !.env.example
 *.log
 
-# Rust / JX build outputs
+# Build outputs and local tooling
 /target/
 /dist/
+__pycache__/

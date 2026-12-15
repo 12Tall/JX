@@ -64,6 +64,31 @@ function largerInt(a: i32, b: i32): i32 {
 
 运行 `cargo test --locked --offline` 可验证 CLI、异常输入、尾调用和 VM / 原生输出一致性。当前版本用于本机可信输入，没有不可信代码隔离能力。
 
+## 与 Node.js 比较示例性能
+
+先按上文构建 musl release，再准备 Python 3.11+ 和 Node.js。无需安装 Python 或 npm 包。
+
+```sh
+python3 tools/benchmark.py --runs 12 --json target/benchmark.json
+```
+
+| 任务 | JX | Node.js | 主要测量内容 |
+| --- | --- | --- | --- |
+| 问候与比较 | [hello.js](examples/hello.js) | 同一份 JS | 启动、解析和输出 |
+| 带类型的函数 | [answer.jx](examples/answer.jx) | [answer.js](examples/node/answer.js) | VM 和预编译程序分别对照 Node，编译耗时单列 |
+| 递归 `fib(28)` | [fib.js](examples/fib.js) | 同一份 JS | 相同算法，1,028,457 次函数调用 |
+| 百万步奇偶判断 | [tail.jx](examples/tail.jx) | [tail.js](examples/node/tail.js) | 相互尾调用与等价循环，实现不同，不能直接归因于引擎 |
+
+每个实现先跑一次校验，再轮换顺序、绑定同一逻辑核采样。每次新建进程，逐次检查退出状态和输出。报告给出包含启动和 I/O 的耗时中位数，不是常驻进程的稳态吞吐量。耗时波动不阻止发布，结果不正确则阻止。
+
+## CI 与自动发布
+
+[工作流](.github/workflows/ci.yml) 对分支推送和 PR 运行格式检查、Clippy、测试、musl 构建、示例对比及打包验证。实际数据见 [Actions 任务摘要](https://github.com/12Tall/JX/actions/workflows/ci.yml) 和 [GitHub Releases](https://github.com/12Tall/JX/releases)。
+
+只有新推送的 `vX.Y.Z` 标签与 `Cargo.toml` 版本一致，且上述检查全部通过，才会发布对应提交。附件包括 Linux x86-64 musl 程序、保留执行权限的 `.tar.gz`、原始样本 `benchmark.json` 和 `SHA256SUMS`。
+
+发布说明按标签提交的[公开验收清单](docs/roadmap.toml)和本次 [CLI 测试](tests/cli.rs)生成。每个键对应一个测试名，通过才计入进度。第一个未完成阶段的剩余项自动列为下一阶段计划。新目标只需加入清单，无需手改历史 Release。
+
 ## 后续设计方向
 
 以下为完整目标，不是 MVP 已实现的功能清单。JIT、混合 AOT、并发调度与完整标准库仍待实现。

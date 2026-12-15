@@ -1,0 +1,93 @@
+name: CI and release
+
+on:
+  pull_request:
+  push:
+    branches: ['**']
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  verify:
+    if: github.event_name != 'push' || !github.event.deleted
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      RUSTUP_TOOLCHAIN: '1.93.0'
+      TARGET: x86_64-unknown-linux-musl
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@6044e13b5dc448c55e2357c09f80417699197238 # v6.2.0
+        with:
+          node-version: '24.14.0'
+          package-manager-cache: false
+      - name: Install Rust and musl target
+        run: |
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --no-self-update \
+            --component rustfmt,clippy --target "$TARGET"
+          rustc --version
+      - name: Check format, lint and test
+        run: |
+          cargo fmt --all --check
+          cargo clippy --locked --offline --all-targets -- -D warnings
+          cargo test --locked --offline
+          python3 -B -m unittest discover -s tools
+      - name: Build and test the release CLI
+        run: |
+          set -o pipefail
+          cargo build --locked --offline --release --target "$TARGET"
+          cargo test --locked --offline --release --target "$TARGET" --test cli \
+            -- --format pretty --color never | tee target/cli-results.txt
+      - name: Compare examples, compute milestones and verify release archive
+        run: |
+          args=()
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then args+=(--tag "$GITHUB_REF_NAME"); fi
+          python3 -B tools/release.py --cli-results target/cli-results.txt "${args[@]}"
+          (cd dist && sha256sum --check SHA256SUMS)
+          tar -xzf dist/jx-*.tar.gz -C "$RUNNER_TEMP"
+          cmp "$RUNNER_TEMP/jx" "target/$TARGET/release/jx"
+          test "$(env -i "$RUNNER_TEMP/jx" examples/answer.jx)" = 'JX 42'
+          cat dist/notes.md >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        if: github.event_name == 'push' && github.event.created && startsWith(github.ref, 'refs/tags/v')
+        with:
+          name: jx-linux-musl
+          path: dist/
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    needs: verify
+    if: github.event_name == 'push' && github.event.created && startsWith(github.ref, 'refs/tags/v')
+    permissions:
+      contents: write
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      # Never check out or execute project code in the job with write access.
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          name: jx-linux-musl
+          path: dist
+      - name: Publish the tested commit and assets
+        working-directory: dist
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag="$GITHUB_REF_NAME"
+          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          test "$(gh api "repos/$GITHUB_REPOSITORY/commits/$tag" --jq .sha)" = "$GITHUB_SHA"
+          sha256sum --check SHA256SUMS
+          asset="jx-$tag-linux-x86_64-musl"
+          gh release create "$tag" --repo "$GITHUB_REPOSITORY" --verify-tag \
+            --title "JX $tag" --generate-notes --notes-file notes.md \
+            "$asset" "$asset.tar.gz" benchmark.json SHA256SUMS

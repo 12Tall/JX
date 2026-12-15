@@ -1,0 +1,28 @@
+# 公开的验收清单，顺序表示建议优先级，不是全项目工作量或工期承诺。
+# 键为 tests/cli.rs 中的验收测试名。发布时只计入本次 musl 测试通过的项；
+# 尚未实现的测试名是预留的验收目标。首个未完成阶段的剩余项成为下一步计划。
+
+["脚本与交互"]
+run_files_in_both_modes = "直接执行 JavaScript 子集与 JX 文件"
+precedence_unicode_and_lazy_branches = "支持中文标识符、表达式优先级和三元表达式按需求值"
+repl_keeps_bindings_across_multiline_functions_and_errors = "REPL 支持多行函数并在出错后保留已有绑定"
+syntax_errors_precede_execution_and_report_source_positions = "执行前报告语法错误及行列位置"
+
+["函数与数值语义"]
+function_calls_preserve_earlier_values_and_check_returns = "检查函数参数、返回类型和调用栈上的值"
+js_and_jx_do_not_share_integer_overflow_rules = "区分 JS 浮点数语义与 JX 的 i32 溢出检查"
+tail_calls_reuse_frames_but_non_tail_calls_are_bounded = "验证百万次相互尾调用及普通调用深度上限"
+
+["严格 AOT 子集"]
+strict_build_rejects_dynamic_code_without_publishing_an_output = "拒绝不支持的动态代码，不生成残缺产物"
+native_and_vm_agree_without_source_or_jx_at_runtime = "生成可独立运行的 musl 程序并核对 VM 输出"
+native_and_vm_both_check_arithmetic_only_on_the_selected_branch = "核对 VM 与原生程序在条件分支中的溢出行为"
+
+["多语句函数与控制流"]
+function_bodies_support_locals_and_blocks = "支持多语句函数体、局部变量和块级作用域，验证变量不泄漏"
+conditionals_and_early_return = "实现 if / else 与提前返回，验证未选择分支没有副作用"
+loops_break_and_continue = "实现 while、break 和 continue，用循环版奇偶判断与 Node.js 对照"
+
+["扩展严格 AOT"]
+native_and_vm_agree_on_control_flow = "让严格 AOT 覆盖分支和循环，逐例核对 VM 与原生输出"
+native_and_vm_agree_on_recursive_calls = "支持静态递归函数，用相同输入核对递归结果"
