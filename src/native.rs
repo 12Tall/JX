@@ -1582,19 +1582,18 @@ fn lower_tail(
     group: usize,
 ) -> Result<(Type, String)> {
     let pos = expr.pos;
+    if let Expression::Call(name, args) = &expr.kind
+        && vars.lookup(name, pos)?.is_none()
+        && let Some(Symbol::Function(id)) = ctx.symbols.get(name.as_str()).map(|b| b.symbol)
+        && ctx.defs.functions[id].tail_group == Some(group)
+    {
+        let args = lower_call_args(name, args, &ctx.defs.functions[id], pos, vars, ctx)?;
+        return Ok((
+            result.clone(),
+            format!("Tail{group}::F{id}({})", args.join(",")),
+        ));
+    }
     match &expr.kind {
-        Expression::Call(name, args)
-            if vars.lookup(name, pos)?.is_none()
-                && let Some(Symbol::Function(id)) =
-                    ctx.symbols.get(name.as_str()).map(|b| b.symbol)
-                && ctx.defs.functions[id].tail_group == Some(group) =>
-        {
-            let args = lower_call_args(name, args, &ctx.defs.functions[id], pos, vars, ctx)?;
-            Ok((
-                result.clone(),
-                format!("Tail{group}::F{id}({})", args.join(",")),
-            ))
-        }
         Expression::Choose(test, yes, no) => {
             let (cond, test) = lower(test, vars, ctx)?;
             require(&cond, &Type::Bool, pos)?;
