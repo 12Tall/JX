@@ -1,5 +1,6 @@
 use crate::lexer::{Error, Kind, Pos, Result, Token, lex};
 use crate::value::{Type, Value};
+use std::collections::HashSet;
 
 pub struct Param {
     pub name: String,
@@ -14,9 +15,25 @@ pub struct Stmt {
 pub enum Statement {
     Define(Param, bool, Expr), // binding, mutable, initializer
     Assign(String, Expr),
-    Function(String, Vec<Param>, Type, Expr),
+    Function(String, Vec<Param>, Type, Vec<Stmt>),
+    Block(Vec<Stmt>),
+    If(Expr, Vec<Stmt>, Vec<Stmt>),
+    While(Expr, Vec<Stmt>),
+    Return(Expr),
+    Break,
+    Continue,
     Print(Vec<Expr>),
     Evaluate(Expr),
+}
+
+// A loop may execute zero times. Do not rely on it to return a typed value.
+fn returns(stmts: &[Stmt]) -> bool {
+    stmts.iter().any(|stmt| match &stmt.kind {
+        Statement::Return(_) => true,
+        Statement::Block(body) => returns(body),
+        Statement::If(_, yes, no) => returns(yes) && returns(no),
+        _ => false,
+    })
 }
 
 pub struct Expr {
@@ -46,14 +63,11 @@ pub fn parse(source: &str, mode: Mode) -> Result<Vec<Stmt>> {
         last: &tokens[0],
         mode,
         depth: 0,
+        stmt_depth: 0,
+        loops: 0,
+        function_result: None,
     };
-    let mut program = Vec::new();
-    while parser.peek().kind != Kind::End {
-        if !parser.take(";") {
-            program.push(parser.statement()?);
-        }
-    }
-    Ok(program)
+    parser.statements(&[], Kind::End)
 }
 
 struct Parser<'a> {
@@ -61,6 +75,9 @@ struct Parser<'a> {
     last: &'a Token,
     mode: Mode,
     depth: usize,
+    stmt_depth: usize,
+    loops: usize,
+    function_result: Option<Type>,
 }
 
 impl<'a> Parser<'a> {
@@ -121,6 +138,10 @@ impl<'a> Parser<'a> {
                 | "console"
                 | "if"
                 | "else"
+                | "while"
+                | "break"
+                | "continue"
+                | "undefined"
                 | "null"
                 | "var"
         ) {
@@ -155,9 +176,73 @@ impl<'a> Parser<'a> {
         })
     }
 
+    fn statements(&mut self, params: &[Param], end: Kind) -> Result<Vec<Stmt>> {
+        let mut body = Vec::new();
+        while self.peek().kind != end {
+            if self.peek().kind == Kind::End {
+                return Err(self.error("expected '}'"));
+            }
+            if !self.take(";") {
+                body.push(self.statement()?);
+            }
+        }
+        // Redeclarations are syntax errors, even in branches that never execute.
+        let mut names: HashSet<_> = params.iter().map(|p| &p.name).collect();
+        for stmt in &body {
+            let name = match &stmt.kind {
+                Statement::Define(p, ..) => &p.name,
+                Statement::Function(name, ..) => name,
+                _ => continue,
+            };
+            if !names.insert(name) {
+                return Err(stmt.pos.error(format!("'{name}' is already defined")));
+            }
+        }
+        Ok(body)
+    }
+
+    fn block(&mut self, params: &[Param]) -> Result<Vec<Stmt>> {
+        self.expect("{")?;
+        let body = self.statements(params, Kind::Symbol("}"))?;
+        self.expect("}")?;
+        Ok(body)
+    }
+
+    fn control_body(&mut self) -> Result<Vec<Stmt>> {
+        if self.peek().kind == Kind::Symbol("{") {
+            self.block(&[])
+        } else if self.take(";") {
+            Ok(Vec::new())
+        } else if matches!(&self.peek().kind, Kind::Word(s) if s == "let" || s == "const") {
+            Err(self.error("use a block for a lexical declaration"))
+        } else {
+            Ok(vec![self.statement()?])
+        }
+    }
+
+    fn condition(&mut self) -> Result<Expr> {
+        self.expect("(")?;
+        let test = self.expr(0)?;
+        self.expect(")")?;
+        Ok(test)
+    }
+
     fn statement(&mut self) -> Result<Stmt> {
+        if self.stmt_depth >= 64 {
+            return Err(self.peek().pos.error("statement nesting limit exceeded"));
+        }
+        self.stmt_depth += 1;
+        let stmt = self.parse_statement();
+        self.stmt_depth -= 1;
+        stmt
+    }
+
+    fn parse_statement(&mut self) -> Result<Stmt> {
         let pos = self.peek().pos;
         let kind = if self.take("function") {
+            if self.stmt_depth != 1 {
+                return Err(pos.error("functions must be declared at the top level"));
+            }
             let name = self.name()?;
             self.expect("(")?;
             let mut params: Vec<Param> = Vec::new();
@@ -176,21 +261,58 @@ impl<'a> Parser<'a> {
                 }
             }
             let result = self.annotation()?;
-            self.expect("{")?;
-            self.expect("return")?;
-            if self.last.pos.line != self.peek().pos.line {
-                return Err(self
-                    .last
-                    .pos
-                    .error("return needs an expression on the same line"));
+            self.function_result = Some(result);
+            let body = self.block(&params)?;
+            self.function_result = None;
+            if result != Type::Dynamic && !returns(&body) {
+                return Err(pos.error("typed function must return on all paths"));
             }
-            let body = self.expr(0)?;
-            self.take(";");
-            self.expect("}")?;
-            return Ok(Stmt {
-                pos,
-                kind: Statement::Function(name, params, result, body),
-            });
+            Statement::Function(name, params, result, body)
+        } else if self.peek().kind == Kind::Symbol("{") {
+            Statement::Block(self.block(&[])?)
+        } else if self.take("if") {
+            let test = self.condition()?;
+            let yes = self.control_body()?;
+            let no = if self.take("else") {
+                self.control_body()?
+            } else {
+                Vec::new()
+            };
+            Statement::If(test, yes, no)
+        } else if self.take("while") {
+            let test = self.condition()?;
+            self.loops += 1;
+            let body = self.control_body()?;
+            self.loops -= 1;
+            Statement::While(test, body)
+        } else if self.take("return") {
+            let Some(result) = self.function_result else {
+                return Err(pos.error("return outside a function"));
+            };
+            let value = if matches!(self.peek().kind, Kind::Symbol(";" | "}")) {
+                if result != Type::Dynamic {
+                    return Err(pos.error("typed function must return a value"));
+                }
+                Expr {
+                    pos,
+                    kind: Expression::Literal(Value::Undefined),
+                }
+            } else {
+                if pos.line != self.peek().pos.line {
+                    return Err(pos.error("return needs an expression on the same line"));
+                }
+                self.expr(0)?
+            };
+            Statement::Return(value)
+        } else if self.take("break") || self.take("continue") {
+            if self.loops == 0 {
+                return Err(pos.error("break or continue outside a loop"));
+            }
+            if matches!(&self.last.kind, Kind::Word(s) if s == "break") {
+                Statement::Break
+            } else {
+                Statement::Continue
+            }
         } else if self.take("let") || self.take("const") {
             let mutable = matches!(&self.last.kind, Kind::Word(s) if s == "let");
             let var = self.param()?;
@@ -204,16 +326,34 @@ impl<'a> Parser<'a> {
             self.expect("(")?;
             Statement::Print(self.args()?)
         } else if matches!(self.peek().kind, Kind::Word(_))
-            && self.tokens[1].kind == Kind::Symbol("=")
+            && let Kind::Symbol(op @ ("=" | "+=" | "-=" | "*=" | "/=" | "%=")) = self.tokens[1].kind
         {
             let name = self.name()?;
-            self.expect("=")?;
-            Statement::Assign(name, self.expr(0)?)
+            let at = self.bump().pos;
+            let mut value = self.expr(0)?;
+            if op != "=" {
+                // Only identifiers are assignable, so reading the target has no side effects.
+                let lhs = Expr {
+                    pos,
+                    kind: Expression::Name(name.clone()),
+                };
+                value = Expr {
+                    pos: at,
+                    kind: Expression::Binary(&op[..1], Box::new(lhs), Box::new(value)),
+                };
+            }
+            Statement::Assign(name, value)
         } else {
             Statement::Evaluate(self.expr(0)?)
         };
-        if !self.take(";")
-            && self.peek().kind != Kind::End
+        if !matches!(
+            kind,
+            Statement::Function(..)
+                | Statement::Block(_)
+                | Statement::If(..)
+                | Statement::While(..)
+        ) && !self.take(";")
+            && !matches!(self.peek().kind, Kind::End | Kind::Symbol("}"))
             && self.peek().pos.line == self.last.pos.line
         {
             return Err(self.error("expected ';' or newline"));
@@ -262,6 +402,10 @@ impl<'a> Parser<'a> {
             Kind::Text(s) => {
                 self.bump();
                 Expression::Literal(Value::Text(s.as_str().into()))
+            }
+            Kind::Word(s) if s == "undefined" => {
+                self.bump();
+                Expression::Literal(Value::Undefined)
             }
             Kind::Word(s) if s == "true" || s == "false" => {
                 self.bump();

@@ -1,4 +1,4 @@
-// VM only: mutual tail calls reuse the current frame.
+// Mutual tail calls reuse the current frame in VM; strict AOT compiles mutual recursion.
 function even(n: i32): bool {
     return n === 0 ? true : odd(n - 1);
 }

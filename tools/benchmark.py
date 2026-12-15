@@ -20,6 +20,8 @@ CASES = [
     ("hello · 同一份 JS", "hello.js", "hello.js", "你好，世界！\n42\n"),
     ("answer · 类型化函数", "answer.jx", "node/answer.js", "JX 42\n"),
     ("fib(28) · 同一份 JS", "fib.js", "fib.js", "317811\n"),
+    ("奇偶判断 · 同一份 JS 循环", "node/tail.js", "node/tail.js", "true\n"),
+    ("奇偶判断 · 类型化循环", "loop.jx", "node/tail.js", "true\n"),
     ("奇偶判断 · 尾调用 / 循环", "tail.jx", "node/tail.js", "true\n"),
 ]
 
@@ -47,16 +49,26 @@ def timed(command, expected):
     return ms
 
 
-def sample(commands, expected, runs):
-    # Check every implementation before sampling, then rotate who runs first.
+def sample(commands, expected, runs, build=None):
+    # Round zero verifies every implementation and is not recorded.
     names = list(commands)
-    for name in names:
-        timed(commands[name], expected)
     samples = {name: [] for name in names}
-    for _ in range(runs):
+    if build:
+        samples.update(aot_build=[], aot_total=[])
+    for round_no in range(runs + 1):
         for name in names:
-            samples[name].append(timed(commands[name], expected))
-        names = names[1:] + names[:1]
+            if name == "aot":
+                # jx build refuses to overwrite a file. Only remove our own temporary binary.
+                commands[name][0].unlink(missing_ok=True)
+                compile_ms = timed(build, "")
+            elapsed = timed(commands[name], expected)
+            if round_no:
+                samples[name].append(elapsed)
+                if name == "aot":
+                    samples["aot_build"].append(compile_ms)
+                    samples["aot_total"].append(compile_ms + elapsed)
+        if round_no:
+            names = names[1:] + names[:1]
     return samples
 
 
@@ -81,10 +93,7 @@ def benchmark(runs=12):
         "cases": [],
     }
     with tempfile.TemporaryDirectory() as tmp:
-        native = Path(tmp) / "answer"
-        report["aot_build_ms"] = timed(
-            [JX, "build", EXAMPLES / "answer.jx", "--aot=strict", "-o", native], ""
-        )
+        native = Path(tmp) / "native"
         affinity = os.sched_getaffinity(0)
         try:
             # All measured programs inherit the same single logical CPU.
@@ -94,9 +103,11 @@ def benchmark(runs=12):
                     "vm": [JX, EXAMPLES / jx_file],
                     "node": [node, EXAMPLES / node_file],
                 }
-                if jx_file == "answer.jx":
+                build = None
+                if jx_file in ("answer.jx", "loop.jx", "tail.jx"):
+                    build = [JX, "build", EXAMPLES / jx_file, "--aot=strict", "-o", native]
                     commands["aot"] = [native]
-                samples = sample(commands, expected, runs)
+                samples = sample(commands, expected, runs, build)
                 report["cases"].append({
                     "label": label,
                     "jx_file": jx_file,
@@ -118,19 +129,22 @@ def markdown(report):
         "",
         f"{report['system']} · {report['cpu']} · 绑定同一逻辑核",
         "",
-        "| 示例 | JX VM (ms) | Node.js (ms) | VM / Node 耗时比 | JX AOT 运行 (ms) |",
-        "| --- | ---: | ---: | ---: | ---: |",
+        "| 示例 | JX VM (ms) | Node.js (ms) | VM / Node | AOT 编译 (ms) | AOT 运行 (ms) | AOT 编译 + 首次运行 (ms) |",
+        "| --- | ---: | ---: | ---: | ---: | ---: | ---: |",
     ]
     for case in report["cases"]:
         times = case["median_ms"]
         vm, node = times["vm"], times["node"]
-        aot = f"{times['aot']:.3f}" if "aot" in times else "—"
+        aot = " | ".join(f"{times[k]:.3f}" if k in times else "—"
+                         for k in ("aot_build", "aot", "aot_total"))
         rows.append(f"| {case['label']} | {vm:.3f} | {node:.3f} | {vm / node:.3f}× | {aot} |")
     rows += [
         "",
         f"- 每项先校验 1 次，再轮换顺序采样 {report['runs']} 次，逐次校验输出。表中为新进程从启动到退出的耗时中位数，含 I/O；比值小于 1 表示 VM 用时更短。",
-        f"- `answer` 严格 AOT 单次编译另耗 {report['aot_build_ms']:.3f} ms，不计入运行列。`hello` 和 `answer` 主要测启动与输出。",
-        "- `fib(28)` 使用相同的递归实现。奇偶判断均执行一百万步，但 JX 用相互尾调用，Node.js 用循环；该行不衡量同一算法的执行速度。",
+        "- 严格 AOT 每轮重新编译（含 rustc 和链接）并首次运行产物。合计列取每轮两段耗时之和的中位数。`—` 表示该示例不支持严格 AOT。",
+        "- `hello` 和 `answer` 主要测启动与输出。VM 和 Node.js 均直接运行源码，没有单独的离线编译步骤。",
+        "- `fib(28)` 和 JS 循环各用同一份源码。类型化循环在 JX 中用 i32，Node.js 用 Number；编译器可能优化常量输入，耗时不代表单步开销。",
+        "- 奇偶判断的输入均为一百万。只有最后一行比较相互尾调用和循环，不能把该行差异单独归因于引擎。",
         "- 结果只适用于本次环境，不代表常驻进程的稳态吞吐量。",
     ]
     return "\n".join(rows) + "\n"

@@ -172,6 +172,11 @@ impl Lexer<'_> {
                     '+' | '-' if self.take(c) => {
                         return Err(pos.error("unsupported increment or decrement operator"));
                     }
+                    '+' if self.take('=') => "+=",
+                    '-' if self.take('=') => "-=",
+                    '*' if self.take('=') => "*=",
+                    '/' if self.take('=') => "/=",
+                    '%' if self.take('=') => "%=",
                     '+' => "+",
                     '-' => "-",
                     '*' => "*",

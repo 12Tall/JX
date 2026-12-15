@@ -23,6 +23,7 @@ jx=./target/x86_64-unknown-linux-musl/release/jx
 "$jx" examples/hello.js             # 你好，世界！ 和 42
 "$jx" run examples/answer.jx        # JX 42
 "$jx" -e 'print(6 * 7)'             # 42
+"$jx" examples/node/tail.js         # true：与 Node.js 运行同一份循环代码
 "$jx" examples/tail.jx              # true：一百万次相互尾调用
 "$jx" build examples/answer.jx -o target/answer --aot=strict
 ./target/answer                     # JX 42，无需安装 JX
@@ -40,6 +41,20 @@ jx=./target/x86_64-unknown-linux-musl/release/jx
 > .exit
 ```
 
+## 更新 JX CLI
+
+从 0.1.1 开始，手动安装的 Linux x86-64 版可以自更新。`v0.1.0` 不含这个命令，首次升级需从 [Releases](https://github.com/12Tall/JX/releases) 下载新版或从源码构建。
+
+```sh
+jx update --check    # 只请求最新稳定版的校验清单，不下载程序
+jx update            # 有更高版本时才安装
+jx --version
+```
+
+自更新需要 `curl`、`sha256sum` 和安装目录写权限。建议放在自己管理的目录（如 `~/.local/bin`），包管理器安装的副本请通过原渠道升级。普通脚本执行不需要这两个工具。
+
+JX 通过 HTTPS 获取官方 Release 的 `SHA256SUMS`，按清单版本下载对应二进制。通过 SHA256、ELF 架构和 `--version` 检查后，才在同一文件系统内原子替换当前程序。软链接本身不变。清单和程序来自同一发布源，校验和不是独立签名。
+
 ## 从脚本到原生程序
 
 下面两个函数都返回较大的值。第一个接受动态输入；第二个明确了参数和返回类型，可以用严格 AOT 编译。
@@ -54,12 +69,28 @@ function largerInt(a: i32, b: i32): i32 {
 }
 ```
 
+[循环版奇偶判断](examples/loop.jx)可以直接执行，也可以用 `jx build examples/loop.jx -o target/loop` 编译：
+
+```typescript
+function even(n: i32): bool {
+    let isEven = true;
+    while (n > 0) {
+        isEven = !isEven;
+        n -= 1;
+    }
+    return isEven;
+}
+
+console.log(even(1000000));
+```
+
 ### MVP 的边界
 
-- **语法**：UTF-8 源码、中文标识符、`let` / `const`、赋值、算术、比较、`===` / `!==`、三元表达式、`print` 和 `console.log`。函数在顶层声明，函数体目前只支持一条 `return 表达式`。
+- **语法**：UTF-8 源码、中文标识符、`let` / `const`、赋值、算术及其复合赋值、比较、`===` / `!==`、三元表达式、`print` 和 `console.log`。
+- **控制流**：顶层声明函数，支持多语句函数体、局部变量、块级作用域、`if` / `else`、`while`、`break`、`continue` 和提前返回。返回表达式须与 `return` 同行。未标注返回类型的函数可用 `return;` 或自然结束，结果为 `undefined`。标注返回类型时必须保证所有路径返回值，循环按可能执行零次处理。
 - **文件与 REPL**：使用自研栈式字节码 VM。`.js` 的数字使用浮点表示，不能标注类型；`.jx`、REPL 和 `-e` 的十进制整数字面量限于 `i32`。支持 `i32` / `int32`、`f64` / `float64`、`bool`、`string` 的运行时边界检查。
 - **调用**：VM 复用返回类型相同的尾调用帧，普通调用深度上限为 1024。示例见 [相互尾递归](examples/tail.jx)。
-- **严格 AOT**：`build` 共用 JX 前端，生成有类型的 Rust 代码并调用 `rustc` 链接 musl ELF。支持 `i32`、`bool`、字符串常量、局部类型推断和签名完整的函数。只允许调用已定义的非递归函数，不支持捕获全局变量、浮点、除法或字符串拼接。不能编译时直接报错，不回退到 VM。
+- **严格 AOT**：`build` 共用 JX 前端，生成有类型的 Rust 代码并调用 `rustc` 链接 musl ELF。支持 `i32`、`bool`、字符串常量、局部类型推断、签名完整的函数、静态递归与相互递归、分支和循环。条件必须是 `bool`，而 VM 可按真值判断。不支持捕获全局变量、`undefined`、浮点、除法或字符串拼接。不能编译时直接报错，不回退到 VM。
 - **输出保护**：`-o` 必填，不覆盖已有文件。重复构建时请指定一个新路径。编译阶段需要 `rustc`，生成的程序运行时不需要 `rustc`、JX 或源文件。
 
 运行 `cargo test --locked --offline` 可验证 CLI、异常输入、尾调用和 VM / 原生输出一致性。当前版本用于本机可信输入，没有不可信代码隔离能力。
@@ -75,9 +106,13 @@ python3 tools/benchmark.py --runs 12 --json target/benchmark.json
 | 任务 | JX | Node.js | 主要测量内容 |
 | --- | --- | --- | --- |
 | 问候与比较 | [hello.js](examples/hello.js) | 同一份 JS | 启动、解析和输出 |
-| 带类型的函数 | [answer.jx](examples/answer.jx) | [answer.js](examples/node/answer.js) | VM 和预编译程序分别对照 Node，编译耗时单列 |
+| 带类型的函数 | [answer.jx](examples/answer.jx) | [answer.js](examples/node/answer.js) | 对照 VM、Node、AOT 编译、AOT 运行及编译加首次运行 |
 | 递归 `fib(28)` | [fib.js](examples/fib.js) | 同一份 JS | 相同算法，1,028,457 次函数调用 |
-| 百万步奇偶判断 | [tail.jx](examples/tail.jx) | [tail.js](examples/node/tail.js) | 相互尾调用与等价循环，实现不同，不能直接归因于引擎 |
+| 百万步 JS 循环 | [tail.js](examples/node/tail.js) | 同一份 JS | 相同 `while` 循环、相同输入 |
+| 类型化循环 | [loop.jx](examples/loop.jx) | [tail.js](examples/node/tail.js) | 相同循环，JX 使用 `i32`；AOT 可能优化常量输入 |
+| 百万步尾调用 | [tail.jx](examples/tail.jx) | [tail.js](examples/node/tail.js) | 相互尾调用与等价循环，实现不同，不能直接归因于引擎 |
+
+严格 AOT 每轮都重新编译，再运行新产物。编译耗时包含 `rustc` 和链接；合计取每轮「编译 + 首次运行」之和的中位数，而不是两个中位数相加。不支持 AOT 的示例显示 `—`。
 
 每个实现先跑一次校验，再轮换顺序、绑定同一逻辑核采样。每次新建进程，逐次检查退出状态和输出。报告给出包含启动和 I/O 的耗时中位数，不是常驻进程的稳态吞吐量。耗时波动不阻止发布，结果不正确则阻止。
 

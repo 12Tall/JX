@@ -1,0 +1,199 @@
+//! Linux self-update from the same manifest produced by tools/release.py.
+use std::env;
+use std::fs::{self, File, Permissions};
+use std::io::{Read, Write};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+use std::path::Path;
+use std::process::{Command, Stdio};
+
+const RELEASES: &str = "https://github.com/12Tall/JX/releases";
+const CURRENT: &str = env!("CARGO_PKG_VERSION");
+const USAGE: &str = "jx update [--check]\n  Install the latest stable Linux x86-64 release.\n  --check  Report availability without installing anything.";
+type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+
+pub fn run(args: &[String]) -> std::result::Result<(), String> {
+    let check_only = match args {
+        [] => false,
+        [flag] if flag == "--check" => true,
+        [flag] if flag == "--help" || flag == "-h" => {
+            println!("{USAGE}");
+            return Ok(());
+        }
+        _ => return Err(USAGE.into()),
+    };
+    update(check_only).map_err(|err| format!("jx update: {err}"))
+}
+
+fn download(path: &str, limit: u64) -> Result<Vec<u8>> {
+    // Disable curlrc, restrict redirects to HTTPS, and bound even chunked responses.
+    let mut child = Command::new("curl")
+        .args(["-q", "--fail", "--silent", "--show-error", "--location"])
+        .args([
+            "--proto",
+            "=https",
+            "--proto-redir",
+            "=https",
+            "--max-redirs",
+            "5",
+        ])
+        .args(["--connect-timeout", "10", "--max-time", "120", "--"])
+        .arg(format!("{RELEASES}/{path}"))
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .spawn()
+        .map_err(|err| format!("cannot launch curl: {err}"))?;
+    let mut data = Vec::new();
+    let read = child
+        .stdout
+        .take()
+        .unwrap()
+        .take(limit + 1)
+        .read_to_end(&mut data);
+    let status = child.wait()?;
+    if read? as u64 > limit {
+        return Err(format!("{path} exceeds {limit} bytes").into());
+    }
+    if !status.success() {
+        return Err(format!("download failed for {path} ({status})").into());
+    }
+    Ok(data)
+}
+
+fn version(text: &str) -> Result<[u64; 3]> {
+    let mut parts = text.split('.');
+    let mut numbers = [0_u64; 3];
+    for n in &mut numbers {
+        let part = parts.next().ok_or("incomplete version")?;
+        *n = part.parse().map_err(|_| "invalid stable version")?;
+        if n.to_string() != part {
+            return Err("non-canonical version".into());
+        }
+    }
+    if parts.next().is_some() {
+        return Err("invalid stable version".into());
+    }
+    Ok(numbers)
+}
+
+struct Release<'a> {
+    version: &'a str,
+    asset: &'a str,
+    sha256: &'a str,
+}
+
+fn parse_manifest(text: &str) -> Result<Release<'_>> {
+    let mut found = None;
+    for line in text.lines() {
+        let (sha256, asset) = line.split_once("  ").ok_or("invalid SHA256SUMS entry")?;
+        if sha256.len() != 64 || !sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err("invalid SHA256 digest".into());
+        }
+        if let Some(version) = asset
+            .strip_prefix("jx-v")
+            .and_then(|s| s.strip_suffix("-linux-x86_64-musl"))
+        {
+            if found.is_some() {
+                return Err("ambiguous Linux release in SHA256SUMS".into());
+            }
+            found = Some(Release {
+                version,
+                asset,
+                sha256,
+            });
+        }
+    }
+    found.ok_or_else(|| "no Linux x86-64 musl release in SHA256SUMS".into())
+}
+
+fn update(check_only: bool) -> Result<()> {
+    let manifest = download("latest/download/SHA256SUMS", 64 * 1024)?;
+    let release = parse_manifest(std::str::from_utf8(&manifest)?)?;
+    let latest = release.version;
+    if version(latest)? <= version(CURRENT)? {
+        println!("jx {CURRENT} is up to date (latest stable: {latest})");
+    } else if check_only {
+        println!("Update available: jx {CURRENT} -> {latest}. Run 'jx update' to install.");
+    } else {
+        let target = env::current_exe()?;
+        let dir = target.with_file_name(".jx-update");
+        // Reserve private staging space on the same filesystem, never reuse an existing path.
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&dir)
+            .map_err(|err| format!("cannot create {}: {err}", dir.display()))?;
+        let staged = dir.join("jx");
+        let result = install(&release, &target, &staged);
+        let _ = fs::remove_file(&staged);
+        let _ = fs::remove_dir(&dir);
+        result?;
+        println!("Updated jx {CURRENT} -> {latest} at {}", target.display());
+    }
+    Ok(())
+}
+
+fn install(release: &Release<'_>, target: &Path, staged: &Path) -> Result<()> {
+    // Pin the second request to the version in the manifest, not a moving 'latest'.
+    let path = format!("download/v{}/{}", release.version, release.asset);
+    let bytes = download(&path, 64 * 1024 * 1024)?;
+    let mut file = File::create_new(staged)?;
+    file.write_all(&bytes)?;
+    let digest = Command::new("sha256sum")
+        .stdin(File::open(staged)?)
+        .output()
+        .map_err(|err| format!("cannot launch sha256sum: {err}"))?;
+    if !digest.status.success()
+        || !String::from_utf8(digest.stdout)?
+            .eq_ignore_ascii_case(&format!("{}  -\n", release.sha256))
+    {
+        return Err("SHA256 mismatch or checksum verification failed".into());
+    }
+    if !bytes.starts_with(b"\x7fELF\x02\x01") || bytes.get(18..20) != Some(&[62, 0]) {
+        return Err("expected a Linux x86-64 ELF executable".into());
+    }
+    let running = fs::metadata("/proc/self/exe")?;
+    file.set_permissions(Permissions::from_mode(running.mode() & 0o755))?;
+    file.sync_all()?;
+    drop(file);
+    let probe = Command::new(staged).arg("--version").env_clear().output()?;
+    if !probe.status.success() || probe.stdout != format!("jx {}\n", release.version).as_bytes() {
+        return Err("downloaded executable failed version check".into());
+    }
+    let current = fs::symlink_metadata(target)?;
+    if (current.dev(), current.ino()) != (running.dev(), running.ino()) {
+        return Err("installed executable changed during update".into());
+    }
+    fs::rename(staged, target)?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn version_comparison_is_numeric_and_stable_only() {
+        assert!(version("1.10.0").unwrap() > version("1.9.99").unwrap());
+        for invalid in [
+            "v1.0.0",
+            "1.2",
+            "1.2.3.4",
+            "1.0.01",
+            "1.2.3-rc1",
+            "1.0.0/path",
+            "+1.2.3",
+        ] {
+            assert!(version(invalid).is_err(), "{invalid}");
+        }
+    }
+
+    #[test]
+    fn manifest_requires_one_binary_and_a_valid_digest() {
+        let entry = format!("{}  jx-v1.2.3-linux-x86_64-musl", "a".repeat(64));
+        assert!(parse_manifest(&format!("{entry}.tar.gz")).is_err());
+        assert!(parse_manifest(&format!("{entry}\n{entry}")).is_err());
+        assert!(parse_manifest(&entry[1..]).is_err());
+        assert!(parse_manifest(&entry.replacen('a', "z", 1)).is_err());
+        let manifest = format!("{entry}.tar.gz\n{entry}\n");
+        assert_eq!(parse_manifest(&manifest).unwrap().version, "1.2.3");
+    }
+}

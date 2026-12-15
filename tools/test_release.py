@@ -1,5 +1,6 @@
 import hashlib
 import json
+import statistics
 import sys
 import tarfile
 import tempfile
@@ -16,6 +17,30 @@ class BenchmarkTests(unittest.TestCase):
         for script in ["print('wrong')", "print(42); exit(1)"]:
             with self.assertRaises(RuntimeError):
                 benchmark.timed([sys.executable, "-c", script], "42\n")
+
+    def test_aot_pairs_each_fresh_build_with_its_first_run(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp) / "answer"
+            build = ["jx", "build", "answer.jx", "-o", output]
+            # Deliberately make the median of sums differ from the sum of medians.
+            times = iter([99, 99, 1, 5, 2, 1, 8, 2])
+
+            def timed(command, expected):
+                if command == build:
+                    self.assertEqual(expected, "")
+                    output.touch(exist_ok=False)
+                else:
+                    self.assertEqual(command, [output])
+                    self.assertEqual(expected, "JX 42\n")
+                    self.assertTrue(output.is_file())
+                return next(times)
+
+            with patch("benchmark.timed", side_effect=timed):
+                result = benchmark.sample({"aot": [output]}, "JX 42\n", 3, build)
+            self.assertEqual(result["aot_build"], [1, 2, 8])
+            self.assertEqual(result["aot"], [5, 1, 2])
+            self.assertEqual(result["aot_total"], [6, 3, 10])
+            self.assertEqual(statistics.median(result["aot_total"]), 6)
 
     def test_warmup_is_discarded_and_order_rotates(self):
         with patch("benchmark.timed", side_effect=[99, 99, 1, 2, 3, 4]) as run:

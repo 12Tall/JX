@@ -1,7 +1,8 @@
-//! Strict MVP backend: emit typed Rust expressions and use the host Rust
+//! Strict MVP backend: emit typed Rust and use the host Rust
 //! toolchain to produce a Linux/musl ELF. No JX source or VM in the output.
 use crate::lexer::{Pos, Result};
-use crate::syntax::{Expr, Expression, Statement, Stmt};
+use crate::scope::Scope;
+use crate::syntax::{Expr, Expression, Param, Statement, Stmt};
 use crate::value::{Type, Value};
 use std::collections::HashMap;
 use std::fs;
@@ -9,19 +10,12 @@ use std::io::{self, Write};
 use std::path::Path;
 use std::process::{self, Command, Stdio};
 
-struct Variable {
-    index: usize,
-    ty: Type,
-    mutable: bool,
-}
-
 struct Signature {
     index: usize,
     params: Vec<Type>,
     result: Type,
 }
 
-type Variables = HashMap<String, Variable>;
 type Functions = HashMap<String, Signature>;
 
 fn rust_type(ty: Type, pos: Pos) -> Result<&'static str> {
@@ -41,11 +35,12 @@ fn require(actual: Type, expected: Type, pos: Pos) -> Result<()> {
 }
 
 // Never splice user identifiers, operators or unescaped strings into Rust.
-fn lower(expr: &Expr, vars: &Variables, functions: &Functions) -> Result<(Type, String)> {
+fn lower(expr: &Expr, vars: &Scope, functions: &Functions) -> Result<(Type, String)> {
     let pos = expr.pos;
     let sub = |e: &Expr| lower(e, vars, functions);
     Ok(match &expr.kind {
         Expression::Literal(v) => match v {
+            Value::Undefined => return Err(pos.error("strict AOT does not support undefined")),
             Value::Int(n) => (Type::I32, format!("({n}i32)")),
             Value::Bool(b) => (Type::Bool, b.to_string()),
             Value::Text(s) => (Type::String, format!("{s:?}")),
@@ -54,7 +49,7 @@ fn lower(expr: &Expr, vars: &Variables, functions: &Functions) -> Result<(Type, 
             }
         },
         Expression::Name(name) => {
-            let v = vars.get(name).ok_or_else(|| {
+            let v = vars.lookup(name, pos)?.ok_or_else(|| {
                 pos.error(format!(
                     "unknown or captured variable '{name}' in strict AOT"
                 ))
@@ -108,14 +103,12 @@ fn lower(expr: &Expr, vars: &Variables, functions: &Functions) -> Result<(Type, 
             (ty, format!("(if {test} {{ {a} }} else {{ {b} }})"))
         }
         Expression::Call(name, args) => {
-            if vars.contains_key(name) {
+            if vars.lookup(name, pos)?.is_some() {
                 return Err(pos.error(format!("'{name}' is not callable")));
             }
-            let f = functions.get(name).ok_or_else(|| {
-                pos.error(format!(
-                    "strict AOT requires an earlier non-recursive definition of '{name}'"
-                ))
-            })?;
+            let f = functions
+                .get(name)
+                .ok_or_else(|| pos.error(format!("unknown function '{name}' in strict AOT")))?;
             if args.len() != f.params.len() {
                 return Err(pos.error(format!("wrong number of arguments for '{name}'")));
             }
@@ -131,8 +124,6 @@ fn lower(expr: &Expr, vars: &Variables, functions: &Functions) -> Result<(Type, 
 }
 
 pub fn generate(program: &[Stmt]) -> Result<String> {
-    let mut functions = Functions::new();
-    let mut vars = Variables::new();
     let mut code = String::from(
         r#"
 fn check(value: Option<i32>, pos: &str) -> i32 {
@@ -141,86 +132,110 @@ fn check(value: Option<i32>, pos: &str) -> i32 {
         std::process::exit(1)
     })
 }
-fn main() {
+fn main()
 "#,
     );
-    for Stmt { pos, kind } in program {
-        let check_name = |name: &str| {
-            if vars.contains_key(name) || functions.contains_key(name) {
-                return Err(pos.error(format!("'{name}' is already defined")));
+    let mut functions = Functions::new();
+    for stmt in program {
+        if let Statement::Function(name, params, result, _) = &stmt.kind {
+            let index = functions.len();
+            for param in params {
+                rust_type(param.ty, stmt.pos)?;
             }
-            Ok(())
-        };
+            rust_type(*result, stmt.pos)?;
+            functions.insert(
+                name.clone(),
+                Signature {
+                    index,
+                    result: *result,
+                    params: params.iter().map(|p| p.ty).collect(),
+                },
+            );
+        }
+    }
+    block(&mut code, &functions, None, &[], program, Type::Dynamic)?;
+    Ok(code)
+}
+
+fn block(
+    code: &mut String,
+    functions: &Functions,
+    parent: Option<&Scope>,
+    params: &[Param],
+    body: &[Stmt],
+    result: Type,
+) -> Result<()> {
+    let mut vars = Scope::new(parent, params, body);
+    code.push_str("{\n");
+    for Stmt { pos, kind } in body {
         match kind {
             Statement::Function(name, params, result, body) => {
-                check_name(name)?;
-                let index = functions.len();
-                let mut locals = Variables::new();
+                let sig = &functions[name];
+                let index = sig.index;
                 let mut declarations = Vec::new();
                 for (i, param) in params.iter().enumerate() {
-                    let ty = param.ty;
-                    declarations.push(format!("v{i}: {}", rust_type(ty, *pos)?));
-                    locals.insert(
-                        param.name.clone(),
-                        Variable {
-                            index: i,
-                            ty,
-                            mutable: false,
-                        },
-                    );
+                    declarations.push(format!("mut v{i}: {}", rust_type(param.ty, *pos)?));
                 }
                 let ret = rust_type(*result, *pos)?;
-                let (ty, text) = lower(body, &locals, &functions)?;
-                require(ty, *result, body.pos)?;
                 code.push_str(&format!(
-                    "fn f{index}({}) -> {ret} {{ {text} }}\n",
+                    "fn f{index}({}) -> {ret} ",
                     declarations.join(",")
                 ));
-                functions.insert(
-                    name.clone(),
-                    Signature {
-                        index,
-                        result: *result,
-                        params: params.iter().map(|p| p.ty).collect(),
-                    },
-                );
+                // Inside function bodies, top-level functions can be called recursively.
+                // Variables in parent scope are not captured (parent is None).
+                block(code, functions, None, params, body, *result)?;
             }
             Statement::Define(param, mutable, expr) => {
-                check_name(&param.name)?;
-                let (ty, text) = lower(expr, &vars, &functions)?;
+                let (ty, text) = lower(expr, &vars, functions)?;
                 if param.ty != Type::Dynamic {
                     require(ty, param.ty, *pos)?;
                 }
-                let index = vars.len();
+                let index = vars.define(&param.name, ty, *mutable);
                 code.push_str(&format!("let mut v{index} = {text};\n"));
-                vars.insert(
-                    param.name.clone(),
-                    Variable {
-                        index,
-                        ty,
-                        mutable: *mutable,
-                    },
-                );
             }
             Statement::Assign(name, expr) => {
                 let var = vars
-                    .get(name)
+                    .lookup(name, *pos)?
                     .ok_or_else(|| pos.error(format!("unknown variable '{name}'")))?;
                 if !var.mutable {
                     return Err(pos.error(format!("cannot assign to const '{name}'")));
                 }
-                let (ty, text) = lower(expr, &vars, &functions)?;
+                let (ty, text) = lower(expr, &vars, functions)?;
                 require(ty, var.ty, *pos)?;
                 code.push_str(&format!("v{} = {text};\n", var.index));
             }
+            Statement::Block(inner) => block(code, functions, Some(&vars), &[], inner, result)?,
+            Statement::If(test, yes, no) => {
+                let (ty, condition) = lower(test, &vars, functions)?;
+                require(ty, Type::Bool, test.pos)?;
+                code.push_str(&format!("if {condition} "));
+                block(code, functions, Some(&vars), &[], yes, result)?;
+                if !no.is_empty() {
+                    code.push_str("else ");
+                    block(code, functions, Some(&vars), &[], no, result)?;
+                }
+            }
+            Statement::While(test, inner) => {
+                let (ty, condition) = lower(test, &vars, functions)?;
+                require(ty, Type::Bool, test.pos)?;
+                code.push_str(&format!("while {condition} "));
+                block(code, functions, Some(&vars), &[], inner, result)?;
+            }
+            Statement::Return(expr) => {
+                let (ty, text) = lower(expr, &vars, functions)?;
+                require(ty, result, expr.pos)?;
+                code.push_str(&format!("return {text};\n"));
+            }
+            Statement::Break => code.push_str("break;\n"),
+            Statement::Continue => code.push_str("continue;\n"),
             Statement::Evaluate(expr) => {
-                let (_, text) = lower(expr, &vars, &functions)?;
+                let (_, text) = lower(expr, &vars, functions)?;
                 code.push_str(&format!("let _ = {text};\n"));
             }
             Statement::Print(args) => {
                 let values = args
                     .iter()
-                    .map(|e| lower(e, &vars, &functions).map(|(_, s)| s))
+                    .map(|e| lower(e, &vars, functions).map(|(_, s)| s))
                     .collect::<Result<Vec<_>>>()?;
                 let format = vec!["{}"; values.len()].join(" ");
                 code.push_str(&format!("println!(\"{format}\", {});\n", values.join(",")));
@@ -228,7 +243,7 @@ fn main() {
         }
     }
     code.push_str("}\n");
-    Ok(code)
+    Ok(())
 }
 
 pub fn build(code: &str, output: &Path) -> io::Result<()> {

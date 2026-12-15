@@ -18,6 +18,11 @@ strict_build_rejects_dynamic_code_without_publishing_an_output = "拒绝不支�
 native_and_vm_agree_without_source_or_jx_at_runtime = "生成可独立运行的 musl 程序并核对 VM 输出"
 native_and_vm_both_check_arithmetic_only_on_the_selected_branch = "核对 VM 与原生程序在条件分支中的溢出行为"
 
+["CLI 自更新"]
+update_check_is_read_only_and_never_downgrades = "检查最新稳定版，不改动已安装的程序，也不自动降级"
+failed_update_preserves_the_existing_installation = "下载、校验或版本检查失败时保留原程序"
+update_replaces_the_verified_binary_behind_a_symlink = "校验成功后原子替换可执行文件并保留入口软链接"
+
 ["多语句函数与控制流"]
 function_bodies_support_locals_and_blocks = "支持多语句函数体、局部变量和块级作用域，验证变量不泄漏"
 conditionals_and_early_return = "实现 if / else 与提前返回，验证未选择分支没有副作用"

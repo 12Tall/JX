@@ -1,6 +1,8 @@
 mod lexer;
 mod native;
+mod scope;
 mod syntax;
+mod update;
 mod value;
 mod vm;
 
@@ -17,6 +19,7 @@ const USAGE: &str = "JX — Linux x86-64 MVP
   jx [run] FILE                   run a .js or .jx source file
   jx -e SOURCE                    evaluate JX source
   jx build FILE -o OUT [--aot=strict]  compile a static .jx subset (rustc + musl)
+  jx update [--check]             update this executable or just check for updates
   jx --version";
 
 fn report(name: &str, e: Error) -> String {
@@ -107,6 +110,7 @@ fn cli(args: &[String]) -> Result<(), String> {
             Ok(())
         }
         Some("build") => build(&args[1..]),
+        Some("update") => update::run(&args[1..]),
         Some("-e") if args.len() == 2 => run(&args[1], "<eval>", Mode::Jx),
         Some("run") if args.len() == 2 => {
             let (source, mode) = read(&args[1])?;

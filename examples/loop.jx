@@ -1,0 +1,11 @@
+// Same loop as node/tail.js, with a signature for strict AOT.
+function even(n: i32): bool {
+    let isEven = true;
+    while (n > 0) {
+        isEven = !isEven;
+        n -= 1;
+    }
+    return isEven;
+}
+
+console.log(even(1000000));

@@ -12,6 +12,7 @@ pub enum Type {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Value {
+    Undefined,
     Int(i32),
     Number(f64),
     Bool(bool),
@@ -21,6 +22,7 @@ pub enum Value {
 impl fmt::Display for Value {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Undefined => f.write_str("undefined"),
             Self::Int(n) => write!(f, "{n}"),
             Self::Number(n) if n.is_infinite() => {
                 f.write_str(if *n > 0.0 { "Infinity" } else { "-Infinity" })
@@ -58,6 +60,7 @@ impl Value {
 
     pub fn truthy(&self) -> bool {
         match self {
+            Self::Undefined => false,
             Self::Bool(b) => *b,
             Self::Int(n) => *n != 0,
             Self::Number(n) => *n != 0.0 && !n.is_nan(),
