@@ -35,6 +35,100 @@ fn workspace(name: &str) -> PathBuf {
     path
 }
 
+#[test]
+fn bash_completions_are_valid_and_offer_contextual_candidates() {
+    let script = success(jx(&["completions", "bash"]));
+    for item in [
+        "_jx",
+        "repl",
+        "run",
+        "build",
+        "update",
+        "completions",
+        "-e",
+        "--help",
+        "-h",
+        "--version",
+        "-V",
+        "--aot=strict",
+        "-o",
+        "--check",
+        "bash",
+    ] {
+        assert!(script.contains(item), "missing {item:?} in {script}");
+    }
+    assert!(success(jx(&["--help"])).contains("jx completions bash"));
+    let mut bash = Command::new("bash")
+        .arg("-n")
+        .stdin(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    bash.stdin
+        .take()
+        .unwrap()
+        .write_all(script.as_bytes())
+        .unwrap();
+    success(bash.wait_with_output().unwrap());
+
+    let dir = workspace("bash-completions");
+    for file in ["some file.js", "source.jx", "source.txt"] {
+        fs::write(dir.join(file), "").unwrap();
+    }
+    let output = Command::new("bash")
+        .args([
+            "-ec",
+            r#"
+source <("$1" completions bash)
+complete -p jx >/dev/null
+check() {
+    local expected=$1
+    shift
+    COMP_WORDS=(jx "$@")
+    COMP_CWORD=$#
+    _jx
+    if [[ ${#COMPREPLY[@]} != 1 || ${COMPREPLY[0]} != "$expected" ]]; then
+        printf 'Expected %s for %s; got: %s\n' "$expected" "$*" "${COMPREPLY[*]}" >&2
+        return 1
+    fi
+}
+check repl re
+check --version --v
+check source.jx sour
+check 'some file.js' run some
+check source.jx build s
+check --aot=strict build source.jx --a
+check --aot=strict build source.jx --aot=str
+check strict build source.jx --aot =
+check strict build source.jx --aot = str
+check -o build source.jx -o
+check source.txt build source.jx -o source.t
+check --check update --
+check bash completions b
+"#,
+            "bash",
+            JX,
+        ])
+        .current_dir(&dir)
+        .output()
+        .unwrap();
+    fs::remove_dir_all(dir).unwrap();
+    success(output);
+}
+
+#[test]
+fn completions_reject_invalid_arguments() {
+    failure(jx(&["completions"]), "missing shell");
+    failure(
+        jx(&["completions", "zsh"]),
+        "unsupported completion shell 'zsh'; expected bash",
+    );
+    failure(
+        jx(&["completions", "bash", "extra"]),
+        "completions expects exactly one shell",
+    );
+}
+
 // Only run self-updates against a copy. The isolated PATH has no real curl.
 fn update_fixture(name: &str) -> PathBuf {
     let dir = workspace(name).canonicalize().unwrap();
@@ -652,6 +746,56 @@ fn repl_keeps_bindings_across_multiline_functions_and_errors() {
     assert!(errors.contains("i32"));
     assert!(errors.contains("unknown variable 'tmp'"));
     assert!(errors.contains("unknown function 'missing'"));
+}
+
+#[test]
+fn repl_help_is_unpaged_and_preserves_the_session() {
+    let mut child = Command::new(JX)
+        .arg("repl")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let script = b"let n: i32 = 21\n?\n\
+        function twice(x: i32): i32 {\nreturn x + x;\n}\n\
+        twice(n)\n.help\n(true\n?\nn + 1 : 0)\n.exit\n99\n";
+    child.stdin.take().unwrap().write_all(script).unwrap();
+    let stdout = success(child.wait_with_output().unwrap());
+    let first = stdout.strip_suffix("22\n").unwrap();
+    let (first, second) = first.split_once("42\n").unwrap();
+    assert_eq!(first, second, "both aliases should print the same manual");
+    assert!(first.starts_with(concat!("JX ", env!("CARGO_PKG_VERSION"), " REPL help\n")));
+    for expected in [
+        "Syntax",
+        "let n: i32",
+        "Keyboard shortcuts",
+        "PageUp",
+        "q (or Ctrl+C)",
+    ] {
+        assert!(first.contains(expected), "missing {expected:?}");
+    }
+    assert!(!stdout.contains('\x1b'));
+    assert!(
+        !stdout
+            .lines()
+            .any(|line| line.starts_with("> ") || line.starts_with("... "))
+    );
+}
+
+#[test]
+fn repl_long_pipe_output_is_not_paged() {
+    let mut child = Command::new(JX)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let script = b"for (let i = 0; i < 100; i += 1) { print(i); }\n.exit\n99\n";
+    child.stdin.take().unwrap().write_all(script).unwrap();
+    let stdout = success(child.wait_with_output().unwrap());
+    let expected: Vec<_> = (0..100).map(|i| i.to_string()).collect();
+    assert_eq!(stdout, expected.join("\n") + "\n");
 }
 
 #[test]

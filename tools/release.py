@@ -8,6 +8,7 @@ import shutil
 import subprocess
 import tarfile
 import tomllib
+from io import BytesIO
 from pathlib import Path
 
 from benchmark import JX, ROOT, benchmark, markdown
@@ -57,6 +58,8 @@ def progress(roadmap, passed):
 
 
 def package(out, tag, binary, report, notes):
+    manual = (ROOT / "docs/manual.md").read_bytes()
+    notes = f"{notes.rstrip()}\n\n{manual.decode('utf-8')}"
     # A fresh directory prevents stale assets from entering a later release.
     out.mkdir()
     name = f"jx-{tag}-linux-x86_64-musl"
@@ -69,6 +72,10 @@ def package(out, tag, binary, report, notes):
         entry.size = executable.stat().st_size
         entry.mode = 0o755
         tar.addfile(entry, data)
+        entry = tarfile.TarInfo("MANUAL.md")
+        entry.size = len(manual)
+        entry.mode = 0o644
+        tar.addfile(entry, BytesIO(manual))
     samples = out / "benchmark.json"
     samples.write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n")
     with (out / "SHA256SUMS").open("w") as checksums:
@@ -76,7 +83,7 @@ def package(out, tag, binary, report, notes):
             with path.open("rb") as file:
                 digest = hashlib.file_digest(file, "sha256").hexdigest()
             checksums.write(f"{digest}  {path.name}\n")
-    (out / "notes.md").write_text(notes)
+    (out / "notes.md").write_text(notes, encoding="utf-8")
 
 
 def main():
@@ -99,7 +106,8 @@ def main():
     notes = (
         f"**JX {tag} · Linux x86-64 musl**\n\n"
         f"下载 `jx-{tag}-linux-x86_64-musl.tar.gz`，校验 SHA256 后解压，执行 `./jx --version`。"
-        "运行脚本无需 Rust；`jx build` 仍需 rustc 和 musl 目标标准库。\n\n"
+        "运行脚本无需 Rust；`jx build` 仍需 rustc 和 musl 目标标准库。"
+        "压缩包内附 `MANUAL.md`。\n\n"
         f"{status}\n{markdown(report)}\n原始耗时样本和环境信息见 `benchmark.json`。\n"
     )
     package(args.out, tag, JX, report, notes)

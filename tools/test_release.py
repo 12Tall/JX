@@ -82,6 +82,17 @@ class ReleaseTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             release.progress(roadmap, {"other"})
 
+    def test_release_notes_append_the_current_manual(self):
+        manual = (release.ROOT / "docs/manual.md").read_text(encoding="utf-8")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            binary, out = root / "jx", root / "out"
+            binary.write_bytes(b"test binary")
+            release.package(out, "v1.2.3", binary, {}, "preview\n")
+            notes = (out / "notes.md").read_text(encoding="utf-8")
+            self.assertIn("语法说明与操作手册", notes)
+            self.assertEqual(notes, f"preview\n\n{manual}")
+
     def test_bundle_is_scoped_and_checksums_cover_all_downloads(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -91,9 +102,11 @@ class ReleaseTests(unittest.TestCase):
             name = "jx-v1.2.3-linux-x86_64-musl"
             self.assertEqual(json.loads((out / "benchmark.json").read_text()), {"runs": 12})
             with tarfile.open(out / f"{name}.tar.gz") as archive:
-                self.assertEqual(archive.getnames(), ["jx"])
+                self.assertEqual(archive.getnames(), ["jx", "MANUAL.md"])
                 self.assertEqual(archive.extractfile("jx").read(), binary.read_bytes())
                 self.assertTrue(archive.getmember("jx").mode & 0o111)
+                self.assertEqual(archive.extractfile("MANUAL.md").read(),
+                                 (release.ROOT / "docs/manual.md").read_bytes())
             checksums = (out / "SHA256SUMS").read_text().splitlines()
             self.assertEqual(checksums, [
                 f"{hashlib.sha256((out / file).read_bytes()).hexdigest()}  {file}"

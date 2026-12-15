@@ -1,5 +1,6 @@
 mod lexer;
 mod native;
+mod repl;
 mod scope;
 mod syntax;
 mod update;
@@ -7,7 +8,7 @@ mod value;
 mod vm;
 
 use lexer::Error;
-use std::io::{self, BufRead, IsTerminal, Write};
+use std::io;
 use std::path::Path;
 use std::process::ExitCode;
 use std::{env, fs};
@@ -20,7 +21,62 @@ const USAGE: &str = "JX — Linux x86-64 MVP
   jx -e SOURCE                    evaluate JX source
   jx build FILE -o OUT [--aot=strict]  compile a static .jx subset (rustc + musl)
   jx update [--check]             update this executable or just check for updates
+  jx completions bash             print the Bash completion script
   jx --version";
+
+const BASH_COMPLETIONS: &str = r#"# Bash completion for jx
+_jx() {
+    local cur="${COMP_WORDS[COMP_CWORD]}"
+    local prev="${COMP_WORDS[COMP_CWORD-1]}"
+    local words= files= candidate
+    COMPREPLY=()
+
+    if (( COMP_CWORD == 1 )); then
+        words='repl run build update completions -e --help -h --version -V'
+        files=source
+    else
+        case "${COMP_WORDS[1]}" in
+            build)
+                if [[ $prev == -o ]]; then
+                    files=any
+                # Bash normally treats '=' as a word break.
+                elif [[ $prev == = && ${COMP_WORDS[COMP_CWORD-2]} == --aot ]]; then
+                    words=strict
+                elif [[ $cur == =* && $prev == --aot ]]; then
+                    words=strict
+                    cur=${cur#=}
+                else
+                    words='--aot=strict -o'
+                    if (( COMP_CWORD == 2 )); then files=jx; fi
+                fi
+                ;;
+            run)
+                if (( COMP_CWORD == 2 )); then files=source; fi
+                ;;
+            update)
+                if (( COMP_CWORD == 2 )); then words=--check; fi
+                ;;
+            completions)
+                if (( COMP_CWORD == 2 )); then words=bash; fi
+                ;;
+        esac
+    fi
+
+    if [[ -n $words ]]; then
+        mapfile -t COMPREPLY < <(compgen -W "$words" -- "$cur")
+    fi
+    if [[ -n $files ]]; then
+        while IFS= read -r candidate; do
+            if [[ $files == any || -d $candidate || $candidate == *.jx ||
+                  ( $files == source && $candidate == *.js ) ]]; then
+                COMPREPLY+=("$candidate")
+            fi
+        done < <(compgen -f -- "$cur")
+        compopt -o filenames 2>/dev/null || :
+    fi
+}
+complete -F _jx jx
+"#;
 
 fn report(name: &str, e: Error) -> String {
     format!("{name}:{}: {}", e.pos, e.message)
@@ -40,38 +96,6 @@ fn read(path: &str) -> Result<(String, Mode), String> {
     };
     let source = fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
     Ok((source, mode))
-}
-
-fn repl() -> io::Result<()> {
-    let mut input = io::stdin().lock();
-    let mut output = io::stdout().lock();
-    let interactive = input.is_terminal();
-    let mut vm = Vm::default();
-    let mut source = String::new();
-    loop {
-        if interactive {
-            write!(output, "{}", if source.is_empty() { "> " } else { "... " })?;
-            output.flush()?;
-        }
-        let eof = input.read_line(&mut source)? == 0;
-        if source.trim() == ".exit" || (eof && source.is_empty()) {
-            break;
-        }
-        match parse(&source, Mode::Jx) {
-            Err(e) if e.incomplete && !eof => continue,
-            Err(e) => eprintln!("{}", report("<repl>", e)),
-            Ok(stmts) => {
-                if let Err(e) = vm.execute(stmts, true, &mut output) {
-                    eprintln!("{}", report("<repl>", e));
-                }
-            }
-        }
-        if eof {
-            break;
-        }
-        source.clear();
-    }
-    Ok(())
 }
 
 fn build(args: &[String]) -> Result<(), String> {
@@ -98,9 +122,23 @@ fn build(args: &[String]) -> Result<(), String> {
     native::build(&code, Path::new(output)).map_err(|e| format!("{output}: {e}"))
 }
 
+fn completions(args: &[String]) -> Result<(), String> {
+    match args {
+        [shell] if shell == "bash" => {
+            print!("{BASH_COMPLETIONS}");
+            Ok(())
+        }
+        [] => Err("missing shell for completions; usage: jx completions bash".into()),
+        [shell] => Err(format!(
+            "unsupported completion shell '{shell}'; expected bash"
+        )),
+        _ => Err("completions expects exactly one shell; usage: jx completions bash".into()),
+    }
+}
+
 fn cli(args: &[String]) -> Result<(), String> {
     match args.first().map(String::as_str) {
-        None | Some("repl") if args.len() <= 1 => repl().map_err(|e| e.to_string()),
+        None | Some("repl") if args.len() <= 1 => repl::run().map_err(|e| e.to_string()),
         Some("--help" | "-h") => {
             println!("{USAGE}");
             Ok(())
@@ -111,6 +149,7 @@ fn cli(args: &[String]) -> Result<(), String> {
         }
         Some("build") => build(&args[1..]),
         Some("update") => update::run(&args[1..]),
+        Some("completions") => completions(&args[1..]),
         Some("-e") if args.len() == 2 => run(&args[1], "<eval>", Mode::Jx),
         Some("run") if args.len() == 2 => {
             let (source, mode) = read(&args[1])?;

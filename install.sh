@@ -173,6 +173,26 @@ case ":$PATH:" in
         ;;
 esac
 
+# Install a per-user Bash completion without disturbing an existing file on failure.
+COMPLETION_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/bash-completion/completions"
+COMPLETION_TMP=""
+if mkdir -p "$COMPLETION_DIR" 2>/dev/null &&
+    COMPLETION_TMP="$(mktemp "$COMPLETION_DIR/.jx.XXXXXXXX" 2>/dev/null)" &&
+    "$TARGET_BIN" completions bash 2>/dev/null >"$COMPLETION_TMP" &&
+    [ -s "$COMPLETION_TMP" ] &&
+    mv -fT "$COMPLETION_TMP" "$COMPLETION_DIR/jx" 2>/dev/null; then
+    echo "Bash completion installed to $COMPLETION_DIR/jx"
+else
+    if [ -n "$COMPLETION_TMP" ]; then
+        rm -f "$COMPLETION_TMP" 2>/dev/null || :
+    fi
+    echo "Notice: skipping Bash completion installation." >&2
+fi
+
+echo "To enable completion in the current Bash session (with jx on PATH):"
+echo '  source <(jx completions bash)'
+echo ""
+
 echo "Quick start:"
 echo "  jx --help           # Show CLI options"
 echo "  jx repl             # Start interactive REPL"
