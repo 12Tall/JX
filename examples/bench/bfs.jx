@@ -1,0 +1,26 @@
+// Directed graph with a ring edge and two deterministic shortcuts per vertex.
+const n = 16384
+const dist: i32[] = []
+const queue: i32[] = [0]
+for i in 0..n { dist.push(-1) }
+dist[0] = 0
+let head = 0
+while head < queue.length {
+    const u = queue[head]
+    head++
+    const edges = [(u + 1) % n, (u * 5 + 17) % n, (u * 31 + 7) % n]
+    for k in 0..3 {
+        const v = edges[k]
+        if dist[v] < 0 {
+            dist[v] = dist[u] + 1
+            queue.push(v)
+        }
+    }
+}
+let sum = 0
+let digest = 0
+for i in 0..n {
+    sum += dist[i]
+    digest = (digest * 31 + dist[i]) % 1000003
+}
+print(head, dist[queue[head - 1]], sum, digest)

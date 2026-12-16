@@ -1,0 +1,21 @@
+// Lower bound in a sorted table with runs of four equal values.
+const table: i32[] = []
+for i in 0..8192 { table.push((i >> 2) * 7) }
+let hits = 0
+let sum = 0
+let digest = 0
+for i in 0..16384 {
+    const query = (i * 7919 + 23) % 16384 - 1024
+    let lo = 0
+    let hi = table.length
+    while lo < hi {
+        const mid = (lo + hi) >> 1
+        if table[mid] < query { lo = mid + 1 } else { hi = mid }
+    }
+    if lo < table.length {
+        if table[lo] == query { hits++ }
+    }
+    sum += lo
+    digest = (digest * 31 + lo) % 1000003
+}
+print(hits, sum, digest)

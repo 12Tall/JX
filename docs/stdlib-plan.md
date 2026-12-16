@@ -34,6 +34,10 @@ C0 验收应覆盖同一操作的静态与动态调用。以 `min` 为例，显�
 
 **任务依赖（v0.1.6）**：`planScan`、`planMap` 取得独占缓冲区并等待放行。`after`、`afterBoth`、`afterEither` 声明同一批次内的前驱，`runPlan` 或对待放行任务的等待会启动批次。只拒绝没有独立完成路径的环；前驱提交终态不消耗结果，也不代替离组回收。见[四任务示例](../examples/waits.jx)。
 
+**计划任务（开发版）**：组内分片执行，多个大任务就绪时按可用并行度增开线程。`planReadScan` 只读借用原缓冲区，以独立缓冲区返回前缀和，确认任务终态才归还读权限。见[双任务示例](../examples/read_scan.jx)。
+
+**分片写回（开发版）**：`planWriteMap` 允许不同任务独占同一缓冲区的不相交区间，统一写回成功分片，不跨线程传递写租约。见[示例](../examples/write_map.jx)。`planRangeScan` 支持区间前缀和；相交区间只允许并发读取，不相交区间可同时读写。见[混合读写示例](../examples/mixed_ranges.jx)。
+
 **综合验收（v0.1.6）**：父路径失败时先封闭正在退出的组并广播停止，防止清理中的等待放行被拒绝的计划。`resultBuffer` 后可重新投递同一份存储；等待依赖本身不转移数据。见[两阶段交接](../examples/audit.jx)及[并发安全验收](concurrency-audit.md)。
 
 **限时等待与组停止（v0.1.6）**：`joinFor` 超时仅结束一次等待，`setDeadline` 缩短最内层组的单调期限，`cancelGroup` 请求整组停止。内层组继承剩余期限及已发生的组取消，离组必等。见[示例](../examples/deadline.jx)。

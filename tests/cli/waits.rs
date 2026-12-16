@@ -25,6 +25,28 @@ fn independent_alternative_unlocks_a_cycle_and_both_consumers() {
 }
 
 #[test]
+fn planned_map_and_scan_resume_across_multiple_slices() {
+    let out = checked(
+        "wait-slices",
+        r#"
+fn two(x:i32):i32=>x+2
+parallel all {
+    submit(q,buffer(12289));const a=planMap(q,two);
+    const b=make(q);const c=make(q);after(b,c);after(c,a);
+    print(joinFor(b,60000),joined(a),joined(c));
+    submit(q,resultBuffer(a));const scan=planScan(q);
+    const r=borrowRead(resultBuffer(scan));
+    print(read(r,0),read(r,4095),read(r,4096),read(r,8192),read(r,12288));
+    print(joinFor(scan,0),join(c))
+}"#,
+    );
+    assert_eq!(
+        success(out),
+        "completed false false\n2 8192 8194 16386 24578\ncompleted completed\n"
+    );
+}
+
+#[test]
 fn closing_last_escape_reports_chain_and_outer_cleanup_sees_all_joins() {
     let out = checked(
         "wait-cycle",

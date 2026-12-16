@@ -28,7 +28,7 @@ const USAGE: &str = "JX — Linux x86-64 MVP
   jx build FILE -o OUT [--aot=strict]  compile a static .jx subset (rustc + musl)
   jx fmt FILE [--write] [--interactive] [--fix] [--types] [--migrate] [--all]
                                   preview changes unless --write is given
-  jx update [--check]             update this executable or just check for updates
+  jx update [--check]             update JX and Bash completion, or only check for updates
   jx completions bash             print the Bash completion script
   jx --version";
 

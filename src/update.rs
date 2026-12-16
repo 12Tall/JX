@@ -3,12 +3,12 @@ use std::env;
 use std::fs::{self, File, Permissions};
 use std::io::{Read, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 const RELEASES: &str = "https://github.com/12Tall/JX/releases";
 const CURRENT: &str = env!("CARGO_PKG_VERSION");
-const USAGE: &str = "jx update [--check]\n  Install the latest stable Linux x86-64 release.\n  --check  Report availability without installing anything.";
+const USAGE: &str = "jx update [--check]\n  Install the latest stable Linux x86-64 release and refresh Bash completion.\n  --check  Report availability without installing anything.";
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 pub fn run(args: &[String]) -> std::result::Result<(), String> {
@@ -111,6 +111,9 @@ fn update(check_only: bool) -> Result<()> {
     let latest = release.version;
     if version(latest)? <= version(CURRENT)? {
         println!("jx {CURRENT} is up to date (latest stable: {latest})");
+        if !check_only {
+            report_completion(write_completion(crate::BASH_COMPLETIONS.as_bytes()));
+        }
     } else if check_only {
         println!("Update available: jx {CURRENT} -> {latest}. Run 'jx update' to install.");
     } else {
@@ -126,9 +129,73 @@ fn update(check_only: bool) -> Result<()> {
         let _ = fs::remove_file(&staged);
         let _ = fs::remove_dir(&dir);
         result?;
-        println!("Updated jx {CURRENT} -> {latest} at {}", target.display());
     }
     Ok(())
+}
+
+fn report_completion(result: Result<Option<PathBuf>>) {
+    match result {
+        Ok(Some(path)) => {
+            println!("Bash completion updated at {}", path.display());
+            println!("Reload in this Bash session: source <(jx completions bash)");
+        }
+        Ok(None) => {}
+        Err(err) => eprintln!("Notice: skipping Bash completion update: {err}"),
+    }
+}
+
+fn write_completion(script: &[u8]) -> Result<Option<PathBuf>> {
+    const HEADER: &[u8] = b"# Bash completion for jx\n";
+    if !script.starts_with(HEADER) || !script.ends_with(b"complete -F _jx jx\n") {
+        return Err("unexpected completion script".into());
+    }
+    let absolute = |var| {
+        env::var_os(var)
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+    };
+    let Some(data) =
+        absolute("XDG_DATA_HOME").or_else(|| absolute("HOME").map(|p| p.join(".local/share")))
+    else {
+        return Ok(None);
+    };
+    let dir = data.join("bash-completion/completions");
+    let path = dir.join("jx");
+    fs::create_dir_all(&dir)?;
+    match fs::symlink_metadata(&path) {
+        Ok(meta) => {
+            if !meta.is_file() || meta.len() > 1024 * 1024 {
+                return Err("not a regular JX completion file".into());
+            }
+            let old = fs::read(&path)?;
+            if old == script {
+                return Ok(None);
+            }
+            if !old.starts_with(HEADER) {
+                return Err("keeping custom Bash completion".into());
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err.into()),
+    }
+    let tmp = dir.join(format!(".jx.{}", std::process::id()));
+    let mut file = File::create_new(&tmp)?;
+    if let Err(err) = file.write_all(script).and_then(|_| fs::rename(&tmp, &path)) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err.into());
+    }
+    Ok(Some(path))
+}
+
+fn release_completion(staged: &Path) -> Result<Vec<u8>> {
+    let output = Command::new(staged)
+        .args(["completions", "bash"])
+        .env_clear()
+        .output()?;
+    if !output.status.success() {
+        return Err("new executable could not generate Bash completion".into());
+    }
+    Ok(output.stdout)
 }
 
 fn install(release: &Release<'_>, target: &Path, staged: &Path) -> Result<()> {
@@ -158,11 +225,20 @@ fn install(release: &Release<'_>, target: &Path, staged: &Path) -> Result<()> {
     if !probe.status.success() || probe.stdout != format!("jx {}\n", release.version).as_bytes() {
         return Err("downloaded executable failed version check".into());
     }
+    // Generate from the verified release, not the old running executable.
+    // A completion failure is advisory; publish nothing if the binary swap fails.
+    let script = release_completion(staged);
     let current = fs::symlink_metadata(target)?;
     if (current.dev(), current.ino()) != (running.dev(), running.ino()) {
         return Err("installed executable changed during update".into());
     }
     fs::rename(staged, target)?;
+    println!(
+        "Updated jx {CURRENT} -> {} at {}",
+        release.version,
+        target.display()
+    );
+    report_completion(script.and_then(|bytes| write_completion(&bytes)));
     Ok(())
 }
 

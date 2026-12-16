@@ -319,6 +319,7 @@ fn update(dir: &Path, args: &[&str]) -> Output {
         .current_dir(dir)
         .env_clear()
         .env("PATH", dir)
+        .env("XDG_DATA_HOME", dir.join("data"))
         .arg("update")
         .args(args)
         .output()
@@ -363,6 +364,44 @@ fn update_check_is_read_only_and_never_downgrades() {
 }
 
 #[test]
+fn update_refreshes_only_managed_completions_and_check_is_read_only() {
+    let dir = update_fixture("update-completion");
+    let path = dir.join("data/bash-completion/completions/jx");
+    manifest(&dir, env!("CARGO_PKG_VERSION"), &"a".repeat(64));
+    success(update(&dir, &["--check"]));
+    assert!(!dir.join("data").exists());
+    assert!(success(update(&dir, &[])).contains("source <(jx completions bash)"));
+    assert_eq!(
+        fs::read_to_string(&path).unwrap(),
+        success(jx(&["completions", "bash"]))
+    );
+    fs::write(&path, "# custom\n").unwrap();
+    let out = update(&dir, &[]);
+    assert!(out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("keeping custom"));
+    assert_eq!(fs::read_to_string(&path).unwrap(), "# custom\n");
+    fs::remove_file(&path).unwrap();
+    symlink(dir.join("SHA256SUMS"), &path).unwrap();
+    assert!(update(&dir, &[]).status.success());
+    assert!(path.is_symlink());
+    success(
+        Command::new(dir.join("jx"))
+            .current_dir(&dir)
+            .env_clear()
+            .env("PATH", &dir)
+            .env("HOME", &dir)
+            .arg("update")
+            .output()
+            .unwrap(),
+    );
+    assert!(
+        dir.join(".local/share/bash-completion/completions/jx")
+            .is_file()
+    );
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn failed_update_preserves_the_existing_installation() {
     let dir = update_fixture("update-failure");
     manifest(&dir, "99.0.0", &"0".repeat(64));
@@ -378,6 +417,7 @@ fn failed_update_preserves_the_existing_installation() {
     fs::create_dir(dir.join(".jx-update")).unwrap();
     failure(update(&dir, &[]), "cannot create");
     assert!(dir.join(".jx-update").is_dir());
+    assert!(!dir.join("data").exists());
     assert_eq!(
         fs::read(dir.join("installed")).unwrap(),
         fs::read(JX).unwrap()
@@ -390,7 +430,14 @@ fn update_replaces_the_verified_binary_behind_a_symlink() {
     let dir = update_fixture("update-install");
     fs::write(
         dir.join("fixture.rs"),
-        r#"fn main() { println!("jx 99.0.0"); }"#,
+        r##"fn main() {
+            match std::env::args().nth(1).as_deref() {
+                Some("--version") => println!("jx 99.0.0"),
+                Some("completions") if std::env::args().nth(2).as_deref() == Some("bash") =>
+                    println!("# Bash completion for jx\n# new version\ncomplete -F _jx jx"),
+                _ => std::process::exit(1),
+            }
+        }"##,
     )
     .unwrap();
     success(
@@ -401,7 +448,26 @@ fn update_replaces_the_verified_binary_behind_a_symlink() {
             .unwrap(),
     );
     manifest(&dir, "99.0.0", &payload_digest(&dir));
+    let path = dir.join("data/bash-completion/completions/jx");
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(&path, "# Bash completion for jx\n# old version\n").unwrap();
+    success(update(&dir, &["--check"]));
+    assert!(fs::read_to_string(&path).unwrap().contains("old version"));
     assert!(success(update(&dir, &[])).contains("-> 99.0.0"));
+    assert!(fs::read_to_string(path).unwrap().contains("new version"));
+    // An unwritable completion destination must not undo a valid binary upgrade.
+    let blocked = update_fixture("update-completion-blocked");
+    fs::copy(dir.join("payload"), blocked.join("payload")).unwrap();
+    manifest(&blocked, "99.0.0", &payload_digest(&blocked));
+    fs::write(blocked.join("data"), "not a directory").unwrap();
+    let out = update(&blocked, &[]);
+    assert!(out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("skipping Bash completion"));
+    assert_eq!(
+        fs::read(blocked.join("installed")).unwrap(),
+        fs::read(blocked.join("payload")).unwrap()
+    );
+    fs::remove_dir_all(blocked).unwrap();
     assert!(dir.join("jx").is_symlink());
     assert!(!dir.join(".jx-update").exists());
     assert_eq!(

@@ -3,6 +3,7 @@ mod ops;
 #[cfg(test)]
 mod ops_tests;
 pub(crate) mod resource;
+pub(crate) mod simd;
 pub(crate) mod task;
 #[cfg(test)]
 mod task_tests;
@@ -44,6 +45,9 @@ pub(crate) enum Builtin {
     StartScan,
     StartMap,
     PlanScan,
+    PlanReadScan,
+    PlanRangeScan,
+    PlanWriteMap,
     PlanMap,
     After,
     AfterBoth,
@@ -74,6 +78,9 @@ pub(crate) fn exports(module: &str) -> Option<&'static [Builtin]> {
             StartScan,
             StartMap,
             PlanScan,
+            PlanReadScan,
+            PlanRangeScan,
+            PlanWriteMap,
             PlanMap,
             After,
             AfterBoth,
@@ -137,6 +144,9 @@ impl Builtin {
             Self::StartScan => "startScan",
             Self::StartMap => "startMap",
             Self::PlanScan => "planScan",
+            Self::PlanReadScan => "planReadScan",
+            Self::PlanRangeScan => "planRangeScan",
+            Self::PlanWriteMap => "planWriteMap",
             Self::PlanMap => "planMap",
             Self::After => "after",
             Self::AfterBoth => "afterBoth",
@@ -178,6 +188,9 @@ impl Builtin {
             Self::Cancel => (&[Type::Ticket], Bool),
             Self::Status => (&[Type::Ticket], String),
             Self::StartScan | Self::PlanScan => (&[Type::TaskSlot], Type::Work),
+            Self::PlanReadScan => (&[Type::Buffer], Type::Work),
+            Self::PlanRangeScan => (&[Type::Buffer, I32, I32], Type::Work),
+            Self::PlanWriteMap => (&[Type::Buffer, I32, I32, Type::Kernel], Type::Work),
             Self::StartMap | Self::PlanMap => (&[Type::TaskSlot, Type::Kernel], Type::Work),
             Self::After => (&[Type::Work, Type::Work], Bool),
             Self::AfterBoth | Self::AfterEither => (&[Type::Work, Type::Work, Type::Work], Bool),
@@ -201,6 +214,7 @@ impl Builtin {
                 1 => "one argument",
                 2 => "two arguments",
                 3 => "three arguments",
+                4 => "four arguments",
                 _ => unreachable!(),
             };
             return Err(pos.error(format!("{} expects {count}", self.name())));
@@ -222,12 +236,15 @@ impl Builtin {
             Self::SetDeadline => "an i32 timeout",
             Self::Submit => "a task slot and a buffer",
             Self::StartMap | Self::PlanMap => "a task slot and a scalar function",
+            Self::PlanRangeScan => "a buffer and two i32 bounds",
+            Self::PlanWriteMap => "a buffer, two i32 bounds and a scalar function",
             Self::Receive | Self::Pending | Self::Shutdown | Self::StartScan | Self::PlanScan => {
                 "a task slot"
             }
             Self::RequestStop | Self::Joined | Self::Join | Self::ResultBuffer => "a worker handle",
             Self::Cancel | Self::Status => "a task ticket",
-            Self::BorrowRead
+            Self::PlanReadScan
+            | Self::BorrowRead
             | Self::BorrowWrite
             | Self::Close
             | Self::TryClose
@@ -298,12 +315,20 @@ impl Builtin {
             (Self::StartScan, [Value::TaskSlot(s)]) => {
                 Value::Work(worker::start_scan(s).map_err(error)?)
             }
+            (Self::PlanRangeScan, [Value::Buffer(b), Int(lo), Int(hi)]) => {
+                Value::Work(worker::plan_range_scan(b, *lo, *hi).map_err(error)?)
+            }
+            (Self::PlanReadScan, [Value::Buffer(b)]) => {
+                Value::Work(worker::plan_read_scan(b).map_err(error)?)
+            }
+            (Self::PlanWriteMap, [Value::Buffer(b), Int(lo), Int(hi), Value::Kernel(kernel)]) => {
+                Value::Work(worker::plan_write_map(b, *lo, *hi, kernel.map()).map_err(error)?)
+            }
             (Self::PlanScan, [Value::TaskSlot(s)]) => {
                 Value::Work(worker::plan_scan(s).map_err(error)?)
             }
             (Self::PlanMap, [Value::TaskSlot(s), Value::Kernel(kernel)]) => {
-                let kernel = kernel.clone();
-                Value::Work(worker::plan_map(s, move |x| kernel.eval(x)).map_err(error)?)
+                Value::Work(worker::plan_map(s, kernel.map()).map_err(error)?)
             }
             (Self::RunPlan, []) => Bool(worker::run_plan().map_err(error)?),
             (Self::After, [Value::Work(w), Value::Work(a)]) => Bool(
@@ -324,8 +349,7 @@ impl Builtin {
                 .map_err(|e| pos.error(e))?,
             ),
             (Self::StartMap, [Value::TaskSlot(s), Value::Kernel(kernel)]) => {
-                let kernel = kernel.clone();
-                Value::Work(worker::start_map(s, move |x| kernel.eval(x)).map_err(error)?)
+                Value::Work(worker::start_map(s, kernel.map()).map_err(error)?)
             }
             (Self::RequestStop, [Value::Work(w)]) => Bool(w.request_stop()),
             (Self::Joined, [Value::Work(w)]) => Bool(w.joined()),
@@ -391,6 +415,18 @@ impl Builtin {
             Self::Status => format!("Rc::<str>::from(({a}).status())"),
             Self::StartScan => checked(format!("{{ let slot = {a}; worker::start_scan(&slot) }}")),
             Self::PlanScan => checked(format!("{{ let slot = {a}; worker::plan_scan(&slot) }}")),
+            Self::PlanReadScan => checked(format!("worker::plan_read_scan(&({a}))")),
+            Self::PlanRangeScan => checked(format!(
+                "worker::plan_range_scan(&({a}), {}, {})",
+                b(),
+                args[2].1
+            )),
+            Self::PlanWriteMap => checked(format!(
+                "worker::plan_write_map(&({a}), {}, {}, {})",
+                b(),
+                args[2].1,
+                args[3].1
+            )),
             Self::PlanMap => checked(format!(
                 "{{ let slot = {a}; worker::plan_map(&slot, {}) }}",
                 b()

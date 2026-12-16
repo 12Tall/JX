@@ -1,0 +1,41 @@
+// Standalone mixed-range comparison, separate from the single-CPU release suite.
+import { buffer, borrowWrite, borrowRead, read, write, release, close } from "std.resource"
+import { planWriteMap, planRangeScan, resultBuffer, join } from "std.task"
+
+fn plus(x: i32): i32 => x + 3
+fn minus(x: i32): i32 => x - 2
+
+fn batch(b, dst: i32, src: i32, n: i32) {
+    const a = planWriteMap(b, dst, dst + n, plus)
+    const c = planWriteMap(b, dst + n, dst + 2 * n, minus)
+    const left = planRangeScan(b, src, src + n)
+    const right = planRangeScan(b, src + n, src + 2 * n)
+    join(a)
+    join(c)
+    const x = resultBuffer(left)
+    const y = resultBuffer(right)
+    defer close(x)
+    defer close(y)
+    const r = borrowRead(b)
+    const u = borrowRead(x)
+    const v = borrowRead(y)
+    const mid = (n >> 1) - 1
+    print(read(r, dst), read(r, dst + 2 * n - 1), read(u, mid), read(u, n - 1), read(v, mid), read(v, n - 1))
+    return 0
+}
+
+const n = 262144
+const b = buffer(4 * n)
+defer close(b)
+const init = borrowWrite(b)
+for i in 0..4 {
+    write(init, i * n, 7 + i)
+    write(init, (i + 1) * n - 1, 3 - i)
+}
+release(init)
+parallel all {
+    for i in 0..8 {
+        batch(b, 0, 2 * n, n)
+        batch(b, 2 * n, 0, n)
+    }
+}

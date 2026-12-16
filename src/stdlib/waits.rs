@@ -22,6 +22,10 @@ impl Rule {
 
 struct Gate {
     open_batch: bool,
+    large: bool,
+    // Conservative: a stopped or already satisfied follower can leave this
+    // set. False proves that committing this gate cannot unblock a lane.
+    has_followers: bool,
     rule: Option<Rule>,
 }
 
@@ -34,11 +38,13 @@ pub(super) struct Waits {
 }
 
 impl Waits {
-    pub fn insert(&mut self, id: usize) {
+    pub fn insert(&mut self, id: usize, large: bool) {
         self.live.insert(
             id,
             Gate {
                 open_batch: true,
+                large,
+                has_followers: false,
                 rule: None,
             },
         );
@@ -68,20 +74,32 @@ impl Waits {
                 .is_none_or(|r| r.ready(|dep| !self.live.contains_key(&dep)))
     }
 
+    // Includes running frames, which are absent from the scheduler queue.
+    pub fn ready_large(&self) -> usize {
+        self.live
+            .iter()
+            .filter(|(id, gate)| gate.large && self.ready(**id))
+            .count()
+    }
+
     pub fn stop(&mut self, id: usize) {
         // A stopped worker has an independent path to commit even before
         // it wakes. Its dependents still wait for that actual commit.
         if let Some(gate) = self.live.get_mut(&id) {
             gate.open_batch = false;
+            gate.large = false;
             gate.rule = None;
             self.changed.notify_all();
         }
     }
 
-    pub fn commit(&mut self, id: usize) {
-        if self.live.remove(&id).is_some() {
+    // Return whether the scheduler needs to re-evaluate parallelism.
+    pub fn commit(&mut self, id: usize) -> bool {
+        let wake = self.live.remove(&id).is_some_and(|gate| gate.has_followers);
+        if wake {
             self.changed.notify_all();
         }
+        wake
     }
 
     pub fn register(
@@ -106,6 +124,9 @@ impl Waits {
         if let Some(error) = self.deadlock(id) {
             self.live.get_mut(&id).unwrap().rule = None;
             return Err(error);
+        }
+        for target in targets {
+            self.live.get_mut(&target).unwrap().has_followers = true;
         }
         Ok(true)
     }

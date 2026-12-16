@@ -1,0 +1,23 @@
+// Packed composite flags. Start each progression at the prime's square.
+const n = 65536
+const bits: i32[] = []
+for i in 0..2048 { bits.push(0) }
+for (let p = 2; p * p < n; p++) {
+    if (bits[p >> 5] & (1 << (p & 31))) == 0 {
+        for (let j = p * p; j < n; j += p) {
+            const word = j >> 5
+            bits[word] = bits[word] | (1 << (j & 31))
+        }
+    }
+}
+let count = 0
+let sum = 0
+let digest = 0
+for p in 2..n {
+    if (bits[p >> 5] & (1 << (p & 31))) == 0 {
+        count++
+        sum += p
+        digest = (digest * 31 + p) % 1000003
+    }
+}
+print(count, sum, digest)

@@ -1,0 +1,24 @@
+import { buffer, borrowRead, borrowWrite, read, write, release, close } from "std.resource"
+import { planRangeScan, planWriteMap, join, resultBuffer } from "std.task"
+
+fn double(x: i32): i32 => x * 2
+const b = buffer(6)
+defer close(b)
+const init = borrowWrite(b)
+for i in 0..6 {
+    write(init, i, i + 1)
+}
+release(init)
+
+parallel all {
+    const left = planWriteMap(b, 0, 3, double)
+    const right = planRangeScan(b, 3, 6)
+    const tail = planRangeScan(b, 4, 6)
+    join(left)
+    const sums = resultBuffer(right)
+    const end = resultBuffer(tail)
+    defer close(sums)
+    defer close(end)
+    print(read(borrowRead(sums), 2), read(borrowRead(end), 1))
+}
+print(read(borrowRead(b), 2), read(borrowRead(b), 3))

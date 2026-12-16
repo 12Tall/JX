@@ -1,0 +1,21 @@
+// Dense row-major i-j-k product; consume every dot product in row order.
+const n = 48
+const a: i32[] = []
+const b: i32[] = []
+for i in 0..2304 {
+    a.push((i * 17 + 3) % 97)
+    b.push((i * 29 + 5) % 89)
+}
+let trace = 0
+let sum = 0
+let digest = 0
+for i in 0..n {
+    for j in 0..n {
+        let dot = 0
+        for k in 0..n { dot += a[i * n + k] * b[k * n + j] }
+        if i == j { trace += dot }
+        sum += dot
+        digest = (digest * 31 + dot) % 1000003
+    }
+}
+print(trace, sum, digest)

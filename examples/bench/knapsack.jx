@@ -1,0 +1,14 @@
+// 0/1 knapsack. Descending updates prevent reuse of the current item.
+const best: i32[] = []
+for i in 0..1025 { best.push(0) }
+for i in 0..128 {
+    const weight = 1 + (i * 37 + 9) % 97
+    const value = 1 + (i * 53 + 11) % 211
+    for (let j = 1024; j >= weight; j--) {
+        const take = best[j - weight] + value
+        if take > best[j] { best[j] = take }
+    }
+}
+let digest = 0
+for i in 0..1025 { digest = (digest * 31 + best[i]) % 1000003 }
+print(best[64], best[512], best[1024], digest)

@@ -3,13 +3,27 @@
 from collections import deque
 import heapq
 from itertools import accumulate, pairwise
+from math import isqrt
+import os
+from pathlib import Path
+import platform
+import subprocess
+import tempfile
 import unittest
 
 import benchmark
+import benchmark_partitions
 
 
 def signed(word):
     return (word + 2**31) % 2**32 - 2**31
+
+
+def digest(values):
+    result = 0
+    for value in values:
+        result = (result * 31 + value) % 1000003
+    return result
 
 
 class WorkloadTests(unittest.TestCase):
@@ -18,25 +32,148 @@ class WorkloadTests(unittest.TestCase):
 
     def test_manifest_and_public_report(self):
         cases = benchmark.CASES
-        self.assertEqual(len(cases), 35)
+        self.assertEqual(len(cases), 41)
+        self.assertEqual(sum(c.aot for c in cases), 39)
         self.assertEqual(len({c.source for c in cases}), len(cases))
         for c in cases:
             self.assertTrue(c.features and c.expected.endswith('\n'))
-            for file in [c.source, c.node or c.source]:
+            for file in [c.source, c.node or c.source, c.c_file]:
                 self.assertTrue((benchmark.EXAMPLES / file).is_file(), file)
         # Render both AOT and non-AOT rows without running a compiler.
         report = dict.fromkeys(['jx', 'node', 'rustc', 'system', 'cpu'], 'test')
-        report.update(runs=12, cases=[])
+        report.update(runs=12, cc='cc test', c_flags=benchmark.C_FLAGS, cases=[])
         for c in cases:
             times = {'vm': 2, 'node': 1}
             if c.aot:
                 times.update(aot_build=3, aot=1, aot_total=4)
-            report['cases'].append({'label': c.label, 'median_ms': times})
+            times.update(c_o2_build=4, c_o2=2, c_o2_total=6, c_o3_build=6, c_o3=0.5, c_o3_total=6.5)
+            report['cases'].append({'label': c.label, 'median_ms': times,
+                                    'aot_over_c': {'c_o2': 0.5, 'c_o3': 2} if c.aot else {}})
         rows = benchmark.markdown(report).splitlines()
         for c in cases:
-            row, = (r for r in rows if r.startswith(f'| {c.label} |'))
+            row, native = (r for r in rows if r.startswith(f'| {c.label} |'))
             self.assertEqual(row.count('—'), 0 if c.aot else 3)
             self.assertEqual(row.count('|'), 8)
+            self.assertEqual(native.count('|'), 11)
+            self.assertEqual(native.count('—'), 0 if c.aot else 3)
+            if c.aot:
+                self.assertIn('0.500× | 6.000 | 0.500 | 6.500 | 2.000×', native)
+
+    def test_c_workloads_match_stdout_under_both_optimizations(self):
+        cc = os.environ.get('CC', 'cc')
+        with tempfile.TemporaryDirectory() as tmp:
+            binary = Path(tmp) / 'check'
+            for case in benchmark.CASES:
+                for flags in benchmark.C_FLAGS.values():
+                    with self.subTest(case=case.source, flags=flags):
+                        subprocess.run([cc, *flags, '-Wall', '-Wextra', '-Werror',
+                                        benchmark.EXAMPLES / case.c_file, '-o', binary],
+                                       check=True, timeout=60)
+                        result = subprocess.run([binary], capture_output=True, check=True, timeout=10)
+                        self.assertEqual(result.stderr, b'')
+                        self.assertEqual(result.stdout, case.expected.encode())
+
+    def test_mixed_ranges_are_separate_and_all_c_modes_match_the_oracle(self):
+        case = benchmark_partitions
+        self.assertNotIn('bench/partitions.jx', {c.source for c in benchmark.CASES})
+        self.assertEqual(len(case.VARIANTS), 8)
+        self.assertEqual(len(case.expected().splitlines()), 16)
+        with tempfile.TemporaryDirectory() as tmp:
+            binary = Path(tmp) / 'partitions'
+            for name, flags in case.VARIANTS.items():
+                with self.subTest(name=name):
+                    subprocess.run([os.environ.get('CC', 'cc'), *flags, '-Wall', '-Wextra', '-Werror',
+                                    case.C_SOURCE, '-o', binary], check=True, timeout=60)
+                    result = subprocess.run([binary], capture_output=True, check=True, timeout=10)
+                    self.assertEqual(result.stderr, b'')
+                    self.assertEqual(result.stdout, case.expected().encode())
+
+    def test_native_c_comparison_is_opt_in_and_does_not_change_default_flags(self):
+        case = benchmark_partitions
+        native = case.variants(True)
+        self.assertEqual(native.keys(), case.VARIANTS.keys())
+        for name, flags in case.variants(False).items():
+            self.assertNotIn('-march=native', flags)
+            self.assertEqual(native[name], [*flags, '-march=native'])
+        for flags in benchmark.C_FLAGS.values():
+            self.assertNotIn('-march=native', flags)
+
+    @unittest.skipUnless(platform.machine() == 'x86_64', 'AVX2 comparison is x86-64 only')
+    def test_handwritten_avx2_checks_overflow_and_matches_mixed_ranges(self):
+        case = benchmark_partitions
+        with self.assertRaises(ValueError):
+            case.variants(True, True)
+        cc = os.environ.get('CC', 'cc')
+        warnings = ['-Wall', '-Wextra', '-Werror']
+        with tempfile.TemporaryDirectory() as tmp:
+            binary = Path(tmp) / 'avx2'
+            oracle = Path(__file__).with_name('test_partitions_avx2.c')
+            subprocess.run([cc, '-std=c11', '-O3', *warnings, oracle, '-o', binary],
+                           timeout=60, check=True)
+            result = subprocess.run([binary], timeout=10)
+            if result.returncode == 77:
+                self.skipTest('CPU does not support AVX2')
+            result.check_returncode()
+            for name, flags in case.variants(False, True).items():
+                with self.subTest(name=name):
+                    self.assertEqual(flags, [*case.VARIANTS[name], '-DJX_AVX2=1'])
+                    subprocess.run([cc, *flags, *warnings, case.C_SOURCE, '-o', binary],
+                                   timeout=60, check=True)
+                    result = subprocess.run([binary], capture_output=True, check=True, timeout=10)
+                    self.assertEqual(result.stderr, b'')
+                    self.assertEqual(result.stdout, case.expected().encode())
+
+    def test_heapsort_by_builtin_sort(self):
+        seed = 17
+        keys = []
+        for _ in range(8192):
+            seed = (seed * 25173 + 13849) % 65536
+            keys.append(seed % 2047)
+        keys.sort()
+        self.assertEqual(self.expected('heapsort.jx'),
+                         f'{keys[0]} {keys[4096]} {keys[-1]} {digest(keys)}\n')
+
+    def test_graph_by_level_sets(self):
+        n = 16384
+        frontier = {0}
+        distances = {}
+        depth = 0
+        while frontier:
+            distances.update(dict.fromkeys(frontier, depth))
+            frontier = {(a*u + b) % n for u in frontier for a, b in [(1, 1), (5, 17), (31, 7)]}
+            frontier.difference_update(distances)
+            depth += 1
+        d = [distances[i] for i in range(n)]
+        self.assertEqual(self.expected('bfs.jx'), f'{len(d)} {max(d)} {sum(d)} {digest(d)}\n')
+
+    def test_knapsack_by_exact_weight_states(self):
+        states = {0: 0}
+        for i in range(128):
+            w, v = 1 + (37*i + 9) % 97, 1 + (53*i + 11) % 211
+            for weight, value in list(states.items()):
+                if weight + w <= 1024:
+                    states[weight + w] = max(states.get(weight + w, 0), value + v)
+        best = list(accumulate((states.get(i, 0) for i in range(1025)), max))
+        self.assertEqual(self.expected('knapsack.jx'),
+                         f'{best[64]} {best[512]} {best[1024]} {digest(best)}\n')
+
+    def test_matmul_by_transposed_columns(self):
+        def rows(scale, bias, modulus):
+            return [[((i*48 + j)*scale + bias) % modulus for j in range(48)] for i in range(48)]
+        columns = list(zip(*rows(29, 5, 89)))
+        cells = [sum(a*b for a, b in zip(row, col)) for row in rows(17, 3, 97) for col in columns]
+        self.assertEqual(self.expected('matmul.jx'),
+                         f'{sum(cells[::49])} {sum(cells)} {digest(cells)}\n')
+
+    def test_lower_bound_by_closed_form_rank(self):
+        queries = [(7919*i + 23) % 16384 - 1024 for i in range(16384)]
+        hits = sum(0 <= q < 2048*7 and q % 7 == 0 for q in queries)
+        ranks = [4 * max(0, min(2048, (q + 6) // 7)) for q in queries]
+        self.assertEqual(self.expected('bisect.jx'), f'{hits} {sum(ranks)} {digest(ranks)}\n')
+
+    def test_bitset_sieve_by_trial_division(self):
+        primes = [n for n in range(2, 65536) if all(n % d for d in range(2, isqrt(n) + 1))]
+        self.assertEqual(self.expected('sieve.jx'), f'{len(primes)} {sum(primes)} {digest(primes)}\n')
 
     def test_audit_by_closed_form_prefix(self):
         # Each complete period contributes the first 52 odd numbers.

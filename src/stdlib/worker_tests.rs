@@ -11,6 +11,8 @@ fn controlled(task: impl FnOnce(&AtomicU8) -> Outcome + Send + 'static) -> Work 
         planned: None,
         thread: Some(thread),
         observer: None,
+        loan: None,
+        recycle: Recycle::default(),
         outcome: None,
     })))
 }
@@ -220,7 +222,7 @@ fn deadline_does_not_rewrite_earlier_terminal_events() {
 fn distinct_worker_takes_the_original_allocation_and_checks_every_sum() {
     let mut data = vec![3, -1, 7, 0];
     let ptr = data.as_ptr();
-    let work = Work::spawn(&mut data, None, 1, false, prefix()).unwrap();
+    let work = Work::spawn(&mut data, None, 1, prefix()).unwrap();
     assert!(data.is_empty());
     assert_ne!(
         work.0.borrow().thread.as_ref().unwrap().thread().id(),
@@ -614,7 +616,7 @@ fn concurrent_start_receive_cancel_shutdown_have_one_claimant() {
             });
             start.wait();
             let launched = q
-                .launch(|data| Work::spawn(data, None, 1, false, prefix()))
+                .launch(|data| Work::spawn(data, None, 1, prefix()))
                 .ok()
                 .map(|w| w.result().unwrap().acquire(false).unwrap().read(0).unwrap());
             (launched, r.join().unwrap(), c.join().unwrap())

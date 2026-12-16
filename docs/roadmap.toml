@@ -22,7 +22,8 @@ native_and_vm_both_check_arithmetic_only_on_the_selected_branch = "核对 VM 与
 ["CLI 自更新"]
 update_check_is_read_only_and_never_downgrades = "检查最新稳定版，不改动已安装的程序，也不自动降级"
 failed_update_preserves_the_existing_installation = "下载、校验或版本检查失败时保留原程序"
-update_replaces_the_verified_binary_behind_a_symlink = "校验成功后原子替换可执行文件并保留入口软链接"
+update_replaces_the_verified_binary_behind_a_symlink = "校验成功后原子替换可执行文件，保留入口软链接并刷新新版 Bash 补全"
+update_refreshes_only_managed_completions_and_check_is_read_only = "补装缺失的 Bash 补全，保留自定义文件及软链接，--check 不写入"
 
 ["多语句函数与控制流"]
 function_bodies_support_locals_and_blocks = "支持多语句函数体、局部变量和块级作用域，验证变量不泄漏"
@@ -324,6 +325,7 @@ import_aliases_preserve_live_bindings_types_and_read_only_access = "具名导入
 "kernels::timed_wait_and_stop_never_publish_partial_composed_results" = "限时等待和停止不会发布仅完成部分标定的缓冲区"
 
 ["任务依赖与死锁检测"]
+"waits::planned_map_and_scan_resume_across_multiple_slices" = "计划变换与扫描跨多个时间片保留进度、累加值和依赖语义"
 "waits::independent_alternative_unlocks_a_cycle_and_both_consumers" = "选择等待保留独立出口，不误判为死锁"
 "waits::closing_last_escape_reports_chain_and_outer_cleanup_sees_all_joins" = "最后出口被封闭时报告等待链，外层清理前回收全部线程"
 "waits::equal_line_numbers_in_imported_rules_keep_distinct_sources" = "同坐标的跨模块依赖标出不同来源文件"
@@ -337,6 +339,25 @@ import_aliases_preserve_live_bindings_types_and_read_only_access = "具名导入
 "waits::imported_plan_alias_preserves_kernel_and_argument_order" = "跨模块计划别名保留变换身份及实参顺序"
 "waits::plan_arguments_require_real_workers_and_closed_functions" = "计划仅接受合法句柄和封闭的标量函数"
 "waits::repl_rejects_cycle_then_reuses_slot_in_a_fresh_group" = "REPL 拒绝环后可在新组复用槽位"
+
+["区间读写共存"]
+"audit::compound_vector_maps_preserve_selected_branches_and_checked_intermediates" = "复合向量映射只计算已选结果，单独检查中间乘积和偏移溢出"
+"audit::checked_vector_blocks_preserve_offsets_tails_and_sequential_errors" = "扫描和标量映射的向量分块与顺序计算一致，溢出不写回"
+"audit::recycled_output_is_never_input_to_other_buffers_or_scalar_tails" = "跨缓冲区复用完整输出，向量分块和标量尾部均不读取旧值"
+"audit::reused_scratch_preserves_held_results_transfers_and_nested_groups" = "嵌套组复用暂存空间，不影响持有的扫描结果和已投递数据"
+"audit::mixed_range_example_scans_relative_to_each_start_and_writes_only_the_left" = "读区间独立累加，写区间等待最后一个读者，空区间不冲突"
+"audit::mixed_ranges_reject_conflicts_in_both_orders_and_release_on_unwind" = "检查边界、别名及跨组冲突，出错后外层可重新借用"
+
+["计划任务区间写回"]
+"audit::write_map_example_uses_adjacent_partitions_and_keeps_the_buffer" = "同一缓冲区的相邻分片并行变换，原句柄保留"
+"audit::partitioned_maps_respect_evaluation_order_and_wait_for_the_last_alias" = "区间实参按顺序求值，依赖及限时等待后可整区重借和转移"
+"audit::partitioned_maps_reject_overlap_and_never_publish_partial_output" = "拒绝区间冲突和越界，失败分片不改原值，成功分片仍写回"
+"audit::write_map_checks_arity_types_and_closed_kernels" = "检查四参数签名、边界类型和封闭标量函数"
+
+["计划任务只读借用"]
+"audit::read_scan_example_preserves_shared_input_and_separate_results" = "双任务借用输入，独立结果保留交接前的前缀和"
+"audit::borrowed_scan_keeps_aliases_read_only_until_the_last_join" = "多路大扫描和本地读取可共存，最后一次等待前禁止别名转交"
+"audit::borrowed_scan_rejects_writers_and_returns_permissions_on_errors" = "拒绝读写冲突，溢出和到期后在外层清理前归还输入权限"
 
 ["并发安全综合验收"]
 "audit::two_stage_example_retries_borrowed_submission_and_transfers_the_result" = "租约归还后重试投递，变换结果再次交接给扫描任务"

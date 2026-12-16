@@ -118,9 +118,11 @@ jx fmt main.jx --interactive --write  # 逐行选择后写入
 
 ```sh
 jx update --check    # 只请求最新稳定版的校验清单，不下载程序
-jx update            # 有更高版本时才安装
+jx update            # 有更高版本时才安装程序，同时刷新 Bash 补全
 jx --version
 ```
+
+普通 `jx update` 会用更新后的程序刷新用户级 Bash 补全；若已是最新版，也可用它补装缺失的脚本。旧版升级后未刷新时再执行一次。`--check` 不写文件。已加载旧补全的终端可运行 `source <(jx completions bash)`，无需改 `.bashrc`。
 
 自更新需要 `curl`、`sha256sum` 和安装目录写权限。建议放在自己管理的目录（如 `~/.local/bin`），包管理器安装的副本请通过原渠道升级。普通脚本执行不需要这两个工具。
 
@@ -270,6 +272,14 @@ print(calibrate(7)) // 17
 
 **任务依赖与死锁检测**：在 `parallel` 或 `parallel all` 内用 `planScan`、`planMap` 创建待运行的任务，再用 `after`、`afterBoth` 或 `afterEither` 声明执行顺序。`runPlan()` 让满足条件的任务开始计算。运行时会拒绝没有出口的依赖环，报告任务编号和各条依赖的源码位置。例如 A 等 B 或 C、B 等 A 时，C 可以独立完成，因此允许执行；若再让 C 等 B，就会报错。见[四任务示例](examples/waits.jx)和[手册](docs/manual.md)。
 
+**计划任务调度（开发版）**：计划任务按组复用线程。短任务最多需要两条基础线程；多个大任务就绪时可按可用并行度扩至八条。等待依赖不占用执行线程。`startScan` 和 `startMap` 仍使用独立线程。
+
+**跨任务只读扫描（开发版）**：`planReadScan(b)` 直接借用缓冲区，不转移或复制输入，前缀和写入独立结果。多个读者可以共享输入，最后一个读者归还前禁止写入或转交。见[只读扫描示例](examples/read_scan.jx)。
+
+**分片写回（开发版）**：`planWriteMap(b, lo, hi, f)` 独占 `[lo, hi)`，允许多个任务并行变换同一缓冲区的不同区域。最后一个区间任务确认结束后写回成功分片。见[左右分片示例](examples/write_map.jx)。
+
+**区间读写共存（开发版）**：`planRangeScan(b, lo, hi)` 只扫描指定区间，结果下标从零开始。读区间可以重叠，与写区间必须错开。见[混合读写示例](examples/mixed_ranges.jx)。
+
 **错误时先停止，再清理**：父代码或清理报错后，正在退出的组先停止接收工作并向未完成任务发出停止请求。`errdefer` 中等待任务不会误启动被拒绝的计划。清理仍按逆序执行，离组仍要等线程真正退出。见[两阶段交接示例](examples/audit.jx)和[并发安全验收记录](docs/concurrency-audit.md)。
 
 ### 限时等待与任务组截止时间
@@ -414,13 +424,15 @@ print(`坐标：${x}, ${height}`); // 坐标：7, 7
 
 运行 `cargo test --locked --offline` 可验证 CLI、异常输入、尾调用和 VM / 原生输出一致性。当前版本用于本机可信输入，没有不可信代码隔离能力。
 
-## 与 Node.js 比较示例性能
+## 与 Node.js 和 C 比较示例性能
 
-先按上文构建 musl release，再准备 Python 3.11+ 和 Node.js。无需安装 Python 或 npm 包。
+先按上文构建 musl release，再准备 Python 3.11+、Node.js 和支持 C11 与 Linux pthread 的 `cc`（可用 `CC=gcc` 指定编译器）。无需安装 Python 或 npm 包。
 
 ```sh
 python3 tools/benchmark.py --runs 12 --json target/benchmark.json
 ```
+
+[C 对照程序](examples/c/)覆盖下表全部 41 项。源文件与 JX 同名，但三个奇偶判断共用 `parity.c`，两个多模块入口分别对应 `orders.c` 和 `dispatch.c`。六个后台用例用 pthread 创建真实线程，按原顺序核对结果；任务依赖由互斥锁和条件变量协调，限时等待使用 Linux 的 `pthread_timedjoin_np`。这些程序对照计算和数据流，不复刻 JX 的完整运行时安全检查。
 
 | 任务 | JX | Node.js | 主要测量内容 |
 | --- | --- | --- | --- |
@@ -459,16 +471,46 @@ python3 tools/benchmark.py --runs 12 --json target/benchmark.json
 | 双路标定 | [kernels.jx](examples/bench/kernels.jx) | [kernels.js](examples/node/kernels.js) | 两路各 8,192 项，过滤缺测值、校正偏移并限幅，核对零值数、限幅数、总和与位置校验值 |
 | 四路依赖 | [waits.jx](examples/bench/waits.jx) | [waits.js](examples/node/waits.js) | 四路各 4,096 项，先声明选择等待及双前驱，再按指定顺序读取平方差，核对总和与位置校验值 |
 | 两阶段交接 | [audit.jx](examples/bench/audit.jx) | [audit.js](examples/node/audit.js) | 四路各 4,096 项，按依赖变换后将结果缓冲区再次交给前缀和任务，核对各路末项总和及全部位置校验值 |
+| 堆排序 | [heapsort.jx](examples/bench/heapsort.jx) | [heapsort.js](examples/node/heapsort.js) | 8,192 个含重复值的键，原地建堆、下沉与有序序列校验 |
+| 广度优先搜索 | [bfs.jx](examples/bench/bfs.jx) | [bfs.js](examples/node/bfs.js) | 遍历 16,384 个顶点、每点 3 条有向边，校验从起点到各点的距离 |
+| 0/1 背包 | [knapsack.jx](examples/bench/knapsack.jx) | [knapsack.js](examples/node/knapsack.js) | 128 件物品、容量 1,024，逆序更新一维动态规划表 |
+| 整数矩阵乘法 | [matmul.jx](examples/bench/matmul.jx) | [matmul.js](examples/node/matmul.js) | 48×48 行主序，按 i-j-k 顺序计算，校验迹、总和及每项点积摘要 |
+| 二分下界 | [bisect.jx](examples/bench/bisect.jx) | [bisect.js](examples/node/bisect.js) | 8,192 项有序表，16,384 次乱序查询，包含重复值、缺失和两端越界 |
+| 位图素数筛 | [sieve.jx](examples/bench/sieve.jx) | [sieve.js](examples/node/sieve.js) | 用 2,048 个 32 位字标记合数，核对 65,536 以内的素数序列 |
 
-共 35 个用例，其中 33 个还测量严格 AOT。后 29 个综合用例的期望输出由[独立 Python 算法](tools/test_benchmark.py)核验，参考计算不计时。`benchmark.json` 的 `same_source` 和 `features` 分别说明是否共用源码、主要涉及哪些语言特性，不代表精确的代码覆盖率。多语标签只对基本多文种平面内的文字操作索引，避免把 JX 的 Unicode 标量和 Node 的 UTF-16 码元混为一谈。交互按键、命令补全、更新和错误路径由专项测试验证，不纳入正常计算耗时。
+另有独立的[区间并行专项](docs/concurrency-audit.md)：`python3 tools/benchmark_partitions.py --runs 18 --json target/partitions.json`。继承当前 CPU 亲和性，对比严格 AOT 和 C 的原地、暂存写回模式；两种 C 模式都测逐批分配和跨批复用，不纳入发布基准。
 
-严格 AOT 每轮都重新编译，再运行新产物。编译耗时包含 `rustc` 和链接；合计取每轮「编译 + 首次运行」之和的中位数，而不是两个中位数相加。不支持 AOT 的示例显示 `—`。
+开发版 VM 和严格 AOT 会在运行时检测 AVX2，加速前缀和、常量映射、平方、乘加、绝对值与限幅，保留中间结果的溢出检查。
+
+区间专项可用 `--size` 设置每个区间的项数（2 到 262,144）。`--c-native` 只给 C 添加 `-march=native`，`--c-avx2` 使用手写 AVX2 C 内核，要求项数为 256 的倍数。两者不可混用。
+
+```sh
+# 复现 Actions 的并行专项；不改动原始示例文件
+python3 -B tools/benchmark_matrix.py --runs 3 --json target/partitions.json
+```
+
+[专项矩阵](tools/benchmark_matrix.py)先绑定一个逻辑核，再使用进程可用的全部逻辑核。每档测试 31、4,097、65,536、262,144 项，分别覆盖短标量、跨分片尾部、扩容阈值及大数组。最大规模再单测本机指令集 C 和手写 AVX2 C。
+
+每组先用安全检查 VM 核对输出，再对严格 AOT 和 8 种 C 配置逐轮编译、运行、校验。只有一个可用核或不支持 AVX2 时，摘要注明跳过原因。不能把不同 CPU、规模、指令集的样本合为一个加速比。
+
+常规基准共 41 个用例，其中 39 个还测量严格 AOT。后 35 个综合用例的期望输出由[独立 Python 算法](tools/test_benchmark.py)核验，参考计算不计时。`benchmark.json` 的 `same_source` 和 `features` 分别说明 JX 与 Node.js 是否共用源码、主要涉及哪些语言特性，不代表精确的代码覆盖率。多语标签只对基本多文种平面内的文字操作索引，避免把 JX 的 Unicode 标量和 Node 的 UTF-16 码元混为一谈。交互按键、命令补全、更新和错误路径由专项测试验证，不纳入正常计算耗时。
+
+严格 AOT 和 C（`-O2`、`-O3`）每轮都重新编译、链接，再运行新产物。合计取每轮「编译 + 首次运行」之和的中位数，而不是两个中位数相加。C 使用系统编译器的默认链接方式，JX 为静态 musl，启动开销可能不同。
+
+JSON 记录 `cc`、`cc_path`、`c_flags` 和每项的 `c_file`。`samples_ms` 和 `median_ms` 中，`c_o2`、`c_o3` 是运行耗时，后缀 `_build` 表示编译，`_total` 表示合计。`aot_over_c` 是 AOT 与对应 C 运行时间的中位数之比，小于 1 表示 AOT 更快。不支持 AOT 的两项仍运行 C，比值留空，表中显示 `—`。
 
 每个实现先跑一次校验，再轮换顺序、绑定同一逻辑核采样。每次新建进程，逐次检查退出状态和输出。报告给出包含启动和 I/O 的耗时中位数，不是常驻进程的稳态吞吐量。耗时波动不阻止发布，结果不正确则阻止。
 
 ## CI 与自动发布
 
-[工作流](.github/workflows/ci.yml) 对分支推送和 PR 运行格式检查、Clippy、测试、musl 构建、示例对比及打包验证。实际数据见 [Actions 任务摘要](https://github.com/12Tall/JX/actions/workflows/ci.yml) 和 [GitHub Releases](https://github.com/12Tall/JX/releases)。
+[工作流](.github/workflows/ci.yml) 对分支推送、PR 和手动运行执行格式检查、Clippy、测试、musl 构建、示例对比及打包验证。在 [Actions](https://github.com/12Tall/JX/actions/workflows/ci.yml) 选择一次运行，查看两个任务的摘要或下载保留 14 天的原始数据：
+
+| 任务 | 每组采样轮数 | Artifact | 数据文件 |
+|---|---:|---|---|
+| `verify`：单核常规基准 | 12 | `benchmark-single-<尝试序号>` | `benchmark.json` |
+| `partition-benchmarks`：独立运行器的区间专项 | 推送和 PR 为 3，手动为 9 | `benchmark-partitions-<尝试序号>` | `partitions.json` |
+
+两份 JSON 均记录 `jx_sha256`、实际 CPU 编号、编译器和原始样本。托管运行器的 CPU 与负载可能不同，性能波动不作为失败条件。分支、PR 和手动运行不发布；推送版本标签不运行区间专项。
 
 只有新推送的 `vX.Y.Z` 标签与 `Cargo.toml` 版本一致，且上述检查全部通过，才会发布对应提交。附件包括 Linux x86-64 musl 程序、保留执行权限并附带 `MANUAL.md` 的 `.tar.gz`、原始样本 `benchmark.json` 和 `SHA256SUMS`。
 

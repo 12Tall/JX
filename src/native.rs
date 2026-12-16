@@ -360,7 +360,7 @@ fn rust_type(ty: &Type) -> String {
         Type::TaskSlot => "task::Slot".into(),
         Type::Ticket => "task::Ticket".into(),
         Type::Work => "worker::Work".into(),
-        Type::Kernel => "fn(i32) -> Result<i32, &'static str>".into(),
+        Type::Kernel => "simd::Map<fn(i32) -> Result<i32, &'static str>>".into(),
         Type::Array(elem, len) => format!("Array<{}, {len}>", rust_type(elem)),
         Type::DynArray(elem) => format!("DynArray<{}>", rust_type(elem)),
         Type::Struct(_) if poly::bound_id(ty).is_some() => "Poly".into(),
@@ -973,7 +973,7 @@ fn lower_expr(
             | Value::Work(_) => {
                 return Err(pos.error("resource handles cannot be literals"));
             }
-            Value::Kernel(kernel) => (Type::Kernel, kernel.native()),
+            Value::Kernel(kernel) => (Type::Kernel, kernel.native_map()),
             Value::Int(n) => (Type::I32, format!("({n}i32)")),
             Value::Bool(b) => (Type::Bool, b.to_string()),
             Value::Text(s) => (Type::String, format!("std::rc::Rc::<str>::from({s:?})")),
@@ -1992,6 +1992,7 @@ pub fn generate(graph: &ModuleGraph) -> ModuleResult<String> {
             include_str!("stdlib/waits.rs"),
             &[][..],
         ),
+        (defs.tasks, "simd", include_str!("stdlib/simd.rs"), &[][..]),
         (
             defs.tasks,
             "worker",

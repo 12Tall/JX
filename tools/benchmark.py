@@ -1,6 +1,7 @@
 """End-to-end CLI comparison. No npm packages or Python dependencies."""
 
 import argparse
+import hashlib
 import json
 import os
 import platform
@@ -16,6 +17,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 JX = ROOT / "target/x86_64-unknown-linux-musl/release/jx"
 EXAMPLES = ROOT / "examples"
+C_FLAGS = {"c_o2": ["-std=c11", "-O2", "-pthread"],
+           "c_o3": ["-std=c11", "-O3", "-pthread"]}
 
 
 @dataclass(frozen=True)
@@ -26,6 +29,14 @@ class Case:
     features: tuple[str, ...]
     node: str | None = None  # None means both runtimes read the very same file.
     aot: bool = False
+
+    @property
+    def c_file(self):
+        path = Path(self.source)
+        name = path.parent.name if path.name == "main.jx" else path.stem
+        if name in ("tail_loop", "loop", "tail"):
+            name = "parity"
+        return f"c/{name}.c"
 
 
 # Each implementation must match this contract, not just the other engine.
@@ -144,6 +155,18 @@ CASES = [
     Case("两阶段交接 · 4 × 4,096 项", "bench/audit.jx", "725617 749773\n",
          ("std.resource", "std.task", "plan-map", "wait-either", "timed-join", "checked-scan"),
          node="node/audit.js", aot=True),
+    Case("堆排序 · 8,192 个重复键", "bench/heapsort.jx", "0 1023 2046 3113\n",
+         ("heapsort", "sift-down", "array-mutation"), node="node/heapsort.js", aot=True),
+    Case("广度优先搜索 · 16,384 个顶点", "bench/bfs.jx", "16384 12 141936 449789\n",
+         ("bfs", "queue", "indirect-indexing"), node="node/bfs.js", aot=True),
+    Case("0/1 背包 · 128 件 × 容量 1,024", "bench/knapsack.jx", "1620 4465 6384 161683\n",
+         ("dynamic-programming", "reverse-traversal"), node="node/knapsack.js", aot=True),
+    Case("整数矩阵乘法 · 48×48", "bench/matmul.jx", "4852095 233566378 755894\n",
+         ("matrix-product", "strided-access", "i32"), node="node/matmul.js", aot=True),
+    Case("二分下界 · 16,384 次查询", "bench/bisect.jx", "2048 67129344 801568\n",
+         ("binary-search", "duplicate-keys", "bounds"), node="node/bisect.js", aot=True),
+    Case("位图素数筛 · 65,536 以内", "bench/sieve.jx", "6542 202288087 626121\n",
+         ("sieve", "packed-bitset", "bitwise"), node="node/sieve.js", aot=True),
 ]
 
 
@@ -170,24 +193,25 @@ def timed(command, expected):
     return ms
 
 
-def sample(commands, expected, runs, build=None):
+def sample(commands, expected, runs, builds):
     # Round zero verifies every implementation and is not recorded.
     names = list(commands)
     samples = {name: [] for name in names}
-    if build:
-        samples.update(aot_build=[], aot_total=[])
+    for name in builds:
+        samples[f"{name}_build"] = []
+        samples[f"{name}_total"] = []
     for round_no in range(runs + 1):
         for name in names:
-            if name == "aot":
-                # jx build refuses to overwrite a file. Only remove our own temporary binary.
+            if name in builds:
+                # Only remove the private temporary output of this compiler.
                 commands[name][0].unlink(missing_ok=True)
-                compile_ms = timed(build, "")
+                compile_ms = timed(builds[name], "")
             elapsed = timed(commands[name], expected)
             if round_no:
                 samples[name].append(elapsed)
-                if name == "aot":
-                    samples["aot_build"].append(compile_ms)
-                    samples["aot_total"].append(compile_ms + elapsed)
+                if name in builds:
+                    samples[f"{name}_build"].append(compile_ms)
+                    samples[f"{name}_total"].append(compile_ms + elapsed)
         if round_no:
             names = names[1:] + names[:1]
     return samples
@@ -199,13 +223,20 @@ def benchmark(runs=12):
     node = shutil.which("node")
     if not node or not JX.is_file():
         raise RuntimeError(f"need node and a musl release build at {JX}")
+    cc = shutil.which(os.environ.get("CC", "cc"))
+    if not cc:
+        raise RuntimeError("need a C11 compiler with pthread support (set CC to its executable)")
     cpu_info = Path("/proc/cpuinfo").read_text().splitlines()
     cpu = next((line.split(":", 1)[1].strip() for line in cpu_info
                 if line.startswith("model name")), platform.machine())
     report = {
         "jx": subprocess.check_output([JX, "--version"], text=True).strip(),
+        "jx_sha256": hashlib.sha256(JX.read_bytes()).hexdigest(),
         "node": subprocess.check_output([node, "--version"], text=True).strip(),
         "rustc": subprocess.check_output(["rustc", "--version"], text=True).strip(),
+        "cc": subprocess.check_output([cc, "--version"], text=True).splitlines()[0],
+        "cc_path": cc,
+        "c_flags": C_FLAGS,
         "system": f"{platform.system()} {platform.release()} {platform.machine()}",
         "cpu": cpu,
         "logical_cpus_per_run": 1,
@@ -218,27 +249,35 @@ def benchmark(runs=12):
         affinity = os.sched_getaffinity(0)
         try:
             # All measured programs inherit the same single logical CPU.
-            os.sched_setaffinity(0, {min(affinity)})
+            report["cpus"] = [min(affinity)]
+            os.sched_setaffinity(0, report["cpus"])
             for case in CASES:
                 node_file = case.node or case.source
                 commands = {
                     "vm": [JX, EXAMPLES / case.source],
                     "node": [node, EXAMPLES / node_file],
                 }
-                build = None
+                builds = {}
                 if case.aot:
-                    build = [JX, "build", EXAMPLES / case.source, "--aot=strict", "-o", native]
+                    builds["aot"] = [JX, "build", EXAMPLES / case.source, "--aot=strict", "-o", native]
                     commands["aot"] = [native]
-                samples = sample(commands, case.expected, runs, build)
+                for name, flags in C_FLAGS.items():
+                    output = Path(tmp) / name
+                    builds[name] = [cc, *flags, EXAMPLES / case.c_file, "-o", output]
+                    commands[name] = [output]
+                samples = sample(commands, case.expected, runs, builds)
+                medians = {key: statistics.median(times) for key, times in samples.items()}
                 report["cases"].append({
                     "label": case.label,
                     "jx_file": case.source,
                     "node_file": node_file,
+                    "c_file": case.c_file,
                     "same_source": case.node is None,
                     "features": list(case.features),
                     "stdout": case.expected,
                     "samples_ms": samples,
-                    "median_ms": {key: statistics.median(times) for key, times in samples.items()},
+                    "median_ms": medians,
+                    "aot_over_c": {k: medians["aot"] / medians[k] for k in C_FLAGS} if case.aot else {},
                 })
         finally:
             os.sched_setaffinity(0, affinity)
@@ -264,11 +303,30 @@ def markdown(report):
         rows.append(f"| {case['label']} | {vm:.3f} | {node:.3f} | {vm / node:.3f}× | {aot} |")
     rows += [
         "",
-        f"- 每项先校验 1 次，再轮换顺序采样 {report['runs']} 次，逐次校验输出。表中为新进程从启动到退出的耗时中位数，含 I/O；比值小于 1 表示 VM 用时更短。",
+        "### C 原生对照",
+        "",
+        f"{report['cc']} · {' / '.join(' '.join(flags) for flags in report['c_flags'].values())}",
+        "",
+        "| 用例 | AOT 运行 | C -O2 编译 | 运行 | 合计 | AOT / -O2 | C -O3 编译 | 运行 | 合计 | AOT / -O3 |",
+        "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+    ]
+    for case in report["cases"]:
+        times = case["median_ms"]
+        cells = [case["label"], f"{times['aot']:.3f}" if "aot" in times else "—"]
+        for name in C_FLAGS:
+            cells.extend(f"{times[name + suffix]:.3f}" for suffix in ("_build", "", "_total"))
+            ratio = case["aot_over_c"].get(name)
+            cells.append(f"{ratio:.3f}×" if ratio is not None else "—")
+        rows.append("| " + " | ".join(cells) + " |")
+    rows += [
+        "",
+        "- C 表单位为毫秒。AOT / C 只比较运行时间的中位数，小于 1 表示 AOT 更快。两档 C 每轮均重新编译、链接并首次运行。",
+        "- C 使用系统编译器默认链接方式，JX 为静态 musl；C 用 pthread 实现后台计算，不模拟完整的 JX 借用、取消与调度机制。单核结果不代表多核加速比。",
+        f"- 每项先校验 1 次，再轮换顺序采样 {report['runs']} 次，逐次校验输出。表中为新进程从启动到退出的耗时中位数，含 I/O；VM / Node 小于 1 表示 VM 用时更短。",
         "- 严格 AOT 每轮重新编译（含 rustc 和链接）并首次运行产物。合计列取每轮两段耗时之和的中位数。`—` 表示该示例不计严格 AOT。",
         "- `hello` 和 `answer` 主要测启动与输出。VM 和 Node.js 均直接运行源码，没有单独的离线编译步骤。",
-        "- `hello`、`fib(28)`、未标注循环、分组处理、多语标签、测站统计和调用点推断各用同一份源码。标签只对基本多文种平面内的文本取索引，避免 UTF-16 与 Unicode 标量位置不同。",
-        "- 奇偶判断的输入均为一百万；尾调用一行对照等价循环。二维滤波、二叉树与订单结算使用相同输入和算法，分别用两种语言实现；订单使用不同的模块加载器和对象表示。",
+        "- `hello`、`fib(28)`、未标注循环、分组处理、多语标签、测站统计和调用点推断由 JX 和 Node.js 共用源码，C 单独实现。标签只对基本多文种平面内的文本取索引，避免 UTF-16 与 Unicode 标量位置不同。",
+        "- 奇偶判断的输入均为一百万；Node.js 和 C 使用等价循环。二维滤波、二叉树与订单结算使用相同输入和算法；订单的模块组织和对象表示不同。",
         "- 库存流水用同样的补货、出库和计价规则，JX 使用命名方法实参，Node.js 使用选项对象。",
         "- 阶梯电价对每条用量分别计算三套账单，JX 与 Node.js 使用相同的三档电价、峰时加价和谷时抵扣规则。",
         "- 配送车队使用相同的派车、行程成本与里程巡检规则；JX 通过接口派发并自动转发货物台账方法，Node.js 显式转发。",

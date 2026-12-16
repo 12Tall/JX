@@ -1,7 +1,13 @@
 //! Structured workers. The parent alone owns join handles and results.
-//! Children only see owned cells, scalar code and the stop protocol.
-use super::{resource::Buffer, task::Slot, waits::Waits};
+//! Children only see owned or immutable cells, scalar code and the stop protocol.
+use super::{
+    resource::{Buffer, Lease, RangePermit, Recycle, Scratch},
+    simd::{Block, prefix},
+    task::Slot,
+    waits::Waits,
+};
 use std::cell::RefCell;
+use std::collections::VecDeque;
 use std::fmt;
 use std::rc::Rc;
 use std::sync::{
@@ -9,6 +15,7 @@ use std::sync::{
     atomic::{AtomicU8, AtomicUsize, Ordering},
     mpsc::{self, RecvTimeoutError},
 };
+use std::task::Poll;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -76,6 +83,7 @@ impl Scalar {
 #[derive(Debug)]
 enum Outcome {
     Completed(Option<Vec<i32>>),
+    Written,
     Cancelled,
     Expired,
     Interrupted(Failure),
@@ -94,6 +102,10 @@ struct Latch {
     unwinding: bool,
     running: Vec<Weak<AtomicU8>>,
     waits: Waits,
+    queue: VecDeque<Frame>,
+    lanes: Vec<JoinHandle<()>>,
+    lane_limit: Option<usize>,
+    closing: bool,
 }
 type Control = Arc<Mutex<Latch>>;
 
@@ -209,9 +221,23 @@ struct Observer {
 }
 
 impl Observer {
+    // Scheduled jobs publish directly after dropping the continuation. Only
+    // dedicated threads need a helper to confirm thread-local destruction.
+    fn channel() -> (mpsc::SyncSender<(Instant, Outcome)>, Self) {
+        let (publish, done) = mpsc::sync_channel(1);
+        (
+            publish,
+            Self {
+                thread: None,
+                done,
+                pending: None,
+            },
+        )
+    }
+
     fn launch(worker: &mut Option<JoinHandle<Outcome>>) -> Result<Self, Failure> {
         let (send, receive) = mpsc::sync_channel::<JoinHandle<Outcome>>(1);
-        let (publish, done) = mpsc::sync_channel(1);
+        let (publish, mut observer) = Self::channel();
         let error = "cannot start timed wait observer";
         let thread = thread::Builder::new()
             .name("jx-wait".into())
@@ -222,11 +248,7 @@ impl Observer {
                 }
             })
             .map_err(|_| error)?;
-        let observer = Self {
-            thread: Some(thread),
-            done,
-            pending: None,
-        };
+        observer.thread = Some(thread);
         // A failed spawn or handoff leaves ordinary joining available.
         if let Err(e) = send.send(worker.take().unwrap()) {
             *worker = Some(e.0);
@@ -273,12 +295,21 @@ impl Drop for Observer {
 }
 
 #[derive(Debug)]
+enum Loan {
+    Read(Lease),
+    Range(RangePermit),
+}
+
+#[derive(Debug)]
 struct Job {
     signal: Arc<AtomicU8>,
     control: Weak<Mutex<Latch>>,
     planned: Option<usize>,
     thread: Option<JoinHandle<Outcome>>,
     observer: Option<Observer>,
+    // Parent only. Release on confirmed completion, not on stop or timeout.
+    loan: Option<Loan>,
+    recycle: Recycle,
     outcome: Option<Outcome>,
 }
 
@@ -304,7 +335,7 @@ impl Job {
         if let (Some(id), Some(control)) = (self.planned, self.control.upgrade()) {
             let mut group = control.lock().unwrap();
             if group.waits.draft(id) && group.poll().is_none() {
-                group.waits.release();
+                group.release(&control);
             }
         }
     }
@@ -319,7 +350,22 @@ impl Job {
         if let Some(mut observer) = self.observer.take() {
             self.outcome.get_or_insert_with(|| observer.wait());
         }
-        self.outcome.as_mut().unwrap()
+        self.confirm()
+    }
+
+    fn confirm(&mut self) -> &mut Outcome {
+        let outcome = self.outcome.as_mut().unwrap();
+        match self.loan.take() {
+            Some(Loan::Read(lease)) => drop(lease),
+            Some(Loan::Range(permit)) if permit.writable() => {
+                if let Outcome::Completed(data) = outcome {
+                    permit.complete(data.take().unwrap(), std::mem::take(&mut self.recycle));
+                    *outcome = Outcome::Written;
+                }
+            }
+            Some(Loan::Range(_)) | None => {}
+        }
+        outcome
     }
 }
 
@@ -357,70 +403,156 @@ fn run(
     // same arbitration point. Drop discarded data outside the latch lock.
     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| task(&signal)))
         .unwrap_or(Outcome::Failed("worker panicked"));
-    let mut latch = control.as_ref().map(|f| f.lock().unwrap());
+    commit(&signal, control.as_ref(), id, outcome)
+}
+
+fn commit(signal: &AtomicU8, control: Option<&Control>, id: usize, outcome: Outcome) -> Outcome {
+    let mut latch = control.map(|f| f.lock().unwrap());
     if let Some(group) = &mut latch {
         group.poll();
-        // Remove on every terminal path, including cancellation and panic.
-        // No dependent can observe this until arbitration is complete.
-        group.waits.commit(id);
     }
-    match signal.compare_exchange(RUNNING, COMMITTED, Ordering::AcqRel, Ordering::Acquire) {
-        Err(SIBLING_FAILED) => Outcome::Interrupted(latch.as_ref().unwrap().first.unwrap().1),
-        Err(EXPIRED) => Outcome::Expired,
-        Err(GROUP_STOP) => Outcome::Interrupted(CANCEL_ERROR),
-        Err(_) => Outcome::Cancelled,
-        Ok(_) => {
-            if let (Outcome::Failed(cause), Some(group)) =
-                (&outcome, latch.as_mut().filter(|g| g.fast))
-            {
-                group.fail(id, cause);
+    let result =
+        match signal.compare_exchange(RUNNING, COMMITTED, Ordering::AcqRel, Ordering::Acquire) {
+            Err(SIBLING_FAILED) => Outcome::Interrupted(latch.as_ref().unwrap().first.unwrap().1),
+            Err(EXPIRED) => Outcome::Expired,
+            Err(GROUP_STOP) => Outcome::Interrupted(CANCEL_ERROR),
+            Err(_) => Outcome::Cancelled,
+            Ok(_) => {
+                if let (Outcome::Failed(cause), Some(group)) =
+                    (&outcome, latch.as_mut().filter(|g| g.fast))
+                {
+                    group.fail(id, cause);
+                }
+                outcome
             }
-            outcome
-        }
+        };
+    // A terminal commit can unblock a whole fan-out. Publish failure or
+    // cancellation under this same lock before considering more lanes.
+    let (Some(mut group), Some(control)) = (latch, control) else {
+        return result;
+    };
+    if group.waits.commit(id) {
+        group.expand(control);
     }
+    result
 }
 
 fn transform(
     mut data: Vec<i32>,
     signal: &AtomicU8,
-    mut scalar: impl FnMut(i32) -> Result<i32, Failure>,
-    mut checkpoint: impl FnMut(),
+    mut kernel: impl Block,
+    checkpoint: impl FnMut(),
 ) -> Outcome {
+    match transform_slice(
+        &mut data,
+        signal,
+        |chunk| kernel.run(chunk, None),
+        checkpoint,
+    ) {
+        Ok(()) => Outcome::Completed(Some(data)),
+        Err(outcome) => outcome,
+    }
+}
+
+fn transform_slice(
+    data: &mut [i32],
+    signal: &AtomicU8,
+    mut run: impl FnMut(&mut [i32]) -> Result<(), Failure>,
+    mut checkpoint: impl FnMut(),
+) -> Result<(), Outcome> {
     for chunk in data.chunks_mut(256) {
         checkpoint();
         if signal.load(Ordering::Acquire) != RUNNING {
-            return Outcome::Cancelled;
+            return Err(Outcome::Cancelled);
         }
-        for cell in chunk {
-            match scalar(*cell) {
-                Ok(value) => *cell = value,
-                Err(error) => return Outcome::Failed(error),
+        run(chunk).map_err(Outcome::Failed)?;
+    }
+    Ok(())
+}
+
+// A planned scan/map is a stackless continuation. Its scalar state (including
+// the prefix accumulator), buffer, cursor and watch migrate together. Dispatch
+// once per slice, not once per element. Stop checks still run every 256 cells.
+const QUANTUM: usize = 4096;
+const BASE_LANES: usize = 2;
+const MAX_LANES: usize = 8;
+const LARGE_JOB: usize = 16 * QUANTUM;
+
+impl Latch {
+    fn add_lane(&mut self, control: &Control) -> Result<(), Failure> {
+        let control = control.clone();
+        let lane = thread::Builder::new()
+            .name("jx-plan".into())
+            .spawn(move || drive(control))
+            .map_err(|_| "cannot start worker thread")?;
+        self.lanes.push(lane);
+        Ok(())
+    }
+
+    fn release(&mut self, control: &Control) -> bool {
+        let released = self.waits.release();
+        if released {
+            self.expand(control);
+        }
+        released
+    }
+
+    fn expand(&mut self, control: &Control) {
+        if self.closing || self.lanes.len() >= self.lane_limit.unwrap_or(MAX_LANES) {
+            return;
+        }
+        let demand = self.waits.ready_large();
+        if demand <= BASE_LANES || demand <= self.lanes.len() || self.poll().is_some() {
+            return;
+        }
+        // Only query the OS for a real burst, not for every short batch.
+        let limit = *self.lane_limit.get_or_insert_with(|| {
+            thread::available_parallelism().map_or(BASE_LANES, |n| n.get().min(MAX_LANES))
+        });
+        while self.lanes.len() < demand.min(limit) {
+            if self.add_lane(control).is_err() {
+                // Already admitted: keep the base lanes and drain the queue.
+                self.lane_limit = Some(self.lanes.len());
+                break;
             }
         }
     }
-    Outcome::Completed(Some(data))
 }
 
-fn prefix() -> impl FnMut(i32) -> Result<i32, Failure> {
-    let mut total = 0;
-    move |x| {
-        total = Scalar::Add.apply(total, x)?;
-        Ok(total)
-    }
+type Resume = dyn FnMut(&Control, &AtomicU8) -> Poll<Outcome> + Send;
+struct Frame {
+    id: usize,
+    signal: Arc<AtomicU8>,
+    resume: Box<Resume>,
+    publish: mpsc::SyncSender<(Instant, Outcome)>,
 }
 
-fn wait_for_turn(control: &Control, id: usize, signal: &AtomicU8) -> bool {
+fn next_frame(control: &Control, yielded: Option<Frame>) -> Option<Frame> {
     let mut latch = control.lock().unwrap();
-    let changed = latch.waits.changed.clone();
+    if let Some(frame) = yielded {
+        if latch.queue.is_empty() {
+            return Some(frame);
+        }
+        latch.queue.push_back(frame);
+    }
     loop {
-        latch.poll();
-        if signal.load(Ordering::Acquire) != RUNNING {
-            return false;
+        let deadline = if latch.poll().is_none() {
+            latch.deadline
+        } else {
+            None
+        };
+        // At most LIMIT entries. Skip blocked jobs without rotating them.
+        // Removing the whole frame makes concurrent resumes impossible.
+        if let Some(index) = latch.queue.iter().position(|frame| {
+            frame.signal.load(Ordering::Acquire) != RUNNING || latch.waits.ready(frame.id)
+        }) {
+            return latch.queue.remove(index);
         }
-        if latch.waits.ready(id) {
-            return true;
+        if latch.closing {
+            return None;
         }
-        latch = match latch.deadline {
+        let changed = latch.waits.changed.clone();
+        latch = match deadline {
             Some(until) => {
                 changed
                     .wait_timeout(latch, until.saturating_duration_since(Instant::now()))
@@ -432,6 +564,26 @@ fn wait_for_turn(control: &Control, id: usize, signal: &AtomicU8) -> bool {
     }
 }
 
+fn drive(control: Control) {
+    let mut yielded = None;
+    while let Some(mut frame) = next_frame(&control, yielded.take()) {
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            (frame.resume)(&control, &frame.signal)
+        }));
+        let outcome = match result {
+            Ok(Poll::Pending) => {
+                yielded = Some(frame);
+                continue;
+            }
+            Ok(Poll::Ready(result)) => result,
+            Err(_) => Outcome::Failed("worker panicked"),
+        };
+        drop(frame.resume);
+        let outcome = commit(&frame.signal, Some(&control), frame.id, outcome);
+        let _ = frame.publish.send((Instant::now(), outcome));
+    }
+}
+
 impl Work {
     // Reserve admission before spawning. A failed spawn leaves only a weak
     // entry in the latch, never a claim on the pending delivery.
@@ -439,8 +591,7 @@ impl Work {
         data: &mut Vec<i32>,
         control: Option<Control>,
         id: usize,
-        planned: bool,
-        scalar: impl FnMut(i32) -> Result<i32, Failure> + Send + 'static,
+        scalar: impl Block,
     ) -> Result<Self, Failure> {
         let signal = Arc::new(AtomicU8::new(RUNNING));
         let mut watch = control
@@ -457,9 +608,6 @@ impl Work {
             .spawn(move || {
                 run(child_signal, control.clone(), id, |signal| {
                     let data = std::mem::take(&mut *child_gate.lock().unwrap());
-                    if planned && !wait_for_turn(control.as_ref().unwrap(), id, signal) {
-                        return Outcome::Cancelled;
-                    }
                     transform(data, signal, scalar, || {
                         if let (Some(watch), Some(group)) = (&mut watch, &control) {
                             watch.checkpoint(group);
@@ -468,23 +616,15 @@ impl Work {
                 })
             })
             .map_err(|_| "cannot start worker thread")?;
-        // The child cannot leave the input gate until registration is complete.
-        if planned {
-            parent_latch
-                .upgrade()
-                .unwrap()
-                .lock()
-                .unwrap()
-                .waits
-                .insert(id);
-        }
         *input = std::mem::take(data);
         Ok(Self(Rc::new(RefCell::new(Job {
             signal,
-            planned: planned.then_some(id),
+            planned: None,
             control: parent_latch,
             thread: Some(thread),
             observer: None,
+            loan: None,
+            recycle: Recycle::default(),
             outcome: None,
         }))))
     }
@@ -515,7 +655,8 @@ impl Work {
         let Some(result) = job.observer.as_mut().unwrap().observe(until) else {
             return Ok("timeout");
         };
-        Self::status(job.outcome.insert(result))
+        job.outcome = Some(result);
+        Self::status(job.confirm())
     }
 
     pub fn join(&self) -> Result<&'static str, Failure> {
@@ -524,7 +665,7 @@ impl Work {
 
     fn status(outcome: &Outcome) -> Result<&'static str, Failure> {
         match outcome {
-            Outcome::Completed(_) => Ok("completed"),
+            Outcome::Completed(_) | Outcome::Written => Ok("completed"),
             Outcome::Cancelled | Outcome::Interrupted(_) => Ok("cancelled"),
             Outcome::Expired => Ok("expired"),
             Outcome::Failed(msg) => Err(*msg),
@@ -532,11 +673,13 @@ impl Work {
     }
 
     pub fn result(&self) -> Result<Buffer, Failure> {
-        match self.0.borrow_mut().wait() {
+        let mut job = self.0.borrow_mut();
+        match job.wait() {
             Outcome::Completed(data) => data
                 .take()
-                .map(Buffer::open)
+                .map(|cells| Buffer::result(cells, std::mem::take(&mut job.recycle)))
                 .ok_or("worker result already taken"),
+            Outcome::Written => Err("planWriteMap writes back to its input; use join instead"),
             Outcome::Cancelled => Err("worker was cancelled"),
             Outcome::Expired => Err(DEADLINE_ERROR),
             // Don't mask the root failure with a secondary cancellation.
@@ -545,11 +688,97 @@ impl Work {
     }
 }
 
-#[derive(Default)]
 struct Children {
     launched: usize,
     active: Vec<(usize, Work)>,
     control: Control,
+    scratch: Scratch,
+}
+
+impl Children {
+    fn schedule(
+        &mut self,
+        input: &mut Vec<i32>,
+        len: usize,
+        id: usize,
+        run: impl FnMut(&mut [i32]) -> Result<(), Failure> + Send + 'static,
+    ) -> Result<Work, Failure> {
+        let signal = Arc::new(AtomicU8::new(RUNNING));
+        let mut latch = self.control.lock().unwrap();
+        let mut watch = latch.register(&signal)?;
+        // Provision lanes before taking storage. Failed admission must leave
+        // the mailbox, ticket and dependency graph intact.
+        if latch.lanes.len() < BASE_LANES {
+            latch.add_lane(&self.control)?;
+        }
+        debug_assert!(input.capacity() >= len && (input.is_empty() || input.len() == len));
+        let large = len >= LARGE_JOB;
+        let (publish, observer) = Observer::channel();
+        let mut data = std::mem::take(input);
+        let mut cursor = 0;
+        let mut state = Some(run);
+        let resume = move |control: &Control, signal: &AtomicU8| {
+            // Keep the prefix accumulator local to the slice, not a store to
+            // the heap frame on every addition. On exit the kernel is dropped
+            // inside the lane's panic boundary; only a yield saves it again.
+            let mut run = state.take().unwrap();
+            let end = len.min(cursor + QUANTUM);
+            // First-touch only fresh borrowed outputs. Reused storage is
+            // already initialized, but its old values are never an input.
+            // Only the cursor, not data.len(), tracks successful computation.
+            if data.len() < end {
+                data.resize(end, 0);
+            }
+            if let Err(outcome) = transform_slice(&mut data[cursor..end], signal, &mut run, || {
+                watch.checkpoint(control)
+            }) {
+                return Poll::Ready(outcome);
+            }
+            cursor = end;
+            if cursor == len {
+                Poll::Ready(Outcome::Completed(Some(std::mem::take(&mut data))))
+            } else {
+                state = Some(run);
+                Poll::Pending
+            }
+        };
+        latch.waits.insert(id, large);
+        latch.queue.push_back(Frame {
+            id,
+            signal: signal.clone(),
+            resume: Box::new(resume),
+            publish,
+        });
+        Ok(Work(Rc::new(RefCell::new(Job {
+            signal,
+            control: Arc::downgrade(&self.control),
+            planned: Some(id),
+            thread: None,
+            observer: Some(observer),
+            loan: None,
+            recycle: Recycle::default(),
+            outcome: None,
+        }))))
+    }
+}
+
+impl Drop for Children {
+    fn drop(&mut self) {
+        let lanes = {
+            let mut latch = self.control.lock().unwrap();
+            if latch.lanes.is_empty() {
+                return;
+            }
+            // Normally finish has already drained all jobs. Also unblock
+            // drafts if the Rust parent itself unwinds before joining them.
+            latch.closing = true;
+            latch.broadcast(STOP);
+            std::mem::take(&mut latch.lanes)
+        };
+        for lane in lanes {
+            let _ = lane.join();
+        }
+    }
 }
 
 thread_local! {
@@ -599,7 +828,7 @@ pub fn run_plan() -> Result<bool, Failure> {
     if let Some(cause) = latch.poll() {
         return Err(cause);
     }
-    Ok(latch.waits.release())
+    Ok(latch.release(&control))
 }
 
 pub fn after(
@@ -635,10 +864,71 @@ pub fn plan_scan(slot: &Slot) -> Result<Work, Failure> {
     )
 }
 
-pub fn plan_map(
-    slot: &Slot,
-    scalar: impl Fn(i32) -> Result<i32, Failure> + Send + 'static,
+pub fn plan_read_scan(buffer: &Buffer) -> Result<Work, Failure> {
+    admit(
+        "planReadScan requires a parallel block or parallel all block",
+        |group, id| {
+            let (lease, view) = buffer.task_read()?;
+            let range = 0..view.len();
+            schedule_borrowed(group, id, Loan::Read(lease), view, range, prefix())
+        },
+    )
+}
+
+pub fn plan_range_scan(buffer: &Buffer, lo: i32, hi: i32) -> Result<Work, Failure> {
+    admit(
+        "planRangeScan requires a parallel block or parallel all block",
+        |group, id| {
+            let permit = buffer.task_range(lo, hi, false)?;
+            let (view, range) = permit.input();
+            schedule_borrowed(group, id, Loan::Range(permit), view, range, prefix())
+        },
+    )
+}
+
+pub fn plan_write_map(
+    buffer: &Buffer,
+    lo: i32,
+    hi: i32,
+    scalar: impl Block,
 ) -> Result<Work, Failure> {
+    admit(
+        "planWriteMap requires a parallel block or parallel all block",
+        |group, id| {
+            let permit = buffer.task_write(lo, hi)?;
+            let (view, range) = permit.input();
+            schedule_borrowed(group, id, Loan::Range(permit), view, range, scalar)
+        },
+    )
+}
+
+fn schedule_borrowed(
+    group: &mut Children,
+    id: usize,
+    loan: Loan,
+    view: Arc<Vec<i32>>,
+    range: std::ops::Range<usize>,
+    mut kernel: impl Block,
+) -> Result<Work, Failure> {
+    // Capture the view only for borrowed jobs, before any fallible allocation.
+    // Failed admission must drop it before the parent permission.
+    let mut cursor = range.start;
+    let run = move |chunk: &mut [i32]| {
+        let start = cursor;
+        cursor += chunk.len();
+        kernel.run(chunk, Some(&view[start..cursor]))
+    };
+    let mut output = group.scratch.take_output(range.len())?;
+    let work = group.schedule(&mut output, range.len(), id, run)?;
+    {
+        let mut job = work.0.borrow_mut();
+        job.recycle = group.scratch.link();
+        job.loan = Some(loan);
+    }
+    Ok(work)
+}
+
+pub fn plan_map(slot: &Slot, scalar: impl Block) -> Result<Work, Failure> {
     start(
         slot,
         true,
@@ -656,10 +946,7 @@ pub fn start_scan(slot: &Slot) -> Result<Work, Failure> {
     )
 }
 
-pub fn start_map(
-    slot: &Slot,
-    scalar: impl Fn(i32) -> Result<i32, Failure> + Send + 'static,
-) -> Result<Work, Failure> {
+pub fn start_map(slot: &Slot, scalar: impl Block) -> Result<Work, Failure> {
     start(
         slot,
         false,
@@ -672,7 +959,22 @@ fn start(
     slot: &Slot,
     planned: bool,
     outside: Failure,
-    scalar: impl FnMut(i32) -> Result<i32, Failure> + Send + 'static,
+    mut scalar: impl Block,
+) -> Result<Work, Failure> {
+    admit(outside, |group, id| {
+        slot.launch(|data| {
+            if planned {
+                group.schedule(data, data.len(), id, move |chunk| scalar.run(chunk, None))
+            } else {
+                Work::spawn(data, Some(group.control.clone()), id, scalar)
+            }
+        })
+    })
+}
+
+fn admit(
+    outside: Failure,
+    launch: impl FnOnce(&mut Children, usize) -> Result<Work, Failure>,
 ) -> Result<Work, Failure> {
     // Drop completed observers only after releasing the registry borrow.
     let mut retired = Vec::new();
@@ -702,8 +1004,7 @@ fn start(
         }
         group.active.reserve(1);
         let id = group.launched + 1;
-        let work = slot
-            .launch(|data| Work::spawn(data, Some(group.control.clone()), id, planned, scalar))?;
+        let work = launch(group, id)?;
         group.launched = id;
         group.active.push((id, work.clone()));
         Ok(work)
@@ -733,9 +1034,15 @@ impl Group {
                 latch.deadline = outer.deadline;
                 latch.stopped = outer.stopped;
             }
+            let scratch = groups
+                .last()
+                .map(|parent| parent.scratch.clone())
+                .unwrap_or_default();
             groups.push(Children {
+                scratch,
                 control: Arc::new(Mutex::new(latch)),
-                ..Children::default()
+                active: Vec::new(),
+                launched: 0,
             })
         });
         Self {
@@ -756,11 +1063,11 @@ impl Group {
             if failing {
                 group.abort();
             } else if group.poll().is_none() {
-                group.waits.release();
+                group.release(&children.control);
             }
         }
         let mut errors = Vec::new();
-        for (id, w) in children.active {
+        for (id, w) in &children.active {
             if let Err(error) = w.join() {
                 errors.push(format!("#{id}: {error}"));
             }

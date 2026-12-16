@@ -1,6 +1,7 @@
 name: CI and release
 
 on:
+  workflow_dispatch:
   pull_request:
   push:
     branches: ['**']
@@ -17,8 +18,8 @@ jobs:
   verify:
     if: github.event_name != 'push' || !github.event.deleted
     runs-on: ubuntu-24.04
-    # Both CLI suites and the benchmark build the strict AOT examples.
-    timeout-minutes: 30
+    # Both CLI suites and 39 strict AOT benchmarks (13 builds each).
+    timeout-minutes: 60
     env:
       RUSTUP_TOOLCHAIN: '1.93.0'
       TARGET: x86_64-unknown-linux-musl
@@ -57,6 +58,14 @@ jobs:
           cmp "$RUNNER_TEMP/jx" "target/$TARGET/release/jx"
           test "$(env -i "$RUNNER_TEMP/jx" examples/answer.jx)" = 'JX 42'
           cat dist/notes.md >> "$GITHUB_STEP_SUMMARY"
+      - name: Save single-CPU benchmarks
+        if: github.ref_type != 'tag' || github.event_name == 'workflow_dispatch'
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: benchmark-single-${{ github.run_attempt }}
+          path: dist/benchmark.json
+          if-no-files-found: error
+          retention-days: 14
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
         if: github.event_name == 'push' && github.event.created && startsWith(github.ref, 'refs/tags/v')
         with:
@@ -64,6 +73,35 @@ jobs:
           path: dist/
           if-no-files-found: error
           retention-days: 7
+
+  partition-benchmarks:
+    # Separate runner: do not contend with single-CPU measurements or gate a release.
+    if: github.event_name != 'push' || (!github.event.deleted && github.ref_type == 'branch')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      RUSTUP_TOOLCHAIN: '1.93.0'
+      TARGET: x86_64-unknown-linux-musl
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - name: Build static JX for the range matrix
+        run: |
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --no-self-update --target "$TARGET"
+          cargo build --locked --offline --release --target "$TARGET"
+      - name: Compare range sizes, CPU affinity and C vector kernels
+        env:
+          RUNS: ${{ github.event_name == 'workflow_dispatch' && '9' || '3' }}
+        run: |
+          python3 -B tools/benchmark_matrix.py --runs "$RUNS" --json target/partitions.json >> "$GITHUB_STEP_SUMMARY"
+      - name: Save range benchmarks
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: benchmark-partitions-${{ github.run_attempt }}
+          path: target/partitions.json
+          if-no-files-found: error
+          retention-days: 14
 
   publish:
     needs: verify

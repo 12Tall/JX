@@ -113,7 +113,9 @@ pub(crate) fn prepare<'a>(
     for &builtin in program.builtins {
         if matches!(
             builtin,
-            crate::stdlib::Builtin::StartMap | crate::stdlib::Builtin::PlanMap
+            crate::stdlib::Builtin::StartMap
+                | crate::stdlib::Builtin::PlanMap
+                | crate::stdlib::Builtin::PlanWriteMap
         ) {
             program.loans.maps.insert(builtin.name().into(), builtin);
         }

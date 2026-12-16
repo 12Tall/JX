@@ -442,7 +442,7 @@ impl<'a> Pass<'a> {
             && self.lookup(n).is_none()
         {
             builtin.check(args.values.len(), !args.named.is_empty(), e.pos)?;
-            let arg = &mut args.values[1];
+            let arg = args.values.last_mut().unwrap();
             let kernel = match &arg.kind {
                 E::Name(name) if self.lookup(name).is_none() => self.kernels.get(name),
                 _ => None,

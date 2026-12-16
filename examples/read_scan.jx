@@ -1,0 +1,24 @@
+// Two workers read the same cells. Each prefix sum has separate storage.
+import { buffer, borrowWrite, borrowRead, write, read, release, close, tryClose } from "std.resource"
+import { planReadScan, after, joinFor, resultBuffer } from "std.task"
+
+const source = buffer(3)
+defer close(source)
+const writer = borrowWrite(source)
+write(writer, 0, 5)
+write(writer, 1, -2)
+write(writer, 2, 7)
+release(writer)
+
+parallel all {
+    const first = planReadScan(source)
+    const second = planReadScan(source)
+    after(second, first)
+    print(joinFor(second, 60000), tryClose(source))
+    const a = resultBuffer(first)
+    const b = resultBuffer(second)
+    defer close(a)
+    defer close(b)
+    write(borrowWrite(source), 2, 99)
+    print(read(borrowRead(source), 2), read(borrowRead(a), 1), read(borrowRead(b), 2))
+}

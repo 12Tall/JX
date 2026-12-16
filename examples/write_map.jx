@@ -1,0 +1,23 @@
+// Two disjoint halves, one buffer. No slot or ownership transfer.
+import { buffer, borrowWrite, write, release, borrowRead, read, close } from "std.resource"
+import { planWriteMap, join, joinFor } from "std.task"
+
+fn double(x: i32): i32 => x * 2
+fn negate(x: i32): i32 => 0 - x
+
+const b = buffer(6)
+defer close(b)
+const init = borrowWrite(b)
+for i in 0..6 {
+    write(init, i, i + 1)
+}
+release(init)
+
+parallel all {
+    const left = planWriteMap(b, 0, 3, double)
+    const right = planWriteMap(b, 3, 6, negate)
+    print(joinFor(right, 60000), join(left))
+}
+const values = borrowRead(b)
+defer release(values)
+print(read(values, 0), read(values, 2), read(values, 3), read(values, 5))

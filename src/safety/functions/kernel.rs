@@ -1,7 +1,7 @@
 //! Validate a closed scalar program before any module runs. A worker sees
 //! only numbered slots, checked operators, branches and immutable callees.
 use super::*;
-use crate::stdlib::worker::Scalar;
+use crate::stdlib::{simd, worker::Scalar};
 use std::fmt::Write;
 use std::sync::Arc;
 
@@ -81,7 +81,28 @@ impl Kernel {
         Ok(execute(&self.0.steps, &mut frame)?.expect("validated scalar return"))
     }
 
-    pub(crate) fn native(&self) -> String {
+    // Only a direct return can skip the interpreter. Earlier bindings and
+    // statements may fail even if the returned expression never uses them.
+    fn vector_op(&self) -> Option<simd::Op> {
+        let [Step::Return(value)] = self.0.steps.as_slice() else {
+            return None;
+        };
+        value.vector_op()
+    }
+
+    pub(crate) fn map(&self) -> impl simd::Block + use<> {
+        let kernel = self.clone();
+        simd::Map::new(move |x| kernel.eval(x), self.vector_op())
+    }
+
+    pub(crate) fn native_map(&self) -> String {
+        let op = self
+            .vector_op()
+            .map_or_else(|| "None".into(), |op| format!("Some(simd::Op::{op:?})"));
+        format!("simd::Map::new({}, {op})", self.native())
+    }
+
+    fn native(&self) -> String {
         let mut out = String::from("(|k0:i32| -> Result<i32,&'static str> {");
         emit(&self.0.steps, &mut out);
         out.push_str("})");
@@ -338,6 +359,96 @@ fn emit(steps: &[Step], out: &mut String) {
 }
 
 impl Node {
+    fn literal(&self) -> Option<i32> {
+        match self {
+            Self::Constant(n) => Some(*n),
+            Self::Apply(Scalar::Sub, zero, n) if matches!(**zero, Self::Constant(0)) => {
+                n.literal()?.checked_neg()
+            }
+            _ => None,
+        }
+    }
+
+    // Recognize input * constant, never a reassociated product.
+    fn scale(&self) -> Option<i32> {
+        let Self::Apply(Scalar::Mul, a, b) = self else {
+            return None;
+        };
+        match (&**a, &**b) {
+            (Self::Local(0), k) | (k, Self::Local(0)) => k.literal(),
+            _ => None,
+        }
+    }
+
+    fn vector_op(&self) -> Option<simd::Op> {
+        use simd::Op;
+        if let Self::Select(test, yes, no) = self {
+            let Self::Apply(cmp, x, bound) = &**test else {
+                return None;
+            };
+            if !matches!(**x, Self::Local(0)) {
+                return None;
+            }
+            let k = bound.literal()?;
+            if matches!(cmp, Scalar::Lt | Scalar::Le)
+                && k == 0
+                && matches!(&**yes, Self::Apply(Scalar::Sub, a, b) if a.literal() == Some(0) && matches!(**b, Self::Local(0)))
+                && matches!(**no, Self::Local(0))
+            {
+                return Some(Op::Abs);
+            }
+            // Only constant or identity branches. Reject crossed bounds
+            // rather than silently changing the order of two comparisons.
+            if yes.literal()? != k {
+                return None;
+            }
+            let (lo, hi) = match &**no {
+                Self::Local(0) => (i32::MIN, i32::MAX),
+                other => match other.vector_op()? {
+                    Op::Clamp(lo, hi) => (lo, hi),
+                    _ => return None,
+                },
+            };
+            return match cmp {
+                Scalar::Lt | Scalar::Le if lo <= k && k <= hi => Some(Op::Clamp(k, hi)),
+                Scalar::Gt | Scalar::Ge if lo <= k && k <= hi => Some(Op::Clamp(lo, k)),
+                _ => None,
+            };
+        }
+        let Self::Apply(op, a, b) = self else {
+            return None;
+        };
+        if matches!(op, Scalar::Mul) {
+            if matches!((&**a, &**b), (Self::Local(0), Self::Local(0))) {
+                return Some(Op::Square);
+            }
+            return Some(Op::MulAdd(self.scale()?, 0));
+        }
+        let (input, k) = if let Some(k) = b.literal() {
+            (&**a, k)
+        } else if !matches!(op, Scalar::Sub) {
+            (&**b, a.literal()?)
+        } else {
+            return None;
+        };
+        if !matches!(input, Self::Local(0)) {
+            let bias = match op {
+                Scalar::Add => k,
+                Scalar::Sub => k.checked_neg()?,
+                _ => return None,
+            };
+            return Some(Op::MulAdd(input.scale()?, bias));
+        }
+        Some(match op {
+            Scalar::Add => Op::Add(k),
+            Scalar::Sub => Op::Sub(k),
+            Scalar::And => Op::And(k),
+            Scalar::Or => Op::Or(k),
+            Scalar::Xor => Op::Xor(k),
+            _ => return None,
+        })
+    }
+
     fn eval(&self, frame: &Frame) -> Execution<i32> {
         match self {
             Self::Local(slot) => Ok(frame[*slot]),
