@@ -11,7 +11,9 @@ JX 是一门独立的编程语言，面向系统工具、并发服务和计算�
 
 > **MVP · Linux x86-64**：当前源码只接受 `.jx` 源文件，可用交互式 REPL，并把静态子集编译为独立的 Linux 可执行文件。完整兼容 ECMAScript 或 Node.js 不是设计目标。
 
-**v0.1.6 新增**：`jx check`、跨模块和数组区间借用、`defer` / `errdefer`、受管缓冲区与结构化后台任务。参见[两阶段交接示例](examples/audit.jx)和[并发安全验收记录](docs/concurrency-audit.md)。
+**v0.1.7 新增**：计划任务复用执行线程，支持[只读扫描](examples/read_scan.jx)和[不相交区间的并行读写](examples/mixed_ranges.jx)。VM 和严格 AOT 自动检测 AVX2，不支持时使用标量计算。见[并发安全验收记录](docs/concurrency-audit.md)。
+
+`jx update` 现在会刷新用户级 Bash 补全。从旧版本升级后可再运行一次 `jx update` 补装。常规基准扩展至 41 项，新增 C 原生对照和独立的区间并行专项。
 
 ## 快速开始
 
@@ -272,13 +274,13 @@ print(calibrate(7)) // 17
 
 **任务依赖与死锁检测**：在 `parallel` 或 `parallel all` 内用 `planScan`、`planMap` 创建待运行的任务，再用 `after`、`afterBoth` 或 `afterEither` 声明执行顺序。`runPlan()` 让满足条件的任务开始计算。运行时会拒绝没有出口的依赖环，报告任务编号和各条依赖的源码位置。例如 A 等 B 或 C、B 等 A 时，C 可以独立完成，因此允许执行；若再让 C 等 B，就会报错。见[四任务示例](examples/waits.jx)和[手册](docs/manual.md)。
 
-**计划任务调度（开发版）**：计划任务按组复用线程。短任务最多需要两条基础线程；多个大任务就绪时可按可用并行度扩至八条。等待依赖不占用执行线程。`startScan` 和 `startMap` 仍使用独立线程。
+**计划任务调度（v0.1.7）**：计划任务按组复用线程。短任务最多需要两条基础线程；多个大任务就绪时可按可用并行度扩至八条。等待依赖不占用执行线程。`startScan` 和 `startMap` 仍使用独立线程。
 
-**跨任务只读扫描（开发版）**：`planReadScan(b)` 直接借用缓冲区，不转移或复制输入，前缀和写入独立结果。多个读者可以共享输入，最后一个读者归还前禁止写入或转交。见[只读扫描示例](examples/read_scan.jx)。
+**跨任务只读扫描（v0.1.7）**：`planReadScan(b)` 直接借用缓冲区，不转移或复制输入，前缀和写入独立结果。多个读者可以共享输入，最后一个读者归还前禁止写入或转交。见[只读扫描示例](examples/read_scan.jx)。
 
-**分片写回（开发版）**：`planWriteMap(b, lo, hi, f)` 独占 `[lo, hi)`，允许多个任务并行变换同一缓冲区的不同区域。最后一个区间任务确认结束后写回成功分片。见[左右分片示例](examples/write_map.jx)。
+**分片写回（v0.1.7）**：`planWriteMap(b, lo, hi, f)` 独占 `[lo, hi)`，允许多个任务并行变换同一缓冲区的不同区域。最后一个区间任务确认结束后写回成功分片。见[左右分片示例](examples/write_map.jx)。
 
-**区间读写共存（开发版）**：`planRangeScan(b, lo, hi)` 只扫描指定区间，结果下标从零开始。读区间可以重叠，与写区间必须错开。见[混合读写示例](examples/mixed_ranges.jx)。
+**区间读写共存（v0.1.7）**：`planRangeScan(b, lo, hi)` 只扫描指定区间，结果下标从零开始。读区间可以重叠，与写区间必须错开。见[混合读写示例](examples/mixed_ranges.jx)。
 
 **错误时先停止，再清理**：父代码或清理报错后，正在退出的组先停止接收工作并向未完成任务发出停止请求。`errdefer` 中等待任务不会误启动被拒绝的计划。清理仍按逆序执行，离组仍要等线程真正退出。见[两阶段交接示例](examples/audit.jx)和[并发安全验收记录](docs/concurrency-audit.md)。
 
@@ -480,7 +482,7 @@ python3 tools/benchmark.py --runs 12 --json target/benchmark.json
 
 另有独立的[区间并行专项](docs/concurrency-audit.md)：`python3 tools/benchmark_partitions.py --runs 18 --json target/partitions.json`。继承当前 CPU 亲和性，对比严格 AOT 和 C 的原地、暂存写回模式；两种 C 模式都测逐批分配和跨批复用，不纳入发布基准。
 
-开发版 VM 和严格 AOT 会在运行时检测 AVX2，加速前缀和、常量映射、平方、乘加、绝对值与限幅，保留中间结果的溢出检查。
+从 v0.1.7 起，VM 和严格 AOT 会在运行时检测 AVX2，加速前缀和、常量映射、平方、乘加、绝对值与限幅，保留中间结果的溢出检查。
 
 区间专项可用 `--size` 设置每个区间的项数（2 到 262,144）。`--c-native` 只给 C 添加 `-march=native`，`--c-avx2` 使用手写 AVX2 C 内核，要求项数为 256 的倍数。两者不可混用。
 

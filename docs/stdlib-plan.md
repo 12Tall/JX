@@ -2,7 +2,7 @@
 
 [首页](../README.md) · [设计纲要](design.md) · [语言设计取舍](language-choices.md) · [当前版本手册](manual.md) · [需求来源：Issue #1](https://github.com/12Tall/JX/issues/1)
 
-**状态：v0.1.6 提供 C0、第一批纯 ASCII 字符串操作、受管缓冲区和结构化后台任务。文件 I/O 等其余条目仍为规划。** 建议先让 JX 能写一个读文件、做计算、输出结果的命令行工具。数学库不必等网络栈，文件 I/O 也不必等通用 FFI。以下编号供跟踪，不代表版本、工期或已发布 API。
+**状态：v0.1.6 提供 C0、第一批纯 ASCII 字符串操作、受管缓冲区和结构化后台任务。v0.1.7 增加计划任务调度和跨任务区间借用。文件 I/O 等其余条目仍为规划。** 建议先让 JX 能写一个读文件、做计算、输出结果的命令行工具。数学库不必等网络栈，文件 I/O 也不必等通用 FFI。以下编号供跟踪，不代表版本、工期或已发布 API。
 
 参考附件：[统一标准库草案](https://github.com/user-attachments/files/36375520/Rust_Industrial_Standard_Library_Spec.md)（下称“标准库”）、[数学库草案](https://github.com/user-attachments/files/36375514/Rust_Industrial_Math_Library_Spec.md)（下称“数学库”）。采用两份草案的分层和验收思路；Rust 签名、依赖、平台矩阵和发行组合不直接照搬。
 
@@ -34,9 +34,9 @@ C0 验收应覆盖同一操作的静态与动态调用。以 `min` 为例，显�
 
 **任务依赖（v0.1.6）**：`planScan`、`planMap` 取得独占缓冲区并等待放行。`after`、`afterBoth`、`afterEither` 声明同一批次内的前驱，`runPlan` 或对待放行任务的等待会启动批次。只拒绝没有独立完成路径的环；前驱提交终态不消耗结果，也不代替离组回收。见[四任务示例](../examples/waits.jx)。
 
-**计划任务（开发版）**：组内分片执行，多个大任务就绪时按可用并行度增开线程。`planReadScan` 只读借用原缓冲区，以独立缓冲区返回前缀和，确认任务终态才归还读权限。见[双任务示例](../examples/read_scan.jx)。
+**计划任务（v0.1.7）**：组内分片执行，多个大任务就绪时按可用并行度增开线程。`planReadScan` 只读借用原缓冲区，以独立缓冲区返回前缀和，确认任务终态才归还读权限。见[双任务示例](../examples/read_scan.jx)。
 
-**分片写回（开发版）**：`planWriteMap` 允许不同任务独占同一缓冲区的不相交区间，统一写回成功分片，不跨线程传递写租约。见[示例](../examples/write_map.jx)。`planRangeScan` 支持区间前缀和；相交区间只允许并发读取，不相交区间可同时读写。见[混合读写示例](../examples/mixed_ranges.jx)。
+**分片写回（v0.1.7）**：`planWriteMap` 允许不同任务独占同一缓冲区的不相交区间，统一写回成功分片，不跨线程传递写租约。见[示例](../examples/write_map.jx)。`planRangeScan` 支持区间前缀和；相交区间只允许并发读取，不相交区间可同时读写。见[混合读写示例](../examples/mixed_ranges.jx)。
 
 **综合验收（v0.1.6）**：父路径失败时先封闭正在退出的组并广播停止，防止清理中的等待放行被拒绝的计划。`resultBuffer` 后可重新投递同一份存储；等待依赖本身不转移数据。见[两阶段交接](../examples/audit.jx)及[并发安全验收](concurrency-audit.md)。
 
