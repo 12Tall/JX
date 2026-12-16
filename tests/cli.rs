@@ -20,6 +20,8 @@ mod composition;
 mod concise;
 #[path = "cli/control.rs"]
 mod control;
+#[path = "cli/coroutines.rs"]
+mod coroutines;
 #[path = "cli/deadline.rs"]
 mod deadline;
 #[path = "cli/defaults.rs"]
@@ -44,6 +46,9 @@ mod iteration;
 mod kernels;
 #[path = "cli/loans.rs"]
 mod loans;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[path = "cli/machine.rs"]
+mod machine;
 #[path = "cli/methods.rs"]
 mod methods;
 #[path = "cli/moduleloan.rs"]

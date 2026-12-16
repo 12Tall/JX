@@ -1,0 +1,19 @@
+// jx run examples/coroutines.jx --coroutines producer consumer
+let answer = 0
+fn step(value: i32): i32 {
+    const saved = value + 2
+    print("producing")
+    yieldNow()
+    return saved
+}
+fn producer() {
+    defer print("produced")
+    answer = step(40)
+    return 0
+}
+fn consumer() {
+    print("waiting")
+    awaitTask(0)
+    print(answer)
+    return 0
+}

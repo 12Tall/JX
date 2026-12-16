@@ -11,6 +11,15 @@ JX 是一门独立的编程语言，面向系统工具、并发服务和计算�
 
 > **MVP · Linux x86-64**：当前源码只接受 `.jx` 源文件，可用交互式 REPL，并把静态子集编译为独立的 Linux 可执行文件。完整兼容 ECMAScript 或 Node.js 不是设计目标。
 
+**v0.1.8 实验功能**：同一套标量 IR 和 x86-64 机器码生成器支持 [JIT 与独立 ELF](examples/scalar.jx)。两条新路径都不调用外部编译器。另有[单线程 VM 协程](examples/coroutines.jx)，均须显式启用。见[手册](docs/manual.md)与[五项计划](docs/v0.1.8-plan.md)。
+
+```sh
+jx run examples/scalar.jx --jit --jit-stats       # stdout: 42；stderr: jit: compiled=2 calls=2
+jx build examples/scalar.jx --backend=jx -o scalar
+./scalar                                        # 42
+jx run examples/coroutines.jx --coroutines producer consumer
+```
+
 **v0.1.7 新增**：计划任务复用执行线程，支持[只读扫描](examples/read_scan.jx)和[不相交区间的并行读写](examples/mixed_ranges.jx)。VM 和严格 AOT 自动检测 AVX2，不支持时使用标量计算。见[并发安全验收记录](docs/concurrency-audit.md)。
 
 `jx update` 现在会刷新用户级 Bash 补全。从旧版本升级后可再运行一次 `jx update` 补装。常规基准扩展至 41 项，新增 C 原生对照和独立的区间并行专项。
@@ -422,7 +431,7 @@ print(`坐标：${x}, ${height}`); // 坐标：7, 7
 - **文件与 REPL**：使用自研栈式字节码 VM。不再加载 `.js`。`.jx`、REPL 和 `-e` 的十进制整数字面量限于 `i32`，整数运算检查溢出。支持 `i32` / `int32`、`f64` / `float64`、`bool`、`string` 的运行时边界检查。
 - **调用**：VM 在没有待执行清理时复用返回类型相同的尾调用帧，普通调用深度上限为 1024。示例见 [相互尾递归](examples/tail.jx)。
 - **严格 AOT**：`build` 共用 JX 前端，生成有类型的 Rust 代码并调用 `rustc` 链接 musl ELF。支持 `i32`、`bool`、字符串（`Rc<str>` 拼接、内容比较与 Unicode 标量方法）、定长数组 `[T; N]`、动态数组 `T[]`、局部类型推断、函数参数和返回值的调用点推断、静态递归与相互递归、`if` / `switch` 分支和 `while` / `do…while` / `for` 循环。可将多个 `.jx` 模块和结构体编译进同一程序，函数可访问定义模块的顶层绑定。与 VM 一样，条件必须是 `bool`。不支持 `undefined`、浮点、除法或隐式类型拼接。不能编译时直接报错，不回退到 VM。
-- **输出保护**：`-o` 必填，不覆盖已有文件。重复构建时请指定一个新路径。编译阶段需要 `rustc`，生成的程序运行时不需要 `rustc`、JX 或源文件。
+- **输出保护**：`-o` 必填，不覆盖已有文件。重复构建时请指定一个新路径。默认后端编译时需要 `rustc`。实验选项 `--backend=jx` 只接受标量子集，直接生成不含 libc 的 ELF。两种产物运行都不需要 `rustc`、JX 或源文件。
 
 运行 `cargo test --locked --offline` 可验证 CLI、异常输入、尾调用和 VM / 原生输出一致性。当前版本用于本机可信输入，没有不可信代码隔离能力。
 
@@ -505,6 +514,8 @@ JSON 记录 `cc`、`cc_path`、`c_flags` 和每项的 `c_file`。`samples_ms` �
 
 ## CI 与自动发布
 
+默认分支推送额外保存 `jx-candidate-<运行编号>-<尝试序号>`，保留 14 天。新版本标签优先[复用同一提交已验收的发布包](docs/ci-reuse-plan.md)，无需重复构建和跑单核基准。无有效候选时完整验证；来源或摘要冲突则停止。
+
 [工作流](.github/workflows/ci.yml) 对分支推送、PR 和手动运行执行格式检查、Clippy、测试、musl 构建、示例对比及打包验证。在 [Actions](https://github.com/12Tall/JX/actions/workflows/ci.yml) 选择一次运行，查看两个任务的摘要或下载保留 14 天的原始数据：
 
 | 任务 | 每组采样轮数 | Artifact | 数据文件 |
@@ -520,7 +531,7 @@ JSON 记录 `cc`、`cc_path`、`c_flags` 和每项的 `c_file`。`samples_ms` �
 
 ## 后续设计方向
 
-以下为完整目标，不是 MVP 已实现的功能清单。JIT、混合 AOT、并发调度与完整标准库仍待实现。
+以下为完整目标，不是 MVP 已实现的功能清单。热点 JIT、混合 AOT、跨线程协程调度与完整标准库仍待实现。
 
 | 领域 | 目标 |
 | --- | --- |
@@ -534,7 +545,9 @@ JSON 记录 `cc`、`cc_path`、`c_flags` 和每项的 `c_file`。`samples_ms` �
 
 ## 平台与实现路线
 
-先用 Rust 和 musl 在本机 Linux x86-64 上验证语言核心和运行时。后续目标是用 JX 编译自身，让核心逐步脱离 libc，并支持面向 Windows 等平台及其他 CPU 架构的交叉编译。
+当前用 Rust 和 musl 在 Linux x86-64 上构建 JX 宿主。[原生后端计划](docs/native-backend-plan.md)从可独立编译的标量函数起步，逐步扩大 JIT 和 AOT 共享后端的覆盖范围。
+
+随后逐步让 JX 宿主脱离 libc，用 JX 编译自身，并支持面向 Windows 等平台及其他 CPU 架构的交叉编译。
 
 ## 吉祥物
 

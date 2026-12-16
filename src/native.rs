@@ -1926,6 +1926,11 @@ fn prepare(graph: &ModuleGraph) -> ModuleResult<Prepared<'_>> {
     })
 }
 
+/// Reuse the linked signatures without emitting Rust for the scalar backend.
+pub(crate) fn check_signatures(graph: &ModuleGraph) -> ModuleResult<()> {
+    prepare(graph).map(|_| ())
+}
+
 impl Prepared<'_> {
     fn lower_bodies(&self, code: &mut String) -> ModuleResult<()> {
         for (id, sig) in self

@@ -111,7 +111,7 @@ def main():
     notes = (
         f"**JX {tag} · Linux x86-64 musl**\n\n"
         f"下载 `jx-{tag}-linux-x86_64-musl.tar.gz`，校验 SHA256 后解压，执行 `./jx --version`。"
-        "运行脚本无需 Rust；`jx build` 仍需 rustc 和 musl 目标标准库。"
+        "运行脚本、标量 JIT 和 `jx build --backend=jx` 无需 Rust；默认构建仍需 rustc 和 musl 目标标准库。"
         "压缩包内附 `MANUAL.md`。\n\n"
         f"{status}\n{markdown(report)}\n原始耗时样本和环境信息见 `benchmark.json`。\n"
     )

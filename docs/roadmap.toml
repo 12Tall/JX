@@ -369,3 +369,19 @@ import_aliases_preserve_live_bindings_types_and_read_only_access = "具名导入
 "audit::successful_deferred_wait_still_runs_the_plan_on_return" = "正常返回的延迟等待仍可运行计划"
 "audit::mixed_batches_reuse_storage_without_stale_dependencies_or_quotas" = "多批次交接、依赖、停止和限时重试不遗留名额或等待关系"
 "audit::repl_error_observation_does_not_leave_an_aborted_group_in_the_session" = "REPL 错误清理后新组可正常启动"
+
+["共享标量 IR、x86-64、独立 ELF 与 JIT"]
+"machine::scalar_elf_needs_neither_toolchain_nor_source" = "不借助外部编译工具生成独立静态 ELF，移除源码后执行"
+"machine::jit_calls_are_counted_and_other_functions_stay_in_vm" = "记录实际机器码调用，非叶函数保留 VM 行为"
+"machine::shared_backend_checks_forward_calls_merges_and_signed_boundaries" = "前向调用、条件合流、作用域及有符号边界三端一致"
+"machine::checked_math_fails_only_on_selected_path_without_replaying_effects" = "加减乘只在执行分支检查溢出，不重放副作用"
+"machine::strict_backend_refuses_unsupported_sources_and_never_replaces_output" = "拒绝不支持的源程序，不产生残缺文件或覆盖已有输出"
+
+["VM 协作式协程"]
+"coroutines::nested_vm_frames_resume_and_waiters_observe_cleanup" = "保留嵌套函数局部值，清理结束后唤醒等待任务"
+"coroutines::fifo_preserves_loops_and_wakes_each_waiter_once" = "保持遍历位置和就绪顺序，每位等待者只恢复一次"
+"coroutines::group_cancellation_unwinds_sleeping_tasks_without_resuming_them" = "整组取消只执行清理，不再恢复挂起点"
+"coroutines::errors_win_over_cleanup_failures_and_completed_tasks_stay_complete" = "保留首错，不重复清理已完成任务"
+"coroutines::required_cycles_report_the_closing_edge_and_stop_the_queue" = "识别自等与闭环，报告任务链并停止调度"
+"coroutines::unsafe_inputs_or_unknown_entries_fail_before_initializers" = "初始化前拒绝借用、导入和无效入口"
+"coroutines::user_functions_shadow_scheduler_names" = "用户函数优先于同名协程操作"

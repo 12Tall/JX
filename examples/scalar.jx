@@ -1,0 +1,8 @@
+// The VM, the scalar JIT and the standalone JX backend share this sample.
+fn add(a: i32, b: i32): i32 { return a + b }
+fn select(ok: bool, x: i32): i32 {
+    if ok { return x }
+    return 2147483647 + x
+}
+const answer = add(20, 22)
+print(select(answer == 42, answer))

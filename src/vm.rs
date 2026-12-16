@@ -1,5 +1,6 @@
 //! Stack bytecode for the interpreter. JX calls use explicit frames, not the Rust call stack.
 mod cleanup;
+mod coroutines;
 mod dispatch;
 pub(crate) mod loan;
 mod named;
@@ -1023,6 +1024,7 @@ fn read_only_import(name: &str, pos: Pos) -> crate::lexer::Error {
 }
 
 struct Function {
+    jit: Option<crate::machine::Leaf>,
     names: Vec<String>,
     params: Vec<Type>,
     // Leading dynamic parameters never require conversion or array constraints.
@@ -1187,6 +1189,7 @@ impl Methods {
 }
 
 pub struct Vm {
+    jit: Option<Rc<crate::machine::Jit>>,
     modules: Vec<Namespace>,
     // Indexed by nominal identity, not by the caller's spelling or imports.
     methods: HashMap<StructId, Methods>,
@@ -1199,6 +1202,7 @@ pub struct Vm {
 impl Default for Vm {
     fn default() -> Self {
         Self {
+            jit: None,
             modules: vec![Namespace::new("<eval>".into())],
             methods: HashMap::new(),
             globals: vec![Globals::new()],
@@ -1223,6 +1227,13 @@ struct Frame<'a> {
 }
 
 impl Vm {
+    pub fn with_jit(stats: Rc<crate::machine::Jit>) -> Self {
+        Self {
+            jit: Some(stats),
+            ..Self::default()
+        }
+    }
+
     fn run(
         &mut self,
         module: usize,
@@ -1265,27 +1276,23 @@ struct Runtime<'a> {
     globals: &'a mut [Globals],
     next_run: usize,
 }
-impl Runtime<'_> {
-    fn run_code(
+impl<'vm> Runtime<'vm> {
+    fn resume<'a>(
         &mut self,
-        module: usize,
-        code: &Code,
+        frames: coroutines::Frames<'a>,
         active: &mut usize,
         out: &mut impl Write,
         undo: &mut ArrayConstraintUndo,
         execution: &mut cleanup::Execution,
-    ) -> Result<()> {
-        let mut frame = Frame {
-            code,
-            module,
-            source: module,
-            pc: 0,
-            base: 0,
-            cursor_base: 0,
-            result: &Type::Dynamic,
-            deferred_return: None,
-        };
-        let mut callers = Vec::new();
+    ) -> Result<Option<coroutines::Pause<'a>>>
+    where
+        'vm: 'a,
+    {
+        let coroutines::Frames {
+            mut frame,
+            mut callers,
+            cooperative,
+        } = frames;
         // Preserve live locals and iterators across error unwinding. A lease
         // held by either can still be observed by a pending cleanup.
         while let Some((pos, op)) = frame.code.get(frame.pc) {
@@ -1582,6 +1589,11 @@ impl Runtime<'_> {
                         *argc,
                     );
                 }
+                Op::EnterGroup(_) if cooperative => {
+                    return Err(
+                        pos.error("native parallel groups cannot span coroutine suspension")
+                    );
+                }
                 Op::EnterGroup(fast) => execution.register(
                     frame.module,
                     false,
@@ -1645,6 +1657,20 @@ impl Runtime<'_> {
                         // in a later REPL submission. Never cache a transient binding.
                         let namespace = &self.modules[frame.module];
                         let name = &site.name;
+                        if cooperative
+                            && !namespace.contains(name)
+                            && let Some(request) = coroutines::request(site, stack, *pos)?
+                        {
+                            return Ok(Some(coroutines::Pause {
+                                frames: coroutines::Frames {
+                                    frame,
+                                    callers,
+                                    cooperative,
+                                },
+                                request,
+                                pos: *pos,
+                            }));
+                        }
                         if name == "#String" || (name == "String" && !namespace.contains(name)) {
                             if site.named.is_some() {
                                 return Err(pos.error("String does not accept named arguments"));
@@ -1730,6 +1756,15 @@ impl Runtime<'_> {
                         }
                         pc
                     };
+                    if site.named.is_none()
+                        && let Some(leaf) = &f.jit
+                        && let Some(value) = leaf.call(&stack[base..])
+                    {
+                        let value = value.inspect_err(|_| *active = module)?;
+                        stack.truncate(base);
+                        stack.push(value);
+                        continue;
+                    }
                     if site.tail {
                         // A conversion bridge may need this frame's result
                         // check but never its locals. End leases independently
@@ -1776,7 +1811,7 @@ impl Runtime<'_> {
         debug_assert!(
             callers.is_empty() && execution.stack.is_empty() && execution.cursors.is_empty()
         );
-        Ok(())
+        Ok(None)
     }
 }
 
@@ -2027,8 +2062,13 @@ impl Vm {
                         namespace.functions.insert(name, slot);
                     }
                     let first_typed = params.iter().take_while(|p| p.ty == Type::Dynamic).count();
+                    let jit = self
+                        .jit
+                        .as_ref()
+                        .and_then(|jit| jit.compile(&params, &result, &body, pos));
                     let (names, params) = params.into_iter().map(|p| (p.name, p.ty)).unzip();
                     namespace.bodies.push(Function {
+                        jit,
                         names,
                         first_typed,
                         patterned,

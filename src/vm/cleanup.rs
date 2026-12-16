@@ -60,7 +60,17 @@ impl Execution {
         out: &mut impl Write,
         undo: &mut ArrayConstraintUndo,
     ) -> Result<()> {
-        let result = vm.run_code(module, code, active, out, undo, &mut self);
+        let result = vm
+            .resume(
+                coroutines::Frames::new(module, code, false),
+                active,
+                out,
+                undo,
+                &mut self,
+            )
+            .map(|pause| {
+                debug_assert!(pause.is_none());
+            });
         if result.is_err() {
             // Keep the original error and its defining module. A failing
             // cleanup must neither mask it nor skip the next registration.
@@ -70,7 +80,7 @@ impl Execution {
         result
     }
 
-    fn unwind(
+    pub(super) fn unwind(
         &mut self,
         mark: usize,
         vm: &mut Runtime,

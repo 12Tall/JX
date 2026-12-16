@@ -1,0 +1,103 @@
+use super::*;
+
+fn tasks(case: &str, source: &str, names: &[&str]) -> Output {
+    let p = Project::new(case);
+    p.write("main.jx", source);
+    let mut args = vec!["run", "main.jx", "--coroutines"];
+    args.extend(names);
+    p.jx(&args)
+}
+
+#[test]
+fn nested_vm_frames_resume_and_waiters_observe_cleanup() {
+    let example = include_str!("../../examples/coroutines.jx");
+    assert_eq!(
+        success(tasks("co-example", example, &["producer", "consumer"])),
+        "producing\nwaiting\nproduced\n42\n"
+    );
+}
+
+#[test]
+fn fifo_preserves_loops_and_wakes_each_waiter_once() {
+    let source = r#"
+fn a() {for n in 0..3 { print(n); yieldNow() }; return 0}
+fn b() {for n in 0..3 { print(n+10); yieldNow() }; return 0}
+fn c() {awaitTask(1); print(100); awaitTask(0); print(101); return 0}
+"#;
+    assert_eq!(
+        success(tasks("co-fifo", source, &["a", "b", "c", "c"])),
+        "0\n10\n1\n11\n2\n12\n100\n100\n101\n101\n"
+    );
+}
+
+#[test]
+fn group_cancellation_unwinds_sleeping_tasks_without_resuming_them() {
+    let source = r#"
+fn a() {defer print("a"); errdefer print("error"); awaitTask(1); print(99); return 0}
+fn b() {defer print("b"); cancelTasks(); print(98); return 0}
+"#;
+    let out = tasks("co-cancel", source, &["a", "b"]);
+    assert_eq!(out.stdout, b"b\nerror\na\n");
+    failure(out, "coroutine group cancelled");
+}
+
+#[test]
+fn errors_win_over_cleanup_failures_and_completed_tasks_stay_complete() {
+    let source = r#"
+fn bad() {return 2147483647 + 1}
+fn a() {errdefer print("never"); defer print("finished"); return 0}
+fn b() {defer bad(); yieldNow(); return 0}
+fn c() {defer print("failed"); awaitTask(9); return 0}
+"#;
+    let out = tasks("co-fail", source, &["a", "b", "c"]);
+    assert_eq!(out.stdout, b"finished\nfailed\n");
+    failure(out, "invalid coroutine index");
+}
+
+#[test]
+fn required_cycles_report_the_closing_edge_and_stop_the_queue() {
+    let s =
+        "fn a(){awaitTask(1);return 1}\nfn b(){awaitTask(0);return 2}\nfn c(){print(99);return 0}";
+    let out = tasks("co-cycle", s, &["a", "b", "c"]);
+    assert!(out.stdout.is_empty());
+    failure(out, "coroutine dependency deadlock: [1, 0, 1]");
+    failure(
+        tasks("co-self", s, &["b"]),
+        "coroutine dependency deadlock: [0, 0]",
+    );
+}
+
+#[test]
+fn unsafe_inputs_or_unknown_entries_fail_before_initializers() {
+    for (tag, src, message) in [
+        ("co-unknown", "print(99)", "zero-argument"),
+        (
+            "co-param",
+            "print(99)\nfn a(x:i32){return x}",
+            "zero-argument",
+        ),
+        (
+            "co-lease",
+            "print(99)\nfn a(){let x=1;const p=&x;yieldNow();return 0}",
+            "without imports or borrows",
+        ),
+        (
+            "co-import",
+            "import {min} from \"std.math\"\nprint(99)\nfn a(){return 0}",
+            "without imports or borrows",
+        ),
+    ] {
+        let out = tasks(tag, src, &["a"]);
+        assert!(out.stdout.is_empty());
+        failure(out, message);
+    }
+}
+
+#[test]
+fn user_functions_shadow_scheduler_names() {
+    let source = "fn yieldNow(){print(4);return 0}\nfn a(){yieldNow();print(5);return 0}\nfn b(){print(6);return 0}";
+    assert_eq!(
+        success(tasks("co-shadow", source, &["a", "b"])),
+        "4\n5\n6\n"
+    );
+}

@@ -185,6 +185,14 @@ fn resolve_path(base: &Path, spec: &str) -> Result<PathBuf, String> {
 
 impl ModuleGraph {
     pub fn from_file(path: &Path) -> ModuleResult<Self> {
+        Self::file_graph(path, false)
+    }
+
+    pub fn coroutine_file(path: &Path) -> ModuleResult<Self> {
+        Self::file_graph(path, true)
+    }
+
+    fn file_graph(path: &Path, cooperative: bool) -> ModuleResult<Self> {
         let source = path.display().to_string();
         if !is_source_path(path) {
             return Err(ModuleError::at_start(&source, "expected a .jx file"));
@@ -200,7 +208,18 @@ impl ModuleGraph {
                 ),
             ));
         }
-        Self::load(Pending::file(canonical, source)?, None, |_| None)
+        let entry = Pending::file(canonical, source)?;
+        // Reject before loan lowering erases the lifetime information. This
+        // mode cannot yet prove a borrow is safe across a suspension point.
+        if cooperative
+            && (entry.module_loans || !entry.loan_functions.is_empty() || entry.imports.len() != 0)
+        {
+            return Err(ModuleError::at_start(
+                &entry.module.source,
+                "coroutines require a single module without imports or borrows",
+            ));
+        }
+        Self::load(entry, None, |_| None)
     }
 
     pub fn from_program<'a>(

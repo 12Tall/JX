@@ -1,6 +1,7 @@
 mod formatter;
 mod inheritance;
 mod lexer;
+mod machine;
 mod module;
 mod native;
 mod repl;
@@ -26,6 +27,9 @@ const USAGE: &str = "JX — Linux x86-64 MVP
   jx run FILE --check-safety     check before running; also available on build
   jx -e SOURCE                    evaluate JX source
   jx build FILE -o OUT [--aot=strict]  compile a static .jx subset (rustc + musl)
+  jx build FILE -o OUT --backend=jx    experimental scalar ELF without rustc or libc
+  jx run FILE --jit [--jit-stats]      compile supported scalar leaves in memory
+  jx run FILE --coroutines FN...       schedule named zero-argument VM functions
   jx fmt FILE [--write] [--interactive] [--fix] [--types] [--migrate] [--all]
                                   preview changes unless --write is given
   jx update [--check]             update JX and Bash completion, or only check for updates
@@ -54,14 +58,15 @@ _jx() {
                     words=strict
                     cur=${cur#=}
                 else
-                    words='--aot=strict --check-safety -o'
+                    words='--aot=strict --backend=jx --check-safety -o'
                     if (( COMP_CWORD == 2 )); then files=source; fi
                 fi
                 ;;
             run|check)
                 if (( COMP_CWORD == 2 )); then files=source
                 elif (( COMP_CWORD == 3 )); then
-                    if [[ ${COMP_WORDS[1]} == check ]]; then words=--explain; else words=--check-safety; fi
+                    if [[ ${COMP_WORDS[1]} == check ]]; then words=--explain; else words='--check-safety --jit --coroutines'; fi
+                elif [[ $prev == --jit ]]; then words=--jit-stats
                 fi
                 ;;
             fmt)
@@ -108,9 +113,11 @@ fn build(args: &[String]) -> Result<(), String> {
     let path = args.next().ok_or(USAGE)?;
     let mut output = None;
     let mut check = false;
+    let mut machine = false;
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--aot=strict" => {}
+            "--backend=jx" if !machine => machine = true,
             "--check-safety" if !check => check = true,
             "-o" if output.is_none() => {
                 output = Some(args.next().ok_or("missing output path after -o")?)
@@ -126,6 +133,9 @@ fn build(args: &[String]) -> Result<(), String> {
         safety::Analysis::new(false)
             .analyze(&graph)
             .map_err(|e| e.to_string())?;
+    }
+    if machine {
+        return machine::build(&graph, Path::new(output));
     }
     let code = native::generate(&graph).map_err(|e| e.to_string())?;
     native::build(&code, Path::new(output)).map_err(|e| format!("{output}: {e}"))
@@ -157,7 +167,28 @@ fn cli(args: &[String]) -> Result<(), String> {
             Ok(())
         }
         Some("build") => build(&args[1..]),
+        Some("run") if args.get(2).is_some_and(|s| s == "--coroutines") => {
+            Vm::run_coroutines(Path::new(&args[1]), &args[3..], &mut io::stdout().lock())
+                .map_err(|e| e.to_string())
+        }
         Some("check") => safety::check(&args[1..]),
+        Some("run")
+            if args.get(2).is_some_and(|s| s == "--jit")
+                && (args.len() == 3 || (args.len() == 4 && args[3] == "--jit-stats")) =>
+        {
+            let graph = ModuleGraph::from_file(Path::new(&args[1])).map_err(|e| e.to_string())?;
+            let stats = std::rc::Rc::new(machine::Jit::default());
+            let result =
+                Vm::with_jit(stats.clone()).execute_graph(graph, false, &mut io::stdout().lock());
+            if args.len() == 4 {
+                eprintln!(
+                    "jit: compiled={} calls={}",
+                    stats.compiled.get(),
+                    stats.calls.get()
+                );
+            }
+            result.map_err(|e| e.to_string())
+        }
         Some("run") if args.len() == 3 && args[2] == "--check-safety" => {
             let graph = ModuleGraph::from_file(Path::new(&args[1])).map_err(|e| e.to_string())?;
             Vm::default()
