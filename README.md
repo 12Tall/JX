@@ -11,7 +11,15 @@ JX 是一门独立的编程语言，面向系统工具、并发服务和计算�
 
 > **MVP · Linux x86-64**：当前源码只接受 `.jx` 源文件，可用交互式 REPL，并把静态子集编译为独立的 Linux 可执行文件。完整兼容 ECMAScript 或 Node.js 不是设计目标。
 
-**v0.1.9 源码预览**：标量 JIT 和独立 ELF 支持[局部赋值与区间循环](examples/scalar_loop.jx)。JIT 代码页直接使用 Linux 系统调用，宿主仍含 musl。[隔离协程](examples/isolated.jx)只允许窃取尚未开始的入口，不迁移运行中的 VM 帧。
+**v0.1.10 源码预览**：标量 JIT 和独立 ELF 新增[普通循环、跳转与直接自尾调用](examples/control_flow.jx)。`--jit-hot=N` 在第 N 次符合条件的调用时生成机器码，`--jit` 仍立即编译。
+
+```sh
+jx run examples/scalar_loop.jx --jit-hot=2 --jit-stats  # compiled=1 calls=2 cold=1 declined=0 bytes=4096
+jx run examples/control_flow.jx --jit --jit-stats        # 13、42；compiled=2 calls=2
+jx build examples/control_flow.jx --backend=jx -o flow && ./flow
+```
+
+**v0.1.9 新增**：标量 JIT 和独立 ELF 支持[局部赋值与区间循环](examples/scalar_loop.jx)。JIT 代码页直接使用 Linux 系统调用，宿主仍含 musl。[隔离协程](examples/isolated.jx)只允许窃取尚未开始的入口，不迁移运行中的 VM 帧。
 
 ```sh
 jx run examples/scalar_loop.jx --jit --jit-stats   # 45、0、0；compiled=1 calls=3
@@ -449,7 +457,10 @@ print(`坐标：${x}, ${height}`); // 坐标：7, 7
 
 ```sh
 python3 tools/benchmark.py --runs 12 --json target/benchmark.json
+python3 tools/benchmark_scalar.py --runs 5 --hot 32 --json target/scalar.json
 ```
+
+第二条命令单测[标量控制流](examples/bench/scalar_control.jx)，不计入下表或发布基准。`elf` 为自研 AOT，`rust` 为原严格 AOT，`jit` 和 `hot` 每轮核对机器码调用数。运行耗时含进程启动，构建时间与文件大小另列。
 
 [C 对照程序](examples/c/)覆盖下表全部 41 项。源文件与 JX 同名，但三个奇偶判断共用 `parity.c`，两个多模块入口分别对应 `orders.c` 和 `dispatch.c`。六个后台用例用 pthread 创建真实线程，按原顺序核对结果；任务依赖由互斥锁和条件变量协调，限时等待使用 Linux 的 `pthread_timedjoin_np`。这些程序对照计算和数据流，不复刻 JX 的完整运行时安全检查。
 
@@ -555,7 +566,7 @@ JSON 记录 `cc`、`cc_path`、`c_flags` 和每项的 `c_file`。`samples_ms` �
 
 当前用 Rust 和 musl 在 Linux x86-64 上构建 JX 宿主。[原生后端计划](docs/native-backend-plan.md)从可独立编译的标量函数起步，逐步扩大 JIT 和 AOT 共享后端的覆盖范围。
 
-[v0.1.9 计划与验收用例](docs/v0.1.9-plan.md)区分了原生后端、JIT 代码页管理与隔离任务的验证范围。
+[v0.1.10 计划与验收](docs/v0.1.10-plan.md)列出原生后端、热点计数和内存边界。挂起帧迁移与非阻塞 I/O 仅在测试构建中验证，不是命令行功能。
 
 随后逐步让 JX 宿主脱离 libc，用 JX 编译自身，并支持面向 Windows 等平台及其他 CPU 架构的交叉编译。
 

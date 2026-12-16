@@ -30,6 +30,14 @@ pub(super) struct Execution {
 }
 
 impl Execution {
+    #[cfg(all(test, target_os = "linux"))]
+    pub(super) fn only_stack(&self) -> bool {
+        self.pending.is_empty()
+            && self.depth == 0
+            && self.cursors.is_empty()
+            && self.named.pending.is_empty()
+    }
+
     pub fn register(&mut self, module: usize, on_error: bool, action: Action, argc: usize) {
         let arguments = self.stack.split_off(self.stack.len() - argc);
         self.pending.push(Pending {

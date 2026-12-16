@@ -49,6 +49,8 @@ pub(super) struct Function {
     pub ops: Vec<(Pos, Op)>,
 }
 
+type Incoming = Option<[u64; 4]>;
+
 impl Function {
     // Structured loops have one forward entry. At joins intersect all reachable
     // predecessors; a backedge must preserve everything known at its header.
@@ -56,7 +58,17 @@ impl Function {
         if self.params > 4 || self.params > self.slots.len() || self.slots.len() > 256 {
             return Err("invalid IR frame");
         }
-        let mut incoming = vec![None; self.ops.len() + 1];
+        let count = self.ops.len() + 1;
+        // Avoid a syscall for small functions. Larger control-flow tables have
+        // a bounded lifetime and are released before we allocate executable code.
+        if count <= 32 {
+            return self.verify_edges(&mut [None; 32][..count]);
+        }
+        super::memory::with_scratch(count, None, |table| self.verify_edges(table))
+            .ok_or("JX backend: IR scratch capacity exceeded or mapping failed")?
+    }
+
+    fn verify_edges(&self, incoming: &mut [Incoming]) -> std::result::Result<(), &'static str> {
         incoming[0] = Some([(1u64 << self.params) - 1, 0, 0, 0]);
         for (pc, (_, op)) in self.ops.iter().enumerate() {
             let mut live = incoming[pc];
@@ -160,6 +172,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn verifier_checks_the_real_end_on_both_sides_of_the_inline_limit() {
+        let pos = Pos { line: 1, col: 1 };
+        for count in [31, 32, 128] {
+            let mut f = Function::default();
+            for i in 0..count {
+                f.ops.push((pos, Op::Jump(i + 1)));
+            }
+            f.verify().unwrap();
+            f.ops[count - 1].1 = Op::Jump(count + 1);
+            assert_eq!(f.verify(), Err("invalid IR branch"));
+        }
+    }
+
+    #[test]
     fn loop_exit_cannot_read_a_body_only_definition() {
         let pos = Pos { line: 1, col: 1 };
         let flag = Slot(0, Kind::Bool);
@@ -209,19 +235,27 @@ struct Binding {
     mutable: bool,
 }
 
+#[derive(Default)]
+struct LoopJumps {
+    breaks: Vec<usize>,
+    continues: Vec<usize>,
+}
+
 struct Lower<'a> {
     functions: &'a Symbols,
     locals: HashMap<String, Option<Binding>>,
-    result: Option<Kind>,
+    current: Option<(&'a str, &'a Signature)>,
+    loops: Vec<LoopJumps>,
     f: Function,
 }
 
 impl<'a> Lower<'a> {
-    fn new(functions: &'a Symbols, result: Option<Kind>) -> Self {
+    fn new(functions: &'a Symbols, current: Option<(&'a str, &'a Signature)>) -> Self {
         Self {
             functions,
             locals: HashMap::new(),
-            result,
+            current,
+            loops: Vec::new(),
             f: Function::default(),
         }
     }
@@ -319,6 +353,73 @@ impl<'a> Lower<'a> {
             _ => Err(p.error("unsupported JX backend expression")),
         }
     }
+    // Both arms of a tail conditional terminate, so neither needs a merge slot.
+    fn tail(&mut self, pos: Pos, e: &Expr) -> Result<()> {
+        let (name, sig) = self
+            .current
+            .ok_or_else(|| pos.error("return outside function"))?;
+        match &e.kind {
+            E::Choose(test, yes, no) => {
+                let cond = self.expr(test)?.expect(Kind::Bool, test.pos)?;
+                let other = self.emit(e.pos, Op::Unless(cond, 0));
+                self.tail(pos, yes)?;
+                self.bind(other);
+                self.tail(pos, no)?;
+            }
+            E::Call(n, args) if n == name && !self.locals.contains_key(n) => {
+                if !args.named.is_empty() || args.values.len() != sig.args.len() {
+                    return Err(e
+                        .pos
+                        .error("JX backend: expected exact positional arguments"));
+                }
+                // Evaluate against the old frame before writing *any* parameter.
+                // Bare names may alias the destination slots, e.g. swap(n-1,b,a).
+                let mut next = Vec::new();
+                for (arg, ty) in args.values.iter().zip(&sig.args) {
+                    let value = self.expr(arg)?.expect(*ty, arg.pos)?;
+                    next.push(if value.0 < self.f.params {
+                        self.snapshot(value, arg.pos)?
+                    } else {
+                        value
+                    });
+                }
+                for (i, value) in next.into_iter().enumerate() {
+                    self.emit(e.pos, Op::Copy(Slot(i, value.1), value));
+                }
+                // Label zero follows the prologue and the incoming register spills.
+                self.emit(e.pos, Op::Jump(0));
+            }
+            _ => {
+                let value = self.expr(e)?.expect(sig.result, pos)?;
+                self.emit(pos, Op::Return(value));
+            }
+        }
+        Ok(())
+    }
+
+    fn loop_body(&mut self, body: &[Stmt]) -> Result<Vec<usize>> {
+        self.loops.push(LoopJumps::default());
+        self.block(body)?;
+        let jumps = self.loops.pop().unwrap();
+        for jump in jumps.continues {
+            self.bind(jump);
+        }
+        Ok(jumps.breaks)
+    }
+
+    fn finish_loop(&mut self, pos: Pos, head: usize, exit: usize, breaks: Vec<usize>) {
+        self.emit(pos, Op::Jump(head));
+        self.bind(exit);
+        for jump in breaks {
+            self.bind(jump);
+        }
+    }
+
+    fn condition(&mut self, test: &Expr) -> Result<usize> {
+        let flag = self.expr(test)?.expect(Kind::Bool, test.pos)?;
+        Ok(self.emit(test.pos, Op::Unless(flag, 0)))
+    }
+
     fn range(&mut self, pos: Pos, start: &Expr, end: &Expr, body: &[Stmt]) -> Result<()> {
         // Freeze both endpoints before entering the body. Neither writes to the
         // induction variable nor changes to an outer bound affect this cursor.
@@ -338,7 +439,7 @@ impl<'a> Lower<'a> {
                 mutable: false,
             }),
         );
-        self.block(body)?;
+        let breaks = self.loop_body(body)?;
         if let Some(previous) = item {
             self.locals.insert("#item".into(), previous);
         } else {
@@ -346,12 +447,16 @@ impl<'a> Lower<'a> {
         }
         // The strict comparison guarantees cursor < limit <= i32::MAX.
         self.emit(pos, Op::Binary(cursor, "+", cursor, one));
-        self.emit(pos, Op::Jump(head));
-        self.bind(exit);
+        self.finish_loop(pos, head, exit, breaks);
         Ok(())
     }
     fn block(&mut self, body: &[Stmt]) -> Result<bool> {
         let outer = self.locals.clone();
+        let returns = self.statements(body)?;
+        self.locals = outer;
+        Ok(returns)
+    }
+    fn statements(&mut self, body: &[Stmt]) -> Result<bool> {
         for stmt in body {
             if let S::Define(param, _, _) = &stmt.kind {
                 self.locals.insert(param.name.clone(), None);
@@ -397,15 +502,54 @@ impl<'a> Lower<'a> {
                 } => {
                     self.range(p, source, end, body)?;
                 }
+                S::While(test, body) => {
+                    let head = self.f.ops.len();
+                    let exit = self.condition(test)?;
+                    let breaks = self.loop_body(body)?;
+                    self.finish_loop(p, head, exit, breaks);
+                }
+                S::DoWhile(test, body) => {
+                    let head = self.f.ops.len();
+                    let breaks = self.loop_body(body)?;
+                    let exit = self.condition(test)?;
+                    self.finish_loop(p, head, exit, breaks);
+                }
+                S::For {
+                    init,
+                    test,
+                    step,
+                    body,
+                } => {
+                    let outer = self.locals.clone();
+                    if let Some(init) = init.as_deref() {
+                        self.statements(std::slice::from_ref(init))?;
+                    }
+                    let head = self.f.ops.len();
+                    let exit = self.condition(test)?;
+                    let breaks = self.loop_body(body)?;
+                    if let Some(step) = step.as_deref() {
+                        self.statements(std::slice::from_ref(step))?;
+                    }
+                    self.finish_loop(p, head, exit, breaks);
+                    self.locals = outer;
+                }
+                S::Break | S::Continue => {
+                    let jump = self.emit(p, Op::Jump(0));
+                    let target = self
+                        .loops
+                        .last_mut()
+                        .ok_or_else(|| p.error("jump outside loop"))?;
+                    if matches!(stmt.kind, S::Break) {
+                        target.breaks.push(jump);
+                    } else {
+                        target.continues.push(jump);
+                    }
+                }
                 S::Return(e) => {
-                    let ty = self
-                        .result
-                        .ok_or_else(|| p.error("return outside function"))?;
-                    let value = self.expr(e)?.expect(ty, p)?;
-                    self.emit(p, Op::Return(value));
+                    self.tail(p, e)?;
                     returns = true;
                 }
-                S::Print(args) if self.result.is_none() && args.len() == 1 => {
+                S::Print(args) if self.current.is_none() && args.len() == 1 => {
                     let value = self.expr(&args[0])?.expect(Kind::Int, p)?;
                     self.emit(p, Op::Print(value));
                 }
@@ -420,23 +564,23 @@ impl<'a> Lower<'a> {
                     self.bind(end);
                     returns |= a && b;
                 }
-                S::Function(..) if self.result.is_none() => (),
+                S::Function(..) if self.current.is_none() => (),
                 _ => return Err(p.error("unsupported JX backend statement")),
             }
         }
-        self.locals = outer;
         Ok(returns)
     }
 }
 
 fn lower(
     symbols: &Symbols,
+    name: &str,
     sig: &Signature,
     params: &[Param],
     body: &[Stmt],
     pos: Pos,
 ) -> Result<Function> {
-    let mut lower = Lower::new(symbols, Some(sig.result));
+    let mut lower = Lower::new(symbols, Some((name, sig)));
     for (p, ty) in params.iter().zip(&sig.args) {
         let slot = lower.slot(*ty, p.pos)?;
         lower.locals.insert(
@@ -448,15 +592,27 @@ fn lower(
         );
     }
     lower.f.params = params.len();
-    if !lower.block(body)? {
+    if !lower.block(body)?
+        || !lower
+            .f
+            .ops
+            .iter()
+            .any(|(_, op)| matches!(op, Op::Return(_)))
+    {
         return Err(pos.error("JX backend requires a return on every path"));
     }
     Ok(lower.f)
 }
 
-pub(super) fn leaf(params: &[Param], result: &Type, body: &[Stmt], pos: Pos) -> Result<Function> {
+pub(super) fn leaf(
+    name: &str,
+    params: &[Param],
+    result: &Type,
+    body: &[Stmt],
+    pos: Pos,
+) -> Result<Function> {
     let sig = signature(0, params, result, pos)?;
-    lower(&Symbols::new(), &sig, params, body, pos)
+    lower(&Symbols::new(), name, &sig, params, body, pos)
 }
 
 pub(super) fn program(body: &[Stmt]) -> Result<Vec<Function>> {
@@ -477,10 +633,10 @@ pub(super) fn program(body: &[Stmt]) -> Result<Vec<Function>> {
     let mut functions = vec![main.f];
     for stmt in body {
         if let S::Function(n, params, _, stmts) = &stmt.kind {
-            functions.push(lower(&symbols, &symbols[n], params, stmts, stmt.pos)?);
+            functions.push(lower(&symbols, n, &symbols[n], params, stmts, stmt.pos)?);
         }
     }
-    // Bound native stack usage: no recursive call graphs in this first subset.
+    // Self tail calls are now jumps. Still reject every remaining call cycle.
     fn visit(id: usize, functions: &[Function], state: &mut [u8]) -> Result<()> {
         state[id] = 1;
         for (pos, op) in &functions[id].ops {

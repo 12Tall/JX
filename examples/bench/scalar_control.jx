@@ -1,0 +1,15 @@
+fn advance(x:i32):i32 {
+    for (let i = 0; i < 32; i += 1) {
+        x = 3 * x + 1
+        while x >= 32749 { x -= 32749 }
+    }
+    return x
+}
+
+let state:i32 = 1
+let checksum:i32 = 0
+for i in 0..32768 {
+    state = advance(state)
+    checksum += state
+}
+print(checksum)

@@ -208,12 +208,162 @@ fn scalar_range_reports_the_first_overflow_without_replay() {
 }
 
 #[test]
+fn loop_jumps_target_the_innermost_step_or_condition() {
+    compare_scalar(
+        "loop-jumps",
+        r#"
+fn loops(n:i32):i32 {
+    let i = 20
+    let value = 0
+    for (let i=0; i<n; i+=1) {
+        if i == 1 {continue}
+        if i == 4 {break}
+        for j in 0..5 {
+            if j == 1 {continue}
+            if j == 3 {break}
+            value += j
+        }
+    }
+    while n > 0 {
+        n -= 1
+        if n > 2 {continue}
+        if n == 0 {break}
+        value += 1
+    }
+    do { value += 1; continue } while (false);
+    for (;;) { break }
+    return i + value
+}
+print(loops(0))
+print(loops(6))
+"#,
+        "21\n29\n",
+        2,
+    );
+}
+
+#[test]
+fn continue_checks_step_overflow_but_break_skips_it() {
+    let p = Project::new("loop-step-error");
+    let vm = p.run("fn f(stop:bool):i32 {\nfor (let i=2147483647; true; i=i+1) {\nif stop {break}\ncontinue\n}\nreturn 42\n}\nprint(f(true))\nprint(f(false))");
+    success(compile(&p));
+    let native = jit(&p);
+    assert!(native.stderr.starts_with(b"jit: compiled=1 calls=2\n"));
+    for out in [vm, native, p.app()] {
+        assert_eq!(out.status.code(), Some(1));
+        assert_eq!(out.stdout, b"42\n");
+        failure(out, "2:33: i32 overflow");
+    }
+}
+
+#[test]
+fn self_tail_calls_reuse_the_frame_and_swap_old_parameters() {
+    let p = Project::new("tail-swap");
+    let src = include_str!("../../examples/control_flow.jx");
+    let expected = "13\n42\n";
+    assert_eq!(success(p.run(src)), expected);
+    let out = jit(&p);
+    assert!(out.status.success());
+    assert_eq!(out.stdout, expected.as_bytes());
+    assert_eq!(out.stderr, b"jit: compiled=2 calls=2\n");
+    success(compile(&p));
+    fs::remove_file(p.0.join("main.jx")).unwrap();
+    assert_eq!(success(p.app()), expected);
+}
+
+#[test]
+fn tail_arguments_use_old_locals_and_fail_in_source_order() {
+    let p = Project::new("tail-errors");
+    let src = "fn f(n:i32, a:i32, b:i32):i32 {\nlet v = a+1\nif n==0 {return v}\nreturn f(n-1, b+1, b*2)\n}\nprint(f(2,1,2))\nprint(f(1,2,2147483647))";
+    let vm = p.run(src);
+    success(compile(&p));
+    let native = jit(&p);
+    assert!(native.stderr.starts_with(b"jit: compiled=1 calls=2\n"));
+    for out in [vm, native, p.app()] {
+        assert_eq!(out.stdout, b"6\n");
+        failure(out, "4:16: i32 overflow");
+    }
+}
+
+#[test]
+fn hot_jit_counts_each_definition_and_reuses_only_its_own_code() {
+    let p = Project::new("jit-hot");
+    p.write("dep.jx", "export fn f(x:i32):i32 {return x+10}");
+    p.write("main.jx", "import {f as other} from './dep'\nfn f(x:i32):i32 {return x+1}\nprint(f(1))\nprint(other(1))\nprint(f(3))\nprint(f(4))");
+    for (flag, stats) in [
+        (
+            "--jit-hot=5",
+            "compiled=0 calls=0 cold=4 declined=0 bytes=0",
+        ),
+        (
+            "--jit-hot=2",
+            "compiled=1 calls=2 cold=2 declined=0 bytes=4096",
+        ),
+        (
+            "--jit-hot=1",
+            "compiled=2 calls=4 cold=0 declined=0 bytes=8192",
+        ),
+    ] {
+        let out = isolated(&p, &["run", "main.jx", flag, "--jit-stats"]);
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(out.stdout, b"2\n11\n4\n5\n");
+        assert_eq!(out.stderr, format!("jit: {stats}\n").as_bytes());
+    }
+    for flag in ["--jit-hot=0", "--jit-hot=-1", "--jit-hot=", "--jit-hot=x"] {
+        failure(
+            isolated(&p, &["run", "main.jx", flag]),
+            "positive call count",
+        );
+    }
+}
+
+#[test]
+fn hot_jit_does_not_retry_a_compiled_error() {
+    let p = Project::new("jit-hot-error");
+    let vm = p.run("fn add(x:i32):i32 {return x+1}\nprint(add(1))\nprint(add(2147483647))");
+    let hot = isolated(&p, &["run", "main.jx", "--jit-hot=2", "--jit-stats"]);
+    assert_eq!(hot.status.code(), Some(1));
+    assert_eq!(hot.stdout, b"2\n");
+    let error = hot
+        .stderr
+        .strip_prefix(b"jit: compiled=1 calls=1 cold=1 declined=0 bytes=4096\n")
+        .unwrap();
+    assert_eq!(error, vm.stderr);
+    failure(vm, "i32 overflow");
+}
+
+#[test]
+fn hot_jit_limits_executable_bytes_and_remembers_declined_definitions() {
+    let p = Project::new("jit-hot-cap");
+    let mut source = String::new();
+    let body = "x=x+1;".repeat(120);
+    for i in 0..129 {
+        source.push_str(&format!(
+            "fn f{i}(x:i32):i32 {{{body}return x}}\nprint(f{i}(0))\n"
+        ));
+    }
+    source.push_str("print(f128(0))\nprint(f0(0))");
+    p.write("main.jx", &source);
+    let out = isolated(&p, &["run", "main.jx", "--jit-hot=1", "--jit-stats"]);
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(out.stdout, "120\n".repeat(131).as_bytes());
+    assert_eq!(
+        out.stderr,
+        b"jit: compiled=128 calls=129 cold=0 declined=1 bytes=1048576\n"
+    );
+}
+
+#[test]
 fn strict_backend_refuses_unsupported_sources_and_never_replaces_output() {
     let p = Project::new("jx-scalar-refusal");
     for source in [
         "print(1.25)",
         "print(unknown)",
         "fn f(x:i32):i32 {return f(x)}\nprint(f(1))",
+        "fn f(x:i32):i32 {return x==0 ? 0 : f(x-1)+1}\nprint(f(1))",
+        "fn f(x:i32):i32 {return g(x)}\nfn g(x:i32):i32 {return f(x)}\nprint(f(1))",
+        "fn f(x:i32):i32 {let f=1;return x==0 ? 0 : f(x-1)}\nprint(f(1))",
+        "fn f(x:i32):i32 {for(let i=0;i<x;i+=1){};return i}\nprint(f(2))",
         "fn f(x:i32):i32 {return x}\nprint(f(true))",
         "fn f(x:i32):i32 {if x>0 {return x}}\nprint(f(0))",
     ] {

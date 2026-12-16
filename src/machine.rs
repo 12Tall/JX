@@ -7,7 +7,7 @@ use crate::lexer::Pos;
 use crate::module::{ModuleError, ModuleGraph};
 use crate::syntax::{Param, Stmt};
 use crate::value::{Type, Value};
-use std::cell::Cell;
+use std::cell::{Cell, OnceCell};
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::os::unix::fs::OpenOptionsExt;
@@ -85,46 +85,117 @@ pub fn build(graph: &ModuleGraph, output: &Path) -> Result<(), String> {
     publish(output, &elf(&code)).map_err(|e| format!("{}: {e}", output.display()))
 }
 
+const PAGE_SIZE: usize = 4096;
+const MAX_SCRATCH: usize = 8 * 1024 * 1024;
+const MAX_COMPILED: usize = 256;
+const HOT_CODE_BYTES: usize = 1024 * 1024;
+
 #[derive(Default)]
 pub struct Jit {
+    threshold: usize,
     pub compiled: Cell<usize>,
     pub calls: Cell<usize>,
+    pub cold: Cell<usize>,
+    pub declined: Cell<usize>,
+    pub bytes: Cell<usize>,
+}
+
+struct Native {
+    page: Page,
+    errors: Vec<Pos>,
 }
 
 pub struct Leaf {
-    page: Page,
-    errors: Vec<Pos>,
+    // Per definition, not per spelling. Cache a failed attempt as well, so a
+    // rejected mapping or a full cache never triggers a retry on each call.
+    native: OnceCell<Option<Native>>,
+    pending: Cell<Option<Box<ir::Function>>>,
+    remaining: Cell<usize>,
     args: Vec<Type>,
     boolean: bool,
     stats: Rc<Jit>,
 }
 
 impl Jit {
-    pub fn compile(
+    pub fn new(threshold: usize) -> Self {
+        Self {
+            threshold,
+            ..Self::default()
+        }
+    }
+
+    fn install(&self, function: &ir::Function) -> Option<Native> {
+        if self.compiled.get() >= MAX_COMPILED {
+            return None;
+        }
+        let code = x64::Code::leaf(function).ok()?;
+        let size = code.bytes.len().checked_next_multiple_of(PAGE_SIZE)?;
+        let total = self.bytes.get().checked_add(size)?;
+        if self.threshold != 0 && total > HOT_CODE_BYTES {
+            return None;
+        }
+        let page = Page::new(&code.bytes)?;
+        self.bytes.set(total);
+        self.compiled.set(self.compiled.get() + 1);
+        Some(Native {
+            page,
+            errors: code.errors,
+        })
+    }
+
+    pub fn prepare(
         self: &Rc<Self>,
+        name: &str,
         params: &[Param],
         result: &Type,
         body: &[Stmt],
         pos: Pos,
-    ) -> Option<Leaf> {
-        if self.compiled.get() >= 256 {
+    ) -> Option<Box<Leaf>> {
+        if self.threshold == 0 && self.compiled.get() >= MAX_COMPILED {
             return None;
         }
-        let function = ir::leaf(params, result, body, pos).ok()?;
-        let code = x64::Code::leaf(&function).ok()?;
-        let page = Page::new(&code.bytes)?;
-        self.compiled.set(self.compiled.get() + 1);
-        Some(Leaf {
-            page,
-            errors: code.errors,
+        let function = ir::leaf(name, params, result, body, pos).ok()?;
+        let (native, pending) = if self.threshold == 0 {
+            (OnceCell::from(Some(self.install(&function)?)), None)
+        } else {
+            (OnceCell::new(), Some(Box::new(function)))
+        };
+        Some(Box::new(Leaf {
+            native,
+            pending: Cell::new(pending),
+            remaining: Cell::new(self.threshold.saturating_sub(1)),
             args: params.iter().map(|p| p.ty.clone()).collect(),
             boolean: *result == Type::Bool,
             stats: self.clone(),
-        })
+        }))
     }
 }
 
 impl Leaf {
+    fn entry(&self) -> Option<&Native> {
+        if let Some(code) = self.native.get() {
+            return code.as_ref();
+        }
+        let left = self.remaining.get();
+        if left != 0 {
+            self.remaining.set(left - 1);
+            self.stats.cold.set(self.stats.cold.get().saturating_add(1));
+            return None;
+        }
+        self.native
+            .get_or_init(|| {
+                let ir = self.pending.take()?;
+                let code = self.stats.install(&ir);
+                if code.is_none() {
+                    self.stats
+                        .declined
+                        .set(self.stats.declined.get().saturating_add(1));
+                }
+                code
+            })
+            .as_ref()
+    }
+
     // Only unconverted entry failures may fall back. A compiled overflow is a
     // language error at its original source position, never a request to replay.
     pub fn call(&self, values: &[Value]) -> Option<crate::lexer::Result<Value>> {
@@ -139,13 +210,14 @@ impl Leaf {
                 _ => return None,
             };
         }
+        let native = self.entry()?;
         self.stats
             .calls
             .set(self.stats.calls.get().saturating_add(1));
-        let raw = self.page.run(args);
+        let raw = native.page.run(args);
         let error = (raw >> 32) as usize;
         Some(if error != 0 {
-            Err(self.errors[error - 1].error("i32 overflow"))
+            Err(native.errors[error - 1].error("i32 overflow"))
         } else if self.boolean {
             Ok(Value::Bool(raw != 0))
         } else {
@@ -158,9 +230,9 @@ impl Leaf {
 // compiler or linker is involved. The mapping is never writable and executable.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod memory {
+    use super::PAGE_SIZE;
     use std::arch::asm;
 
-    const PAGE_SIZE: usize = 4096;
     const MMAP: usize = 9;
     const MPROTECT: usize = 10;
     const MUNMAP: usize = 11;
@@ -182,13 +254,13 @@ mod memory {
         }
         result
     }
-    pub(super) struct Page {
+    struct Mapping {
         ptr: *mut u8,
         len: usize,
     }
-    impl Page {
-        pub(super) fn new(bytes: &[u8]) -> Option<Self> {
-            let len = bytes.len().checked_next_multiple_of(PAGE_SIZE)?;
+    impl Mapping {
+        fn allocate(size: usize) -> Option<Self> {
+            let len = size.checked_next_multiple_of(PAGE_SIZE)?;
             if len == 0 || len > isize::MAX as usize {
                 return None;
             }
@@ -203,27 +275,60 @@ mod memory {
             if ptr.is_null() {
                 return None;
             }
-            // SAFETY: the new mapping is unique, RW and exactly len bytes long.
+            Some(page)
+        }
+    }
+
+    // One bounded region per verifier invocation. Only an initialized slice
+    // can escape to the callback; it cannot outlive the mapping or become RX.
+    pub(super) fn with_scratch<T: Copy, R>(
+        count: usize,
+        value: T,
+        use_slice: impl FnOnce(&mut [T]) -> R,
+    ) -> Option<R> {
+        let layout = std::alloc::Layout::array::<T>(count).ok()?;
+        if layout.align() > PAGE_SIZE || layout.size() > super::MAX_SCRATCH {
+            return None;
+        }
+        let data = Mapping::allocate(layout.size())?;
+        let ptr = data.ptr.cast::<T>();
+        // SAFETY: the anonymous mapping is page-aligned, private and RW.
+        // Layout checked count * size and alignment. Write before taking a
+        // reference; the empty/zero-sized case was rejected by allocate.
+        let items = unsafe {
+            for i in 0..count {
+                ptr.add(i).write(value);
+            }
+            std::slice::from_raw_parts_mut(ptr, count)
+        };
+        Some(use_slice(items))
+    }
+
+    pub(super) struct Page(Mapping);
+    impl Page {
+        pub(super) fn new(bytes: &[u8]) -> Option<Self> {
+            let data = Mapping::allocate(bytes.len())?;
+            // SAFETY: this unique mapping remains RW until the copy completes.
             unsafe {
-                std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr, bytes.len());
-                if mapping(MPROTECT, ptr, len, RX) != 0 {
+                std::ptr::copy_nonoverlapping(bytes.as_ptr(), data.ptr, bytes.len());
+                if mapping(MPROTECT, data.ptr, data.len, RX) != 0 {
                     return None;
                 }
             }
-            Some(page)
+            Some(Self(data))
         }
         pub(super) fn run(&self, args: [i32; 4]) -> u64 {
             // SAFETY: only x64::Code::leaf supplies these RX bytes. Each entry
             // follows the scalar SysV ABI, has no calls, owns a bounded frame
             // and returns before the borrowed mapping can be unmapped.
             let entry: extern "C" fn(i32, i32, i32, i32) -> u64 =
-                unsafe { std::mem::transmute(self.ptr) };
+                unsafe { std::mem::transmute(self.0.ptr) };
             entry(args[0], args[1], args[2], args[3])
         }
     }
-    impl Drop for Page {
+    impl Drop for Mapping {
         fn drop(&mut self) {
-            // SAFETY: Page owns the successful mmap and cannot be cloned.
+            // SAFETY: Mapping owns the successful mmap and cannot be cloned.
             unsafe {
                 mapping(MUNMAP, self.ptr, self.len, 0);
             }
@@ -232,6 +337,20 @@ mod memory {
 }
 #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
 mod memory {
+    pub(super) fn with_scratch<T: Copy, R>(
+        count: usize,
+        value: T,
+        use_slice: impl FnOnce(&mut [T]) -> R,
+    ) -> Option<R> {
+        let size = std::alloc::Layout::array::<T>(count).ok()?.size();
+        if size == 0 || size > super::MAX_SCRATCH {
+            return None;
+        }
+        let mut values = Vec::new();
+        values.try_reserve_exact(count).ok()?;
+        values.resize(count, value);
+        Some(use_slice(&mut values))
+    }
     pub(super) struct Page;
     impl Page {
         pub(super) fn new(_: &[u8]) -> Option<Self> {
@@ -243,3 +362,30 @@ mod memory {
     }
 }
 use memory::Page;
+
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+mod memory_tests {
+    use super::{MAX_SCRATCH, PAGE_SIZE, memory::with_scratch};
+
+    #[test]
+    fn data_scratch_is_aligned_initialized_and_bounded() {
+        #[derive(Clone, Copy)]
+        #[repr(align(64))]
+        struct Line(u64);
+        let sum = with_scratch(130, Line(7), |items| {
+            assert_eq!(items.as_ptr() as usize % PAGE_SIZE, 0);
+            assert_eq!(items.len(), 130);
+            items[129].0 = 9;
+            items.iter().map(|v| v.0).sum::<u64>()
+        });
+        assert_eq!(sum, Some(129 * 7 + 9));
+        assert!(with_scratch(0, 1u8, |_| ()).is_none());
+        assert!(with_scratch(1, (), |_| ()).is_none());
+        assert!(with_scratch(usize::MAX, 1u64, |_| ()).is_none());
+        assert!(with_scratch(MAX_SCRATCH + 1, 1u8, |_| ()).is_none());
+        #[derive(Clone, Copy)]
+        #[repr(align(8192))]
+        struct OverAligned(u8);
+        assert!(with_scratch(1, OverAligned(1), |items| items[0].0).is_none());
+    }
+}

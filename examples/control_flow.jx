@@ -1,0 +1,16 @@
+fn count(n:i32):i32 {
+    let result = 0
+    for (let i = 0; i < n; i += 1) {
+        if i == 2 { continue }
+        if i == 6 { break }
+        result += i
+    }
+    return result
+}
+
+fn swap(n:i32, a:i32, b:i32):i32 {
+    return n == 0 ? a : swap(n - 1, b, a)
+}
+
+print(count(10))
+print(swap(100001, 20, 42))

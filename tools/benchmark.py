@@ -170,7 +170,7 @@ CASES = [
 ]
 
 
-def timed(command, expected):
+def timed(command, expected, *, expected_stderr=b""):
     # Popen.wait(timeout=...) can add milliseconds of polling to short runs.
     # On Linux, keep a deadline without polling the child during measurement.
     def expired(signum, frame):
@@ -185,7 +185,7 @@ def timed(command, expected):
     finally:
         signal.alarm(0)
         signal.signal(signal.SIGALRM, previous)
-    if result.returncode or result.stderr or result.stdout != expected.encode():
+    if result.returncode or result.stderr != expected_stderr or result.stdout != expected.encode():
         raise RuntimeError(
             f"{command} exited {result.returncode}: expected {expected!r}, "
             f"got {result.stdout!r}, stderr={result.stderr!r}"
@@ -193,7 +193,7 @@ def timed(command, expected):
     return ms
 
 
-def sample(commands, expected, runs, builds):
+def sample(commands, expected, runs, builds, *, stderr_by_name=None):
     # Round zero verifies every implementation and is not recorded.
     names = list(commands)
     samples = {name: [] for name in names}
@@ -206,7 +206,10 @@ def sample(commands, expected, runs, builds):
                 # Only remove the private temporary output of this compiler.
                 commands[name][0].unlink(missing_ok=True)
                 compile_ms = timed(builds[name], "")
-            elapsed = timed(commands[name], expected)
+            if stderr_by_name and name in stderr_by_name:
+                elapsed = timed(commands[name], expected, expected_stderr=stderr_by_name[name])
+            else:
+                elapsed = timed(commands[name], expected)
             if round_no:
                 samples[name].append(elapsed)
                 if name in builds:

@@ -2,6 +2,8 @@
 //! continuation back to the FIFO; no Rust stack, worker or borrowed pointer
 //! is captured. Each task keeps its own value stack and pending cleanups.
 mod isolated;
+#[cfg(all(test, target_os = "linux"))]
+mod probes;
 use super::*;
 use crate::module::FileSource;
 use std::collections::VecDeque;

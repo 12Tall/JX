@@ -29,6 +29,7 @@ const USAGE: &str = "JX — Linux x86-64 MVP
   jx build FILE -o OUT [--aot=strict]  compile a static .jx subset (rustc + musl)
   jx build FILE -o OUT --backend=jx    experimental scalar ELF without rustc or libc
   jx run FILE --jit [--jit-stats]      compile supported scalar leaves in memory
+  jx run FILE --jit-hot=N [--jit-stats]  compile each eligible function on call N
   jx run FILE --coroutines FN...       schedule named zero-argument VM functions
   jx run FILE --isolated=N [--task-stats] FN...  isolated VM workers (experimental)
   jx fmt FILE [--write] [--interactive] [--fix] [--types] [--migrate] [--all]
@@ -66,8 +67,8 @@ _jx() {
             run|check)
                 if (( COMP_CWORD == 2 )); then files=source
                 elif (( COMP_CWORD == 3 )); then
-                    if [[ ${COMP_WORDS[1]} == check ]]; then words=--explain; else words='--check-safety --jit --coroutines --isolated='; fi
-                elif [[ $prev == --jit ]]; then words=--jit-stats
+                    if [[ ${COMP_WORDS[1]} == check ]]; then words=--explain; else words='--check-safety --jit --jit-hot= --coroutines --isolated='; fi
+                elif [[ $prev == --jit || $prev == --jit-hot=* ]]; then words=--jit-stats
                 fi
                 ;;
             fmt)
@@ -190,19 +191,35 @@ fn cli(args: &[String]) -> Result<(), String> {
         }
         Some("check") => safety::check(&args[1..]),
         Some("run")
-            if args.get(2).is_some_and(|s| s == "--jit")
+            if args
+                .get(2)
+                .is_some_and(|s| s == "--jit" || s.starts_with("--jit-hot="))
                 && (args.len() == 3 || (args.len() == 4 && args[3] == "--jit-stats")) =>
         {
+            let threshold = match args[2].strip_prefix("--jit-hot=") {
+                None => 0,
+                Some(s) => s
+                    .parse::<std::num::NonZeroUsize>()
+                    .map_err(|_| "--jit-hot expects a positive call count")?
+                    .get(),
+            };
             let graph = ModuleGraph::from_file(Path::new(&args[1])).map_err(|e| e.to_string())?;
-            let stats = std::rc::Rc::new(machine::Jit::default());
+            let stats = std::rc::Rc::new(machine::Jit::new(threshold));
             let result =
                 Vm::with_jit(stats.clone()).execute_graph(graph, false, &mut io::stdout().lock());
             if args.len() == 4 {
-                eprintln!(
-                    "jit: compiled={} calls={}",
-                    stats.compiled.get(),
-                    stats.calls.get()
-                );
+                let compiled = stats.compiled.get();
+                let calls = stats.calls.get();
+                if threshold == 0 {
+                    eprintln!("jit: compiled={compiled} calls={calls}");
+                } else {
+                    eprintln!(
+                        "jit: compiled={compiled} calls={calls} cold={} declined={} bytes={}",
+                        stats.cold.get(),
+                        stats.declined.get(),
+                        stats.bytes.get()
+                    );
+                }
             }
             result.map_err(|e| e.to_string())
         }

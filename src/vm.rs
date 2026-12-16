@@ -1024,7 +1024,7 @@ fn read_only_import(name: &str, pos: Pos) -> crate::lexer::Error {
 }
 
 struct Function {
-    jit: Option<crate::machine::Leaf>,
+    jit: Option<Box<crate::machine::Leaf>>,
     names: Vec<String>,
     params: Vec<Type>,
     // Leading dynamic parameters never require conversion or array constraints.
@@ -2047,6 +2047,10 @@ impl Vm {
                         compiler.emit(pos, Op::Return(compiler.pending));
                     }
                     let slot = session.map_or(0, |s| s.bodies.len()) + namespace.bodies.len();
+                    let jit = self
+                        .jit
+                        .as_ref()
+                        .and_then(|jit| jit.prepare(&name, &params, &result, &body, pos));
                     // Methods share function bodies but are never free functions
                     // or module exports. The receiver determines the method table.
                     if let Some((class, method)) =
@@ -2062,10 +2066,6 @@ impl Vm {
                         namespace.functions.insert(name, slot);
                     }
                     let first_typed = params.iter().take_while(|p| p.ty == Type::Dynamic).count();
-                    let jit = self
-                        .jit
-                        .as_ref()
-                        .and_then(|jit| jit.compile(&params, &result, &body, pos));
                     let (names, params) = params.into_iter().map(|p| (p.name, p.ty)).unzip();
                     namespace.bodies.push(Function {
                         jit,

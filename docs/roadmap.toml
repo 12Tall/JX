@@ -396,3 +396,12 @@ import_aliases_preserve_live_bindings_types_and_read_only_access = "具名导入
 "coroutines::isolated_workers_publish_completion_only_after_cleanup" = "1、2、4 工作线程均在任务清理完成后通知等待者"
 "coroutines::isolated_wait_cycles_cancel_and_unwind_once_on_each_owner" = "隔离任务等待环和取消只清理一次，保留首错"
 "coroutines::isolated_rejects_shared_state_and_invalid_graphs_before_dispatch" = "隔离模式在执行入口前拒绝顶层副作用、借用和非法调用"
+
+["原生循环控制、自尾调用和热点编译"]
+"machine::loop_jumps_target_the_innermost_step_or_condition" = "嵌套循环按最近一层的步进、条件和出口处理跳转"
+"machine::continue_checks_step_overflow_but_break_skips_it" = "continue 进入步进并保留溢出位置，break 跳过步进"
+"machine::self_tail_calls_reuse_the_frame_and_swap_old_parameters" = "深度自尾调用复用当前帧，交换参数时读取旧值"
+"machine::tail_arguments_use_old_locals_and_fail_in_source_order" = "自尾调用每轮重新初始化局部值，按实参顺序报告首错"
+"machine::hot_jit_counts_each_definition_and_reuses_only_its_own_code" = "分别累计跨模块同名函数的调用次数，达到阈值后复用机器码"
+"machine::hot_jit_does_not_retry_a_compiled_error" = "热点调用进入机器码后只报一次原始错误"
+"machine::hot_jit_limits_executable_bytes_and_remembers_declined_definitions" = "执行页达到字节上限后保留旧入口，新函数只尝试一次"
