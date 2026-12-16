@@ -336,7 +336,9 @@ fn hot_jit_does_not_retry_a_compiled_error() {
 fn hot_jit_limits_executable_bytes_and_remembers_declined_definitions() {
     let p = Project::new("jit-hot-cap");
     let mut source = String::new();
-    let body = "x=x+1;".repeat(120);
+    // Keep each function on two pages even with register forwarding. Doubling
+    // zero uses one new slot per addition, staying below the 256-slot limit.
+    let body = "x=x+x;".repeat(220);
     for i in 0..129 {
         source.push_str(&format!(
             "fn f{i}(x:i32):i32 {{{body}return x}}\nprint(f{i}(0))\n"
@@ -346,7 +348,7 @@ fn hot_jit_limits_executable_bytes_and_remembers_declined_definitions() {
     p.write("main.jx", &source);
     let out = isolated(&p, &["run", "main.jx", "--jit-hot=1", "--jit-stats"]);
     assert!(out.status.success(), "{out:?}");
-    assert_eq!(out.stdout, "120\n".repeat(131).as_bytes());
+    assert_eq!(out.stdout, "0\n".repeat(131).as_bytes());
     assert_eq!(
         out.stderr,
         b"jit: compiled=128 calls=129 cold=0 declined=1 bytes=1048576\n"
@@ -354,10 +356,112 @@ fn hot_jit_limits_executable_bytes_and_remembers_declined_definitions() {
 }
 
 #[test]
+fn bitwise_shifts_and_remainders_use_signed_i32_semantics() {
+    compare_scalar(
+        "scalar-bits",
+        include_str!("../../examples/scalar_bits.jx"),
+        "81\n37\n0\n",
+        3,
+    );
+    compare_scalar(
+        "scalar-shift",
+        r#"
+fn f(x:i32,n:i32,op:i32):i32 {
+    if op==0 {return x << n}
+    if op==1 {return x >> n}
+    if op==2 {return x >>> n}
+    return x % n
+}
+print(f(1,31,0))
+print(f(-2147483648,31,1))
+print(f(-2147483648,31,2))
+print(f(-1,0,2))
+print(f(-17,5,3))
+print(f(17,-5,3))
+print(f(-2147483648,-3,3))
+print(f(2147483647,-1,3))
+"#,
+        "-2147483648\n-1\n1\n-1\n-2\n2\n-2\n0\n",
+        8,
+    );
+}
+
+#[test]
+fn scalar_faults_propagate_without_hardware_traps_or_replay() {
+    for (i, (op, left, right, error)) in [
+        ("%", 17, 0, "remainder by zero"),
+        ("%", i32::MIN, -1, "i32 overflow"),
+        ("<<", 1, -1, "shift count must be in 0..31"),
+        (">>", -2, 32, "shift count must be in 0..31"),
+        (">>>", -1, i32::MIN, "shift count must be in 0..31"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let p = Project::new(&format!("jx-trap-{i}"));
+        let vm = p.run(&format!("fn f(a:i32,b:i32):i32 {{return a==42 ? a : a {op} b}}\nfn g(x:i32):i32 {{return f(x,{right})}}\nprint(g(42))\nprint(g({left}))"));
+        let diagnostic = format!("1:45: {error}");
+        success(compile(&p));
+        let eager = jit(&p);
+        let hot = isolated(&p, &["run", "main.jx", "--jit-hot=2", "--jit-stats"]);
+        assert!(eager.stderr.starts_with(b"jit: compiled=1 calls=2\n"));
+        assert!(
+            hot.stderr
+                .starts_with(b"jit: compiled=1 calls=1 cold=1 declined=0 bytes=4096\n")
+        );
+        for out in [vm, eager, hot, p.app()] {
+            assert_eq!(out.status.code(), Some(1));
+            assert_eq!(out.stdout, b"42\n");
+            failure(out, &diagnostic);
+        }
+    }
+}
+
+#[test]
+fn register_slots_survive_joins_backedges_and_distant_spills() {
+    let mut src = String::from("fn f(x:i32,y:i32,z:i32,w:i32):i32 {\n");
+    for i in 0..48 {
+        src.push_str(&format!("let v{i} = x+{i}\n"));
+    }
+    src.push_str("let flag = y<z\nlet result = 0\nwhile flag { result += w; y+=1; flag = y<z }\n");
+    for i in 0..48 {
+        src.push_str(&format!("result+=v{i}\n"));
+    }
+    src.push_str("return result}\nprint(f(1,2,5,10))\nprint(f(-1,8,4,7))");
+    compare_scalar("scalar-spills", &src, "1206\n1080\n", 2);
+}
+
+#[test]
+fn nested_calls_do_not_clobber_live_arguments_or_saved_comparisons() {
+    let p = Project::new("scalar-call-live");
+    let src = r#"
+fn inner(a:i32,b:i32,c:i32,d:i32):i32 {return (a%b)+(c<<d)}
+fn outer(a:i32,b:i32,c:i32,d:i32):i32 {
+    let saved = a < b
+    let x = inner(d,c,b,a)
+    if saved {x += inner(a,b,c,d)}
+    return saved ? x+a+b+c+d : x-d
+}
+print(outer(1,2,3,4))
+print(outer(3,2,5,6))
+"#;
+    let expected = "64\n11\n";
+    assert_eq!(success(p.run(src)), expected);
+    let out = jit(&p);
+    assert!(out.status.success());
+    assert_eq!(out.stdout, expected.as_bytes());
+    assert_eq!(out.stderr, b"jit: compiled=1 calls=3\n");
+    success(compile(&p));
+    assert_eq!(success(p.app()), expected);
+}
+
+#[test]
 fn strict_backend_refuses_unsupported_sources_and_never_replaces_output() {
     let p = Project::new("jx-scalar-refusal");
     for source in [
         "print(1.25)",
+        "fn f(n:i32):i32 {return n/2}\nprint(f(5))",
+        "fn f(n:i32):i32 {return n & true}\nprint(f(5))",
         "print(unknown)",
         "fn f(x:i32):i32 {return f(x)}\nprint(f(1))",
         "fn f(x:i32):i32 {return x==0 ? 0 : f(x-1)+1}\nprint(f(1))",

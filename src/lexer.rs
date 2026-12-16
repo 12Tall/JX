@@ -308,15 +308,8 @@ impl Lexer<'_> {
                     '<' if self.take('=') => "<=",
                     '<' => "<",
                     '=' if self.take('>') => "=>",
-                    // Normalize both spellings to the same strict comparison.
-                    '=' if self.take('=') => {
-                        self.take('=');
-                        "==="
-                    }
-                    '!' if self.take('=') => {
-                        self.take('=');
-                        "!=="
-                    }
+                    '=' if self.take('=') => "==",
+                    '!' if self.take('=') => "!=",
                     '=' => "=",
                     '!' => "!",
                     _ => return Err(pos.error(format!("unexpected character {c:?}"))),
@@ -333,6 +326,15 @@ impl Lexer<'_> {
 }
 
 pub fn lex(source: &str) -> Result<Vec<Token>> {
+    lex_with_migration(source, None)
+}
+
+// Only the formatter opts in. Record operator positions, not text matches:
+// strings and template text are data, but ${...} contains ordinary code.
+pub(crate) fn lex_with_migration(
+    source: &str,
+    mut legacy: Option<&mut Vec<Pos>>,
+) -> Result<Vec<Token>> {
     let mut lexer = Lexer {
         chars: source.chars().peekable(),
         pos: Pos { line: 1, col: 1 },
@@ -342,7 +344,18 @@ pub fn lex(source: &str) -> Result<Vec<Token>> {
     // nested templates can each contain braces of their own.
     let mut interpolations: Vec<(Pos, usize)> = Vec::new();
     loop {
-        let tok = lexer.token()?;
+        let mut tok = lexer.token()?;
+        if let Kind::Symbol(op @ ("==" | "!=")) = tok.kind
+            && lexer.take('=')
+        {
+            let Some(positions) = &mut legacy else {
+                return Err(tok
+                    .pos
+                    .error(format!("unsupported operator '{op}='; use '{op}'")));
+            };
+            positions.push(tok.pos);
+            tok.end_col += 1;
+        }
         match (&tok.kind, interpolations.last_mut()) {
             (Kind::Template { tail: false, .. }, _) => interpolations.push((tok.pos, 0)),
             (Kind::Symbol("{"), Some((_, depth))) => *depth += 1,
@@ -394,7 +407,7 @@ mod tests {
 
     #[test]
     fn arrow_is_a_single_symbol() {
-        let tokens = lex("=> = > ==> ===> =>=").unwrap();
+        let tokens = lex("=> = > ==> !=> =>=").unwrap();
         let symbols: Vec<_> = tokens[..tokens.len() - 1]
             .iter()
             .map(|token| match token.kind {
@@ -402,7 +415,7 @@ mod tests {
                 _ => panic!("unexpected token: {token:?}"),
             })
             .collect();
-        assert_eq!(symbols, ["=>", "=", ">", "===", ">", "===", ">", "=>", "="]);
+        assert_eq!(symbols, ["=>", "=", ">", "==", ">", "!=", ">", "=>", "="]);
     }
 
     #[test]

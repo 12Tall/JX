@@ -1,7 +1,7 @@
 //! Edit gaps, not an AST pretty-print: the original spelling of literals,
 //! comments, interpolations and every line break survives unchanged.
 use super::Options;
-use crate::lexer::{Kind, Pos, Result, Token, lex};
+use crate::lexer::{Kind, Pos, Result, Token, lex, lex_with_migration};
 use crate::syntax::{FormatMarks, format_marks};
 use std::collections::BTreeMap;
 
@@ -26,6 +26,27 @@ pub(super) struct Plan {
     pub text: String,
     pub reasons: BTreeMap<usize, Vec<&'static str>>,
     pub suggestions: Vec<(Pos, String)>,
+}
+
+// Templates are otherwise printed verbatim. Apply only lexer-identified
+// operator edits before layout so nested interpolations migrate as well.
+pub(super) fn migrate_equality(source: &str, positions: &mut Vec<Pos>) -> Result<String> {
+    // Reject malformed input at the original columns, before shortening tokens.
+    format_marks(&lex_with_migration(source, Some(positions))?)?;
+    let mut cursor = Cursor {
+        text: source,
+        pos: Pos { line: 1, col: 1 },
+    };
+    let mut migrated = String::with_capacity(source.len() - positions.len());
+    for &pos in positions.iter() {
+        let before = cursor.until(Pos {
+            col: pos.col + 3,
+            ..pos
+        });
+        migrated.push_str(before.strip_suffix('=').unwrap());
+    }
+    migrated.push_str(cursor.text);
+    Ok(migrated)
 }
 
 impl Parsed {
@@ -162,9 +183,6 @@ impl Parsed {
                 if raw == "function" && self.marks.functions.contains(&p) {
                     text = "fn";
                     reason = Some("migrate: function -> fn");
-                } else if matches!(raw, "===" | "!==") {
-                    text = &raw[..2];
-                    reason = Some("migrate: shorter strict comparison");
                 }
             }
             if let Some(reason) = reason {

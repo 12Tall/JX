@@ -186,7 +186,7 @@ impl Pool {
             if state.failure.is_none()
                 && let Err(e) = event.and_then(|pause| state.report(id, pause))
             {
-                state.failure = Some(ModuleError::new(&ns.source, e));
+                state.failure = Some(ModuleError::runtime(&ns.source, e));
             }
             self.changed.notify_all();
         }

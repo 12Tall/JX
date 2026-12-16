@@ -23,7 +23,7 @@ use std::rc::Rc;
 
 const USAGE: &str = "usage: jx check FILE.jx [--explain]\nInspect aliases and container cycles without running module initializers.\nUse --check-safety on run or build to apply the same optional check.";
 
-pub(crate) fn check(args: &[String]) -> std::result::Result<(), String> {
+pub(crate) fn check(args: &[String]) -> std::result::Result<(), crate::CliError> {
     let (path, explain) = match args {
         [help] if help == "--help" || help == "-h" => {
             println!("{USAGE}");
@@ -33,11 +33,14 @@ pub(crate) fn check(args: &[String]) -> std::result::Result<(), String> {
         [file, opt] if opt == "--explain" => (file, true),
         _ => return Err(USAGE.into()),
     };
-    let graph = ModuleGraph::from_file(Path::new(path)).map_err(|e| e.to_string())?;
+    let graph = ModuleGraph::from_file(Path::new(path))?;
     let mut pass = Analysis::new(explain);
-    crate::Vm::default()
-        .process_graph(graph, false, None::<&mut std::io::Sink>, Some(&mut pass))
-        .map_err(|e| e.to_string())?;
+    crate::Vm::default().process_graph(
+        graph,
+        false,
+        None::<&mut std::io::Sink>,
+        Some(&mut pass),
+    )?;
     if explain {
         println!("Direct reads are per binding and control-flow path, not storage release points.");
         print!("{}", pass.details);

@@ -453,18 +453,21 @@ fn lower_binary(
     pos: Pos,
     ctx: &Context,
 ) -> Result<(Type, String)> {
+    if matches!(ty, Type::Struct(_)) && crate::syntax::operator_method(op).is_some() {
+        return Err(pos.error(crate::value::RESTRICTED_ARITHMETIC));
+    }
     // Distinct exact layouts cannot share an instance, but two nominal
     // views (or a view and an exact layout) may point to the same object.
-    if matches!(op, "===" | "!==") && ty != other {
+    if matches!(op, "==" | "!=") && ty != other {
         if matches!((&ty, &other), (Type::Struct(_), Type::Struct(_)))
             && (poly::bound_id(&ty).is_some() || poly::bound_id(&other).is_some())
         {
-            let not = if op == "!==" { "!" } else { "" };
+            let not = if op == "!=" { "!" } else { "" };
             return Ok((Type::Bool, format!("{not}same_node(&({a}), &({b}))")));
         }
         return Ok((
             Type::Bool,
-            format!("{{ let _ = (&({a}), &({b})); {} }}", op == "!=="),
+            format!("{{ let _ = (&({a}), &({b})); {} }}", op == "!="),
         ));
     }
     if matches!(op, "&" | "|" | "^" | "<<" | ">>" | ">>>") {
@@ -486,8 +489,7 @@ fn lower_binary(
     }
     require(&other, &ty, pos)?;
     Ok(match op {
-        "===" => (Type::Bool, format!("({a} == {b})")),
-        "!==" => (Type::Bool, format!("({a} != {b})")),
+        "==" | "!=" => (Type::Bool, format!("({a} {op} {b})")),
         "+" if ty == Type::String => (ty, format!("str_concat(&({a}), &({b}))")),
         "<" | ">" | "<=" | ">=" => {
             require(&ty, &Type::I32, pos)?;
@@ -751,7 +753,16 @@ fn lower_call(
             let hint = (hints[slot] != Type::Dynamic).then_some(expected);
             lower_expr(arg, vars, ctx, hint, Some(pos))?
         };
-        let text = ctx.defs.convert(&actual, expected, text, pos)?;
+        let text = ctx
+            .defs
+            .convert(&actual, expected, text, pos)
+            .map_err(|err| {
+                if i == 1 && name.starts_with("operator ") {
+                    pos.error(format!("right operand of {name}: {}", err.message))
+                } else {
+                    err
+                }
+            })?;
         let value = if named {
             // The tuple evaluates in source order before any temp is bound,
             // including the receiver and arguments with nested named calls.
@@ -798,7 +809,7 @@ fn constrained_target(expr: &Expr, vars: &Scope, ctx: &Context) -> Result<bool> 
         Expression::Call(name, _) => ctx
             .target(name, expr)
             .is_some_and(|id| !ctx.defs.functions[id].inferred_result),
-        Expression::MethodCall { .. } => {
+        Expression::MethodCall { .. } | Expression::Arithmetic(..) => {
             ctx.site(expr)
                 .is_some_and(|id| !ctx.defs.functions[id].inferred_result)
                 || ctx
@@ -1092,18 +1103,35 @@ fn lower_expr(
                 )
             }
         }
-        Expression::Binary(op, lhs, rhs) => {
+        Expression::Arithmetic(op, args)
+            if ctx.site(expr).is_some() || ctx.dispatch(expr).is_some() =>
+        {
+            lower_method(
+                crate::syntax::operator_method(op).unwrap(),
+                args,
+                expr,
+                vars,
+                ctx,
+                MethodUse::Value,
+            )?
+        }
+        Expression::Binary(op, ..) | Expression::Arithmetic(op, _) => {
+            let (lhs, rhs) = expr.kind.operands();
             // Equality accepts unlike types. Arithmetic has a known operand
             // type, even when a call in a default argument can only trap.
             let hint = match *op {
-                "===" | "!==" => None,
+                "==" | "!=" => None,
                 "+" => expected.filter(|ty| matches!(ty, Type::String | Type::I32)),
                 _ => Some(&Type::I32),
             };
             let a = lower_expected(lhs, vars, ctx, hint)?;
+            if matches!(a.0, Type::Struct(_)) && matches!(expr.kind, Expression::Arithmetic(..)) {
+                let method = crate::syntax::operator_method(op).unwrap();
+                return Err(pos.error(format!("unknown method '{method}'")));
+            }
             let b = lower_expected(rhs, vars, ctx, hint)?;
             let (ty, text) = lower_binary(op, a, b, pos, ctx)?;
-            if matches!(*op, "===" | "!==") {
+            if matches!(*op, "==" | "!=") {
                 (ty, ctx.consume(text))
             } else {
                 (ty, text)
@@ -1969,10 +1997,45 @@ pub(crate) fn type_hints(graph: &ModuleGraph) -> ModuleResult<Vec<(Pos, String)>
 }
 
 // The build command supplies a complete, uncached graph from ModuleGraph::from_file.
-pub fn generate(graph: &ModuleGraph) -> ModuleResult<String> {
+#[cfg(test)]
+fn generate(graph: &ModuleGraph) -> ModuleResult<String> {
+    generate_with_diagnostics(graph, None)
+}
+
+pub fn generate_with_diagnostics(
+    graph: &ModuleGraph,
+    header: Option<&str>,
+) -> ModuleResult<String> {
     let prepared = prepare(graph)?;
     let defs = &prepared.defs;
     let mut code = String::from(RUNTIME);
+    if let Some(header) = header {
+        writeln!(
+            code,
+            "mod diagnostic {{\n{}\n}}\nconst HEADER: &str = {header:?};",
+            include_str!("diagnostic.rs")
+        )
+        .unwrap();
+        code.push_str(
+            r#"
+fn report(pos: &str, message: &str) -> String {
+    // location() emits file:line:column. Split only the two numeric suffixes,
+    // never a user message or the colons inside a file name.
+    let location = pos.rsplit_once(':').and_then(|(left, col)| {
+        let (file, line) = left.rsplit_once(':')?;
+        Some((file, (line.parse().ok()?, col.parse().ok()?)))
+    });
+    HEADER.to_owned() + &diagnostic::source(location.map(|l| l.0))
+        + &diagnostic::detail(location.map(|l| l.1), message)
+}
+"#,
+        );
+    } else {
+        code.push_str(
+            r#"fn report(pos: &str, message: &str) -> String { format!("{pos}: {message}") }
+"#,
+        );
+    }
     if graph.modules.iter().any(|m| !m.builtins.is_empty()) {
         code.push_str("mod jx_std {\n");
         code.push_str(include_str!("stdlib/ops.rs"));
@@ -2042,7 +2105,7 @@ pub fn generate(graph: &ModuleGraph) -> ModuleResult<String> {
     } else {
         code.push_str(
             r#"fn fail(pos: &str, message: &str) -> ! {
-    eprintln!("{pos}: {message}");
+    eprintln!("{}", report(pos, message));
     std::process::exit(1)
 }
 fn main() {
@@ -2289,7 +2352,9 @@ impl Definitions {
                 Expression::Array(values) | Expression::Template(values) => {
                     stack.extend(values.iter().rev())
                 }
-                Expression::Call(_, args) | Expression::MethodCall { args, .. } => {
+                Expression::Call(_, args)
+                | Expression::MethodCall { args, .. }
+                | Expression::Arithmetic(_, args) => {
                     stack.extend(args.values.iter().rev());
                 }
                 Expression::Record(kind, fields) => {
@@ -2485,7 +2550,7 @@ fn visit_type_dependencies(expr: &Expr, ctx: &Context, mut visit: impl FnMut(&st
                 pending.extend([test.as_ref(), yes.as_ref(), no.as_ref()]);
             }
             Expression::Array(elements) => pending.extend(elements),
-            Expression::MethodCall { args, .. } => {
+            Expression::MethodCall { args, .. } | Expression::Arithmetic(_, args) => {
                 // Resolved method signatures suffice during type inference.
                 // Builtins still inspect the receiver and argument types.
                 if ctx.site(expr).is_none() && ctx.dispatch(expr).is_none() {
@@ -2662,7 +2727,7 @@ fn lower_tail(
         return Ok((result.clone(), text));
     }
     match &expr.kind {
-        Expression::MethodCall { method, args }
+        Expression::MethodCall { args, .. } | Expression::Arithmetic(_, args)
             if ctx.can_reuse(expr)
                 && ctx
                     .dispatch(expr)
@@ -2670,6 +2735,11 @@ fn lower_tail(
                     .or_else(|| ctx.site(expr).map(|id| &ctx.defs.functions[id]))
                     .is_some_and(|f| &f.result == result) =>
         {
+            let method = match &expr.kind {
+                Expression::MethodCall { method, .. } => method.as_str(),
+                Expression::Arithmetic(op, _) => crate::syntax::operator_method(op).unwrap(),
+                _ => unreachable!(),
+            };
             lower_method(method, args, expr, vars, ctx, MethodUse::Tail(group))
         }
         Expression::Choose(test, yes, no) => {
@@ -3105,7 +3175,7 @@ fn statement<'a>(
                 if let Some(test) = &arm.test {
                     let rhs = lower(test, vars, ctx)?;
                     let (_, eq) = lower_binary(
-                        "===",
+                        "==",
                         (ty.clone(), "switch_value".into()),
                         rhs,
                         test.pos,
@@ -3259,21 +3329,38 @@ pub fn build(code: &str, output: &Path) -> io::Result<()> {
                 "--target=x86_64-unknown-linux-musl",
                 "-Copt-level=2",
                 "-Awarnings",
+                "--error-format=short",
                 "-o",
             ])
             .arg(&binary)
             .arg("-")
             .stdin(Stdio::piped())
+            .stderr(Stdio::piped())
             .spawn()
             .map_err(|e| io::Error::new(e.kind(), format!("cannot launch rustc: {e}")))?;
-        let sent = child.stdin.take().unwrap().write_all(code.as_bytes());
-        let status = child.wait()?;
-        sent?;
-        if !status.success() {
-            return Err(io::Error::other(
-                "rustc failed; check the x86_64-unknown-linux-musl target",
-            ));
+        // Drain compiler diagnostics while sending code. A failing tool may
+        // fill its pipe before it reads stdin. Never mix its output with JSON.
+        let mut input = child.stdin.take().unwrap();
+        let (result, sent) = std::thread::scope(|s| {
+            let writer = s.spawn(move || input.write_all(code.as_bytes()));
+            (child.wait_with_output(), writer.join().unwrap())
+        });
+        let result = result?;
+        if !result.status.success() {
+            let stderr = String::from_utf8_lossy(&result.stderr);
+            let first = stderr
+                .lines()
+                .find(|s| s.contains("error"))
+                .or_else(|| stderr.lines().next())
+                .unwrap_or("no diagnostic");
+            let summary =
+                crate::module::diagnostic_text(&first.chars().take(320).collect::<String>());
+            return Err(io::Error::other(format!(
+                "rustc failed ({}): {summary}",
+                result.status
+            )));
         }
+        sent?;
         // Publish only a finished ELF. Never overwrite a source file or symlink.
         fs::hard_link(&binary, output)
     })();
@@ -3525,7 +3612,7 @@ mod tests {
         let code = generate_source(
             r#"
             fn walk(n: i32, middle: i32 = 3, items: i32[] = []): Pair {
-                return n === 0 ? Pair(items: items, x: n) : walk(items: [], n: n - 1);
+                return n == 0 ? Pair(items: items, x: n) : walk(items: [], n: n - 1);
             }
             class Pair(x: i32, weight: i32 = 1, items: i32[] = [])
             print(walk(items: [], n: 2).x);
@@ -3762,8 +3849,8 @@ mod tests {
             fn prefer(who: Animal = Dog()): Animal => who
             const dog: Animal = Dog()
             const same = dog.chain(n: 2)
-            print(dog === same, dog.value.n, same.extra, dog.local.x, dog.seen)
-            print(greet(same), greet(Animal()), prefer().extra, prefer(dog) === dog, dog.step(200000))
+            print(dog == same, dog.value.n, same.extra, dog.local.x, dog.seen)
+            print(greet(same), greet(Animal()), prefer().extra, prefer(dog) == dog, dog.step(200000))
             "#,
         );
         let code = generate_linked(&source).unwrap();
@@ -3895,7 +3982,7 @@ mod tests {
             bases[1].adjust()
             print(trace, shell.sum([1,2]), b.read(2), snapshot.power)
             bases[0].set(8)
-            print(shell.identity() === snapshot, a.identity() === snapshot, a.read(1))
+            print(shell.identity() == snapshot, a.identity() == snapshot, a.read(1))
             print(a,b,shell,bases)
             const wrapped = WrappedChild()
             print(wrapped.read(1), wrapped.identity().tag)
@@ -4054,13 +4141,13 @@ mod tests {
             const box = Holder(child, [Base(1),child])
             let items:Label[] = [child, Other(20)]
             let current:Label = items[0]
-            print(read(items:items), trace, fixed([Other(0),child]), child === current)
+            print(read(items:items), trace, fixed([Other(0),child]), child == current)
             current = from(true)
             items[0] = current
-            print(items.push(from(false)), items.pop().label(0,0), current === items[0])
+            print(items.push(from(false)), items.pop().label(0,0), current == items[0])
             for item, i in items { print(i, item.label(0,0)) }
             box.parents[1].n += 5
-            print(box.parents[1].label(0,0), child.n, box.value === box.parents[1], box.value)
+            print(box.parents[1].label(0,0), child.n, box.value == box.parents[1], box.value)
             let base:Base = child
             base = Base(2)
             box.value = base

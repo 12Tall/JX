@@ -165,8 +165,23 @@ impl Parser<'_> {
             } else {
                 None
             };
-            let pos = self.peek().pos;
-            let name = self.name()?;
+            let mut pos = self.peek().pos;
+            let mut name = self.name()?;
+            let operator = name == "operator" && self.peek().kind != Kind::Symbol("(");
+            if operator {
+                let Kind::Symbol(symbol) = self.peek().kind else {
+                    return Err(self.error("expected one of + - * / % after 'operator'"));
+                };
+                name = super::operator_method(symbol)
+                    .ok_or_else(|| {
+                        self.error(format!("cannot overload '{symbol}'; expected + - * / %"))
+                    })?
+                    .into();
+                pos = self.bump().pos;
+                if let Some(marks) = &mut self.marks {
+                    marks.unary.insert(pos); // keep the parameter list tight: +(rhs)
+                }
+            }
             if fields.contains(name.as_str()) {
                 return Err(pos.error(format!("method '{name}' conflicts with a field")));
             }
@@ -178,6 +193,18 @@ impl Parser<'_> {
                 overrides.insert(name, modifier);
             }
             let (mut params, result, body) = self.function_tail(pos)?;
+            if operator {
+                if params.len() != 1 || params[0].default.is_some() {
+                    return Err(pos.error("operator requires exactly one required parameter"));
+                }
+                let mut empty = false;
+                super::visit_returns(&body, &mut |e| {
+                    empty |= matches!(e.kind, Expression::Literal(super::Value::Undefined));
+                });
+                if empty || !super::returns_on_all_paths(&body) {
+                    return Err(pos.error("operator must return a value on every path"));
+                }
+            }
             params.insert(
                 0,
                 Param {
@@ -506,6 +533,7 @@ impl Members<'_> {
                 self.expr(scope, target, depth + 1)?;
             }
             Unary(_, child) => self.expr(scope, child, depth + 1)?,
+            Arithmetic(_, args) => self.exprs(scope, &mut args.values, depth + 1)?,
             Binary(_, left, right) | Index(left, right) => {
                 self.expr(scope, left, depth + 1)?;
                 self.expr(scope, right, depth + 1)?;
@@ -1308,9 +1336,8 @@ mod tests {
             assert_eq!(*update, op.map(|(op, col)| (op, Pos { line: 2, col })));
             match i {
                 0 => {
-                    let Expression::Binary("+", left, right) = &rhs.kind else {
-                        panic!()
-                    };
+                    assert!(matches!(rhs.kind, Expression::Arithmetic("+", _)));
+                    let (left, right) = rhs.kind.operands();
                     field(left, "x");
                     field(right, "y");
                 }

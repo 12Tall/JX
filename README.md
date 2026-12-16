@@ -11,7 +11,11 @@ JX 是一门独立的编程语言，面向系统工具、并发服务和计算�
 
 > **MVP · Linux x86-64**：当前源码只接受 `.jx` 源文件，可用交互式 REPL，并把静态子集编译为独立的 Linux 可执行文件。完整兼容 ECMAScript 或 Node.js 不是设计目标。
 
-**v0.1.10 源码预览**：标量 JIT 和独立 ELF 新增[普通循环、跳转与直接自尾调用](examples/control_flow.jx)。`--jit-hot=N` 在第 N 次符合条件的调用时生成机器码，`--jit` 仍立即编译。
+**v0.1.11 源码预览**：标量 JIT 和独立 ELF 支持[整数位运算、移位与余数](examples/scalar_bits.jx)。叶函数可用寄存器保存常用值，减少循环访存。见[计划与实测](docs/v0.1.11-plan.md)。
+
+`jx --diagnostic=json run main.jx` 提供错误码、源码位置、原因、建议和复现步骤。`jx --diagnostic=json build main.jx -o app` 还会让生成的程序使用同一格式。见[排错与复现](docs/manual.md#编译与运行排错复现)。
+
+**v0.1.10 新增**：标量 JIT 和独立 ELF 新增[普通循环、跳转与直接自尾调用](examples/control_flow.jx)。`--jit-hot=N` 在第 N 次符合条件的调用时生成机器码，`--jit` 仍立即编译。
 
 ```sh
 jx run examples/scalar_loop.jx --jit-hot=2 --jit-stats  # compiled=1 calls=2 cold=1 declined=0 bytes=4096
@@ -373,6 +377,17 @@ class Counter(value: i32 = 0) {
 print(Counter().set(21).double().get()) // 42
 ```
 
+类可以重载二元 `+ - * / %`。只查左操作数的类，优先级不变，`==`、`!=` 仍做严格比较。见[向量示例](examples/operators.jx)。
+
+```jx
+class Vec(x: i32, y: i32) {
+    operator +(rhs: Vec): Vec => Vec(x + rhs.x, y + rhs.y)
+    operator *(k: i32): Vec => Vec(x * k, y * k)
+}
+const v = Vec(1, 2) + Vec(3, 4) * 2
+print(v.x, v.y) // 7 10
+```
+
 单继承用 `:`，子类默认继承父类构造参数。方法重写可省略 `override`，写出时编译器会检查是否有对应的父类方法。见[多级继承示例](examples/inheritance.jx)。
 
 ```typescript
@@ -436,17 +451,19 @@ const { x, y: height } = point(7);
 print(`坐标：${x}, ${height}`); // 坐标：7, 7
 ```
 
-[完整示例](examples/modules/unpack.jx)演示了导入别名 `import { pair as makePair } from "./pairs";` 和数组交换 `[a, b] = [b, a];`。还支持语句级 `i++`、`i--`。`==`、`!=` 是严格比较短写。条件必须为布尔值；字符串与其他类型拼接请用模板或 `String(value)`。
+**v0.1.11 迁移**：不再接受 `===` 和 `!==`。用 `jx fmt main.jx --migrate` 预览，确认后追加 `--write`，改为 `==` 和 `!=`。
+
+[完整示例](examples/modules/unpack.jx)演示了导入别名 `import { pair as makePair } from "./pairs";` 和数组交换 `[a, b] = [b, a];`。还支持语句级 `i++`、`i--`。`==`、`!=` 只做严格比较，不会把字符串转成数字。条件必须为布尔值；字符串与其他类型拼接请用模板或 `String(value)`。
 
 ### MVP 的边界
 
-- **语法**：UTF-8 源码、中文标识符、`let` / `const`、赋值、算术及其复合赋值、比较、`===` / `!==`、三元表达式、`print` 和 `console.log`。
+- **语法**：UTF-8 源码、中文标识符、`let` / `const`、赋值、算术及其复合赋值、比较、`==` / `!=`、三元表达式、`print` 和 `console.log`。
 - **位运算**：`i32` 支持 `&`、`|`、`^`、`~`、`<<`、`>>`、`>>>` 及相应复合赋值。移位次数限 0 到 31。可写 `0b1010`、`0o755`、`0xFF_FF` 和 `1_000_000`。见[标志位示例](examples/flags.jx)。
 - **控制流**：顶层声明函数，支持多语句函数体、局部变量、块级作用域、`if` / `else`、`switch` / `case`、`while`、`do…while`、`for`、`break`、`continue` 和提前返回。返回表达式须与 `return` 同行。未标注返回类型的函数可用 `return;` 或自然结束，结果为 `undefined`。标注返回类型时必须保证所有路径返回值，`while` 和 `for` 按可能执行零次处理，`do…while` 至少执行一次。
 - **数组与字符串**：支持定长数组 `[T; N]` 与动态数组 `T[]`（`.push(x)`、`.pop()`）、索引读写、复合赋值、`arr.length`。VM / AOT 使用共享引用语义，`const` 限制绑定重赋值而非元素修改；复合索引赋值的目标和下标只求值一次，越界报 `index out of bounds`。VM 拒绝产生循环引用的写入，共享数组持久保存元素类型与定长/动态约束（类型边界先完整验证再提交），接受有限整数浮点索引（含 `-0`），`.length` 与 `indexOf` 返回 `i32`。字符串支持 Unicode 标量值 `.length`、`s[i]`、`s.slice(start, end)`、`s.indexOf(sub)` 及严格 AOT `Rc<str>` 拼接与内容比较。解析类型/后缀链受 64 层深度保护，深层无环数组迭代格式化和释放。
 - **文件与 REPL**：使用自研栈式字节码 VM。不再加载 `.js`。`.jx`、REPL 和 `-e` 的十进制整数字面量限于 `i32`，整数运算检查溢出。支持 `i32` / `int32`、`f64` / `float64`、`bool`、`string` 的运行时边界检查。
 - **调用**：VM 在没有待执行清理时复用返回类型相同的尾调用帧，普通调用深度上限为 1024。示例见 [相互尾递归](examples/tail.jx)。
-- **严格 AOT**：`build` 共用 JX 前端，生成有类型的 Rust 代码并调用 `rustc` 链接 musl ELF。支持 `i32`、`bool`、字符串（`Rc<str>` 拼接、内容比较与 Unicode 标量方法）、定长数组 `[T; N]`、动态数组 `T[]`、局部类型推断、函数参数和返回值的调用点推断、静态递归与相互递归、`if` / `switch` 分支和 `while` / `do…while` / `for` 循环。可将多个 `.jx` 模块和结构体编译进同一程序，函数可访问定义模块的顶层绑定。与 VM 一样，条件必须是 `bool`。不支持 `undefined`、浮点、除法或隐式类型拼接。不能编译时直接报错，不回退到 VM。
+- **严格 AOT**：`build` 共用 JX 前端，生成有类型的 Rust 代码并调用 `rustc` 链接 musl ELF。支持 `i32`、`bool`、字符串（`Rc<str>` 拼接、内容比较与 Unicode 标量方法）、定长数组 `[T; N]`、动态数组 `T[]`、局部类型推断、函数参数和返回值的调用点推断、静态递归与相互递归、`if` / `switch` 分支和 `while` / `do…while` / `for` 循环。可将多个 `.jx` 模块和结构体编译进同一程序，函数可访问定义模块的顶层绑定。与 VM 一样，条件必须是 `bool`。不支持 `undefined`、浮点、内置除法或隐式类型拼接。不能编译时直接报错，不回退到 VM。
 - **输出保护**：`-o` 必填，不覆盖已有文件。重复构建时请指定一个新路径。默认后端编译时需要 `rustc`。实验选项 `--backend=jx` 只接受标量子集，直接生成不含 libc 的 ELF。两种产物运行都不需要 `rustc`、JX 或源文件。
 
 运行 `cargo test --locked --offline` 可验证 CLI、异常输入、尾调用和 VM / 原生输出一致性。当前版本用于本机可信输入，没有不可信代码隔离能力。
@@ -529,22 +546,19 @@ python3 -B tools/benchmark_matrix.py --runs 3 --json target/partitions.json
 
 JSON 记录 `cc`、`cc_path`、`c_flags` 和每项的 `c_file`。`samples_ms` 和 `median_ms` 中，`c_o2`、`c_o3` 是运行耗时，后缀 `_build` 表示编译，`_total` 表示合计。`aot_over_c` 是 AOT 与对应 C 运行时间的中位数之比，小于 1 表示 AOT 更快。不支持 AOT 的两项仍运行 C，比值留空，表中显示 `—`。
 
-每个实现先跑一次校验，再轮换顺序、绑定同一逻辑核采样。每次新建进程，逐次检查退出状态和输出。报告给出包含启动和 I/O 的耗时中位数，不是常驻进程的稳态吞吐量。耗时波动不阻止发布，结果不正确则阻止。
+每个实现先跑一次校验，再轮换顺序、绑定同一逻辑核采样。每次新建进程，逐次检查退出状态和输出。报告给出包含启动和 I/O 的耗时中位数，不是常驻进程的稳态吞吐量。输出不符则中止基准，不上传报告，不影响 CI 或发布。
 
 ## CI 与自动发布
 
-默认分支推送额外保存 `jx-candidate-<运行编号>-<尝试序号>`，保留 14 天。新版本标签优先[复用同一提交已验收的发布包](docs/ci-reuse-plan.md)，无需重复构建和跑单核基准。无有效候选时完整验证；来源或摘要冲突则停止。
+[CI 与发布](.github/workflows/ci.yml)负责格式检查、Clippy、测试、musl 构建及打包验证。分支、PR 和手动运行不发布，所有路径都不运行性能基准。
 
-[工作流](.github/workflows/ci.yml) 对分支推送、PR 和手动运行执行格式检查、Clippy、测试、musl 构建、示例对比及打包验证。在 [Actions](https://github.com/12Tall/JX/actions/workflows/ci.yml) 选择一次运行，查看两个任务的摘要或下载保留 14 天的原始数据：
+默认分支通过后保留 14 天候选包。新推送的 `vX.Y.Z` 标签须匹配 `Cargo.toml`，优先[复用同一提交已验收的发布包](docs/ci-reuse-plan.md)。无候选时完整验证；来源或摘要冲突则停止。
 
-| 任务 | 每组采样轮数 | Artifact | 数据文件 |
-|---|---:|---|---|
-| `verify`：单核常规基准 | 12 | `benchmark-single-<尝试序号>` | `benchmark.json` |
-| `partition-benchmarks`：独立运行器的区间专项 | 推送和 PR 为 3，手动为 9 | `benchmark-partitions-<尝试序号>` | `partitions.json` |
+发布时直接提供 Linux x86-64 musl 程序、附带 `MANUAL.md` 的 `.tar.gz` 和校验这两件文件的 `SHA256SUMS`。
 
-两份 JSON 均记录 `jx_sha256`、实际 CPU 编号、编译器和原始样本。托管运行器的 CPU 与负载可能不同，性能波动不作为失败条件。分支、PR 和手动运行不发布；推送版本标签不运行区间专项。
+[独立 Benchmark 工作流](.github/workflows/benchmark.yml)在发布成功后下载并核对该版本程序，使用同一提交的用例。单核常规基准每项 12 轮，区间专项每组 3 轮，结果分别附到该版的 `benchmark.json`、`partitions.json`。
 
-只有新推送的 `vX.Y.Z` 标签与 `Cargo.toml` 版本一致，且上述检查全部通过，才会发布对应提交。附件包括 Linux x86-64 musl 程序、保留执行权限并附带 `MANUAL.md` 的 `.tar.gz`、原始样本 `benchmark.json` 和 `SHA256SUMS`。
+报告记录程序 SHA256、CPU、工具链与原始样本。基准失败或超时不影响发布，可单独重试。不会改写发布正文、校验表或已有附件。
 
 发布说明按标签提交的[公开验收清单](docs/roadmap.toml)和本次 [CLI 测试](tests/cli.rs)生成。每个键对应一个测试名，通过才计入进度。第一个未完成阶段的剩余项自动列为下一阶段计划。新目标只需加入清单，无需手改历史 Release。
 

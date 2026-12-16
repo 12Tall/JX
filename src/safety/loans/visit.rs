@@ -13,12 +13,14 @@ impl Visit<'_, '_, '_> {
     fn has_array(&self) -> bool {
         self.active.iter().any(|l| l.index.is_some())
     }
-    pub(super) fn barrier(&self, pos: Pos) -> Result<()> {
-        if let Some(l) = self
-            .active
+    fn call_conflict(&self) -> Option<&Loan> {
+        self.active
             .iter()
+            .copied()
             .find(|l| l.index.is_some() || l.field.is_some() || l.owner < self.plan.module_slots)
-        {
+    }
+    pub(super) fn barrier(&self, pos: Pos) -> Result<()> {
+        if let Some(l) = self.call_conflict() {
             return Err(pos.error(format!(
                 "cannot prove call effects while '{}' is borrowed at {}",
                 l.name, l.pos
@@ -286,7 +288,13 @@ impl Visit<'_, '_, '_> {
                 }
             }
             E::Index(base, index) => self.access(base, index, false, e.pos)?,
-            E::Binary(_, a, b) => {
+            E::Arithmetic(_, _) | E::Binary(..) => {
+                // Where calls are forbidden, preserve scalar arithmetic but
+                // do not permit a dynamic left operand to enter user code.
+                if matches!(e.kind, E::Arithmetic(..)) && self.call_conflict().is_some() {
+                    self.builtin_only.push(e.pos);
+                }
+                let (a, b) = e.kind.operands();
                 self.expr(a)?;
                 self.expr(b)?;
             }

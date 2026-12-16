@@ -305,6 +305,13 @@ fn formula(
             e.kind = E::Name(params[slot].name.clone());
         }
         E::Unary("-" | "!" | "~", arg) => formula(arg, params, borrowed, plain)?,
+        E::Arithmetic(_, args) => {
+            for arg in &mut args.values {
+                formula(arg, params, borrowed, plain)?;
+            }
+            // A closed borrow formula cannot perform an implicit method call.
+            e.kind.restrict_arithmetic();
+        }
         E::Binary(_, a, b) => {
             formula(a, params, borrowed, plain)?;
             formula(b, params, borrowed, plain)?;

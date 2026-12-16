@@ -9,6 +9,7 @@ pub(super) fn apply(body: &mut Vec<Stmt>, mut edits: Edits) -> Result<()> {
         .guards
         .keys()
         .chain(&edits.scalars)
+        .chain(&edits.builtin_only)
         .min_by_key(|p| (p.line, p.col))
     {
         return Err(pos.error("unresolved borrow check"));
@@ -370,7 +371,7 @@ impl Edits {
                     self.expr(&mut f.value)?;
                 }
             }
-            E::Call(_, args) | E::MethodCall { args, .. } => {
+            E::Call(_, args) | E::MethodCall { args, .. } | E::Arithmetic(_, args) => {
                 for v in &mut args.values {
                     self.expr(v)?;
                 }
@@ -381,6 +382,9 @@ impl Edits {
                 }
             }
             E::Name(_) | E::Literal(_) => {}
+        }
+        if matches!(e.kind, E::Arithmetic(..)) && self.builtin_only.remove(&pos) {
+            e.kind.restrict_arithmetic();
         }
         if self.scalars.remove(&pos) {
             *e = intrinsic("#loan_scalar", vec![e.clone()], pos);

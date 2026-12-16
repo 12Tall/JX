@@ -185,6 +185,7 @@ struct Edits {
     accesses: HashMap<Pos, AccessSite>,
     guards: HashMap<Pos, Vec<Guard>>,
     scalars: HashSet<Pos>,
+    builtin_only: HashSet<Pos>,
 }
 struct Plan<'a, 'g> {
     graph: &'g Graph<'a>,
@@ -449,6 +450,7 @@ impl Plan<'_, '_> {
                 active,
                 guards: vec![],
                 scalars: vec![],
+                builtin_only: vec![],
                 accesses: vec![],
                 remaining: self.budget,
             };
@@ -468,6 +470,7 @@ impl Plan<'_, '_> {
             let Visit {
                 guards,
                 scalars,
+                builtin_only,
                 accesses,
                 remaining,
                 ..
@@ -475,6 +478,7 @@ impl Plan<'_, '_> {
             self.budget = remaining;
             self.edits.accesses.extend(accesses);
             self.edits.scalars.extend(scalars);
+            self.edits.builtin_only.extend(builtin_only);
             if declaration
                 && let Op::Simple(Stmt {
                     kind: S::Define(p, _, init),
@@ -504,6 +508,7 @@ struct Visit<'p, 'a, 'g> {
     active: Vec<&'p Loan>,
     guards: Vec<(Pos, Guard)>,
     scalars: Vec<Pos>,
+    builtin_only: Vec<Pos>,
     accesses: Vec<(Pos, AccessSite)>,
     remaining: usize,
 }

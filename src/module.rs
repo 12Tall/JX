@@ -11,6 +11,14 @@ use std::path::{Path, PathBuf};
 pub struct ModuleError {
     pub source: String,
     pub error: Error,
+    pub origin: Origin,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Origin {
+    File,
+    Compile,
+    Runtime,
 }
 
 // Paths may contain newlines or terminal escapes. Only escape diagnostic
@@ -33,16 +41,30 @@ impl ModuleError {
         Self {
             source: diagnostic_text(source),
             error,
+            origin: Origin::Compile,
+        }
+    }
+
+    pub fn runtime(source: &str, error: Error) -> Self {
+        Self {
+            origin: Origin::Runtime,
+            ..Self::new(source, error)
         }
     }
 
     pub fn at_start(source: &str, message: impl Into<String>) -> Self {
-        Self::new(source, Pos { line: 1, col: 1 }.error(message))
+        Self {
+            origin: Origin::File,
+            ..Self::new(source, Pos { line: 1, col: 1 }.error(message))
+        }
     }
 }
 
 impl fmt::Display for ModuleError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.origin == Origin::File {
+            return write!(f, "{}: {}", self.source, self.error.message);
+        }
         write!(
             f,
             "{}:{}: {}",
@@ -238,6 +260,17 @@ impl FileSource {
 impl ModuleGraph {
     pub fn from_file(path: &Path) -> ModuleResult<Self> {
         Self::load(FileSource::open(path)?.entry()?, None, |_| None)
+    }
+
+    // Type hints use the formatter's in-memory entry, including migrations,
+    // while imports and cycle checks still use the canonical file identity.
+    pub(crate) fn from_file_text(path: &Path, source: &str, text: &str) -> ModuleResult<Self> {
+        let entry = FileSource {
+            path: path.to_owned(),
+            source: source.into(),
+            text: text.into(),
+        };
+        Self::load(entry.entry()?, None, |_| None)
     }
 
     pub fn from_program<'a>(

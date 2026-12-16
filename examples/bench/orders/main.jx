@@ -14,10 +14,10 @@ let peak = 0;
 let checksum = 0;
 
 for (let id = 1; id <= 10000; id += 1) {
-    const order = id % 11 === 0 ? makeOrder(id, 10) : makeOrder(id);
+    const order = id % 11 == 0 ? makeOrder(id, 10) : makeOrder(id);
     const net = quote(order);
     quotedNet += net;
-    if (id % 13 === 0) {
+    if (id % 13 == 0) {
         cancelled += 1;
         continue;
     }

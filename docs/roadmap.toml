@@ -48,7 +48,9 @@ jx_structs_preserve_source_evaluation_order_and_nominal_reference_identity = "�
 jx_module_diamond_matches_standalone_strict_aot = "支持多文件 import/export、菱形依赖单次初始化与严格 AOT 独立编译"
 
 ["严格比较、条件与文本格式化"]
-"operators::short_and_long_equality_are_strict_and_evaluate_left_to_right" = "统一长短相等比较及求值顺序"
+"operators::equality_is_strict_and_evaluates_left_to_right" = "相等比较不做隐式转换，按从左到右的顺序求值"
+"operators::removed_equality_spellings_report_the_operator_before_execution" = "拒绝旧相等写法并定位到运算符，给出替换建议"
+"formatter::migration_changes_only_operators_even_inside_nested_interpolations" = "迁移嵌套插值内的相等运算符，保留字面量与注释"
 "operators::postfix_updates_evaluate_targets_once_and_follow_for_control_flow" = "后缀更新只求值一次，正确处理循环步进"
 requires_boolean_conditions_and_explicit_string_conversion = "布尔条件与字符串显式转换"
 explicit_string_conversion_and_templates_agree_in_evaluation_order = "显式 String 转换、模板插值与副作用顺序"
@@ -96,6 +98,10 @@ import_aliases_preserve_live_bindings_types_and_read_only_access = "具名导入
 "inference::strict_inference_rejects_unresolved_and_conflicting_signatures" = "类型冲突、无法收敛及不支持的严格构建不生成产物"
 
 ["类体与实例方法"]
+"operators::arithmetic_methods_dispatch_once_in_order_and_preserve_builtin_semantics" = "五种算术重载按左侧类分派，操作数只求值一次，保留内置运算"
+"operators::arithmetic_methods_inherit_override_and_tail_call_across_modules" = "跨模块继承、覆写、动态分派、尾调用与格式化"
+"operators::arithmetic_errors_identify_declaration_operand_or_method_body" = "区分非法重载声明、错误右操作数和方法体内的运行错误"
+"operators::arithmetic_effects_are_checked_and_cannot_escape_borrow_restrictions" = "重载调用参与副作用分析，不能绕过借用或更新限制"
 "methods::methods_share_instance_identity_and_respect_lexical_shadowing" = "this、字段遮蔽、隐式方法调用和链式调用保留实例身份"
 "methods::receiver_is_evaluated_once_before_arguments_and_lazy_defaults" = "接收者求值一次，显式实参依源码顺序，默认值按需计算"
 "methods::methods_dispatch_by_nominal_type_across_aliases_and_private_factories" = "实例受定义模块与名义类型约束，可通过导入别名与工厂访问"
@@ -405,3 +411,14 @@ import_aliases_preserve_live_bindings_types_and_read_only_access = "具名导入
 "machine::hot_jit_counts_each_definition_and_reuses_only_its_own_code" = "分别累计跨模块同名函数的调用次数，达到阈值后复用机器码"
 "machine::hot_jit_does_not_retry_a_compiled_error" = "热点调用进入机器码后只报一次原始错误"
 "machine::hot_jit_limits_executable_bytes_and_remembers_declined_definitions" = "执行页达到字节上限后保留旧入口，新函数只尝试一次"
+
+["标量寄存器分配、移位与余数"]
+"machine::bitwise_shifts_and_remainders_use_signed_i32_semantics" = "区分有符号与逻辑右移，保留 i32 位模式和余数符号"
+"machine::scalar_faults_propagate_without_hardware_traps_or_replay" = "移位越界、零除数和余数溢出只报一次源码位置，不触发硬件异常"
+"machine::register_slots_survive_joins_backedges_and_distant_spills" = "四个参数、回边、合流和远栈槽上的值保持正确"
+"machine::nested_calls_do_not_clobber_live_arguments_or_saved_comparisons" = "嵌套调用不覆盖后续还要使用的参数和比较值"
+
+["编译与运行诊断"]
+"diagnostics::compile_diagnostics_point_at_the_bad_operand_and_distinguish_missing_files" = "定位类型错误的操作数和未闭合调用，文件不存在时不捏造行列"
+"diagnostics::runtime_reports_match_across_jits_and_relocated_binaries_without_source" = "VM、两种 JIT 和两种 AOT 记录相同位置、错误码和修复提示，独立程序不读取源码"
+"diagnostics::diagnostic_keeps_the_imported_failure_location_through_cleanup" = "清理后保留依赖文件的实际出错位置，复现步骤从入口文件开始"

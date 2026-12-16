@@ -443,6 +443,9 @@ pub enum Expression {
     Literal(Value),
     Name(String),
     Unary(&'static str, Box<Expr>),
+    // Only source infix arithmetic can invoke a class method. Keep compiler
+    // generated updates, borrow offsets and comparisons strictly built-in.
+    Arithmetic(&'static str, Box<CallArgs>),
     Binary(&'static str, Box<Expr>, Box<Expr>),
     Choose(Box<Expr>, Box<Expr>, Box<Expr>),
     Call(String, Box<CallArgs>),
@@ -455,6 +458,38 @@ pub enum Expression {
         method: String,
         args: Box<CallArgs>, // values[0] is the positional receiver.
     },
+}
+
+impl Expression {
+    pub(crate) fn restrict_arithmetic(&mut self) {
+        let Self::Arithmetic(op, args) = self else {
+            unreachable!()
+        };
+        let rhs = args.values.pop().unwrap();
+        let lhs = args.values.pop().unwrap();
+        *self = Self::Binary(op, Box::new(lhs), Box::new(rhs));
+    }
+
+    pub(crate) fn operands(&self) -> (&Expr, &Expr) {
+        match self {
+            Self::Arithmetic(_, args) => (&args.values[0], &args.values[1]),
+            Self::Binary(_, a, b) => (a, b),
+            _ => unreachable!("not a binary expression"),
+        }
+    }
+}
+
+// Spaces are not legal in source identifiers, so this namespace cannot
+// collide with ordinary fields or methods (including `operator()`).
+pub(crate) fn operator_method(op: &str) -> Option<&'static str> {
+    Some(match op {
+        "+" => "operator +",
+        "-" => "operator -",
+        "*" => "operator *",
+        "/" => "operator /",
+        "%" => "operator %",
+        _ => return None,
+    })
 }
 
 pub struct ImportName {
@@ -1980,6 +2015,9 @@ impl<'a> Parser<'a> {
                 if self.take(")") {
                     break;
                 }
+                if self.peek().kind == Kind::End {
+                    return Err(self.error("expected ')' to close argument list"));
+                }
                 self.expect(",")?;
             }
         }
@@ -2079,7 +2117,7 @@ impl<'a> Parser<'a> {
             "|" => 1,
             "^" => 2,
             "&" => 3,
-            "===" | "!==" => 4,
+            "==" | "!=" => 4,
             ">" | "<" | ">=" | "<=" => 5,
             "<<" | ">>" | ">>>" => 6,
             "+" | "-" => 7,
@@ -2329,7 +2367,17 @@ impl<'a> Parser<'a> {
             }
             let (right, right_height) = self.expr_in_context(level + 1, context)?;
             height = Self::nest_expr(at, height.max(right_height))?;
-            lhs = Expression::Binary(op, Box::new(left), Box::new(right));
+            lhs = if operator_method(op).is_some() {
+                Expression::Arithmetic(
+                    op,
+                    Box::new(CallArgs {
+                        values: vec![left, right],
+                        named: vec![],
+                    }),
+                )
+            } else {
+                Expression::Binary(op, Box::new(left), Box::new(right))
+            };
         }
         let mut expr = Expr { pos: at, kind: lhs };
         if precedence == 0 && self.take("?") {
@@ -2379,7 +2427,8 @@ mod tests {
         match expr {
             Expression::Name(name) => name.clone(),
             Expression::Unary(op, expr) => format!("({op} {})", shape(&expr.kind)),
-            Expression::Binary(op, left, right) => {
+            Expression::Binary(op, ..) | Expression::Arithmetic(op, _) => {
+                let (left, right) = expr.operands();
                 format!("({op} {} {})", shape(&left.kind), shape(&right.kind))
             }
             Expression::Choose(test, yes, no) => format!(
@@ -2704,7 +2753,7 @@ mod tests {
     #[test]
     fn bitwise_precedence_and_associativity() {
         let implicit = "a | b ^ c & d == e < f << g + h * ~i ? j : k";
-        let explicit = "(a | (b ^ (c & (d === (e < (f << (g + (h * (~i))))))))) ? j : k";
+        let explicit = "(a | (b ^ (c & (d == (e < (f << (g + (h * (~i))))))))) ? j : k";
         assert_eq!(shape(&expression(implicit)), shape(&expression(explicit)));
         assert_eq!(
             shape(&expression("a << b >> c >>> d")),
@@ -3042,7 +3091,7 @@ mod tests {
                 panic!("expected a single explicit return");
             };
             match (&expr.kind, expected) {
-                (Expression::Binary("+", ..), "add")
+                (Expression::Arithmetic("+", ..), "add")
                 | (Expression::Record(RecordKind::Named(_), _), "make")
                 | (Expression::Record(RecordKind::Object, _), "obj") => {}
                 (Expression::Choose(_, yes, no), "describe") => {

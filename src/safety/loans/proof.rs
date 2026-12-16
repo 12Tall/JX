@@ -78,8 +78,11 @@ impl Plan<'_, '_> {
             _ => e,
         };
         let (base, delta) = match &e.kind {
-            E::Binary("+", a, b) => (a.as_ref(), i64::from(constant(b)?)),
-            E::Binary("-", a, b) => (a.as_ref(), -i64::from(constant(b)?)),
+            E::Arithmetic(op @ ("+" | "-"), _) => {
+                let (a, b) = e.kind.operands();
+                let offset = i64::from(constant(b)?);
+                (a, if *op == "+" { offset } else { -offset })
+            }
             _ => (e, 0),
         };
         let E::Name(n) = &base.kind else { return None };
@@ -124,9 +127,10 @@ impl Plan<'_, '_> {
             E::Name(n) => self.proofs.indices.get(&self.graph.slot(pc, n)?).copied(),
             // (i + k) % length is nonnegative only for nonnegative inputs.
             // Keep the original checked addition and remainder (including % 0).
-            E::Binary("%", lhs, rhs) => {
+            E::Arithmetic("%", _) => {
+                let (lhs, rhs) = e.kind.operands();
                 let base = match &lhs.kind {
-                    E::Binary("+", a, b) if constant(b)? >= 0 => a,
+                    E::Arithmetic("+", args) if constant(&args.values[1])? >= 0 => &args.values[0],
                     _ => lhs,
                 };
                 let E::Name(n) = &base.kind else { return None };

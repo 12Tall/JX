@@ -1,0 +1,162 @@
+name: Release benchmarks
+run-name: Benchmarks · ${{ github.event.workflow_run.display_title }}
+
+# A release created with GITHUB_TOKEN does not normally trigger release:published.
+# Follow the completed tag workflow instead; CI never waits for this workflow.
+on:
+  workflow_run:
+    workflows: ['CI and release']
+    types: [completed]
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  RELEASE_TITLE: ${{ github.event.workflow_run.display_title }}
+  RELEASE_SHA: ${{ github.event.workflow_run.head_sha }}
+
+jobs:
+  measure:
+    if: >-
+      github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push' &&
+      github.event.workflow_run.path == '.github/workflows/ci.yml' &&
+      github.event.workflow_run.head_repository.full_name == github.repository &&
+      startsWith(github.event.workflow_run.display_title, 'Release v')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    permissions:
+      actions: read
+      contents: read
+    env:
+      RUSTUP_TOOLCHAIN: '1.93.0'
+      TARGET: x86_64-unknown-linux-musl
+    outputs:
+      archive: ${{ steps.save.outputs.artifact-id }}
+      release: ${{ steps.resolve.outputs.release }}
+      digest: ${{ steps.resolve.outputs.digest }}
+    steps:
+      - name: Verify successful publication and fetch the exact release binary
+        id: resolve
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN: ${{ github.event.workflow_run.id }}
+          ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+        run: |
+          set -euo pipefail
+          tag="${RELEASE_TITLE#Release }"
+          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          repo="repos/$GITHUB_REPOSITORY"
+          jobs="$repo/actions/runs/$RUN/attempts/$ATTEMPT/jobs?per_page=100"
+          test "$(gh api "$jobs" --jq '.jobs[] | select(.name == "publish" and .conclusion == "success") | .head_sha')" = "$RELEASE_SHA"
+          test "$(gh api "$repo/commits/refs/tags/$tag" --jq .sha)" = "$RELEASE_SHA"
+          asset="jx-$tag-linux-x86_64-musl"
+          release="$(gh api "$repo/releases/tags/$tag" --jq 'select(.draft == false and .prerelease == false) | .id')"
+          [[ "$release" =~ ^[0-9]+$ ]]
+          mkdir "$RUNNER_TEMP/released"
+          cd "$RUNNER_TEMP/released"
+          gh release download "$tag" --repo "$GITHUB_REPOSITORY" -p "$asset" -p SHA256SUMS
+          digest="$(sha256sum "$asset" | cut -d' ' -f1)"
+          grep -Fxq "$digest  $asset" SHA256SUMS
+          test "$(gh api "$repo/releases/$release" --jq ".assets[] | select(.name == \"$asset\") | .digest")" = "sha256:$digest"
+          printf 'release=%s\ndigest=%s\n' "$release" "$digest" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          ref: ${{ github.event.workflow_run.head_sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@6044e13b5dc448c55e2357c09f80417699197238 # v6.2.0
+        with:
+          node-version: '24.14.0'
+          package-manager-cache: false
+      - name: Check version and benchmark contracts
+        run: |
+          set -euo pipefail
+          tag="${RELEASE_TITLE#Release }"
+          test "$(git rev-parse HEAD)" = "$RELEASE_SHA"
+          jx="target/$TARGET/release/jx"
+          install -Dm755 "$RUNNER_TEMP/released/jx-$tag-linux-x86_64-musl" "$jx"
+          test "$("$jx" --version)" = "jx ${tag#v}"
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --no-self-update --target "$TARGET"
+          python3 -B -m unittest discover -s tools -p 'test_benchmark*.py'
+      - name: Measure single-CPU and partition cases sequentially on the same runner
+        run: |
+          mkdir reports
+          python3 -B tools/benchmark.py --runs 12 --json reports/benchmark.json >> "$GITHUB_STEP_SUMMARY"
+          python3 -B tools/benchmark_matrix.py --runs 3 --json reports/partitions.json >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        id: save
+        with:
+          name: measurements-${{ github.run_id }}-${{ github.run_attempt }}
+          path: reports/*.json
+          if-no-files-found: error
+          retention-days: 14
+
+  attach:
+    needs: measure
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      # No checkout or execution of anything from the measured commit here.
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          artifact-ids: ${{ needs.measure.outputs.archive }}
+          merge-multiple: true
+          path: reports
+      - name: Validate both reports and append only missing assets by release ID
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_ID: ${{ needs.measure.outputs.release }}
+          DIGEST: ${{ needs.measure.outputs.digest }}
+        run: |
+          python3 -I - <<'PY'
+          import hashlib, json, os, re, subprocess
+          from pathlib import Path
+
+          def check(condition, message):
+              if not condition:
+                  raise SystemExit(message)
+
+          repo = 'repos/' + os.environ['GITHUB_REPOSITORY']
+          tag = os.environ['RELEASE_TITLE'].removeprefix('Release ')
+          check(re.fullmatch(r'v[0-9]+\.[0-9]+\.[0-9]+', tag), 'Invalid release tag')
+          sha, digest = os.environ['RELEASE_SHA'], os.environ['DIGEST']
+          release_id = int(os.environ['RELEASE_ID'])
+          def api(path):
+              return json.loads(subprocess.check_output(['gh', 'api', repo + path]))
+
+          release = api('/releases/tags/' + tag)
+          check(release['id'] == release_id and release['tag_name'] == tag and not release['draft']
+                and not release['prerelease'], 'Release changed')
+          check(api('/commits/refs/tags/' + tag)['sha'] == sha, 'Tag moved')
+          assets = {a['name']: a['digest'] for a in release['assets']}
+          check(assets.get(f'jx-{tag}-linux-x86_64-musl') == 'sha256:' + digest, 'Binary changed')
+          uploads = []
+          for name, runs in [('benchmark.json', 12), ('partitions.json', 3)]:
+              path = Path('reports') / name
+              check(path.is_file() and not path.is_symlink() and path.stat().st_size <= 16*1024*1024, name)
+              data = path.read_bytes()
+              report = json.loads(data)
+              cases = report['cases']
+              check(report['runs'] == runs and cases, 'Missing measurements: ' + name)
+              if name == 'benchmark.json':
+                  check(report['jx'] == 'jx ' + tag[1:] and report['jx_sha256'] == digest, 'Wrong JX')
+              else:
+                  check(all(c['jx_sha256'] == digest for c in cases), 'Wrong partition JX')
+              check(all(c['samples_ms'] and all(len(row) == runs for row in c['samples_ms'].values())
+                        for c in cases), 'Incomplete samples: ' + name)
+              checksum = 'sha256:' + hashlib.sha256(data).hexdigest()
+              if name in assets:
+                  check(assets[name] == checksum, 'Refusing to replace ' + name)
+              else:
+                  uploads.append((path, checksum))
+          for path, checksum in uploads:
+              url = f'https://uploads.github.com/{repo}/releases/{release_id}/assets?name={path.name}'
+              result = json.loads(subprocess.check_output(['gh', 'api', '--method', 'POST', url,
+                  '-H', 'Content-Type: application/json', '--input', str(path)]))
+              check(result['name'] == path.name and result['digest'] == checksum, 'Upload mismatch')
+          PY

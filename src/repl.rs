@@ -15,7 +15,7 @@ const HELP: &str = concat!(
     "  Only arrays constrained as T[] support push(value) and pop().\n",
     "  Strings support .length, .slice(start, end), and .indexOf(text).\n",
     "  Use String(n) or `answer: ${n}`; string + needs two strings.\n",
-    "  Operators: + - * / %, < <= > >=, == != (strict, like === !==), !, and test ? yes : no.\n",
+    "  Operators: + - * / %, < <= > >=, == != (strict), !, and test ? yes : no.\n",
     "  Conditions and ! require bool. Updates: += -= *= /= %= and postfix ++ --.\n",
     "  Integers: 0b1010, 0o755, 0xFF_FF, 1_000. Bitwise (i32): & | ^ ~ << >> >>>.\n",
     "  Shifts: 0 to 31; >> sign-extends, >>> zero-fills. Updates: &= |= ^= <<= >>= >>>=.\n",

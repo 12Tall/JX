@@ -177,7 +177,9 @@ impl Resolver<'_> {
             }
             Expression::Call(_, args) => self.exprs(&mut args.values)?,
             Expression::Array(args) | Expression::Template(args) => self.exprs(args)?,
-            Expression::MethodCall { args, .. } => self.exprs(&mut args.values)?,
+            Expression::MethodCall { args, .. } | Expression::Arithmetic(_, args) => {
+                self.exprs(&mut args.values)?
+            }
             Expression::Record(kind, fields) => {
                 if let RecordKind::Named(name) = kind {
                     let def = self
@@ -311,9 +313,9 @@ enum Op {
     Cast(Type),
     Unary(&'static str),
     LocalUnary(usize, &'static str),
-    Binary(BinaryOp),
-    LocalBinaryInt(usize, BinaryOp, i32),
-    LocalBinaryLocal(usize, BinaryOp, usize),
+    Binary(BinaryOp, Option<Box<MethodSite>>),
+    LocalBinaryInt(usize, BinaryOp, i32, Option<Box<MethodSite>>),
+    LocalBinaryLocal(usize, BinaryOp, usize, Option<Box<MethodSite>>),
     JumpUnless(usize),
     JumpUnlessLocalInt(usize, BinaryOp, i32, usize),
     JumpUnlessLocalLocal(usize, BinaryOp, usize, usize),
@@ -446,10 +448,10 @@ impl Compiler<'_> {
         use BinaryOp::{Eq, Ge, Gt, Le, Lt, Ne};
         let comparison = |op: BinaryOp| matches!(op, Eq | Ne | Lt | Le | Gt | Ge);
         let branch = match &self.code[start..] {
-            [(_, Op::LocalBinaryInt(i, cmp, n))] if comparison(*cmp) => {
+            [(_, Op::LocalBinaryInt(i, cmp, n, None))] if comparison(*cmp) => {
                 Op::JumpUnlessLocalInt(*i, *cmp, *n, 0)
             }
-            [(_, Op::LocalBinaryLocal(i, cmp, j))] if comparison(*cmp) => {
+            [(_, Op::LocalBinaryLocal(i, cmp, j, None))] if comparison(*cmp) => {
                 Op::JumpUnlessLocalLocal(*i, *cmp, *j, 0)
             }
             _ => return self.emit(pos, Op::JumpUnless(0)),
@@ -501,7 +503,20 @@ impl Compiler<'_> {
                     Op::Unary(op)
                 }
             }
-            Expression::Binary(op, a, b) => {
+            Expression::Binary(op, ..) | Expression::Arithmetic(op, _) => {
+                let (a, b) = expr.kind.operands();
+                let method = matches!(expr.kind, Expression::Arithmetic(..)).then(|| {
+                    Box::new(MethodSite::new(
+                        CallSite {
+                            name: crate::syntax::operator_method(op).unwrap().into(),
+                            argc: 2,
+                            named: None,
+                            tail,
+                            target: None,
+                        },
+                        None,
+                    ))
+                });
                 let op = BinaryOp::decode(op);
                 let start = self.code.len();
                 self.expr(scope, a, false);
@@ -510,19 +525,18 @@ impl Compiler<'_> {
                 // In particular, never fold the last branch of a conditional.
                 let fused = match &self.code[start..] {
                     [(_, Op::Local(i)), (_, Op::Push(Value::Int(n)))] => {
-                        Some(Op::LocalBinaryInt(*i, op, *n))
+                        Op::LocalBinaryInt(*i, op, *n, method)
                     }
                     [(_, Op::Local(i)), (_, Op::Local(j))] => {
-                        Some(Op::LocalBinaryLocal(*i, op, *j))
+                        Op::LocalBinaryLocal(*i, op, *j, method)
                     }
-                    _ => None,
+                    _ => {
+                        self.emit(pos, Op::Binary(op, method));
+                        return;
+                    }
                 };
-                if let Some(fused) = fused {
-                    self.code.truncate(start);
-                    fused
-                } else {
-                    Op::Binary(op)
-                }
+                self.code.truncate(start);
+                fused
             }
             Expression::Choose(test, yes, no) => {
                 let branch = self.branch_unless(scope, test, pos);
@@ -856,7 +870,7 @@ impl Compiler<'_> {
                 }
                 self.expr(scope, rhs, false);
                 if let Some(update) = update {
-                    self.emit(update.op_pos, Op::Binary(BinaryOp::decode(update.op)));
+                    self.emit(update.op_pos, Op::Binary(BinaryOp::decode(update.op), None));
                 }
                 self.emit(pos, Op::AssignIndex);
             }
@@ -884,7 +898,7 @@ impl Compiler<'_> {
                 };
                 self.expr(scope, rhs, false);
                 if let Some((op, op_pos)) = update {
-                    self.emit(*op_pos, Op::Binary(BinaryOp::decode(op)));
+                    self.emit(*op_pos, Op::Binary(BinaryOp::decode(op), None));
                 }
                 self.emit(*access_pos, store);
             }
@@ -1255,7 +1269,7 @@ impl Vm {
         cleanup::Execution::default()
             .run(&mut runtime, module, code, &mut active, out, &mut undo)
             .map_err(|e| {
-                let err = ModuleError::new(&self.modules[active].source, e);
+                let err = ModuleError::runtime(&self.modules[active].source, e);
                 discard_failed_scope(self);
                 undo.restore(
                     self.globals
@@ -1353,20 +1367,6 @@ impl<'vm> Runtime<'vm> {
                 }
                 Op::LocalUnary(i, op) => {
                     stack.push(stack[frame.base + i].unary(op, *pos)?);
-                }
-                Op::Binary(op) => {
-                    let rhs = stack.pop().unwrap();
-                    let lhs = stack.pop().unwrap();
-                    stack.push(lhs.binary(*op, &rhs, *pos)?);
-                }
-                Op::LocalBinaryInt(slot, op, n) => {
-                    let lhs = &stack[frame.base + slot];
-                    stack.push(lhs.binary(*op, &Value::Int(*n), *pos)?);
-                }
-                Op::LocalBinaryLocal(i, op, j) => {
-                    let lhs = &stack[frame.base + i];
-                    let rhs = &stack[frame.base + j];
-                    stack.push(lhs.binary(*op, rhs, *pos)?);
                 }
                 Op::Jump(ip) => frame.pc = *ip,
                 Op::JumpUnless(ip) => {
@@ -1626,15 +1626,56 @@ impl<'vm> Runtime<'vm> {
                     stack.truncate(base);
                     stack.push(result);
                 }
-                Op::Call(_) | Op::MethodCall(_) => {
-                    let site = match op {
-                        Op::Call(site) => site.as_ref(),
-                        Op::MethodCall(method) => &method.call,
+                Op::Call(_)
+                | Op::MethodCall(_)
+                | Op::Binary(..)
+                | Op::LocalBinaryInt(..)
+                | Op::LocalBinaryLocal(..) => {
+                    // Scalar fast paths never look up a method. A fused load
+                    // materializes its pair only when entering a user frame.
+                    let method = match op {
+                        Op::Binary(binary, method) => {
+                            if method.is_none()
+                                || !matches!(stack[stack.len() - 2], Value::Object(_))
+                            {
+                                let rhs = stack.pop().unwrap();
+                                let lhs = stack.pop().unwrap();
+                                stack.push(lhs.binary(*binary, &rhs, *pos)?);
+                                continue;
+                            }
+                            method.as_deref()
+                        }
+                        Op::LocalBinaryInt(i, binary, n, method) => {
+                            let lhs = &stack[frame.base + i];
+                            if method.is_none() || !matches!(lhs, Value::Object(_)) {
+                                stack.push(lhs.binary(*binary, &Value::Int(*n), *pos)?);
+                                continue;
+                            }
+                            stack.extend([lhs.clone(), Value::Int(*n)]);
+                            method.as_deref()
+                        }
+                        Op::LocalBinaryLocal(i, binary, j, method) => {
+                            let lhs = &stack[frame.base + i];
+                            let rhs = &stack[frame.base + j];
+                            if method.is_none() || !matches!(lhs, Value::Object(_)) {
+                                stack.push(lhs.binary(*binary, rhs, *pos)?);
+                                continue;
+                            }
+                            stack.extend([lhs.clone(), rhs.clone()]);
+                            method.as_deref()
+                        }
+                        Op::MethodCall(method) => Some(method.as_ref()),
+                        Op::Call(_) => None,
+                        _ => unreachable!(),
+                    };
+                    let site = match (op, method) {
+                        (Op::Call(site), _) => site.as_ref(),
+                        (_, Some(method)) => &method.call,
                         _ => unreachable!(),
                     };
                     let (module, slot) = if let Some(target) = site.target {
                         target
-                    } else if let Op::MethodCall(method) = op {
+                    } else if let Some(method) = method {
                         let base = stack.len() - site.argc;
                         let name = &site.name;
                         if let Some(target) =
@@ -1642,6 +1683,9 @@ impl<'vm> Runtime<'vm> {
                         {
                             target
                         } else {
+                            if name.starts_with("operator ") {
+                                return Err(pos.error(format!("unknown method '{name}'")));
+                            }
                             if site.named.is_some() {
                                 return Err(pos.error(format!(
                                     "method '{name}' does not accept named arguments"
@@ -1752,7 +1796,17 @@ impl<'vm> Runtime<'vm> {
                                 f.params[f.first_typed..site.argc].iter(),
                                 *pos,
                                 undo,
-                            )?;
+                            )
+                            .map_err(|err| {
+                                if site.name.starts_with("operator ") {
+                                    pos.error(format!(
+                                        "right operand of {}: {}",
+                                        site.name, err.message
+                                    ))
+                                } else {
+                                    err
+                                }
+                            })?;
                         }
                         pc
                     };
@@ -2890,7 +2944,7 @@ print(row.push(7),child.rows)
         fixture.write(
             "shared.jx",
             "export const cache = []; export let escaped = 0;
-             export fn remember(value) { if (escaped === 0) { escaped = value; } }",
+             export fn remember(value) { if (escaped == 0) { escaped = value; } }",
         );
         let bad = "import {cache, remember} from './shared';
                    export struct Item { x: i32 }
@@ -3137,7 +3191,7 @@ print(row.push(7),child.rows)
             const rows: Point[] = [p];
             const fixed: [Point; 2] = [p, pass(rows[0])];
             fixed[1].x += 7;
-            print(p, Empty {}, rows[0] === fixed[1], p !== Point {x: 9, y: 1});
+            print(p, Empty {}, rows[0] == fixed[1], p != Point {x: 9, y: 1});
         "#,
         )
         .unwrap();
@@ -3233,7 +3287,7 @@ print(row.push(7),child.rows)
             obj.length += 2;
             obj.newKey = saved;
             print(calls, saved.c, obj.fn[0].c, obj.length, obj.missing);
-            print(obj, obj.newKey === saved, obj.newKey === { c: 6 });
+            print(obj, obj.newKey == saved, obj.newKey == { c: 6 });
         "#,
         )
         .unwrap();

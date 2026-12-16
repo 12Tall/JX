@@ -464,7 +464,7 @@ impl<'a> Pass<'a> {
                 self.expr(a)?;
                 self.expr(b)?;
             }
-            E::Call(_, args) | E::MethodCall { args, .. } => {
+            E::Call(_, args) | E::MethodCall { args, .. } | E::Arithmetic(_, args) => {
                 for a in &mut args.values {
                     self.expr(a)?;
                 }

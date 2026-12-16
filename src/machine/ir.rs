@@ -11,6 +11,14 @@ pub(super) enum Kind {
     Bool,
 }
 
+fn binary_kind(op: &str) -> Option<Kind> {
+    match op {
+        "+" | "-" | "*" | "%" | "&" | "|" | "^" | "<<" | ">>" | ">>>" => Some(Kind::Int),
+        "<" | ">" | "<=" | ">=" | "==" | "!=" => Some(Kind::Bool),
+        _ => None,
+    }
+}
+
 fn kind(t: &Type, pos: Pos) -> Result<Kind> {
     match t {
         Type::I32 => Ok(Kind::Int),
@@ -26,7 +34,15 @@ impl Slot {
         if self.1 == ty {
             Ok(self)
         } else {
-            Err(pos.error("JX backend: scalar type mismatch"))
+            let name = |k| match k {
+                Kind::Int => "i32",
+                Kind::Bool => "bool",
+            };
+            Err(pos.error(format!(
+                "JX backend: expected {}, got {}",
+                name(ty),
+                name(self.1)
+            )))
         }
     }
 }
@@ -97,11 +113,7 @@ impl Function {
                 Op::Binary(dst, op, a, b) => {
                     read(*a)?;
                     read(*b)?;
-                    let result = if matches!(*op, "+" | "-" | "*") {
-                        Kind::Int
-                    } else {
-                        Kind::Bool
-                    };
+                    let result = binary_kind(op).ok_or("invalid IR operator")?;
                     if a.1 != Kind::Int || b.1 != Kind::Int || dst.1 != result {
                         return Err("invalid IR operands");
                     }
@@ -309,14 +321,12 @@ impl<'a> Lower<'a> {
                 self.emit(p, Op::Binary(dst, "-", zero, a));
                 Ok(dst)
             }
-            E::Binary(op, a, b) => {
-                let left = self.expr(a)?.expect(Kind::Int, p)?;
-                let right = self.expr(b)?.expect(Kind::Int, p)?;
-                let ty = match *op {
-                    "+" | "-" | "*" => Kind::Int,
-                    "<" | ">" | "<=" | ">=" | "==" | "===" | "!=" | "!==" => Kind::Bool,
-                    _ => return Err(p.error(format!("unsupported JX backend operator '{op}'"))),
-                };
+            E::Binary(op, ..) | E::Arithmetic(op, _) => {
+                let (a, b) = e.kind.operands();
+                let left = self.expr(a)?.expect(Kind::Int, a.pos)?;
+                let right = self.expr(b)?.expect(Kind::Int, b.pos)?;
+                let ty = binary_kind(op)
+                    .ok_or_else(|| p.error(format!("unsupported JX backend operator '{op}'")))?;
                 let dst = self.slot(ty, p)?;
                 self.emit(p, Op::Binary(dst, op, left, right));
                 Ok(dst)
@@ -329,7 +339,7 @@ impl<'a> Lower<'a> {
                 self.emit(p, Op::Copy(dst, yes));
                 let end = self.emit(p, Op::Jump(0));
                 self.bind(no);
-                let other = self.expr(b)?.expect(yes.1, p)?;
+                let other = self.expr(b)?.expect(yes.1, b.pos)?;
                 self.emit(p, Op::Copy(dst, other));
                 self.bind(end);
                 Ok(dst)
@@ -390,7 +400,7 @@ impl<'a> Lower<'a> {
                 self.emit(e.pos, Op::Jump(0));
             }
             _ => {
-                let value = self.expr(e)?.expect(sig.result, pos)?;
+                let value = self.expr(e)?.expect(sig.result, e.pos)?;
                 self.emit(pos, Op::Return(value));
             }
         }
@@ -550,7 +560,7 @@ impl<'a> Lower<'a> {
                     returns = true;
                 }
                 S::Print(args) if self.current.is_none() && args.len() == 1 => {
-                    let value = self.expr(&args[0])?.expect(Kind::Int, p)?;
+                    let value = self.expr(&args[0])?.expect(Kind::Int, args[0].pos)?;
                     self.emit(p, Op::Print(value));
                 }
                 S::Block(stmts) => returns |= self.block(stmts)?,

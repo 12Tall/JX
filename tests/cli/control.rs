@@ -17,8 +17,8 @@ fn condition(): bool {
 do {
     runs++;
     let local = runs;
-    if (local === 1) continue;
-    if (local === 3) break;
+    if (local == 1) continue;
+    if (local == 3) break;
     print('body', local);
 } while (condition());
 print(runs, tests);
@@ -161,7 +161,7 @@ fn choose(x: i32): i32 {
     switch (x) {
         case 1:
         default:
-            if (x === 7) return 7;
+            if (x == 7) return 7;
         case 2:
             return 22;
         case 3:

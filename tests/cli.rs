@@ -28,6 +28,8 @@ mod deadline;
 mod defaults;
 #[path = "cli/destructuring.rs"]
 mod destructuring;
+#[path = "cli/diagnostics.rs"]
+mod diagnostics;
 #[path = "cli/formatter.rs"]
 mod formatter;
 #[path = "cli/handoff.rs"]
@@ -562,7 +564,7 @@ fn precedence_unicode_and_lazy_branches() {
         /* Unicode */ let 数: int32 = 8
         数 = 数 - 3 - 1; // left associative
         print('结果:' + String(数), (2 + 3) * 4, 3 + 2 * 4, !false);
-        print(数 === 4 ? 42 : missing(), false ? 1 % 0 : 7);
+        print(数 == 4 ? 42 : missing(), false ? 1 % 0 : 7);
         print(3.0 / 2, 1e-3, 'a\tb');
     "#;
     assert_eq!(
@@ -639,14 +641,14 @@ fn conditionals_and_early_return() {
         function mark(x) { hits += 1; return x; }
         function classify(x) {
             if (x < 0) return mark(-1);
-            else if (x === 0) { return 0; }
+            else if (x == 0) { return 0; }
             else { print("positive"); return mark(1); }
             print("unreachable");
         }
         print(classify(-8), classify(0), classify(9), hits);
         if (false) { missing(); } else { print(hits); }
         function log(x) { if (x == 0) return; print(x); }
-        print(log(7) === undefined, log(0) === undefined);
+        print(log(7) == undefined, log(0) == undefined);
         if (true) if (false) print(1); else print(2);
     "#;
     assert_eq!(
@@ -665,7 +667,7 @@ fn conditionals_and_early_return() {
         ]),
         "bool",
     );
-    let recursive = "function f(n: i32): i32 { if(n === 0) return 8; let k = n - 1; return f(k); } print(2 + f(20000));";
+    let recursive = "function f(n: i32): i32 { if(n == 0) return 8; let k = n - 1; return f(k); } print(2 + f(20000));";
     assert_eq!(success(jx(&["-e", recursive])), "10\n");
 }
 
@@ -678,12 +680,12 @@ fn loops_break_and_continue() {
         while (i < 4) {
             let j = 0;
             i += 1;
-            if (i === 2) continue;
+            if (i == 2) continue;
             while (j < 6) {
                 let n = i * 10 + j;
                 j += 1;
-                if (j === 2) { let skip = 3; continue; }
-                if (j === 4) { let stop = 5; break; }
+                if (j == 2) { let skip = 3; continue; }
+                if (j == 4) { let stop = 5; break; }
                 sum += n;
             }
             print(i, j);
@@ -734,11 +736,11 @@ fn native_and_vm_agree_on_control_flow() {
             while (n > 0) {
                 let v = n;
                 n -= 1;
-                if (v === 6) continue;
+                if (v == 6) continue;
                 if (v < 3) break;
                 { const n = v; total += n; }
             }
-            if (total === 0) { return -1; } else { return total; }
+            if (total == 0) { return -1; } else { return total; }
         }
         const n = 7;
         function readN(): i32 { return n; }
@@ -773,7 +775,7 @@ fn native_and_vm_agree_on_for_loops() {
         function find(a: [[i32; 3]; 2], wanted: i32): i32 {
             for (let i = 0; i < a.length; i += 1) {
                 for (let j = 0; j < a[i].length; j += 1) {
-                    if (a[i][j] === wanted) return i * 10 + j;
+                    if (a[i][j] == wanted) return i * 10 + j;
                 }
             }
             return -1;
@@ -793,8 +795,8 @@ fn native_and_vm_agree_on_for_loops() {
         for (; a[0] < 10; a[0] += 1) {
             visits += 1;
             if (visits > 5) break;
-            if (a[0] === 1) { let a = [42]; continue; }
-            if (a[0] === 3) { let stop = 5; break; }
+            if (a[0] == 1) { let a = [42]; continue; }
+            if (a[0] == 3) { let stop = 5; break; }
             total += a[0];
         }
         print(a, visits, total);
@@ -907,15 +909,15 @@ fn native_and_vm_agree_on_recursive_calls() {
             return fib(n - 1) + fib(n - 2);
         }
         function gcd(a: i32, b: i32): i32 {
-            if (b === 0) return a;
+            if (b == 0) return a;
             return gcd(b, a % b);
         }
         function even(n: i32): bool {
-            if (n === 0) return true;
+            if (n == 0) return true;
             return odd(n - 1);
         }
         function odd(n: i32): bool {
-            if (n === 0) return false;
+            if (n == 0) return false;
             return even(n - 1);
         }
         print(fib(0), fib(1), fib(2), fib(7), fib(12));
@@ -1134,7 +1136,7 @@ fn native_and_vm_agree_without_source_or_jx_at_runtime() {
         function double(x: i32): i32 {return x * 2;}
         let n = double(3);
         n = largerInt(1, n);
-        print(n, false ? 0 : -2147483648, n !== 6, "{}\"\\");
+        print(n, false ? 0 : -2147483648, n != 6, "{}\"\\");
     "#
     );
     fs::write(&path, source).unwrap();
@@ -1180,7 +1182,7 @@ fn array_aliases_mutation_and_length_side_effects_agree() {
         const b = id(a);
         a[0] = 3;
         b[1] = 7;
-        print(a, a === b, a === [3, 7]);
+        print(a, a == b, a == [3, 7]);
         print(change(a).length);
         print(a);
         let matrix = [a, b];
@@ -1227,7 +1229,7 @@ fn dynamic_arrays_and_method_chains_agree() {
         let a: i32[] = [1, 2];
         const alias = a;
         let grown: i32 = alias.push(3);
-        print(grown, a, a === alias, a === id([1, 2, 3]));
+        print(grown, a, a == alias, a == id([1, 2, 3]));
         print(a.push(a.pop()), a);
         print(receiver(alias).push(argument(a)), a, push(3));
         a[0] += a.pop();
@@ -1528,8 +1530,8 @@ fn dynamic_object_literals_share_nested_references_and_allow_new_properties() {
         target().fn[index()].value += rhs();
         obj.length *= 3;
         obj.added = { old: saved, empty: {} };
-        console.log(calls, saved.value, obj.length, obj.missing, obj.missing === undefined);
-        console.log(obj, obj.added.old === saved, obj.added.old === { value: 6 });
+        console.log(calls, saved.value, obj.length, obj.missing, obj.missing == undefined);
+        console.log(obj, obj.added.old == saved, obj.added.old == { value: 6 });
         "#,
     )
     .unwrap();
@@ -1659,12 +1661,12 @@ fn jx_global_initializer_types_do_not_depend_on_constructor_fields_or_call_argum
     for (source, error) in [
         (
             "struct Point { x: i32 }\n\
-             const p = Point { x: true ? 1 : (Point { x: p.x === 0 }).x };",
+             const p = Point { x: true ? 1 : (Point { x: p.x == 0 }).x };",
             "expected an in-range i32 integer",
         ),
         (
             "fn id(x: i32): i32 { return x; }\n\
-             const n = id(true ? 2 : id(n === 0));",
+             const n = id(true ? 2 : id(n == 0));",
             "expected I32, got Bool",
         ),
     ] {
@@ -1701,8 +1703,8 @@ fn jx_structs_preserve_source_evaluation_order_and_nominal_reference_identity() 
         shape.origin.x += 7;
         shape.fixed[1].y = 5;
         const fresh = Point { x: 9, y: 5 };
-        print(p, shape.points[0] === p, shape.fixed[1] === p, p === fresh, p !== fresh);
-        print(p !== Other { x: 9, y: 5 }, Empty {}, Empty {} === Empty {});
+        print(p, shape.points[0] == p, shape.fixed[1] == p, p == fresh, p != fresh);
+        print(p != Other { x: 9, y: 5 }, Empty {}, Empty {} == Empty {});
 
         struct A { b: B }
         struct B { links: A[], empty: [B; 0] }
@@ -1768,7 +1770,7 @@ fn jx_struct_runtime_errors_match_for_mixed_cycles_and_failed_updates() {
         "struct Node { children: Node[] }\n",
         "const leaf = Node { children: [] };\n",
         "const root = Node { children: [leaf] };\n",
-        "print(root.children.length, root.children[0] === leaf);\n",
+        "print(root.children.length, root.children[0] == leaf);\n",
     );
     for (stmt, error) in [
         (
@@ -2116,14 +2118,14 @@ fn jx_module_diamond_matches_standalone_strict_aot() {
         let offset = 300;
         print("entry", count, left(), right(), offset, SCALE);
         let box: Box = fromLeft();
-        print(anchor === box.point, current === box.list[0], anchor === fromRight(),
-              anchor === Point { x: 4 }, SCALE === true);
+        print(anchor == box.point, current == box.list[0], anchor == fromRight(),
+              anchor == Point { x: 4 }, SCALE == true);
         anchor.x += 1;
         const before = current;
         print(count, bump(2), count, anchor.x, before.x);
         const next: Point = Point { x: 9 };
-        print(current === anchor, replace(next) === next, current === next,
-              before === current, before === anchor);
+        print(current == anchor, replace(next) == next, current == next,
+              before == current, before == anchor);
         { let count = 8; count += 1; print(count); }
         print(count);
         "#,
@@ -2193,8 +2195,8 @@ fn module_diamond_shares_dynamic_objects_and_live_bindings() {
         import {current, original} from './store';
         original.value += 2;
         original.extra = true;
-        console.log(current === getOriginal(), swap() === current,
-                    current === original, current.previous === original, original);
+        console.log(current == getOriginal(), swap() == current,
+                    current == original, current.previous == original, original);
         "#,
     )
     .unwrap();
@@ -2626,18 +2628,18 @@ fn native_and_vm_agree_on_unicode_string_operations() {
 
         let s: string = "中😀abc";
         print(s.length, s[0], s[1], s[4], s.slice(0, 2), s.slice(1, 4)[0]);
-        print(s.slice(0, 0) === "", s.slice(1, 1) === "", s.slice(s.length, s.length) === "");
-        print("".length, "".slice(0, 0) === "", "".indexOf(""), "".indexOf("x"));
+        print(s.slice(0, 0) == "", s.slice(1, 1) == "", s.slice(s.length, s.length) == "");
+        print("".length, "".slice(0, 0) == "", "".indexOf(""), "".indexOf("x"));
         print(s.indexOf("a"), s.indexOf("😀a"), (s + s).indexOf("bc"), s.indexOf("x"), s.indexOf(""));
         let combined: string = join([s[0] + s[1], s.slice(2, s.length)]);
-        print(combined, combined === s, combined !== s, combined !== "中😀ab");
+        print(combined, combined == s, combined != s, combined != "中😀ab");
         combined += "!";
         let parts: [string; 1] = ["中"];
         parts[0] += "😀";
-        print(combined, parts, parts[0] === s.slice(0, 2));
+        print(combined, parts, parts[0] == s.slice(0, 2));
 
         let decomposed = "é";
-        print(decomposed.length, decomposed.indexOf("́"), decomposed === "é");
+        print(decomposed.length, decomposed.indexOf("́"), decomposed == "é");
         print(receiver(s).slice(bound(1), bound(3)));
         "#,
     )
@@ -2761,7 +2763,7 @@ fn string_indices_accept_integral_f64_and_index_of_returns_i32() {
         &path,
         r#"
         let s = "中😀abc";
-        print(s[-0.0], s[2 / 2], s.slice(-0.0, 4 / 2), s.slice(0, -0.0) === "", s.indexOf("😀"));
+        print(s[-0.0], s[2 / 2], s.slice(-0.0, 4 / 2), s.slice(0, -0.0) == "", s.indexOf("😀"));
         let big = "中";
         for (let i = 0; i < 16; i += 1) big = big + big;
         let offset = (big + "😀").indexOf("😀");
@@ -2911,12 +2913,12 @@ fn array_casts_keep_identity_and_store_converted_elements() {
         let raw = [row, row];
         function widen(a: [[f64; 1]; 2]): [[f64; 1]; 2] { return a; }
         let wide = widen(raw);
-        print(wide === raw, wide[0] === row, wide[1] === row, row[0] + 1);
+        print(wide == raw, wide[0] == row, wide[1] == row, row[0] + 1);
         row[0] = 2147483647;
         print(wide[1][0] + 1);
         let incoming = [2147483647];
         wide[0] = incoming;
-        print(wide[0] === incoming, incoming[0] + 1);
+        print(wide[0] == incoming, incoming[0] + 1);
     "#;
     assert_eq!(
         success(jx(&["-e", source])),

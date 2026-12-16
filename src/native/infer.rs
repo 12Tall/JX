@@ -12,6 +12,7 @@ const MAX_TOTAL: usize = 4096;
 struct Solver<'a> {
     defs: &'a mut Definitions,
     has_methods: bool,
+    operators: HashSet<String>,
     // A Dynamic input means an omitted default whose layout needs inference,
     // not a wildcard. Keep it distinct from an explicit argument.
     instances: HashMap<usize, Vec<(Vec<Type>, usize)>>,
@@ -44,9 +45,17 @@ pub(super) fn resolve(
     {
         return Ok(());
     }
+    let operators = defs
+        .class_methods
+        .values()
+        .flat_map(|m| m.keys())
+        .filter(|name| name.starts_with("operator "))
+        .cloned()
+        .collect();
     let mut solver = Solver {
         defs,
         has_methods,
+        operators,
         instances: HashMap::new(),
         overrides: HashMap::new(),
         override_checks: HashMap::new(),
@@ -776,7 +785,7 @@ impl Probe<'_, '_> {
                 let a = self.expr(lhs, vars)?;
                 let b = self.expr(rhs, vars)?;
                 match *op {
-                    "===" | "!==" | "<" | ">" | "<=" | ">=" => Type::Bool,
+                    "==" | "!=" | "<" | ">" | "<=" | ">=" => Type::Bool,
                     "+" => known(a, b),
                     _ => Type::I32,
                 }
@@ -857,6 +866,13 @@ impl Probe<'_, '_> {
                 }
                 field
             }
+            Arithmetic(op, args) => self.method_call(
+                crate::syntax::operator_method(op).unwrap(),
+                args,
+                e,
+                vars,
+                false,
+            )?,
             MethodCall { method, args } => self.method_call(method, args, e, vars, discard)?,
             Call(name, args) => {
                 if let Some(kind) = loan::Kind::from_name(name) {
@@ -919,6 +935,22 @@ impl Probe<'_, '_> {
         };
         let ty = self.expr(receiver, vars)?;
         let site = (self.owner, expr as *const Expr);
+        if let Expression::Arithmetic(op, _) = &expr.kind
+            && !matches!(ty, Type::Struct(_))
+        {
+            let rhs = self.expr(&explicit[0], vars)?;
+            if ty == Type::Dynamic && self.solver.operators.contains(method) {
+                self.defer(pos, &format!("left operand of '{op}'"));
+                return Ok(Type::Dynamic);
+            }
+            self.solver.defs.sites.remove(&site);
+            self.solver.defs.dispatch_sites.remove(&site);
+            return Ok(if *op == "+" {
+                known(ty, rhs)
+            } else {
+                Type::I32
+            });
+        }
         if let Some(bound) = poly::bound_id(&ty) {
             self.solver.defs.sites.remove(&site);
             return self.virtual_call(bound, method, args, expr, vars, discard);

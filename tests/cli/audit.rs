@@ -326,7 +326,7 @@ parallel all {
                 r#"
 import {{planRangeScan,planWriteMap}} from 'std.task'
 fn inc(x:i32):i32=>x+1
-fn branch(x:i32):i32=>x===0 ? 1%x : x+1
+fn branch(x:i32):i32=>x==0 ? 1%x : x+1
 const b=buffer(4134)
 write(borrowWrite(b),4096,2147483647);write(borrowWrite(b),4097,1);write(borrowWrite(b),4098,-1)
 fn observe(b){{const r=borrowRead(b);print(read(r,1),read(r,4096),read(r,4097));return true}}
@@ -418,19 +418,19 @@ fn recycled_output_is_never_input_to_other_buffers_or_scalar_tails() {
         r#"
 import {planRangeScan as scan,planWriteMap as map} from 'std.task'
 fn marker(x:i32):i32=>x+76543
-fn choose(x:i32):i32=>x===0 ? 13 : x%17
+fn choose(x:i32):i32=>x==0 ? 13 : x%17
 const n=8199;const a=buffer(n);const b=buffer(n+2)
 write(borrowWrite(b),0,101);write(borrowWrite(b),n+1,202)
 parallel all {
  join(map(a,0,n,marker))
  const zero=resultBuffer(scan(b,1,n+1));const r=borrowRead(zero)
  let bad=0
- for i in 0..n {if read(r,i)!==0 {bad++}}
+ for i in 0..n {if read(r,i)!=0 {bad++}}
  print(bad,release(r),close(zero))
  const seed=resultBuffer(scan(a,0,n));close(seed)
  join(map(b,1,n+1,choose))
  const sums=resultBuffer(scan(b,1,n+1));const s=borrowRead(sums)
- for i in 0..n {if read(s,i)!==(i+1)*13 {bad++}}
+ for i in 0..n {if read(s,i)!=(i+1)*13 {bad++}}
  print(bad,read(s,n-1),release(s),close(sums))
 }
 const x=borrowRead(b);print(read(x,0),read(x,1),read(x,n),read(x,n+1))"#,

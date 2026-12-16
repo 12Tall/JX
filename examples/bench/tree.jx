@@ -24,4 +24,4 @@ const before = score(root)
 for (let i = leaves.length - 1; i >= 0; i--) {
     if i % 3 == 0 { leaves[i].value += i % 31 }
 }
-print(leaves.length, before, score(root), root.children[0] !== root.children[1])
+print(leaves.length, before, score(root), root.children[0] != root.children[1])

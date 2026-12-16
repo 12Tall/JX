@@ -551,7 +551,7 @@ impl<'a> Builder<'a> {
             }
             // A bare callee isn't loaded as a value; methods have their
             // receiver as the first argument.
-            Call(_, args) | MethodCall { args, .. } => {
+            Call(_, args) | MethodCall { args, .. } | Arithmetic(_, args) => {
                 for e in &args.values {
                     read(e)?;
                 }

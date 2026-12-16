@@ -2,7 +2,6 @@
 
 import argparse
 import hashlib
-import json
 import re
 import shutil
 import subprocess
@@ -11,7 +10,8 @@ import tomllib
 from io import BytesIO
 from pathlib import Path
 
-from benchmark import JX, ROOT, benchmark, markdown
+ROOT = Path(__file__).resolve().parents[1]
+JX = ROOT / "target/x86_64-unknown-linux-musl/release/jx"
 
 
 def release_tag(version, tag):
@@ -57,7 +57,7 @@ def progress(roadmap, passed):
     return "\n".join(lines) + "\n"
 
 
-def package(out, tag, binary, report, notes):
+def package(out, tag, binary, notes):
     # The working-tree manual follows the source, not the previous stable tag.
     text = (ROOT / "docs/manual.md").read_text(encoding="utf-8")
     if not text.startswith("# JX "):
@@ -81,10 +81,8 @@ def package(out, tag, binary, report, notes):
         entry.size = len(manual)
         entry.mode = 0o644
         tar.addfile(entry, BytesIO(manual))
-    samples = out / "benchmark.json"
-    samples.write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n")
     with (out / "SHA256SUMS").open("w") as checksums:
-        for path in (executable, archive, samples):
+        for path in (executable, archive):
             with path.open("rb") as file:
                 digest = hashlib.file_digest(file, "sha256").hexdigest()
             checksums.write(f"{digest}  {path.name}\n")
@@ -107,15 +105,14 @@ def main():
         raise ValueError("expected a static musl executable")
     if subprocess.check_output([JX, "--version"], text=True).strip() != f"jx {version}":
         raise ValueError("executable does not match Cargo.toml")
-    report = benchmark()
     notes = (
         f"**JX {tag} · Linux x86-64 musl**\n\n"
         f"下载 `jx-{tag}-linux-x86_64-musl.tar.gz`，校验 SHA256 后解压，执行 `./jx --version`。"
         "运行脚本、标量 JIT 和 `jx build --backend=jx` 无需 Rust；默认构建仍需 rustc 和 musl 目标标准库。"
         "压缩包内附 `MANUAL.md`。\n\n"
-        f"{status}\n{markdown(report)}\n原始耗时样本和环境信息见 `benchmark.json`。\n"
+        f"{status}\n"
     )
-    package(args.out, tag, JX, report, notes)
+    package(args.out, tag, JX, notes)
 
 
 if __name__ == "__main__":

@@ -28,8 +28,8 @@ fn omission_is_not_undefined_and_dynamic_objects_keep_identity() {
             alias.value += 1;
             return obj;
         }
-        print(fresh() === fresh(), fresh().value);
-        print(fresh(shared) === shared, fresh(shared).value, shared.value);
+        print(fresh() == fresh(), fresh().value);
+        print(fresh(shared) == shared, fresh(shared).value, shared.value);
     "#,
     );
     assert_eq!(
@@ -88,8 +88,8 @@ fn typed_container_defaults_are_neither_shared_literals_nor_copied_aliases() {
         const second = wrap();
         const third = wrap(original);
         const fourth = wrap(original);
-        print(first === second, first.values === second.values, third === fourth);
-        print(third.values === original, fourth.values === original, first, second, original);
+        print(first == second, first.values == second.values, third == fourth);
+        print(third.values == original, fourth.values == original, first, second, original);
     "#,
     );
     assert_eq!(
@@ -106,9 +106,9 @@ fn recursive_initializers_and_deep_mutual_tail_calls_with_omissions() {
         r#"
         export let ticks: i32 = 0;
         export fn even(n: i32, a: i32[] = [tick()]): i32 {
-            return n === 0 ? a[0] : odd(n - 1);
+            return n == 0 ? a[0] : odd(n - 1);
         }
-        fn odd(n: i32): i32 { return n === 0 ? 0 : even(n - 1); }
+        fn odd(n: i32): i32 { return n == 0 ? 0 : even(n - 1); }
         fn tick(): i32 { ticks += 1; return 7; }
     "#,
     );
@@ -118,7 +118,7 @@ fn recursive_initializers_and_deep_mutual_tail_calls_with_omissions() {
         import {even, ticks} from './lib.jx';
         print(start(), ticks, sum(8), sum(8, 123));
         fn start(): i32 { return even(100000); }
-        fn sum(n: i32, value: i32 = n === 0 ? 0 : n + sum(n - 1)): i32 {
+        fn sum(n: i32, value: i32 = n == 0 ? 0 : n + sum(n - 1)): i32 {
             return value;
         }
     "#,

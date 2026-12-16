@@ -1,0 +1,8 @@
+fn mix(x:i32, n:i32):i32 {
+    let rotated = (x << n) | (x >>> (32 - n))
+    return ((rotated ^ (x >> 3)) & 255) % 97
+}
+
+print(mix(42, 1))
+print(mix(-42, 5))
+print(mix(-2147483648, 31))

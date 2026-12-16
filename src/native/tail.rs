@@ -51,14 +51,16 @@ pub(super) fn group_cycles(
             if defs.resources
                 && matches!(
                     expr.kind,
-                    Expression::Call(..) | Expression::MethodCall { .. }
+                    Expression::Call(..)
+                        | Expression::MethodCall { .. }
+                        | Expression::Arithmetic(..)
                 )
             {
                 tail_exits.insert((ctx.owner, expr as *const Expr));
             }
             let id = match &expr.kind {
                 Expression::Call(name, _) => ctx.target(name, expr),
-                Expression::MethodCall { .. } => {
+                Expression::MethodCall { .. } | Expression::Arithmetic(..) => {
                     if let Some(id) = ctx.dispatch(expr) {
                         let dispatch = &defs.dispatches[id];
                         if dispatch.sig.result == sig.result {

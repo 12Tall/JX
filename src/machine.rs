@@ -71,18 +71,30 @@ fn publish(output: &Path, bytes: &[u8]) -> io::Result<()> {
     result.and(removed)
 }
 
-pub fn build(graph: &ModuleGraph, output: &Path) -> Result<(), String> {
+pub fn build(
+    graph: &ModuleGraph,
+    output: &Path,
+    header: Option<&str>,
+) -> Result<(), crate::CliError> {
     let [module] = graph.modules.as_slice() else {
-        return Err("JX backend requires a single module".into());
+        return Err(ModuleError::at_start(
+            &graph.modules.last().expect("entry module").source,
+            "JX backend requires a single module",
+        )
+        .into());
     };
     if !module.imports.is_empty() || !module.builtins.is_empty() || !module.interfaces.is_empty() {
-        return Err("JX backend does not yet support imports or interfaces".into());
+        return Err(ModuleError::at_start(
+            &module.source,
+            "JX backend does not yet support imports or interfaces",
+        )
+        .into());
     }
-    crate::native::check_signatures(graph).map_err(|e| e.to_string())?;
-    let functions =
-        ir::program(&module.body).map_err(|e| ModuleError::new(&module.source, e).to_string())?;
-    let code = x64::Code::program(&functions)?;
-    publish(output, &elf(&code)).map_err(|e| format!("{}: {e}", output.display()))
+    crate::native::check_signatures(graph)?;
+    let functions = ir::program(&module.body).map_err(|e| ModuleError::new(&module.source, e))?;
+    let code = x64::Code::program(&functions, &module.source, header)?;
+    publish(output, &elf(&code)).map_err(|e| format!("{}: {e}", output.display()))?;
+    Ok(())
 }
 
 const PAGE_SIZE: usize = 4096;
@@ -102,7 +114,7 @@ pub struct Jit {
 
 struct Native {
     page: Page,
-    errors: Vec<Pos>,
+    errors: Vec<(Pos, &'static str)>,
 }
 
 pub struct Leaf {
@@ -217,7 +229,8 @@ impl Leaf {
         let raw = native.page.run(args);
         let error = (raw >> 32) as usize;
         Some(if error != 0 {
-            Err(native.errors[error - 1].error("i32 overflow"))
+            let (pos, message) = native.errors[error - 1];
+            Err(pos.error(message))
         } else if self.boolean {
             Ok(Value::Bool(raw != 0))
         } else {

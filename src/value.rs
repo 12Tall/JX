@@ -128,6 +128,9 @@ pub enum BinaryOp {
     Ushr,
 }
 
+pub const RESTRICTED_ARITHMETIC: &str =
+    "operator overloads are not allowed in updates or restricted borrow expressions";
+
 impl BinaryOp {
     pub fn decode(op: &str) -> Self {
         match op {
@@ -136,8 +139,8 @@ impl BinaryOp {
             "*" => Self::Mul,
             "/" => Self::Div,
             "%" => Self::Rem,
-            "===" => Self::Eq,
-            "!==" => Self::Ne,
+            "==" => Self::Eq,
+            "!=" => Self::Ne,
             "<" => Self::Lt,
             "<=" => Self::Le,
             ">" => Self::Gt,
@@ -1214,6 +1217,9 @@ impl Value {
         use Value::*;
         if matches!(op, Eq | Ne) {
             return Ok(Bool(self.strict_eq(rhs) == (op == Eq)));
+        }
+        if matches!(self, Object(_)) && matches!(op, Add | Sub | Mul | Div | Rem) {
+            return Err(pos.error(RESTRICTED_ARITHMETIC));
         }
         if op == Add && (matches!(self, Text(_)) || matches!(rhs, Text(_))) {
             let (Text(a), Text(b)) = (self, rhs) else {

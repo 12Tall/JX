@@ -21,8 +21,7 @@ class CandidateTests(unittest.TestCase):
         binary = root / "binary"
         binary.write_bytes(b"sample")
         self.repo, self.sha, self.tag = "org/test", "a" * 40, "v1.2.3"
-        report = dict(jx="jx 1.2.3", jx_sha256=reuse.digest(binary.read_bytes()))
-        release.package(self.dist, self.tag, binary, report, "**JX v1.2.3 · Linux x86-64 musl**\n")
+        release.package(self.dist, self.tag, binary, "**JX v1.2.3 · Linux x86-64 musl**\n")
         self.source = reuse.identity(self.repo, self.sha, self.tag, 35, 2)
         reuse.seal(self.dist, self.source)
         self.run_info = dict(id=35, run_number=11, run_attempt=2, repository=dict(full_name=self.repo),
@@ -118,10 +117,14 @@ class CandidateTests(unittest.TestCase):
             self.lookup()
         self.assertFalse(self.folder.exists())
 
-    def test_benchmark_must_describe_the_actual_executable(self):
+    def test_candidate_excludes_reports_and_archive_must_match_the_executable(self):
         files = {p.name: p.read_bytes() for p in self.dist.iterdir() if p.name != "candidate.json"}
-        files["benchmark.json"] = b'{"jx_sha256": "wrong"}'
-        files["SHA256SUMS"] = "".join(f"{reuse.digest(files[n])}  {n}\n"
-                                      for n in reuse.filenames(self.tag)[:3]).encode()
-        with self.assertRaisesRegex(ValueError, "benchmark"):
+        with self.assertRaisesRegex(ValueError, "unexpected release files"):
+            reuse.validate({**files, "benchmark.json": b"{}"}, self.tag)
+        binary, archive, sums, _ = reuse.filenames(self.tag)
+        files[binary] = b"tamper"  # same size: the archive bytes must also match
+        with self.assertRaisesRegex(ValueError, "checksum"):
+            reuse.validate(files, self.tag)
+        files[sums] = "".join(f"{reuse.digest(files[n])}  {n}\n" for n in (binary, archive)).encode()
+        with self.assertRaisesRegex(ValueError, "archive binary mismatch"):
             reuse.validate(files, self.tag)

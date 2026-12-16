@@ -380,6 +380,17 @@ impl Body<'_, '_> {
                     self.value(s, p)?;
                 }
             }
+            Arithmetic(op, args) => {
+                let (a, b) = e.kind.operands();
+                let left = self.value(s, a)?;
+                let right = self.value(s, b)?;
+                let name = crate::syntax::operator_method(op).unwrap();
+                if self.program.routes.operators.contains(name)
+                    && matches!(left, None | Some(Known::Ref(_)))
+                {
+                    return self.call(s, e, name, args, vec![left, right]);
+                }
+            }
             Binary(op, a, b) => {
                 let left = self.value(s, a)?;
                 let right = self.value(s, b)?;
@@ -388,7 +399,7 @@ impl Body<'_, '_> {
                 {
                     return Ok(start.checked_add(i).map(Known::Index));
                 }
-                if matches!(*op, "===" | "!==") {
+                if matches!(*op, "==" | "!=") {
                     let equal = match (&a.kind, &b.kind, left, right) {
                         (Literal(a), Literal(b), _, _) => Some(a.strict_eq(b)),
                         (_, _, Some(Known::Bool(x)), Some(Known::Bool(y))) => Some(x == y),
@@ -405,7 +416,7 @@ impl Body<'_, '_> {
                         }
                         _ => None,
                     };
-                    return Ok(equal.map(|eq| Known::Bool(eq == (*op == "==="))));
+                    return Ok(equal.map(|eq| Known::Bool(eq == (*op == "=="))));
                 }
             }
             Choose(test, a, b) => {

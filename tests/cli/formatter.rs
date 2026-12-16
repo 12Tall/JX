@@ -51,7 +51,7 @@ fn preview_reports_locations_and_write_is_explicit_and_idempotent() {
 #[test]
 fn preserves_multiline_literals_comments_numbers_and_line_endings() {
     let p = Project::new("fmt-trivia");
-    let template = "`  raw  ${ 1===1 ? `nested ${ {x:1}.x }` : '!' }\r\n\t} // ;  `";
+    let template = "`  raw  ${ 1==1 ? `nested ${ {x:1}.x }` : '!' }\r\n\t} // ;  `";
     let comment = "/*/ ;; { '  \n   } */";
     let raw = "'\\t //  ; ${x}  '";
     let before = format!(
@@ -101,15 +101,33 @@ fn fix_and_migrate_are_distinct_and_class_conversion_is_only_advice() {
             && preview.contains("function -> fn")
     );
     assert_eq!(text(&p), src);
-    success(p.jx(&["fmt", "--fix", "--write", "main.jx"]));
-    let fixed = text(&p);
-    assert!(fixed.contains("function ok") && fixed.contains("===") && !fixed.contains(";;"));
+    assert!(!preview.contains("types unavailable"), "{preview}");
+    failure(p.jx(&["fmt", "--fix", "--write", "main.jx"]), "use '=='");
+    assert_eq!(text(&p), src);
     success(p.jx(&["fmt", "--migrate", "--write", "main.jx"]));
+    assert!(text(&p).contains(";;"));
+    success(p.jx(&["fmt", "--fix", "--write", "main.jx"]));
     assert_eq!(
         text(&p),
         "struct P { x: i32 }\nfn ok(p: P) { return p.x == 1 ? true : p.x != 2 }\nprint(ok(P { x: 1 }))\n"
     );
     assert_eq!(success(p.both()), "true\n");
+}
+
+#[test]
+fn migration_changes_only_operators_even_inside_nested_interpolations() {
+    let p = Project::new("fmt-equality");
+    let before =
+        "// ===\r\nprint(`甲=== ${1===1} ${`!== ${2!==3}`}`, '!==', \"===\") /* !== */\r\n";
+    let after = "// ===\r\nprint(`甲=== ${1==1} ${`!== ${2!=3}`}`, '!==', \"===\") /* !== */\r\n";
+    p.write("main.jx", before);
+    let preview = success(p.jx(&["fmt", "main.jx", "--migrate"]));
+    assert!(preview.contains("migrate: use == or !="));
+    assert_eq!(text(&p), before);
+    success(p.jx(&["fmt", "main.jx", "--migrate", "--write"]));
+    assert_eq!(text(&p), after);
+    assert_eq!(success(p.jx(&["main.jx"])), "甲=== true !== true !== ===\n");
+    assert!(success(p.jx(&["fmt", "main.jx", "--migrate"])).contains("no changes"));
 }
 
 #[test]

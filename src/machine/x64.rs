@@ -1,13 +1,29 @@
-//! Linux x86-64. Each virtual slot lives in its own 4-byte stack location.
+//! Linux x86-64. Slots without a register or immediate keep a 4-byte stack home.
 //! SysV integer arguments; RAX contains a low 32-bit result or an error index
 //! in its high half. Only caller-saved registers and a saved RBP are used.
 use super::ir::{Function, Op, Slot};
 use crate::lexer::Pos;
+mod layout;
+use layout::Home;
+
+// Low nibble shared by SETcc and Jcc. Flipping bit zero inverts the test.
+fn comparison(op: &str) -> Option<u8> {
+    Some(match op {
+        "==" => 4,
+        "!=" => 5,
+        "<" => 12,
+        "<=" => 14,
+        ">" => 15,
+        ">=" => 13,
+        _ => return None,
+    })
+}
 
 #[derive(Default)]
 pub(super) struct Code {
     pub bytes: Vec<u8>,
-    pub errors: Vec<Pos>,
+    pub errors: Vec<(Pos, &'static str)>,
+    homes: Vec<Home>,
     calls: Vec<(usize, usize)>,
     prints: Vec<usize>,
 }
@@ -38,43 +54,84 @@ impl Code {
         self.patch(at, self.bytes.len())
     }
     fn slot(&mut self, opcode: u8, reg: u8, slot: Slot) {
-        self.emit(&[opcode, 0x85 | (reg << 3)]); // reg, [rbp-disp32] or reverse
-        self.emit(&(-4 * (slot.0 as i32 + 1)).to_le_bytes());
+        match self.homes[slot.0] {
+            Home::Register(r) => self.emit(&[0x41, opcode, 0xc0 | (reg << 3) | r]),
+            Home::Eax => debug_assert_eq!(reg, 0),
+            Home::Stack => {
+                let disp = -4 * (slot.0 as i32 + 1);
+                if let Ok(byte) = i8::try_from(disp) {
+                    self.emit(&[opcode, 0x45 | (reg << 3), byte as u8]);
+                } else {
+                    self.emit(&[opcode, 0x85 | (reg << 3)]);
+                    self.emit(&disp.to_le_bytes());
+                }
+            }
+            Home::Literal(_) | Home::Flags(_) => unreachable!("no physical slot"),
+        }
     }
     fn load(&mut self, reg: u8, slot: Slot) {
-        self.slot(0x8b, reg, slot);
+        if let Home::Literal(n) = self.homes[slot.0] {
+            self.emit(&[0xb8 + reg]);
+            self.emit(&n.to_le_bytes());
+        } else {
+            self.slot(0x8b, reg, slot);
+        }
     }
     fn save(&mut self, reg: u8, slot: Slot) {
         self.slot(0x89, reg, slot);
     }
-    fn arithmetic(&mut self, op: &str, pos: Pos) -> Result<(), String> {
-        // EAX = left, ECX = right. Comparisons are signed.
-        match op {
-            "+" => self.emit(&[0x01, 0xc8]),
-            "-" => self.emit(&[0x29, 0xc8]),
-            "*" => self.emit(&[0x0f, 0xaf, 0xc1]),
-            _ => {
-                let condition = match op {
-                    "==" | "===" => 0x94,
-                    "!=" | "!==" => 0x95,
-                    "<" => 0x9c,
-                    "<=" => 0x9e,
-                    ">" => 0x9f,
-                    ">=" => 0x9d,
-                    _ => return Err("invalid scalar comparison".into()),
-                };
-                self.emit(&[0x39, 0xc8, 0x0f, condition, 0xc0, 0x0f, 0xb6, 0xc0]);
-                return Ok(());
-            }
-        }
-        self.errors.push(pos);
-        self.emit(&[0x71, 12, 0x48, 0xb8]); // jno ok; movabs rax,error<<32
+    fn guard(&mut self, success: u8, pos: Pos, message: &'static str) {
+        self.errors.push((pos, message));
+        self.emit(&[success, 12, 0x48, 0xb8]); // jcc ok; movabs rax,error<<32
         self.emit(&((self.errors.len() as u64) << 32).to_le_bytes());
         self.emit(&[0xc9, 0xc3]);
+    }
+    fn arithmetic(&mut self, op: &str, pos: Pos) -> Result<(), String> {
+        // EAX = left, ECX = right. EDX is scratch for signed division.
+        match op {
+            "+" | "-" | "*" => {
+                match op {
+                    "+" => self.emit(&[0x01, 0xc8]),
+                    "-" => self.emit(&[0x29, 0xc8]),
+                    _ => self.emit(&[0x0f, 0xaf, 0xc1]),
+                }
+                self.guard(0x71, pos, "i32 overflow"); // jno
+            }
+            "&" => self.emit(&[0x21, 0xc8]),
+            "|" => self.emit(&[0x09, 0xc8]),
+            "^" => self.emit(&[0x31, 0xc8]),
+            "<<" | ">>" | ">>>" => {
+                // Reject negative counts too, before the CPU masks CL to five bits.
+                self.emit(&[0x83, 0xf9, 32]); // cmp ecx,32
+                self.guard(0x72, pos, "shift count must be in 0..31"); // jb
+                let shift = match op {
+                    "<<" => 0xe0,
+                    ">>" => 0xf8,
+                    _ => 0xe8,
+                };
+                self.emit(&[0xd3, shift]);
+            }
+            "%" => {
+                // Neither hardware division exception may escape the JX frame.
+                self.emit(&[0x85, 0xc9]); // test ecx,ecx
+                self.guard(0x75, pos, "remainder by zero");
+                self.emit(&[0x83, 0xf9, 0xff]); // cmp ecx,-1
+                let safe = self.offset(&[0x0f, 0x85]);
+                self.emit(&[0x3d, 0, 0, 0, 0x80]); // cmp eax,INT_MIN
+                self.guard(0x75, pos, "i32 overflow");
+                self.here(safe)?;
+                self.emit(&[0x99, 0xf7, 0xf9, 0x89, 0xd0]); // cdq; idiv ecx; mov eax,edx
+            }
+            _ => {
+                let cc = comparison(op).ok_or("invalid scalar comparison")?;
+                self.emit(&[0x39, 0xc8, 0x0f, 0x90 | cc, 0xc0, 0x0f, 0xb6, 0xc0]);
+            }
+        }
         Ok(())
     }
     fn function(&mut self, f: &Function) -> Result<(), String> {
         f.verify()?;
+        self.homes = layout::plan(f);
         const ARGS: [u8; 4] = [7, 6, 2, 1]; // edi, esi, edx, ecx
         self.emit(&[
             0xf3, 0x0f, 0x1e, 0xfa, 0x55, 0x48, 0x89, 0xe5, 0x48, 0x81, 0xec,
@@ -89,6 +146,9 @@ impl Code {
             labels.push(self.bytes.len());
             match op {
                 Op::Imm(dst, n) => {
+                    if matches!(self.homes[dst.0], Home::Literal(_)) {
+                        continue;
+                    }
                     self.emit(&[0xb8]);
                     self.emit(&n.to_le_bytes());
                     self.save(0, *dst);
@@ -100,13 +160,22 @@ impl Code {
                 Op::Binary(dst, op, l, r) => {
                     self.load(0, *l);
                     self.load(1, *r);
-                    self.arithmetic(op, *pos)?;
-                    self.save(0, *dst);
+                    if matches!(self.homes[dst.0], Home::Flags(_)) {
+                        self.emit(&[0x39, 0xc8]); // cmp eax,ecx
+                    } else {
+                        self.arithmetic(op, *pos)?;
+                        self.save(0, *dst);
+                    }
                 }
                 Op::Unless(test, to) => {
-                    self.load(0, *test);
-                    self.emit(&[0x85, 0xc0]);
-                    jumps.push((self.offset(&[0x0f, 0x84]), *to));
+                    let inverse = if let Home::Flags(cc) = self.homes[test.0] {
+                        cc ^ 1
+                    } else {
+                        self.load(0, *test);
+                        self.emit(&[0x85, 0xc0]);
+                        4 // equal to zero
+                    };
+                    jumps.push((self.offset(&[0x0f, 0x80 | inverse]), *to));
                 }
                 Op::Jump(to) => jumps.push((self.offset(&[0xe9]), *to)),
                 Op::Call(dst, callee, args) => {
@@ -178,7 +247,11 @@ impl Code {
     fn exit(&mut self, status: u8) {
         self.emit(&[0xbf, status, 0, 0, 0, 0xb8, 60, 0, 0, 0, 0x0f, 0x05]);
     }
-    pub fn program(functions: &[Function]) -> Result<Vec<u8>, String> {
+    pub fn program(
+        functions: &[Function],
+        source: &str,
+        header: Option<&str>,
+    ) -> Result<Vec<u8>, String> {
         let mut c = Self::default();
         let main = c.offset(&[0xe8]);
         c.emit(&[0x48, 0xc1, 0xe8, 32]); // error ID, zero on success
@@ -200,21 +273,49 @@ impl Code {
             c.print_int()?;
         }
         c.here(error)?;
-        for (i, pos) in std::mem::take(&mut c.errors).into_iter().enumerate() {
-            let message = format!("{pos}: i32 overflow\n");
+        if !c.errors.is_empty() {
+            // Preserve the error index across write(2). The prefix is shared
+            // by all guards and does not require the original source at runtime.
+            let prefix = match header {
+                Some(h) => format!("{h}{}", crate::diagnostic::source(Some(source))),
+                None => format!("{source}:"),
+            };
+            c.emit(&[0x50, 0xbf, 2, 0, 0, 0, 0xba]); // push rax; stderr
+            c.emit(&(prefix.len() as u32).to_le_bytes());
+            let text = c.offset(&[0x48, 0x8d, 0x35]);
+            c.write_all()?;
+            c.emit(&[0x58]); // pop rax
+            let skip = c.offset(&[0xe9]);
+            c.here(text)?;
+            c.emit(prefix.as_bytes());
+            c.here(skip)?;
+        }
+        let mut writes = Vec::new();
+        for (i, (pos, reason)) in std::mem::take(&mut c.errors).into_iter().enumerate() {
+            let message = if header.is_some() {
+                crate::diagnostic::detail(Some((pos.line, pos.col)), reason) + "\n"
+            } else {
+                format!("{pos}: {reason}\n")
+            };
             c.emit(&[0x3d]);
             c.emit(&((i + 1) as u32).to_le_bytes());
             let next = c.offset(&[0x0f, 0x85]);
-            c.emit(&[0xbf, 2, 0, 0, 0, 0xba]);
+            c.emit(&[0xba]); // RDI still holds stderr
             c.emit(&(message.len() as u32).to_le_bytes());
             let text = c.offset(&[0x48, 0x8d, 0x35]);
-            c.write_all()?;
-            c.exit(1);
+            writes.push(c.offset(&[0xe9]));
             c.here(text)?;
             c.emit(message.as_bytes());
             c.here(next)?;
         }
         c.exit(1);
+        if !writes.is_empty() {
+            for at in writes {
+                c.here(at)?;
+            }
+            c.write_all()?;
+            c.exit(1);
+        }
         Ok(c.bytes)
     }
 }

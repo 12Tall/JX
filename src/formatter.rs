@@ -14,7 +14,7 @@ const HELP: &str =
     "usage: jx fmt FILE.jx [--write] [--interactive] [--fix] [--migrate] [--types] [--all]
   default         preview spacing, indentation and optional semicolon changes
   --fix           also remove ignored empty statements
-  --migrate       also shorten function and strict comparisons; suggest class migrations
+  --migrate       migrate === / !== to == / != and function to fn; suggest class migrations
   --types         show inferred strict AOT types (alone: hints only; never inserts types)
   --all           include fix, migrate and types; does not imply --write
   --interactive   select changed lines (y/n/a/q); EOF or q cancels the entire plan
@@ -68,7 +68,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
         return Err(format!("{label}: refusing to replace a symlink"));
     }
     let original = fs::read_to_string(&actual).map_err(io_error)?;
-    let parsed = Parsed::new(&original).map_err(|e| {
+    let report = |e: crate::lexer::Error| {
         let advice = match e.message.as_str() {
             "expected ';' or newline" => " (suggestion: separate statements with ';' or a newline)",
             "return needs an expression on the same line" => {
@@ -77,10 +77,18 @@ pub fn run(args: &[String]) -> Result<(), String> {
             _ => "",
         };
         format!("{}{advice}", ModuleError::new(file, e))
-    })?;
+    };
+    let mut positions = Vec::new();
+    let migrated = if opt.migrate && (original.contains("===") || original.contains("!==")) {
+        Some(layout::migrate_equality(&original, &mut positions).map_err(report)?)
+    } else {
+        None
+    };
+    let source = migrated.as_deref().unwrap_or(&original);
+    let parsed = Parsed::new(source).map_err(report)?;
     let mut out = io::stdout().lock();
     if opt.types {
-        let hints = ModuleGraph::from_file(path).and_then(|mut graph| {
+        let hints = ModuleGraph::from_file_text(&actual, file, source).and_then(|mut graph| {
             inheritance::link_graph(&mut graph)?;
             native::type_hints(&graph)
         });
@@ -103,11 +111,20 @@ pub fn run(args: &[String]) -> Result<(), String> {
             return out.flush().map_err(io_error);
         }
     }
-    let plan = parsed.render(&original, &opt);
+    let mut plan = parsed.render(source, &opt);
+    for pos in positions {
+        let reasons = plan.reasons.entry(pos.line).or_default();
+        let reason = "migrate: use == or != for strict comparison";
+        if !reasons.contains(&reason) {
+            reasons.push(reason);
+        }
+    }
     let check = |text: &str| {
-        Parsed::new(text)
-            .ok()
-            .filter(|new| parsed.equivalent(new))
+        let new = Parsed::new(text)
+            .map_err(|e| format!("{}; no changes written", ModuleError::new(file, e)))?;
+        parsed
+            .equivalent(&new)
+            .then_some(new)
             .ok_or_else(|| format!("{label}: formatting would change parsing; no changes written"))
     };
     let after = check(&plan.text)?;

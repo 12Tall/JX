@@ -1,0 +1,11 @@
+class Vec(x: i32, y: i32) {
+    operator +(rhs: Vec): Vec => Vec(x + rhs.x, y + rhs.y)
+    operator -(rhs: Vec): Vec => Vec(x - rhs.x, y - rhs.y)
+    operator *(k: i32): Vec => Vec(x * k, y * k)
+    operator %(k: i32): Vec => Vec(x % k, y % k)
+}
+
+const v = Vec(1, 2) + Vec(3, 4) * 2
+print(v.x, v.y)
+const r = (v - Vec(1, 2)) % 5
+print(r.x, r.y)

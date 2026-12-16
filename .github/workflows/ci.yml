@@ -1,4 +1,6 @@
 name: CI and release
+# The separate workflow_run consumer needs the exact tag even when head_branch is null.
+run-name: ${{ github.event_name == 'push' && github.event.created && github.ref_type == 'tag' && format('Release {0}', github.ref_name) || format('CI {0}', github.ref_name) }}
 
 on:
   workflow_dispatch:
@@ -54,7 +56,6 @@ jobs:
       (needs.candidate.result == 'skipped' ||
        (needs.candidate.result == 'success' && needs.candidate.outputs.hit == 'false'))
     runs-on: ubuntu-24.04
-    # Both CLI suites and 39 strict AOT benchmarks (13 builds each).
     timeout-minutes: 60
     env:
       RUSTUP_TOOLCHAIN: '1.93.0'
@@ -63,10 +64,6 @@ jobs:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           persist-credentials: false
-      - uses: actions/setup-node@6044e13b5dc448c55e2357c09f80417699197238 # v6.2.0
-        with:
-          node-version: '24.14.0'
-          package-manager-cache: false
       - name: Install Rust and musl target
         run: |
           rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --no-self-update \
@@ -77,14 +74,14 @@ jobs:
           cargo fmt --all --check
           cargo clippy --locked --offline --all-targets -- -D warnings
           cargo test --locked --offline
-          python3 -B -m unittest discover -s tools
+          python3 -B -m unittest discover -s tools -p 'test_re*.py'
       - name: Build and test the release CLI
         run: |
           set -o pipefail
           cargo build --locked --offline --release --target "$TARGET"
           cargo test --locked --offline --release --target "$TARGET" --test cli \
             -- --format pretty --color never | tee target/cli-results.txt
-      - name: Compare examples, compute milestones and verify release archive
+      - name: Compute milestones and verify release archive
         run: |
           args=()
           if [[ "$GITHUB_REF_TYPE" == tag ]]; then args+=(--tag "$GITHUB_REF_NAME"); fi
@@ -94,14 +91,6 @@ jobs:
           cmp "$RUNNER_TEMP/jx" "target/$TARGET/release/jx"
           test "$(env -i "$RUNNER_TEMP/jx" examples/answer.jx)" = 'JX 42'
           cat dist/notes.md >> "$GITHUB_STEP_SUMMARY"
-      - name: Save single-CPU benchmarks
-        if: github.ref_type != 'tag' || github.event_name == 'workflow_dispatch'
-        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
-        with:
-          name: benchmark-single-${{ github.run_attempt }}
-          path: dist/benchmark.json
-          if-no-files-found: error
-          retention-days: 14
       - name: Seal the verified default-branch release candidate
         if: github.event_name == 'push' && github.ref_type == 'branch' && github.ref_name == github.event.repository.default_branch
         env:
@@ -122,35 +111,6 @@ jobs:
           path: dist/
           if-no-files-found: error
           retention-days: 7
-
-  partition-benchmarks:
-    # Separate runner: do not contend with single-CPU measurements or gate a release.
-    if: github.event_name != 'push' || (!github.event.deleted && github.ref_type == 'branch')
-    runs-on: ubuntu-24.04
-    timeout-minutes: 45
-    env:
-      RUSTUP_TOOLCHAIN: '1.93.0'
-      TARGET: x86_64-unknown-linux-musl
-    steps:
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
-        with:
-          persist-credentials: false
-      - name: Build static JX for the range matrix
-        run: |
-          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --no-self-update --target "$TARGET"
-          cargo build --locked --offline --release --target "$TARGET"
-      - name: Compare range sizes, CPU affinity and C vector kernels
-        env:
-          RUNS: ${{ github.event_name == 'workflow_dispatch' && '9' || '3' }}
-        run: |
-          python3 -B tools/benchmark_matrix.py --runs "$RUNS" --json target/partitions.json >> "$GITHUB_STEP_SUMMARY"
-      - name: Save range benchmarks
-        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
-        with:
-          name: benchmark-partitions-${{ github.run_attempt }}
-          path: target/partitions.json
-          if-no-files-found: error
-          retention-days: 14
 
   publish:
     needs: [candidate, verify]
@@ -184,4 +144,4 @@ jobs:
           asset="jx-$tag-linux-x86_64-musl"
           gh release create "$tag" --repo "$GITHUB_REPOSITORY" --verify-tag \
             --title "JX $tag" --generate-notes --notes-file notes.md \
-            "$asset" "$asset.tar.gz" benchmark.json SHA256SUMS
+            "$asset" "$asset.tar.gz" SHA256SUMS

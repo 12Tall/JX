@@ -503,7 +503,7 @@ fn visit_expressions(mut work: Vec<&mut Expr>, visit: &mut impl FnMut(&mut Strin
                 visit(n, true);
                 work.extend(&mut args.values);
             }
-            MethodCall { args, .. } => work.extend(&mut args.values),
+            MethodCall { args, .. } | Arithmetic(_, args) => work.extend(&mut args.values),
             Unary(_, e) | Property(e, _) => work.push(e),
             Binary(_, a, b) | Index(a, b) => {
                 work.push(a);

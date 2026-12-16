@@ -10,7 +10,7 @@ thread_local! {
 
 fn fail(pos: &str, message: &str) -> ! {
     FAILING.set(true);
-    std::panic::resume_unwind(Box::new(Failure(format!("{pos}: {message}"))))
+    std::panic::resume_unwind(Box::new(Failure(report(pos, message))))
 }
 
 fn output(pos: &str, line: std::fmt::Arguments<'_>) {

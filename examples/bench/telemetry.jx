@@ -8,12 +8,12 @@ const station = { name: "北站", stats: { sum: 0.0, count: 0 } };
 const { stats: totals } = station;
 let missing = 0;
 for (let i = 0; i < 20_000; i++) {
-    const sample = i % 5 === 0 ? reading(i, 0.5) : reading(i);
-    if (i % 7 !== 0) {
+    const sample = i % 5 == 0 ? reading(i, 0.5) : reading(i);
+    if (i % 7 != 0) {
         sample.correction = (i % 9) / 8;
     }
     const { value, correction } = sample;
-    if (correction === undefined) {
+    if (correction == undefined) {
         missing++;
         continue;
     }
@@ -22,5 +22,5 @@ for (let i = 0; i < 20_000; i++) {
     station.last = sample;
 }
 totals.mean = totals.sum / totals.count;
-console.log(station.name, station.stats === totals, station.stats.count, missing,
+console.log(station.name, station.stats == totals, station.stats.count, missing,
             station.stats.sum, totals.mean > 0, station.last.id);

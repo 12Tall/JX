@@ -201,6 +201,6 @@ impl Vm {
             next_run: vm.next_run + 1,
         };
         schedule(&mut runtime, module, &entries, out, &mut undo)
-            .map_err(|e| ModuleError::new(&vm.modules[module].source, e))
+            .map_err(|e| ModuleError::runtime(&vm.modules[module].source, e))
     }
 }

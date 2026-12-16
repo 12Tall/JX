@@ -31,18 +31,15 @@ def digest(data):
 
 def filenames(tag):
     binary = f"jx-{tag}-linux-x86_64-musl"
-    return (binary, binary + ".tar.gz", "benchmark.json", "SHA256SUMS", "notes.md")
+    return (binary, binary + ".tar.gz", "SHA256SUMS", "notes.md")
 
 
 def validate(files, tag):
-    binary, archive, report, checksums, notes = filenames(tag)
+    binary, archive, checksums, notes = filenames(tag)
     check(set(files) == set(filenames(tag)), "unexpected release files")
-    expected = "".join(f"{digest(files[name])}  {name}\n" for name in (binary, archive, report))
+    expected = "".join(f"{digest(files[name])}  {name}\n" for name in (binary, archive))
     check(files[checksums] == expected.encode(), "release checksum mismatch")
     check(files[notes].startswith(f"**JX {tag} · Linux x86-64 musl**\n".encode()), "wrong notes")
-    samples = json.loads(files[report])
-    check(samples["jx_sha256"] == digest(files[binary]), "benchmark from another build")
-    check(samples["jx"] == f"jx {tag[1:]}", "wrong benchmark version")
     with tarfile.open(fileobj=io.BytesIO(files[archive]), mode="r:gz") as bundle:
         check(bundle.getnames() == ["jx", "MANUAL.md"], "unexpected archive layout")
         program, manual = bundle.getmembers()

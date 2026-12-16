@@ -258,7 +258,8 @@ impl<'a> Check<'a> {
                 ),
                 Kind::Int,
             ),
-            E::Binary(op, a, b) => {
+            E::Binary(op, ..) | E::Arithmetic(op, _) => {
+                let (a, b) = e.kind.operands();
                 let op = match *op {
                     "+" => Add,
                     "-" => Sub,
@@ -267,8 +268,8 @@ impl<'a> Check<'a> {
                     "&" => And,
                     "|" => Or,
                     "^" => Xor,
-                    "===" => Eq,
-                    "!==" => Ne,
+                    "==" => Eq,
+                    "!=" => Ne,
                     "<" => Lt,
                     "<=" => Le,
                     ">" => Gt,

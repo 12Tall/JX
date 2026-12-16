@@ -1,3 +1,5 @@
+mod cli_error;
+mod diagnostic;
 mod formatter;
 mod inheritance;
 mod lexer;
@@ -13,6 +15,7 @@ mod update;
 mod value;
 mod vm;
 
+use cli_error::CliError;
 use module::ModuleGraph;
 use std::env;
 use std::io;
@@ -23,6 +26,7 @@ use vm::Vm;
 const USAGE: &str = "JX — Linux x86-64 MVP
   jx [repl]                       interactive JX, .exit to quit
   jx [run] FILE                   run a .jx source file
+  jx --diagnostic=json run|check|build ...  JSON errors, including in the built program
   jx check FILE [--explain]      inspect container aliases without executing
   jx run FILE --check-safety     check before running; also available on build
   jx -e SOURCE                    evaluate JX source
@@ -46,7 +50,7 @@ _jx() {
     COMPREPLY=()
 
     if (( COMP_CWORD == 1 )); then
-        words='repl run build check fmt update completions -e --help -h --version -V'
+        words='repl run build check fmt update completions -e --help -h --version -V --diagnostic=json'
         files=source
     else
         case "${COMP_WORDS[1]}" in
@@ -103,14 +107,13 @@ _jx() {
 complete -F _jx jx
 "#;
 
-fn run(path: &str) -> Result<(), String> {
-    let graph = ModuleGraph::from_file(Path::new(path)).map_err(|e| e.to_string())?;
-    Vm::default()
-        .execute_graph(graph, false, &mut io::stdout().lock())
-        .map_err(|e| e.to_string())
+fn run(path: &str) -> Result<(), CliError> {
+    let graph = ModuleGraph::from_file(Path::new(path))?;
+    Vm::default().execute_graph(graph, false, &mut io::stdout().lock())?;
+    Ok(())
 }
 
-fn build(args: &[String]) -> Result<(), String> {
+fn build(args: &[String], json: bool) -> Result<(), CliError> {
     let mut args = args.iter();
     let path = args.next().ok_or(USAGE)?;
     let mut output = None;
@@ -124,23 +127,22 @@ fn build(args: &[String]) -> Result<(), String> {
             "-o" if output.is_none() => {
                 output = Some(args.next().ok_or("missing output path after -o")?)
             }
-            _ => return Err(format!("unsupported build option '{arg}'\n{USAGE}")),
+            _ => return Err(format!("unsupported build option '{arg}'\n{USAGE}").into()),
         }
     }
     let output = output.ok_or("build requires -o OUT")?;
-    let graph = ModuleGraph::from_file(Path::new(path)).map_err(|e| e.to_string())?;
-    let mut graph = graph;
-    inheritance::link_graph(&mut graph).map_err(|e| e.to_string())?;
+    let mut graph = ModuleGraph::from_file(Path::new(path))?;
+    inheritance::link_graph(&mut graph)?;
     if check {
-        safety::Analysis::new(false)
-            .analyze(&graph)
-            .map_err(|e| e.to_string())?;
+        safety::Analysis::new(false).analyze(&graph)?;
     }
+    let header = json.then(|| cli_error::artifact_header(path, machine, check));
     if machine {
-        return machine::build(&graph, Path::new(output));
+        return machine::build(&graph, Path::new(output), header.as_deref());
     }
-    let code = native::generate(&graph).map_err(|e| e.to_string())?;
-    native::build(&code, Path::new(output)).map_err(|e| format!("{output}: {e}"))
+    let code = native::generate_with_diagnostics(&graph, header.as_deref())?;
+    native::build(&code, Path::new(output)).map_err(|e| format!("{output}: {e}"))?;
+    Ok(())
 }
 
 fn completions(args: &[String]) -> Result<(), String> {
@@ -157,9 +159,16 @@ fn completions(args: &[String]) -> Result<(), String> {
     }
 }
 
-fn cli(args: &[String]) -> Result<(), String> {
-    match args.first().map(String::as_str) {
-        None | Some("repl") if args.len() <= 1 => repl::run().map_err(|e| e.to_string()),
+fn cli(args: &[String], json: bool) -> Result<(), CliError> {
+    let command = args.first().map(String::as_str);
+    if json
+        && !matches!(command, Some("run" | "build" | "check" | "-e"))
+        && !matches!(args, [path] if path.ends_with(".jx") && !path.starts_with('-'))
+    {
+        return Err("--diagnostic=json expects run, build, check, -e or a .jx file".into());
+    }
+    match command {
+        None | Some("repl") if args.len() <= 1 => repl::run().map_err(|e| e.to_string().into()),
         Some("--help" | "-h") => {
             println!("{USAGE}");
             Ok(())
@@ -168,10 +177,10 @@ fn cli(args: &[String]) -> Result<(), String> {
             println!("jx {}", env!("CARGO_PKG_VERSION"));
             Ok(())
         }
-        Some("build") => build(&args[1..]),
+        Some("build") => build(&args[1..], json),
         Some("run") if args.get(2).is_some_and(|s| s == "--coroutines") => {
             Vm::run_coroutines(Path::new(&args[1]), &args[3..], &mut io::stdout().lock())
-                .map_err(|e| e.to_string())
+                .map_err(Into::into)
         }
         Some("run") if args.get(2).is_some_and(|s| s.starts_with("--isolated=")) => {
             let workers = args[2]["--isolated=".len()..]
@@ -179,8 +188,7 @@ fn cli(args: &[String]) -> Result<(), String> {
                 .map_err(|_| "expected 1 to 32 isolated workers")?;
             let stats = args.get(3).is_some_and(|s| s == "--task-stats");
             let names = &args[3 + usize::from(stats)..];
-            let steals =
-                Vm::run_isolated(Path::new(&args[1]), names, workers).map_err(|e| e.to_string())?;
+            let steals = Vm::run_isolated(Path::new(&args[1]), names, workers)?;
             if stats {
                 eprintln!(
                     "isolated: workers={workers} completed={} steals={steals}",
@@ -203,11 +211,11 @@ fn cli(args: &[String]) -> Result<(), String> {
                     .map_err(|_| "--jit-hot expects a positive call count")?
                     .get(),
             };
-            let graph = ModuleGraph::from_file(Path::new(&args[1])).map_err(|e| e.to_string())?;
+            let graph = ModuleGraph::from_file(Path::new(&args[1]))?;
             let stats = std::rc::Rc::new(machine::Jit::new(threshold));
             let result =
                 Vm::with_jit(stats.clone()).execute_graph(graph, false, &mut io::stdout().lock());
-            if args.len() == 4 {
+            if args.len() == 4 && (!json || result.is_ok()) {
                 let compiled = stats.compiled.get();
                 let calls = stats.calls.get();
                 if threshold == 0 {
@@ -221,10 +229,10 @@ fn cli(args: &[String]) -> Result<(), String> {
                     );
                 }
             }
-            result.map_err(|e| e.to_string())
+            result.map_err(Into::into)
         }
         Some("run") if args.len() == 3 && args[2] == "--check-safety" => {
-            let graph = ModuleGraph::from_file(Path::new(&args[1])).map_err(|e| e.to_string())?;
+            let graph = ModuleGraph::from_file(Path::new(&args[1]))?;
             Vm::default()
                 .process_graph(
                     graph,
@@ -232,14 +240,14 @@ fn cli(args: &[String]) -> Result<(), String> {
                     Some(&mut io::stdout().lock()),
                     Some(&mut safety::Analysis::new(false)),
                 )
-                .map_err(|e| e.to_string())
+                .map_err(Into::into)
         }
-        Some("fmt") => formatter::run(&args[1..]),
-        Some("update") => update::run(&args[1..]),
-        Some("completions") => completions(&args[1..]),
+        Some("fmt") => formatter::run(&args[1..]).map_err(Into::into),
+        Some("update") => update::run(&args[1..]).map_err(Into::into),
+        Some("completions") => completions(&args[1..]).map_err(Into::into),
         Some("-e") if args.len() == 2 => Vm::default()
             .eval(&args[1], false, &mut io::stdout().lock())
-            .map_err(|e| e.to_string()),
+            .map_err(Into::into),
         Some("run") if args.len() == 2 => run(&args[1]),
         Some(path) if args.len() == 1 && !path.starts_with('-') => run(path),
         _ => Err(USAGE.into()),
@@ -247,10 +255,17 @@ fn cli(args: &[String]) -> Result<(), String> {
 }
 
 fn main() -> ExitCode {
-    match cli(&env::args().skip(1).collect::<Vec<_>>()) {
+    let args = env::args().skip(1).collect::<Vec<_>>();
+    let json = args.first().is_some_and(|s| s == cli_error::JSON);
+    let args = &args[usize::from(json)..];
+    match cli(args, json) {
         Ok(()) => ExitCode::SUCCESS,
         Err(message) => {
-            eprintln!("{message}");
+            if json {
+                eprintln!("{}", message.json(args));
+            } else {
+                eprintln!("{message}");
+            }
             ExitCode::FAILURE
         }
     }
