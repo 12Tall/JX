@@ -11,6 +11,8 @@ JX 是一门独立的编程语言，面向系统工具、并发服务和计算�
 
 > **MVP · Linux x86-64**：当前源码只接受 `.jx` 源文件，可用交互式 REPL，并把静态子集编译为独立的 Linux 可执行文件。完整兼容 ECMAScript 或 Node.js 不是设计目标。
 
+**v0.1.6 新增**：`jx check`、跨模块和数组区间借用、`defer` / `errdefer`、受管缓冲区与结构化后台任务。参见[两阶段交接示例](examples/audit.jx)和[并发安全验收记录](docs/concurrency-audit.md)。
+
 ## 快速开始
 
 ### 一键安装（Linux x86-64）
@@ -60,7 +62,7 @@ jx=./target/x86_64-unknown-linux-musl/release/jx
 
 ## 不运行程序，检查容器引用
 
-当前源码新增可选检查，正式 v0.1.5 尚不包含。`jx check` 读取入口与依赖，追踪多个名字是否指向同一个数组或对象；不会运行初始化、写回文件或生成可执行程序。
+从 v0.1.6 起可使用容器引用检查。`jx check` 读取入口与依赖，追踪多个名字是否指向同一个数组或对象；不会运行初始化、写回文件或生成可执行程序。
 
 ```sh
 jx check examples/safety.jx --explain
@@ -70,7 +72,7 @@ jx build examples/safety.jx --check-safety -o target/checked-demo
 
 例如 `const a = [0]; const b = a; b[0] = a` 会同时指出写入位置和数组来源。检查器还可以跨模块追踪实时绑定、函数返回引用、部分方法调用和数组遍历。检查的是**如果执行到这里，写入是否会形成循环引用**，不是所有路径都会执行该语句。无法静态判断时仍保留运行时检查。默认执行和编译不启用此项；这也不是完整的并发借用检查器。详见[操作手册](docs/manual.md)。
 
-## 局部安全借用（当前源码，尚未发布）
+## 局部安全借用
 
 ```jx
 {
@@ -85,7 +87,7 @@ jx build examples/safety.jx --check-safety -o target/checked-demo
 
 小型函数可以接收借用，或返回调用者数组元素、数组区间、结构体 `i32` 字段的借用。用 `export fn add(p, n: i32) { raw p[0] += n }` 导出后，其他文件可按别名导入并调用。检查仍在调用处进行，不传递 C 地址，也不允许跨线程共享。见[交换元素](examples/borrows.jx)、[跨函数借用](examples/borrow_calls.jx)、[跨模块发货](examples/bench/dispatch/main.jx)和[手册](docs/manual.md)。
 
-## 块级清理（当前源码，尚未发布）
+## 块级清理
 
 ```jx
 {
@@ -165,7 +167,7 @@ console.log(even(1000000));
 
 当前源码在同一份 `.jx` 中支持动态对象字面量和具名 `struct`，可用 `fn` 或 `function` 声明函数。模块使用相对路径导入，拒绝循环依赖。详见[语法说明与操作手册](docs/manual.md)。
 
-### 受管缓冲区（当前源码，尚未发布）
+### 受管缓冲区
 
 ```typescript
 import { buffer, borrowWrite, write, read, release, close, state } from "std.resource"
@@ -181,7 +183,7 @@ print(state(b)) // closed
 
 `close` 立即停止新借用，但不会释放仍在使用的存储。`tryClose` 遇忙只返回 `false`，不发起关闭。允许多个读租约或一个独占写租约；复制租约不会增加借用次数，任一别名归还后其余别名都不能再读写。检查始终开启。这是同步内存缓冲区，不是文件句柄或跨线程共享接口。见[双读者示例](examples/resources.jx)和[手册](docs/manual.md)。
 
-### 同步转移所有权（当前源码，尚未发布）
+### 同步转移所有权
 
 ```typescript
 import { buffer, transfer, close, state } from "std.resource"
@@ -197,7 +199,7 @@ defer close(next)
 
 `transfer` 只接受开放且没有租约的缓冲区。成功后存储不复制，所有旧别名同时失效，旧的 `defer close` 不会关闭新句柄。需要遇忙重试时用 `const next = tryTransfer(old)`：`next == old` 表示未转移。这里保证同一份存储只有一代有效句柄，不限制同代别名数量。见[写入、重试与交接示例](examples/ownership.jx)。
 
-### 单槽投递与接收前取消（当前源码，尚未发布）
+### 单槽投递与接收前取消
 
 ```typescript
 import { buffer, state } from "std.resource"
@@ -211,7 +213,7 @@ print(cancel(t), pending(q), status(t)) // true false cancelled
 
 `submit` 成功才交接所有权。满槽或资源仍被借用时，调用方保留原句柄，可稍后重试。`receive(q)` 和 `cancel(t)` 只能有一方取得这次投递；已失效的票据不能取消后来的资源。这是同步交接接口，不会启动后台任务。见[满槽重试示例](examples/handoff.jx)和[手册](docs/manual.md)。
 
-### 后台前缀和与任务组（当前源码，尚未发布）
+### 后台前缀和与任务组
 
 ```typescript
 import { buffer, borrowWrite, borrowRead, write, read, close } from "std.resource"
@@ -232,7 +234,7 @@ parallel all {
 
 `startScan` 在独立原生线程上计算带溢出检查的 `i32` 前缀和。`resultBuffer` 等待并取回结果，所有别名合计只能取一次。即使不显式 `join`，离开 `parallel all` 也会等所有子任务退出。`requestStop` 是协作请求，不是强制终止。见[同时发起两次扫描](examples/workers.jx)。
 
-### 隔离的 JX 标量函数与快速失败（当前源码，尚未发布）
+### 隔离的 JX 标量函数与快速失败
 
 ```typescript
 import { buffer, borrowRead, read, close } from "std.resource"
@@ -266,11 +268,11 @@ print(calibrate(7)) // 17
 
 每个变换连同助手展开后最多 64 个节点、最多 8 层调用。完整后台程序见[标定示例](examples/kernels.jx)。
 
-**任务依赖与死锁检测（当前源码，尚未发布）**：在 `parallel` 或 `parallel all` 内用 `planScan`、`planMap` 创建待运行的任务，再用 `after`、`afterBoth` 或 `afterEither` 声明执行顺序。`runPlan()` 让满足条件的任务开始计算。运行时会拒绝没有出口的依赖环，报告任务编号和各条依赖的源码位置。例如 A 等 B 或 C、B 等 A 时，C 可以独立完成，因此允许执行；若再让 C 等 B，就会报错。见[四任务示例](examples/waits.jx)和[手册](docs/manual.md)。
+**任务依赖与死锁检测**：在 `parallel` 或 `parallel all` 内用 `planScan`、`planMap` 创建待运行的任务，再用 `after`、`afterBoth` 或 `afterEither` 声明执行顺序。`runPlan()` 让满足条件的任务开始计算。运行时会拒绝没有出口的依赖环，报告任务编号和各条依赖的源码位置。例如 A 等 B 或 C、B 等 A 时，C 可以独立完成，因此允许执行；若再让 C 等 B，就会报错。见[四任务示例](examples/waits.jx)和[手册](docs/manual.md)。
 
 **错误时先停止，再清理**：父代码或清理报错后，正在退出的组先停止接收工作并向未完成任务发出停止请求。`errdefer` 中等待任务不会误启动被拒绝的计划。清理仍按逆序执行，离组仍要等线程真正退出。见[两阶段交接示例](examples/audit.jx)和[并发安全验收记录](docs/concurrency-audit.md)。
 
-### 限时等待与任务组截止时间（当前源码，尚未发布）
+### 限时等待与任务组截止时间
 
 ```typescript
 import { buffer, close } from "std.resource"
@@ -290,7 +292,7 @@ parallel {
 
 `joinFor` 限制一次等待，`setDeadline` 限制整个任务组，单位均为毫秒。嵌套组继承较早的截止时间。`cancelGroup()` 请求停止当前组；到期或整组取消后仍须等待工作线程退出，不能提前回收数据。见[可运行示例](examples/deadline.jx)和[手册](docs/manual.md)。
 
-### 内置标准模块（当前源码，尚未发布）
+### 内置标准模块
 
 ```typescript
 import { min, max, isEven, isOdd } from "std.math"

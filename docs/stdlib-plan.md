@@ -2,7 +2,7 @@
 
 [首页](../README.md) · [设计纲要](design.md) · [语言设计取舍](language-choices.md) · [当前版本手册](manual.md) · [需求来源：Issue #1](https://github.com/12Tall/JX/issues/1)
 
-**状态：当前源码已实现 C0 和第一批纯 ASCII 字符串操作，尚未发布。其他条目仍为规划。** 建议先让 JX 能写一个读文件、做计算、输出结果的命令行工具。数学库不必等网络栈，文件 I/O 也不必等通用 FFI。以下编号供跟踪，不代表版本、工期或已发布 API。
+**状态：v0.1.6 提供 C0、第一批纯 ASCII 字符串操作、受管缓冲区和结构化后台任务。文件 I/O 等其余条目仍为规划。** 建议先让 JX 能写一个读文件、做计算、输出结果的命令行工具。数学库不必等网络栈，文件 I/O 也不必等通用 FFI。以下编号供跟踪，不代表版本、工期或已发布 API。
 
 参考附件：[统一标准库草案](https://github.com/user-attachments/files/36375520/Rust_Industrial_Standard_Library_Spec.md)（下称“标准库”）、[数学库草案](https://github.com/user-attachments/files/36375514/Rust_Industrial_Math_Library_Spec.md)（下称“数学库”）。采用两份草案的分层和验收思路；Rust 签名、依赖、平台矩阵和发行组合不直接照搬。
 
@@ -26,17 +26,17 @@ C0 验收应覆盖同一操作的静态与动态调用。以 `min` 为例，显�
 
 **首期边界**：不开放裸包搜索。严格 AOT 对不支持的调用明确拒绝，不回退 VM。VM 和严格 AOT 共用内置模块表和整数、ASCII 算法；浮点 `min`、`max` 仅在 VM 可用，混合参数返回浮点数。见[可运行示例](../examples/stdlib.jx)。
 
-**C1 前置验证（当前源码，尚未发布）**：`std.resource` 先用内存中的固定长度 `i32` 缓冲区验证关闭协议。`borrowRead` / `borrowWrite` 提供多读或单写租约，`release` 使该租约的所有别名失效。遇忙时 `tryClose` 不改变状态，`close` 停止准入并在最后一份租约归还后释放存储。支持 `defer` 与 `errdefer`。空闲时可通过 `transfer` 或 `tryTransfer` 同步交接同一份存储，旧句柄和它已登记的关闭动作不会影响接收方。见[关闭示例](../examples/resources.jx)和[交接示例](../examples/ownership.jx)。这不是文件系统 API，也不代表已实现可恢复的 I/O 错误、异步取消或跨任务所有权转移。
+**C1 前置验证（v0.1.6）**：`std.resource` 先用内存中的固定长度 `i32` 缓冲区验证关闭协议。`borrowRead` / `borrowWrite` 提供多读或单写租约，`release` 使该租约的所有别名失效。遇忙时 `tryClose` 不改变状态，`close` 停止准入并在最后一份租约归还后释放存储。支持 `defer` 与 `errdefer`。空闲时可通过 `transfer` 或 `tryTransfer` 同步交接同一份存储，旧句柄和它已登记的关闭动作不会影响接收方。见[关闭示例](../examples/resources.jx)和[交接示例](../examples/ownership.jx)。这不是文件系统 API，也不代表已实现可恢复的 I/O 错误或任意对象的跨任务转移。
 
-**任务资源交接（当前源码，尚未发布）**：`std.task` 提供容量为一的同步投递槽。`submit` 成功时才转出缓冲区，被拒绝时保留原权限。接收前可用独立票据取消，断开或最后一个槽位别名销毁也会回收未接收的数据。见[示例](../examples/handoff.jx)。
+**任务资源交接（v0.1.6）**：`std.task` 提供容量为一的同步投递槽。`submit` 成功时才转出缓冲区，被拒绝时保留原权限。接收前可用独立票据取消，断开或最后一个槽位别名销毁也会回收未接收的数据。见[示例](../examples/handoff.jx)。
 
-**结构化后台任务（当前源码，尚未发布）**：`startScan` 将一份待收数据交给原生线程计算前缀和，`startMap` 逐项执行封闭的 JX `i32` 函数，支持局部常量、条件返回和有界纯函数组合（[标定示例](../examples/kernels.jx)）。`parallel` 在首个子任务失败时请求同组其他任务停止，`parallel all` 让其他任务继续并汇总失败。`requestStop` 请求协作停止，`join` 等待终态，`joined` 检查是否已等待，`resultBuffer` 仅能取走一次成功结果。离组必等，不允许把普通 JX 对象交给线程。见[后台扫描](../examples/workers.jx)和[标量变换](../examples/parallel.jx)。通用任务调度和任意跨线程回调尚未实现。
+**结构化后台任务（v0.1.6）**：`startScan` 将一份待收数据交给原生线程计算前缀和，`startMap` 逐项执行封闭的 JX `i32` 函数，支持局部常量、条件返回和有界纯函数组合（[标定示例](../examples/kernels.jx)）。`parallel` 在首个子任务失败时请求同组其他任务停止，`parallel all` 让其他任务继续并汇总失败。`requestStop` 请求协作停止，`join` 等待终态，`joined` 检查是否已等待，`resultBuffer` 仅能取走一次成功结果。离组必等，不允许把普通 JX 对象交给线程。见[后台扫描](../examples/workers.jx)和[标量变换](../examples/parallel.jx)。通用任务调度和任意跨线程回调尚未实现。
 
-**任务依赖（当前源码，尚未发布）**：`planScan`、`planMap` 取得独占缓冲区并等待放行。`after`、`afterBoth`、`afterEither` 声明同一批次内的前驱，`runPlan` 或对待放行任务的等待会启动批次。只拒绝没有独立完成路径的环；前驱提交终态不消耗结果，也不代替离组回收。见[四任务示例](../examples/waits.jx)。
+**任务依赖（v0.1.6）**：`planScan`、`planMap` 取得独占缓冲区并等待放行。`after`、`afterBoth`、`afterEither` 声明同一批次内的前驱，`runPlan` 或对待放行任务的等待会启动批次。只拒绝没有独立完成路径的环；前驱提交终态不消耗结果，也不代替离组回收。见[四任务示例](../examples/waits.jx)。
 
-**综合验收（当前源码，尚未发布）**：父路径失败时先封闭正在退出的组并广播停止，防止清理中的等待放行被拒绝的计划。`resultBuffer` 后可重新投递同一份存储；等待依赖本身不转移数据。见[两阶段交接](../examples/audit.jx)及[并发安全验收](concurrency-audit.md)。
+**综合验收（v0.1.6）**：父路径失败时先封闭正在退出的组并广播停止，防止清理中的等待放行被拒绝的计划。`resultBuffer` 后可重新投递同一份存储；等待依赖本身不转移数据。见[两阶段交接](../examples/audit.jx)及[并发安全验收](concurrency-audit.md)。
 
-**限时等待与组停止（当前源码，尚未发布）**：`joinFor` 超时仅结束一次等待，`setDeadline` 缩短最内层组的单调期限，`cancelGroup` 请求整组停止。内层组继承剩余期限及已发生的组取消，离组必等。见[示例](../examples/deadline.jx)。
+**限时等待与组停止（v0.1.6）**：`joinFor` 超时仅结束一次等待，`setDeadline` 缩短最内层组的单调期限，`cancelGroup` 请求整组停止。内层组继承剩余期限及已发生的组取消，离组必等。见[示例](../examples/deadline.jx)。
 
 **S1 的纯 ASCII 入口（当前源码）**：`std.ascii` 提供 `isAscii`、`toUpper`、`toLower`、`codeAt`、`fromCode`。按 0–127 校验普通字符串和码值，非 ASCII 不做替换；保留原有 Unicode 标量语义。这不是原始字节缓冲区或以 NUL 结尾的 C 字符串。
 

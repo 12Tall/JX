@@ -1,5 +1,7 @@
 # JX 语法说明与操作手册
 
+> **v0.1.6 新增**：`jx check`、`--check-safety`、跨模块和区间借用、`defer` 与 `errdefer`、`std.math`、`std.ascii`、`std.resource` 和 `std.task`。后台任务支持受限标量变换、限时等待、取消和组内依赖检测，不支持任意闭包跨线程执行。
+
 > **v0.1.5 新增**：单表达式函数、命名参数、`for in` 和区间、循环与参数解构、`class`、单继承、多接口、运行时多态和自动组合。严格 AOT 支持按调用点推断函数签名。`jx fmt` 默认只预览，只有加 `--write` 才会修改源码。原有 `function` 和 `struct` 写法仍可使用。
 
 > **v0.1.4 迁移提示**：源文件和模块只接受 `.jx`，不再接受 `.js`。整数运算检查 `i32` 溢出，条件必须是布尔值，字符串与其他类型拼接请用模板或 `String(value)`。
@@ -26,7 +28,7 @@
 
 文件和 `-e` 会先解析整段源码；语法错误会在执行前报告。错误通常带有来源、行号和列号（`-e` 的来源显示为 `<eval>`）；命令失败时返回非零状态。
 
-### 可选静态检查（当前源码新增）
+### 可选静态检查
 
 ```sh
 jx check main.jx
@@ -35,7 +37,7 @@ jx run main.jx --check-safety
 jx build main.jx --aot=strict --check-safety -o app
 ```
 
-`check` 只读 `.jx` 入口和它的依赖，先做模块链接、静态分析和 VM 编译准备，不执行任何模块初始化，也不调用 rustc。`run` 和 `build` 可显式加 `--check-safety`：发现冲突时在执行或生成文件前失败，成功时不额外打印分析结果。不加选项时保留原有行为。正式 v0.1.5 尚无这些选项。
+`check` 只读 `.jx` 入口和它的依赖，先做模块链接、静态分析和 VM 编译准备，不执行任何模块初始化，也不调用 rustc。`run` 和 `build` 可显式加 `--check-safety`：发现冲突时在执行或生成文件前失败，成功时不额外打印分析结果。不加选项时保留原有行为。这些选项从 v0.1.6 起可用。
 
 ```jx
 const items = [0]
@@ -62,7 +64,7 @@ shelf.first().owner = shelf
 
 成功仅表示未证明存在这样的循环，不是类型正确、无数据竞争或无死锁的证明。动态下标或遍历有多个可能目标时，不能只因其中一个目标冲突就拒绝。一般循环、递归、无法确定的分派和过长的调用链可能只能部分追踪；未能证明的情形保留原有动态检查。检查有独立工作量上限；超限会报告 `safety analysis limit exceeded`，不会假装检查成功。此项可选检查不控制下面的局部借用规则。
 
-### 局部安全借用（当前源码，正式 v0.1.5 不含）
+### 局部安全借用
 
 ```jx
 fn swap(a: i32[], i: i32, j: i32): i32 {
@@ -87,7 +89,7 @@ print(swap(values, 0, 1), values) // 3 [11, 7, 42]
 
 这不是通用 `ptr<T>`、裸地址、指针运算或跨任务借用；没有 `raw { ... }`、C 调用、`pin` 或手写生命周期。`--explain` 展示的是转换后的普通绑定读取与容器关系，而非指针释放时间。
 
-### 数组区间借用（当前源码，尚未发布）
+### 数组区间借用
 
 ```jx
 {
@@ -108,7 +110,7 @@ print(swap(values, 0, 1), values) // 3 [11, 7, 42]
 
 编译器会自动省去能证明多余的检查。例如 `for i in 0..left.length` 中，只要 `i` 没被改写，`raw left[i]` 就不需要每轮再检查相对下标。上例中两个区间都长 2，所以 `raw right[i]` 也安全。如果右边更短，仍会检查右边的下标。对 `&a[0..n]` 和 `&a[n..end]`，只要能证明两处 `n` 是同一个不变的 `i32` 值，也不用在运行时比较区间是否重叠。这些优化不关闭普通数组边界检查，也不会跳过端点计算中的错误。
 
-### 借用参数、返回与字段（当前源码，尚未发布）
+### 借用参数、返回与字段
 
 ```jx
 struct Pair { x: i32, y: i32 }
@@ -133,7 +135,7 @@ fn sum(p, q) => raw p[0] + raw q[0]
 - **返回**：`fn at(a: i32[], i: i32) => &a[i]`、`fn first(a) => &a[0]` 和示例中的 `horizontal` 均可使用。还可直接返回第一个形参的区间，如 `fn window(a: i32[], lo: i32, hi: i32) => &a[lo..hi]` 或 `fn prefix(a, n) => &a[0..n]`。下标和端点只能是整数字面量或其余形参；形参须按声明顺序各用一次。调用时使用位置参数，首参必须是可追踪的绑定，结果直接初始化局部借用，例如 `const p = at(items, i)`。显式标注的来源类型须与调用处已知类型一致；显式 `i32` 下标按普通形参规则转换。不能返回 `&局部变量`、`&形参槽`、任意动态选择的地址或把借用传给未知函数。
 - **字段**：仅具名 `struct` 的 `i32` 字段。支持已知类型的绑定和可追踪的结构体字面量。暂不含类、动态对象或任意层字段路径。
 
-### 跨模块借用（当前源码，尚未发布）
+### 跨模块借用
 
 将下面的两个文件放在同一目录，然后运行 `jx main.jx`，或用 `jx build main.jx --aot=strict -o app` 编译。
 
@@ -328,7 +330,7 @@ for {name: who, age}, i in users { print(i, who, age) }
 - 数组或字符串表达式只求值一次。字符串按 Unicode 标量遍历，索引不是 UTF-8 字节偏移。数组以初始长度为上限，轮到某个位置才读取它；写入后续元素会生效，超过原长度的新增项不遍历，若下一个位置已经不存在则结束。重新绑定源变量不会切换正在遍历的数组。
 - 每轮创建新的局部变量，可遮蔽外层同名变量。给元素或索引重新赋值不会改写原数组或迭代进度；若元素本身是共享对象，修改其字段仍对其他引用可见。
 
-### 块级清理：`defer` 与 `errdefer`（当前源码，尚未发布）
+### 块级清理：`defer` 与 `errdefer`
 
 ```jx
 fn put(free: i32[], slot: i32): i32 {
@@ -673,7 +675,7 @@ print(codeAt("JX", 0), fromCode(88))                // 74 X
 - `toUpper(s)` 和 `toLower(s)`：只转换 ASCII 英文字母，其他 ASCII 字符保持不变。`codeAt(s, i)` 返回下标 `i` 处的 `i32` 码值，下标为从零开始的 `i32`，越界报错。三个函数都会检查整个字符串，含任何非 ASCII 字符就报错，不做替换或截断。
 - `fromCode(n)`：把 0–127 的 `i32` 转为一个字符的字符串，包括 `fromCode(0)`；越界报错。这里使用普通 JX `string`，没有引入以 NUL 结尾的 C 字符串。原有字符串长度、下标、切片和遍历仍按 Unicode 标量处理。
 
-### `std.resource`：受管缓冲区与租约（当前源码，尚未发布）
+### `std.resource`：受管缓冲区与租约
 
 ```typescript
 import { buffer, borrowRead, borrowWrite, read, write, release, close, tryClose, state } from "std.resource"
@@ -741,7 +743,7 @@ print(read(borrowRead(next), 0)) // 42
 
 `std.resource` 仅支持内存缓冲区，不包含原生地址、跨线程共享租约、文件操作及通用 `move` 语法。独占存储交接与任务等待由下节的 `std.task` 提供。见[关闭示例](../examples/resources.jx)、[所有权转移示例](../examples/ownership.jx)、[双读者基准](../examples/bench/resources.jx)和[接力基准](../examples/bench/ownership.jx)。
 
-### `std.task`：单槽投递与接收前取消（当前源码，尚未发布）
+### `std.task`：单槽投递与接收前取消
 
 一个槽位最多保管一份尚未接收的缓冲区。提交、接收和取消都是同步操作，不等待槽位腾空或新数据到达。它们不创建任务、线程或协程。
 
@@ -780,7 +782,7 @@ print(status(retry), cancel(first), cancel(retry)) // received false false
 
 `submit` 只在两个实参都成功求值后检查准入；之后的错误或 REPL 名称回滚不会撤销已完成的提交。若槽位仍可访问，投递仍可接收，除非清理已经将它取消或断开。槽位和票据均为不透明身份值，打印为 `<task slot>` 和 `<ticket>`。见[示例](../examples/handoff.jx)与[投递基准](../examples/bench/handoff.jx)。
 
-### `parallel`、`parallel all` 与 `std.task` 后台扫描（当前源码，尚未发布）
+### `parallel`、`parallel all` 与 `std.task` 后台扫描
 
 要让原生线程处理一份投递，在 `parallel` 或 `parallel all` 内调用 `startScan(q)`。它计算**包含当前位置**的 `i32` 前缀和，例如 `[5, -2, 7]` 变为 `[5, 3, 10]`。允许空缓冲区，每次加法都检查溢出。块内的普通 JX 语句仍按顺序执行；只有显式启动的扫描或标量变换在其他线程工作。
 
@@ -825,7 +827,7 @@ print(read(borrowRead(sums), 2)) // 10
 
 丢弃句柄不会脱离任务组。可以把句柄存入数组或返回给调用者，但线程不会越过所属组的退出点。未取走的成功结果随最后一个持有者销毁而释放。REPL 失败输入同样执行组清理，已经启动的投递不回滚。当前没有通用 JX 回调调度、脱离任务或协程。见[双任务示例](../examples/workers.jx)与[四路前缀和基准](../examples/bench/workers.jx)。
 
-### 任务依赖与死锁检测（当前源码，尚未发布）
+### 任务依赖与死锁检测
 
 需要指定计算顺序时，先把任务放进同一批计划，再声明依赖。**依赖只规定顺序，不转交前驱的数据，也不代表它成功了。** 不需要依赖的任务仍可用 `startScan` 或 `startMap` 立即运行。
 
@@ -866,7 +868,7 @@ parallel {
 
 完整示例见[四任务依赖](../examples/waits.jx)和[四路依赖基准](../examples/bench/waits.jx)。
 
-### `startMap`：隔离的标量变换与快速失败（当前源码，尚未发布）
+### `startMap`：隔离的标量变换与快速失败
 
 ```typescript
 import { buffer, borrowWrite, write, borrowRead, read, close } from "std.resource"
@@ -926,7 +928,7 @@ REPL 中助手应在同次输入或更早的输入中定义。普通输入运行
 
 两种模式都不会强制中断父线程的普通语句。父路径自身已报错时保留父错误，包括显式等待时报出的错误。嵌套组独立处理失败；内层错误传回父路径后才使外层沿错误路径退出。当前不提供脱离任务或任意 JX 闭包。见[双路变换](../examples/parallel.jx)和[四路基准](../examples/bench/parallel.jx)。
 
-### 限时等待、任务组截止时间与取消传播（当前源码，尚未发布）
+### 限时等待、任务组截止时间与取消传播
 
 ```typescript
 import { buffer, close } from "std.resource"
@@ -963,7 +965,7 @@ parallel all {
 
 见[限时等待示例](../examples/deadline.jx)和[双路基准](../examples/bench/deadline.jx)。
 
-### 串联两个后台任务（当前源码，尚未发布）
+### 串联两个后台任务
 
 依赖只规定前后顺序。要让第二个任务处理第一个任务的结果，由父线程调用 `resultBuffer` 取得新句柄，再用 `submit` 转交。每一次转交都要求没有活动租约。下面把 `[7, -3, 5]` 先变换成 `[14, 0, 10]`，再求前缀和：
 

@@ -17,7 +17,8 @@ jobs:
   verify:
     if: github.event_name != 'push' || !github.event.deleted
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    # Both CLI suites and the benchmark build the strict AOT examples.
+    timeout-minutes: 30
     env:
       RUSTUP_TOOLCHAIN: '1.93.0'
       TARGET: x86_64-unknown-linux-musl
