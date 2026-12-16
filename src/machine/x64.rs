@@ -74,13 +74,14 @@ impl Code {
         Ok(())
     }
     fn function(&mut self, f: &Function) -> Result<(), String> {
+        f.verify()?;
         const ARGS: [u8; 4] = [7, 6, 2, 1]; // edi, esi, edx, ecx
         self.emit(&[
             0xf3, 0x0f, 0x1e, 0xfa, 0x55, 0x48, 0x89, 0xe5, 0x48, 0x81, 0xec,
         ]); // endbr64; frame
-        self.emit(&((f.slots * 4).next_multiple_of(16) as u32).to_le_bytes());
+        self.emit(&((f.slots.len() * 4).next_multiple_of(16) as u32).to_le_bytes());
         for (i, reg) in ARGS.iter().take(f.params).enumerate() {
-            self.save(*reg, Slot(i, super::ir::Kind::Int));
+            self.save(*reg, Slot(i, f.slots[i]));
         }
         let mut labels = Vec::new();
         let mut jumps = Vec::new();

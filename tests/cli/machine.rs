@@ -96,6 +96,117 @@ fn checked_math_fails_only_on_selected_path_without_replaying_effects() {
     }
 }
 
+fn compare_scalar(case: &str, source: &str, expected: &str, calls: usize) {
+    let p = Project::new(case);
+    assert_eq!(success(p.run(source)), expected);
+    let out = jit(&p);
+    assert_eq!(
+        out.stderr,
+        format!("jit: compiled=1 calls={calls}\n").as_bytes()
+    );
+    assert!(out.status.success());
+    assert_eq!(out.stdout, expected.as_bytes());
+    success(compile(&p));
+    fs::remove_file(p.0.join("main.jx")).unwrap();
+    assert_eq!(success(p.app()), expected);
+}
+
+#[test]
+fn mutable_scalars_snapshot_aliases_and_respect_shadowing() {
+    compare_scalar(
+        "scalar-snapshot",
+        r#"
+fn f(x:i32, flag:bool):i32 {
+    let a = x
+    const original = a
+    let b = a
+    if flag { a = a + 1 } else { b = b - 1 }
+    { let a = 5; a = a * 2; b = b + a }
+    return original * 100 + a * 10 + b
+}
+print(f(2,true))
+print(f(2,false))
+"#,
+        "242\n231\n",
+        2,
+    );
+    let p = Project::new("scalar-readonly");
+    for code in [
+        "const a=1; a=2",
+        "let a=1; a=true",
+        "a=1; let a=2",
+        "let a=a",
+    ] {
+        p.write(
+            "main.jx",
+            &format!("fn f():i32 {{ {code}; return 0 }}\nprint(f())"),
+        );
+        failure(compile(&p), "");
+        assert!(!p.0.join("app").exists());
+    }
+}
+
+#[test]
+fn scalar_range_freezes_bounds_and_preserves_nested_cursors() {
+    compare_scalar(
+        "scalar-range",
+        include_str!("../../examples/scalar_loop.jx"),
+        "45\n0\n0\n",
+        3,
+    );
+    compare_scalar(
+        "scalar-nested",
+        r#"
+fn f(lo:i32, hi:i32):i32 {
+    let n = 0
+    for i in lo..hi {
+        hi = 0
+        for j in 0..2 { n = n + 1; j = 99 }
+        if i == -2 {return n}
+        i = 99
+    }
+    return n
+}
+print(f(1,5))
+print(f(-3,0))
+print(f(2147483645,2147483647))
+print(f(2147483647,-2147483648))
+"#,
+        "8\n4\n4\n0\n",
+        4,
+    );
+}
+
+#[test]
+fn standalone_range_evaluates_endpoint_calls_left_to_right() {
+    let p = Project::new("jx-range-calls");
+    let source = "fn start(x:i32):i32 {return 1+x}\nfn end(x:i32):i32 {return 2*x}\nlet n=3\nfor i in start(2)..end(n) {print(i); n=0}\nfor j in start(2147483647)..end(2147483647) {print(99)}";
+    let vm = p.run(source);
+    success(compile(&p));
+    for out in [vm, p.app()] {
+        assert_eq!(out.stdout, b"3\n4\n5\n");
+        failure(out, "1:30: i32 overflow");
+    }
+}
+
+#[test]
+fn scalar_range_reports_the_first_overflow_without_replay() {
+    let p = Project::new("scalar-overflow");
+    let src = format!(
+        "{}print(total(65536))\nprint(total(65537))",
+        include_str!("../../examples/scalar_loop.jx")
+    );
+    let vm = p.run(&src);
+    success(compile(&p));
+    let native = jit(&p);
+    assert!(native.stderr.starts_with(b"jit: compiled=1 calls=5\n"));
+    for out in [vm, native, p.app()] {
+        assert_eq!(out.status.code(), Some(1));
+        assert_eq!(out.stdout, b"45\n0\n0\n2147450880\n");
+        failure(out, "5:33: i32 overflow");
+    }
+}
+
 #[test]
 fn strict_backend_refuses_unsupported_sources_and_never_replaces_output() {
     let p = Project::new("jx-scalar-refusal");

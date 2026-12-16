@@ -1,0 +1,10 @@
+fn total(n:i32):i32 {
+    let sum:i32 = n
+    const end = sum
+    sum = 0
+    for i in 0..end { sum = sum + i }
+    return sum
+}
+print(total(10))
+print(total(0))
+print(total(-1))

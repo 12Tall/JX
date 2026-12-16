@@ -158,39 +158,55 @@ impl Leaf {
 // compiler or linker is involved. The mapping is never writable and executable.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod memory {
-    use std::ffi::c_void;
-    unsafe extern "C" {
-        fn mmap(
-            addr: *mut c_void,
-            len: usize,
-            prot: i32,
-            flags: i32,
-            fd: i32,
-            offset: i64,
-        ) -> *mut c_void;
-        fn mprotect(addr: *mut c_void, len: usize, prot: i32) -> i32;
-        fn munmap(addr: *mut c_void, len: usize) -> i32;
+    use std::arch::asm;
+
+    const PAGE_SIZE: usize = 4096;
+    const MMAP: usize = 9;
+    const MPROTECT: usize = 10;
+    const MUNMAP: usize = 11;
+    const RW: usize = 1 | 2;
+    const RX: usize = 1 | 4;
+    const PRIVATE_ANON: usize = 2 | 0x20;
+
+    // Linux x86-64 only. Arguments 4..6 are fixed for anonymous mmap and
+    // ignored by mprotect/munmap. Do not mark this asm nomem or readonly:
+    // writes to the code buffer must finish before its permissions change.
+    unsafe fn mapping(op: usize, ptr: *mut u8, len: usize, prot: usize) -> usize {
+        let result;
+        // SAFETY: the caller supplies an owned mapping or requests a new one.
+        unsafe {
+            asm!("syscall", inlateout("rax") op => result,
+                in("rdi") ptr, in("rsi") len, in("rdx") prot,
+                in("r10") PRIVATE_ANON, in("r8") usize::MAX, in("r9") 0usize,
+                lateout("rcx") _, lateout("r11") _, options(nostack));
+        }
+        result
     }
     pub(super) struct Page {
-        ptr: *mut c_void,
+        ptr: *mut u8,
         len: usize,
     }
     impl Page {
         pub(super) fn new(bytes: &[u8]) -> Option<Self> {
-            let len = bytes.len();
-            // SAFETY: Linux anonymous private mapping; test MAP_FAILED before access.
-            let ptr = unsafe { mmap(std::ptr::null_mut(), len, 3, 0x22, -1, 0) };
-            if ptr as isize == -1 {
+            let len = bytes.len().checked_next_multiple_of(PAGE_SIZE)?;
+            if len == 0 || len > isize::MAX as usize {
                 return None;
             }
+            // SAFETY: no fixed address. Raw Linux errors are -4095..=-1,
+            // not just the MAP_FAILED sentinel returned by a libc wrapper.
+            let addr = unsafe { mapping(MMAP, std::ptr::null_mut(), len, RW) };
+            if addr >= (-4095isize) as usize {
+                return None;
+            }
+            let ptr = addr as *mut u8;
             let page = Self { ptr, len };
             if ptr.is_null() {
                 return None;
             }
             // SAFETY: the new mapping is unique, RW and exactly len bytes long.
             unsafe {
-                std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr.cast(), len);
-                if mprotect(ptr, len, 5) != 0 {
+                std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr, bytes.len());
+                if mapping(MPROTECT, ptr, len, RX) != 0 {
                     return None;
                 }
             }
@@ -209,7 +225,7 @@ mod memory {
         fn drop(&mut self) {
             // SAFETY: Page owns the successful mmap and cannot be cloned.
             unsafe {
-                munmap(self.ptr, self.len);
+                mapping(MUNMAP, self.ptr, self.len, 0);
             }
         }
     }

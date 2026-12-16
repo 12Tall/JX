@@ -92,6 +92,13 @@ enum State {
     Cached,
 }
 
+// Share only immutable source bytes across isolated VMs, never parsed values.
+pub(crate) struct FileSource {
+    path: PathBuf,
+    source: String,
+    text: String,
+}
+
 struct Pending {
     module: Module,
     module_loans: bool,
@@ -126,6 +133,12 @@ impl Pending {
     }
 
     fn file(path: PathBuf, source: String) -> ModuleResult<Self> {
+        FileSource::read(path, source)?.entry()
+    }
+}
+
+impl FileSource {
+    fn read(path: PathBuf, source: String) -> ModuleResult<Self> {
         let metadata =
             fs::metadata(&path).map_err(|e| ModuleError::at_start(&source, e.to_string()))?;
         if !metadata.is_file() {
@@ -133,15 +146,20 @@ impl Pending {
         }
         let text =
             fs::read_to_string(&path).map_err(|e| ModuleError::at_start(&source, e.to_string()))?;
-        let program = parse(&text).map_err(|e| ModuleError::new(&source, e))?;
-        let base = path
+        Ok(Self { path, source, text })
+    }
+
+    fn entry(&self) -> ModuleResult<Pending> {
+        let program = parse(&self.text).map_err(|e| ModuleError::new(&self.source, e))?;
+        let base = self
+            .path
             .parent()
             .expect("canonical file path has a parent")
             .to_path_buf();
-        Ok(Self::new(
+        Ok(Pending::new(
             program,
-            diagnostic_text(&source),
-            Some(path),
+            diagnostic_text(&self.source),
+            Some(self.path.clone()),
             base,
         ))
     }
@@ -183,16 +201,8 @@ fn resolve_path(base: &Path, spec: &str) -> Result<PathBuf, String> {
     Ok(canonical)
 }
 
-impl ModuleGraph {
-    pub fn from_file(path: &Path) -> ModuleResult<Self> {
-        Self::file_graph(path, false)
-    }
-
-    pub fn coroutine_file(path: &Path) -> ModuleResult<Self> {
-        Self::file_graph(path, true)
-    }
-
-    fn file_graph(path: &Path, cooperative: bool) -> ModuleResult<Self> {
+impl FileSource {
+    pub(crate) fn open(path: &Path) -> ModuleResult<Self> {
         let source = path.display().to_string();
         if !is_source_path(path) {
             return Err(ModuleError::at_start(&source, "expected a .jx file"));
@@ -208,18 +218,26 @@ impl ModuleGraph {
                 ),
             ));
         }
-        let entry = Pending::file(canonical, source)?;
+        Self::read(canonical, source)
+    }
+
+    pub(crate) fn coroutine_graph(&self) -> ModuleResult<ModuleGraph> {
+        let entry = self.entry()?;
         // Reject before loan lowering erases the lifetime information. This
         // mode cannot yet prove a borrow is safe across a suspension point.
-        if cooperative
-            && (entry.module_loans || !entry.loan_functions.is_empty() || entry.imports.len() != 0)
-        {
+        if entry.module_loans || !entry.loan_functions.is_empty() || entry.imports.len() != 0 {
             return Err(ModuleError::at_start(
                 &entry.module.source,
                 "coroutines require a single module without imports or borrows",
             ));
         }
-        Self::load(entry, None, |_| None)
+        ModuleGraph::load(entry, None, |_| None)
+    }
+}
+
+impl ModuleGraph {
+    pub fn from_file(path: &Path) -> ModuleResult<Self> {
+        Self::load(FileSource::open(path)?.entry()?, None, |_| None)
     }
 
     pub fn from_program<'a>(

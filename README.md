@@ -11,6 +11,14 @@ JX 是一门独立的编程语言，面向系统工具、并发服务和计算�
 
 > **MVP · Linux x86-64**：当前源码只接受 `.jx` 源文件，可用交互式 REPL，并把静态子集编译为独立的 Linux 可执行文件。完整兼容 ECMAScript 或 Node.js 不是设计目标。
 
+**v0.1.9 源码预览**：标量 JIT 和独立 ELF 支持[局部赋值与区间循环](examples/scalar_loop.jx)。JIT 代码页直接使用 Linux 系统调用，宿主仍含 musl。[隔离协程](examples/isolated.jx)只允许窃取尚未开始的入口，不迁移运行中的 VM 帧。
+
+```sh
+jx run examples/scalar_loop.jx --jit --jit-stats   # 45、0、0；compiled=1 calls=3
+jx build examples/scalar_loop.jx --backend=jx -o total && ./total
+jx run examples/isolated.jx --isolated=2 --task-stats count count report  # 45、45、done
+```
+
 **v0.1.8 实验功能**：同一套标量 IR 和 x86-64 机器码生成器支持 [JIT 与独立 ELF](examples/scalar.jx)。两条新路径都不调用外部编译器。另有[单线程 VM 协程](examples/coroutines.jx)，均须显式启用。见[手册](docs/manual.md)与[五项计划](docs/v0.1.8-plan.md)。
 
 ```sh
@@ -531,7 +539,7 @@ JSON 记录 `cc`、`cc_path`、`c_flags` 和每项的 `c_file`。`samples_ms` �
 
 ## 后续设计方向
 
-以下为完整目标，不是 MVP 已实现的功能清单。热点 JIT、混合 AOT、跨线程协程调度与完整标准库仍待实现。
+以下为完整目标，不是 MVP 已实现的功能清单。热点 JIT、混合 AOT、挂起帧跨线程迁移与完整标准库仍待实现。
 
 | 领域 | 目标 |
 | --- | --- |
@@ -546,6 +554,8 @@ JSON 记录 `cc`、`cc_path`、`c_flags` 和每项的 `c_file`。`samples_ms` �
 ## 平台与实现路线
 
 当前用 Rust 和 musl 在 Linux x86-64 上构建 JX 宿主。[原生后端计划](docs/native-backend-plan.md)从可独立编译的标量函数起步，逐步扩大 JIT 和 AOT 共享后端的覆盖范围。
+
+[v0.1.9 计划与验收用例](docs/v0.1.9-plan.md)区分了原生后端、JIT 代码页管理与隔离任务的验证范围。
 
 随后逐步让 JX 宿主脱离 libc，用 JX 编译自身，并支持面向 Windows 等平台及其他 CPU 架构的交叉编译。
 

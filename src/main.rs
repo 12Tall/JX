@@ -30,6 +30,7 @@ const USAGE: &str = "JX — Linux x86-64 MVP
   jx build FILE -o OUT --backend=jx    experimental scalar ELF without rustc or libc
   jx run FILE --jit [--jit-stats]      compile supported scalar leaves in memory
   jx run FILE --coroutines FN...       schedule named zero-argument VM functions
+  jx run FILE --isolated=N [--task-stats] FN...  isolated VM workers (experimental)
   jx fmt FILE [--write] [--interactive] [--fix] [--types] [--migrate] [--all]
                                   preview changes unless --write is given
   jx update [--check]             update JX and Bash completion, or only check for updates
@@ -65,7 +66,7 @@ _jx() {
             run|check)
                 if (( COMP_CWORD == 2 )); then files=source
                 elif (( COMP_CWORD == 3 )); then
-                    if [[ ${COMP_WORDS[1]} == check ]]; then words=--explain; else words='--check-safety --jit --coroutines'; fi
+                    if [[ ${COMP_WORDS[1]} == check ]]; then words=--explain; else words='--check-safety --jit --coroutines --isolated='; fi
                 elif [[ $prev == --jit ]]; then words=--jit-stats
                 fi
                 ;;
@@ -170,6 +171,22 @@ fn cli(args: &[String]) -> Result<(), String> {
         Some("run") if args.get(2).is_some_and(|s| s == "--coroutines") => {
             Vm::run_coroutines(Path::new(&args[1]), &args[3..], &mut io::stdout().lock())
                 .map_err(|e| e.to_string())
+        }
+        Some("run") if args.get(2).is_some_and(|s| s.starts_with("--isolated=")) => {
+            let workers = args[2]["--isolated=".len()..]
+                .parse::<usize>()
+                .map_err(|_| "expected 1 to 32 isolated workers")?;
+            let stats = args.get(3).is_some_and(|s| s == "--task-stats");
+            let names = &args[3 + usize::from(stats)..];
+            let steals =
+                Vm::run_isolated(Path::new(&args[1]), names, workers).map_err(|e| e.to_string())?;
+            if stats {
+                eprintln!(
+                    "isolated: workers={workers} completed={} steals={steals}",
+                    names.len()
+                );
+            }
+            Ok(())
         }
         Some("check") => safety::check(&args[1..]),
         Some("run")

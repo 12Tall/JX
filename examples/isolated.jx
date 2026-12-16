@@ -1,0 +1,13 @@
+fn count() {
+    let sum = 0
+    for i in 0..10 { sum = sum + i; yieldNow() }
+    defer print(sum)
+    return sum
+}
+
+fn report() {
+    awaitTask(0)
+    awaitTask(1)
+    print("done")
+    return 0
+}

@@ -385,3 +385,14 @@ import_aliases_preserve_live_bindings_types_and_read_only_access = "具名导入
 "coroutines::required_cycles_report_the_closing_edge_and_stop_the_queue" = "识别自等与闭环，报告任务链并停止调度"
 "coroutines::unsafe_inputs_or_unknown_entries_fail_before_initializers" = "初始化前拒绝借用、导入和无效入口"
 "coroutines::user_functions_shadow_scheduler_names" = "用户函数优先于同名协程操作"
+
+["原生标量赋值与区间循环"]
+"machine::mutable_scalars_snapshot_aliases_and_respect_shadowing" = "局部绑定保存值快照，分支写回并遵守遮蔽和只读约束"
+"machine::scalar_range_freezes_bounds_and_preserves_nested_cursors" = "JIT 与独立 ELF 在嵌套循环中冻结端点并独立维护游标"
+"machine::standalone_range_evaluates_endpoint_calls_left_to_right" = "独立 ELF 按顺序调用区间端点函数，保留首错位置"
+"machine::scalar_range_reports_the_first_overflow_without_replay" = "循环累加溢出时保留已完成输出，不回退重放"
+
+["隔离 VM 工作线程"]
+"coroutines::isolated_workers_publish_completion_only_after_cleanup" = "1、2、4 工作线程均在任务清理完成后通知等待者"
+"coroutines::isolated_wait_cycles_cancel_and_unwind_once_on_each_owner" = "隔离任务等待环和取消只清理一次，保留首错"
+"coroutines::isolated_rejects_shared_state_and_invalid_graphs_before_dispatch" = "隔离模式在执行入口前拒绝顶层副作用、借用和非法调用"

@@ -93,6 +93,93 @@ fn unsafe_inputs_or_unknown_entries_fail_before_initializers() {
     }
 }
 
+fn isolated(case: &str, source: &str, workers: &str, names: &[&str]) -> Output {
+    let p = Project::new(case);
+    p.write("main.jx", source);
+    let mut args = vec!["run", "main.jx", workers];
+    args.extend(names);
+    p.jx(&args)
+}
+
+#[test]
+fn isolated_workers_publish_completion_only_after_cleanup() {
+    for n in [1, 2, 4] {
+        let out = isolated(
+            &format!("isolated-{n}"),
+            include_str!("../../examples/isolated.jx"),
+            &format!("--isolated={n}"),
+            &["--task-stats", "count", "count", "report"],
+        );
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(out.stdout, b"45\n45\ndone\n");
+        assert!(
+            String::from_utf8(out.stderr)
+                .unwrap()
+                .starts_with(&format!("isolated: workers={n} completed=3 steals="))
+        );
+    }
+}
+
+#[test]
+fn isolated_wait_cycles_cancel_and_unwind_once_on_each_owner() {
+    let src = r#"
+fn fail(){return 2147483647+1}
+fn first(){defer print(1); errdefer fail(); awaitTask(1); print(99); return 0}
+fn second(){defer print(2); awaitTask(0); print(99); return 0}
+"#;
+    let out = isolated("isolated-cycle", src, "--isolated=2", &["first", "second"]);
+    assert!(
+        out.stdout == b"1\n2\n" || out.stdout == b"2\n1\n",
+        "{out:?}"
+    );
+    failure(out, "coroutine dependency deadlock");
+    let out = isolated(
+        "isolated-stop",
+        "fn stop(){defer print(7); cancelTasks();return 0}\nfn never(){print(99);return 0}",
+        "--isolated=1",
+        &["stop", "never"],
+    );
+    assert_eq!(out.stdout, b"7\n");
+    failure(out, "coroutine group cancelled");
+}
+
+#[test]
+fn isolated_rejects_shared_state_and_invalid_graphs_before_dispatch() {
+    for (i, (code, message)) in [
+        ("let x=0", "functions-only"),
+        ("print(99)", "functions-only"),
+        (
+            "fn bad(){parallel all {print(1)};return 0}",
+            "parallel groups",
+        ),
+        (
+            "fn bad(){defer missing();return 0}",
+            "unsupported isolated call",
+        ),
+        ("fn bad(){awaitTask();return 0}", "invalid arguments"),
+        (
+            "fn bad(){let x=1;const y=&x;return 0}",
+            "without imports or borrows",
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let src = format!("fn run(){{print(42);return 0}}\n{code}");
+        let out = isolated(
+            &format!("isolated-preflight-{i}"),
+            &src,
+            "--isolated=2",
+            &["run"],
+        );
+        assert!(out.stdout.is_empty());
+        failure(out, message);
+    }
+    for workers in ["--isolated=0", "--isolated=33", "--isolated=x"] {
+        failure(isolated("isolated-bounds", "", workers, &["x"]), "1 to 32");
+    }
+}
+
 #[test]
 fn user_functions_shadow_scheduler_names() {
     let source = "fn yieldNow(){print(4);return 0}\nfn a(){yieldNow();print(5);return 0}\nfn b(){print(6);return 0}";

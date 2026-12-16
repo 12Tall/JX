@@ -1,7 +1,9 @@
 //! Opt-in, single-threaded VM task group. A suspension moves the entire
 //! continuation back to the FIFO; no Rust stack, worker or borrowed pointer
 //! is captured. Each task keeps its own value stack and pending cleanups.
+mod isolated;
 use super::*;
+use crate::module::FileSource;
 use std::collections::VecDeque;
 
 pub(super) struct Frames<'a> {
@@ -68,7 +70,24 @@ pub(super) fn request(
 struct Task<'a> {
     frames: Option<Frames<'a>>,
     execution: cleanup::Execution,
-    waiting: Option<(usize, Pos)>,
+}
+
+fn check_wait(id: usize, target: usize, waiting: &[Option<usize>], pos: Pos) -> Result<()> {
+    if target >= waiting.len() {
+        return Err(pos.error("invalid coroutine index"));
+    }
+    let mut cursor = target;
+    let mut chain = vec![id];
+    loop {
+        chain.push(cursor);
+        if cursor == id {
+            return Err(pos.error(format!("coroutine dependency deadlock: {chain:?}")));
+        }
+        let Some(next) = waiting[cursor] else {
+            return Ok(());
+        };
+        cursor = next;
+    }
 }
 
 fn schedule(
@@ -83,11 +102,11 @@ fn schedule(
         .map(|entry| Task {
             frames: Some(Frames::new(module, entry, true)),
             execution: cleanup::Execution::default(),
-            waiting: None,
         })
         .collect();
     let mut ready: VecDeque<_> = (0..tasks.len()).collect();
     let mut waiters = vec![Vec::<usize>::new(); tasks.len()];
+    let mut waiting = vec![None; tasks.len()];
     let mut run = || -> Result<()> {
         while let Some(id) = ready.pop_front() {
             let task = &mut tasks[id];
@@ -98,7 +117,7 @@ fn schedule(
                     // A finished task never re-enters the queue. Waiters registered
                     // after this point see the finished state directly.
                     for waiter in waiters[id].drain(..) {
-                        tasks[waiter].waiting = None;
+                        waiting[waiter] = None;
                         ready.push_back(waiter);
                     }
                 }
@@ -111,30 +130,12 @@ fn schedule(
                     match request {
                         Request::Yield => ready.push_back(id),
                         Request::Wait(target) => {
-                            if target >= tasks.len() {
-                                return Err(pos.error("invalid coroutine index"));
-                            }
+                            check_wait(id, target, &waiting, pos)?;
                             if tasks[target].frames.is_none() {
                                 ready.push_back(id);
                                 continue;
                             }
-                            // A task can have just one mandatory wait. Detect the
-                            // closing edge immediately even if other tasks can run.
-                            let mut cursor = target;
-                            let mut chain = vec![id];
-                            loop {
-                                chain.push(cursor);
-                                if cursor == id {
-                                    return Err(pos.error(format!(
-                                        "coroutine dependency deadlock: {chain:?}"
-                                    )));
-                                }
-                                let Some((next, _)) = tasks[cursor].waiting else {
-                                    break;
-                                };
-                                cursor = next;
-                            }
-                            tasks[id].waiting = Some((target, pos));
+                            waiting[id] = Some(target);
                             waiters[target].push(id);
                         }
                     }
@@ -155,31 +156,38 @@ fn schedule(
     result
 }
 
+fn entry_calls(graph: &ModuleGraph, names: &[String]) -> ModuleResult<Vec<Code>> {
+    let entry = &graph.modules[0];
+    let error = |message: &str| ModuleError::at_start(&entry.source, message);
+    if !(1..=1024).contains(&names.len()) {
+        return Err(error("expected 1 to 1024 coroutine entry names"));
+    }
+    let mut entries = Vec::new();
+    for name in names {
+        let Some(stmt) = entry.body.iter().find(|s| {
+            matches!(&s.kind, Statement::Function(n, p, _, _) if n == name && p.is_empty() && !n.starts_with('#'))
+        }) else {
+            return Err(error(&format!("expected a zero-argument coroutine function '{name}'")));
+        };
+        let call = CallSite {
+            name: name.clone(),
+            argc: 0,
+            named: None,
+            tail: false,
+            target: None,
+        };
+        entries.push(vec![
+            (stmt.pos, Op::Call(Box::new(call))),
+            (stmt.pos, Op::Discard),
+        ]);
+    }
+    Ok(entries)
+}
+
 impl Vm {
     pub fn run_coroutines(path: &Path, names: &[String], out: &mut impl Write) -> ModuleResult<()> {
-        let graph = ModuleGraph::coroutine_file(path)?;
-        let entry = &graph.modules[0];
-        let error = |message: &str| ModuleError::at_start(&entry.source, message);
-        if !(1..=1024).contains(&names.len()) {
-            return Err(error("expected 1 to 1024 coroutine entry names"));
-        }
-        let mut entries = Vec::new();
-        for name in names {
-            let Some(stmt)=entry.body.iter().find(|s|matches!(&s.kind,Statement::Function(n,p,_,_) if n==name && p.is_empty() && !n.starts_with('#'))) else {
-                return Err(error(&format!("expected a zero-argument coroutine function '{name}'")));
-            };
-            let call = CallSite {
-                name: name.clone(),
-                argc: 0,
-                named: None,
-                tail: false,
-                target: None,
-            };
-            entries.push(vec![
-                (stmt.pos, Op::Call(Box::new(call))),
-                (stmt.pos, Op::Discard),
-            ]);
-        }
+        let graph = FileSource::open(path)?.coroutine_graph()?;
+        let entries = entry_calls(&graph, names)?;
         let mut vm = Self::default();
         vm.execute_graph(graph, false, out)?;
         let module = vm.modules.len() - 1;
