@@ -1,0 +1,22 @@
+fn transfer(a: i32[], b: i32[], from: i32, to: i32, units: i32): i32 {
+    const debit = &a[from]
+    const credit = &b[to]
+    raw debit[0] -= units
+    raw credit[0] += units
+    return raw debit[0] + raw credit[0]
+}
+
+const bins: i32[] = [100000, 100000, 100000, 100000, 100000, 100000, 100000, 100000]
+const alias = bins
+let digest = 0
+for i in 0..32768 {
+    const from = (5 * i + 3) % 8
+    const to = (from + 1 + i % 7) % 8
+    const pair = transfer(bins, alias, from, to, 1 + i % 13)
+    digest = (digest * 31 + pair) % 1000003
+}
+let total = 0
+for value in bins {
+    total += value
+}
+print(bins[0], bins[3], bins[7], total, digest)

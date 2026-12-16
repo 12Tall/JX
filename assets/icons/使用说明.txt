@@ -1,0 +1,19 @@
+JX 吉祥物 · 小四不像 · 团子版（第三版）
+
+文件
+jx-mascot-cute.svg：标准表情，透明背景。
+jx-mascot-cute.png：标准表情，1280 × 1280，透明背景。
+jx-mascot-cute-wink.svg：眨眼表情，透明背景。
+jx-mascot-cute-wink.png：眨眼表情，1280 × 1280，透明背景。
+*-preview.png：暖色背景预览。
+
+SVG 由路径和基础矢量图元构成，无嵌入位图、字体、脚本或外部资源。
+鹿角、耳朵、头部、口鼻、眼睛、身体、围巾、四蹄和尾巴均设有分组或 ID。
+围巾上的 JX 为矢量路径，不依赖字体。
+
+配色
+描边 #543E36；主色 #F3C98E；奶油色 #FFF0D6；
+鹿角 #B88A66；蹄子 #8A6655；围巾 #9DD6BF。
+
+README 示例（相对于仓库根目录）
+<img src="assets/icons/jx-mascot-cute.svg" alt="JX 吉祥物：系着薄荷绿 JX 围巾的小四不像" width="220" />

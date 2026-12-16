@@ -1,0 +1,19 @@
+struct Point { x: i32, y: i32 }
+
+fn add(p, delta: i32) { raw p[0] += delta }
+fn sum(a, b) => raw a[0] + raw b[0]
+fn horizontal(point: Point) => &point.x
+fn at(items: i32[], i: i32) => &items[i]
+
+fn adjust(point: Point, items: i32[], i: i32): i32 {
+    const x = horizontal(point)
+    const offset = at(items, i)
+    add(x, 5)
+    return sum(x, offset)
+}
+
+const point: Point = Point { x: 10, y: 12 }
+const items: i32[] = [3, 7]
+print(adjust(point, items, 1), point.x)
+add(&point.y, 30)
+print(point.y)

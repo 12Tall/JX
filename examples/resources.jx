@@ -1,0 +1,18 @@
+import { buffer, borrowRead, borrowWrite, read, write, release, close, tryClose, state } from 'std.resource'
+
+const b = buffer(2)
+{
+    const writer = borrowWrite(b)
+    defer release(writer)
+    write(writer, 0, 42)
+}
+{
+    const first = borrowRead(b)
+    const second = borrowRead(b)
+    defer release(second)
+    print(tryClose(b), state(b)) // false open
+    print(close(b), state(b)) // false closing
+    release(first)
+    print(read(second, 0)) // 42
+}
+print(state(b)) // closed

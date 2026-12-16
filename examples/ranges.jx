@@ -1,0 +1,15 @@
+// Swap adjacent, equally sized ranges without copying either range.
+fn exchange(a: i32[], width: i32): i32 {
+    const left = &a[0..width]
+    const right = &a[width..width * 2]
+    for i in 0..left.length {
+        const saved = raw left[i]
+        raw left[i] = raw right[i]
+        raw right[i] = saved
+    }
+    // Both loans have ended, so the array may grow again.
+    return a.push(5)
+}
+
+const values: i32[] = [1, 2, 3, 4]
+print(exchange(values, 2), values)

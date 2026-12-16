@@ -1,5 +1,6 @@
 //! Source loading and dependency order, shared independently of the backend.
 use crate::lexer::{Error, Pos};
+use crate::safety::functions::{self, Scope};
 use crate::syntax::{ImportDecl, ImportName, Program, parse};
 use std::collections::{HashMap, HashSet};
 use std::fmt;
@@ -62,6 +63,8 @@ pub struct Module {
     pub source: String,
     pub imports: Vec<Import>,
     pub exports: HashSet<String>,
+    pub(crate) loans: Scope,
+    pub(crate) builtins: &'static [crate::stdlib::Builtin],
     pub parents: HashMap<String, crate::syntax::Parent>,
     pub components: HashMap<String, crate::syntax::Composition>,
     // Declaring class -> method -> private receiver field. Inheritance
@@ -85,11 +88,14 @@ pub struct ModuleGraph {
 #[derive(Clone, Copy)]
 enum State {
     Visiting(usize), // Index in the DFS stack.
-    Loaded,
+    Loaded(usize),
+    Cached,
 }
 
 struct Pending {
     module: Module,
+    module_loans: bool,
+    loan_functions: HashSet<Pos>,
     base: PathBuf,
     imports: std::vec::IntoIter<ImportDecl>,
 }
@@ -97,11 +103,15 @@ struct Pending {
 impl Pending {
     fn new(program: Program, source: String, path: Option<PathBuf>, base: PathBuf) -> Self {
         Self {
+            module_loans: program.module_loans,
+            loan_functions: program.loan_functions,
             module: Module {
+                loans: Scope::default(),
                 path,
                 source,
                 imports: Vec::new(),
                 exports: program.exports,
+                builtins: &[],
                 parents: program.parents,
                 components: program.components,
                 forwards: HashMap::new(),
@@ -190,46 +200,87 @@ impl ModuleGraph {
                 ),
             ));
         }
-        Self::load(Pending::file(canonical, source)?, |_| false)
+        Self::load(Pending::file(canonical, source)?, None, |_| None)
     }
 
-    pub fn from_program(
+    pub fn from_program<'a>(
         program: Program,
         source: &str,
         base: &Path,
-        cached: impl Fn(&Path) -> bool,
+        session: Option<&Scope>,
+        cached: impl Fn(&Path) -> Option<&'a Scope>,
     ) -> ModuleResult<Self> {
         Self::load(
             Pending::new(program, source.into(), None, base.into()),
+            session,
             cached,
         )
     }
 
-    fn load(entry: Pending, cached: impl Fn(&Path) -> bool) -> ModuleResult<Self> {
+    fn load<'a>(
+        entry: Pending,
+        session: Option<&Scope>,
+        cached: impl Fn(&Path) -> Option<&'a Scope>,
+    ) -> ModuleResult<Self> {
         let mut states = HashMap::new();
         if let Some(path) = &entry.module.path {
             states.insert(path.clone(), State::Visiting(0));
         }
         let mut stack = vec![entry];
-        let mut modules = Vec::new();
+        let mut modules: Vec<Module> = Vec::new();
         while let Some(current) = stack.last_mut() {
             let Some(import) = current.imports.next() else {
-                let finished = stack.pop().unwrap().module;
+                let pending = stack.pop().unwrap();
+                let mut finished = pending.module;
+                // Validate in postorder, before either backend sees the body.
+                // A cached dependency must use its original summary, never a
+                // fresh parse of a file that might have changed on disk.
+                let previous = if finished.path.is_none() {
+                    session
+                } else {
+                    None
+                };
+                functions::prepare(
+                    &mut finished,
+                    pending.module_loans,
+                    pending.loan_functions,
+                    previous,
+                    |path| match states[path] {
+                        State::Loaded(index) => &modules[index].loans,
+                        State::Cached => cached(path).expect("cached dependency"),
+                        State::Visiting(_) => unreachable!(),
+                    },
+                )
+                .map_err(|e| ModuleError::new(&finished.source, e))?;
                 if let Some(path) = &finished.path {
-                    states.insert(path.clone(), State::Loaded);
+                    states.insert(path.clone(), State::Loaded(modules.len()));
                 }
                 modules.push(finished);
                 continue;
             };
-            let target = resolve_path(&current.base, &import.path).map_err(|message| {
-                ModuleError::new(&current.module.source, import.pos.error(message))
-            })?;
+            // File identities are canonical absolute paths. Only registered
+            // standard modules get a relative key, never passed to the OS.
+            let builtin = crate::stdlib::exports(&import.path);
+            let target = if builtin.is_some() {
+                PathBuf::from(&import.path)
+            } else if import.path.starts_with("std.") {
+                return Err(ModuleError::new(
+                    &current.module.source,
+                    import
+                        .pos
+                        .error(format!("unknown standard module '{}'", import.path)),
+                ));
+            } else {
+                resolve_path(&current.base, &import.path).map_err(|message| {
+                    ModuleError::new(&current.module.source, import.pos.error(message))
+                })?
+            };
             current.module.imports.push(Import {
                 target: target.clone(),
                 names: import.names,
             });
             match states.get(&target) {
-                Some(State::Loaded) => {}
+                Some(State::Loaded(_) | State::Cached) => {}
                 Some(&State::Visiting(start)) => {
                     let source = current.module.source.clone();
                     let cycle = stack[start..]
@@ -246,11 +297,26 @@ impl ModuleGraph {
                             .error(format!("circular import detected: {cycle}")),
                     ));
                 }
-                None if cached(&target) => {
-                    states.insert(target, State::Loaded);
+                None if cached(&target).is_some() => {
+                    states.insert(target, State::Cached);
                 }
                 None => {
-                    let pending = Pending::file(target.clone(), target.display().to_string())?;
+                    let pending = if let Some(functions) = builtin {
+                        let mut pending = Pending::new(
+                            Program::default(),
+                            import.path,
+                            Some(target.clone()),
+                            PathBuf::new(),
+                        );
+                        pending.module.builtins = functions;
+                        pending
+                            .module
+                            .exports
+                            .extend(functions.iter().map(|f| f.name().to_owned()));
+                        pending
+                    } else {
+                        Pending::file(target.clone(), target.display().to_string())?
+                    };
                     states.insert(target, State::Visiting(stack.len()));
                     stack.push(pending);
                 }
@@ -316,7 +382,7 @@ pub(crate) mod tests {
             &math.display().to_string(),
         ] {
             let program = parse(&format!("\nimport {{n}} from '{spec}';")).unwrap();
-            let err = ModuleGraph::from_program(program, "<test>", &f.0, |_| false)
+            let err = ModuleGraph::from_program(program, "<test>", &f.0, None, |_| None)
                 .err()
                 .unwrap();
             assert!(err.to_string().starts_with("<test>:2:1: "));

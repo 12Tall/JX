@@ -1,0 +1,32 @@
+// Move the same allocation through two workers, then read the final sum.
+import { buffer, borrowWrite, borrowRead, write, read, release, close, state } from "std.resource"
+import { slot, submit, status, planMap, joinFor, resultBuffer, startScan, setDeadline } from "std.task"
+
+fn positive(x: i32): i32 {
+    if x < 0 { return 0 }
+    return x * 2
+}
+
+const q = slot()
+const input = buffer(3)
+const writer = borrowWrite(input)
+write(writer, 0, 7)
+write(writer, 1, -3)
+write(writer, 2, 5)
+print(status(submit(q, input)), state(input))
+release(writer)
+
+parallel {
+    setDeadline(60000)
+    const ticket = submit(q, input)
+    const mapped = planMap(q, positive)
+    print(status(ticket), state(input), joinFor(mapped, 30000))
+    const next = resultBuffer(mapped)
+    defer close(next)
+    submit(q, next)
+    const sums = resultBuffer(startScan(q))
+    defer close(sums)
+    const r = borrowRead(sums)
+    defer release(r)
+    print(state(next), read(r, 0), read(r, 1), read(r, 2))
+}

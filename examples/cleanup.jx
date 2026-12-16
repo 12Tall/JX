@@ -1,0 +1,20 @@
+// Return a slot to the pool on every exit, including an early return.
+fn release(free: i32[], slot: i32): i32 {
+    print("release", slot)
+    return free.push(slot)
+}
+
+fn work(free: i32[], skip: bool): i32 {
+    const slot = free.pop()
+    defer release(free, slot)
+    errdefer print("failed", slot)
+    if skip {
+        return 0
+    }
+    print("work", slot)
+    return slot * 2
+}
+
+const free: i32[] = [5, 7]
+print(work(free, true), free)
+print(work(free, false), free)

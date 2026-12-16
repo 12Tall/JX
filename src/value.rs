@@ -15,6 +15,13 @@ pub enum Type {
     Number,
     Bool,
     String,
+    // Opaque, inferred types supplied by standard modules, not source names.
+    Buffer,
+    Lease,
+    TaskSlot,
+    Ticket,
+    Work,
+    Kernel, // compiler-only argument of startMap
     Array(Box<Type>, usize),
     DynArray(Box<Type>),
     Named(String), // Unresolved source annotation; resolved before execution.
@@ -124,7 +131,7 @@ pub enum BinaryOp {
 impl BinaryOp {
     pub fn decode(op: &str) -> Self {
         match op {
-            "+" => Self::Add,
+            "+" | "#loan_add" => Self::Add,
             "-" => Self::Sub,
             "*" => Self::Mul,
             "/" => Self::Div,
@@ -180,6 +187,12 @@ pub enum Value {
     Number(f64),
     Bool(bool),
     Text(Rc<str>),
+    Buffer(crate::stdlib::resource::Buffer),
+    Lease(crate::stdlib::resource::Lease),
+    TaskSlot(crate::stdlib::task::Slot),
+    Ticket(crate::stdlib::task::Ticket),
+    Work(crate::stdlib::worker::Work),
+    Kernel(crate::safety::functions::Kernel),
     Array(ArrayRef),
     Object(ObjectRef),
 }
@@ -354,6 +367,11 @@ impl PartialEq for Value {
             (Self::Number(a), Self::Number(b)) => a == b,
             (Self::Bool(a), Self::Bool(b)) => a == b,
             (Self::Text(a), Self::Text(b)) => a == b,
+            (Self::Buffer(a), Self::Buffer(b)) => a == b,
+            (Self::Lease(a), Self::Lease(b)) => a == b,
+            (Self::TaskSlot(a), Self::TaskSlot(b)) => a == b,
+            (Self::Ticket(a), Self::Ticket(b)) => a == b,
+            (Self::Work(a), Self::Work(b)) => a == b,
             (Self::Array(a), Self::Array(b)) => Rc::ptr_eq(a, b),
             (Self::Object(a), Self::Object(b)) => Rc::ptr_eq(a, b),
             _ => false,
@@ -373,6 +391,12 @@ impl fmt::Display for Value {
             Self::Number(n) => write!(f, "{n}"),
             Self::Bool(b) => write!(f, "{b}"),
             Self::Text(s) => f.write_str(s),
+            Self::Buffer(b) => b.fmt(f),
+            Self::Lease(l) => l.fmt(f),
+            Self::TaskSlot(s) => s.fmt(f),
+            Self::Ticket(t) => t.fmt(f),
+            Self::Work(w) => w.fmt(f),
+            Self::Kernel(_) => f.write_str("<scalar function>"),
             Self::Array(_) | Self::Object(_) => fmt_container(ContainerRef::of(self).unwrap(), f),
         }
     }
@@ -569,6 +593,12 @@ impl CastPlan {
             (Type::Dynamic, v)
             | (Type::I32, v @ Value::Int(_))
             | (Type::Bool, v @ Value::Bool(_))
+            | (Type::Buffer, v @ Value::Buffer(_))
+            | (Type::Lease, v @ Value::Lease(_))
+            | (Type::TaskSlot, v @ Value::TaskSlot(_))
+            | (Type::Ticket, v @ Value::Ticket(_))
+            | (Type::Work, v @ Value::Work(_))
+            | (Type::Kernel, v @ Value::Kernel(_))
             | (Type::String, v @ Value::Text(_)) => Ok(v),
             (Type::Number, v) => Ok(Value::Number(v.number(pos)?)),
             (Type::I32, Value::Number(n)) if n == f64::from(n as i32) => Ok(Value::Int(n as i32)),
@@ -589,6 +619,12 @@ impl CastPlan {
             (Type::I32, _) => Err(pos.error("expected an in-range i32 integer")),
             (Type::Bool, _) => Err(pos.error("expected bool")),
             (Type::String, _) => Err(pos.error("expected string")),
+            (Type::Buffer, _) => Err(pos.error("expected buffer")),
+            (Type::Lease, _) => Err(pos.error("expected buffer lease")),
+            (Type::TaskSlot, _) => Err(pos.error("expected task slot")),
+            (Type::Ticket, _) => Err(pos.error("expected task ticket")),
+            (Type::Work, _) => Err(pos.error("expected worker handle")),
+            (Type::Kernel, _) => Err(pos.error("expected scalar function")),
         }
     }
 
@@ -753,6 +789,12 @@ impl Value {
             | (Self::Int(_), Type::I32)
             | (Self::Number(_), Type::Number)
             | (Self::Bool(_), Type::Bool)
+            | (Self::Buffer(_), Type::Buffer)
+            | (Self::Lease(_), Type::Lease)
+            | (Self::TaskSlot(_), Type::TaskSlot)
+            | (Self::Ticket(_), Type::Ticket)
+            | (Self::Work(_), Type::Work)
+            | (Self::Kernel(_), Type::Kernel)
             | (Self::Text(_), Type::String) => true,
             (Self::Object(object), Type::Struct(id)) => {
                 matches!(&object.borrow().layout, ObjectLayout::Struct(def) if def.is_a(*id))
@@ -825,6 +867,17 @@ impl Value {
             Self::Text(_) => self,
             _ => Self::Text(self.to_string().into()),
         }
+    }
+
+    // Check metadata only: admission may still fail because a different
+    // borrower has exclusive access to this element.
+    pub(crate) fn i32_array_len(&self) -> Option<usize> {
+        let Self::Array(arr) = self else { return None };
+        let data = arr.borrow();
+        data.constraint
+            .as_ref()
+            .is_some_and(|c| c.element_type == Type::I32)
+            .then_some(data.elements.len())
     }
 
     pub fn index(&self, idx: &Self, pos: Pos) -> Result<Self> {

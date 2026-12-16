@@ -1,0 +1,30 @@
+// Relay one allocation. Every sender has a cleanup registered before handoff.
+import { buffer, borrowWrite, borrowRead, write, read, release, close, transfer, tryTransfer, state } from "std.resource"
+
+fn relay(b, n: i32) {
+    defer close(b)
+    {
+        const w = borrowWrite(b)
+        defer release(w)
+        if tryTransfer(b) != b { return b }
+        const i = n % 4
+        write(w, i, read(w, i) + (n * 13 + 7) % 251)
+    }
+    return n % 2 == 0 ? transfer(b) : tryTransfer(b)
+}
+
+let owner = buffer(4)
+let moved = 0
+let digest = 0
+for n in 0..16384 {
+    const sender = owner
+    owner = relay(sender, n)
+    if state(sender) == "transferred" { moved++ }
+    const r = borrowRead(owner)
+    defer release(r)
+    digest = (digest * 17 + read(r, n % 4)) % 1000003
+}
+const last = borrowRead(owner)
+print(moved, read(last, 0), read(last, 1), read(last, 2), read(last, 3), digest)
+release(last)
+close(owner)

@@ -1,0 +1,26 @@
+struct Meter { count: i32, total: i32 }
+
+fn countOf(m: Meter) => &m.count
+fn totalOf(m: Meter) => &m.total
+fn channel(xs: [i32; 4], i: i32) => &xs[i]
+fn add(p, n: i32) { raw p[0] += n }
+fn score(x, y) => raw x[0] + raw y[0]
+
+fn sample(m: Meter, weights: [i32; 4], i: i32): i32 {
+    const count = countOf(m)
+    const total = totalOf(m)
+    const weight = channel(weights, i % 4)
+    add(count, 1)
+    add(total, (i * 17 + 3) % 101 * raw weight[0])
+    return score(count, total)
+}
+
+const a = Meter { count: 0, total: 0 }
+const b = Meter { count: 0, total: 0 }
+const weights: [i32; 4] = [1, 3, 5, 7]
+let checksum = 0
+for i in 0..16384 {
+    const reading = sample(i % 3 == 0 ? a : b, weights, i)
+    checksum = (checksum * 31 + reading) % 1000003
+}
+print(a.count, a.total, b.count, b.total, checksum)

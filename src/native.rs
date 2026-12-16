@@ -14,6 +14,7 @@ use crate::syntax::{
     Statement, Stmt, bind_named,
 };
 use crate::value::{ArrayMethod, BuiltinMethod, StringMethod, StructDef, StructId, Type, Value};
+use crate::vm::loan;
 use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
@@ -95,6 +96,17 @@ struct Scope<'a> {
     layout: SlotScope<'a>,
     parent: Option<&'a Self>,
     inferred: HashSet<usize>,
+    drop_slots: Vec<usize>,
+    drop_cursor: Option<usize>,
+}
+
+// Dropping the last lease permits closing; dropping the last task slot
+// discards its queued payload. Both effects are visible to a tail callee.
+fn observable_drop(mut ty: &Type) -> bool {
+    while let Type::Array(inner, _) | Type::DynArray(inner) = ty {
+        ty = inner;
+    }
+    matches!(ty, Type::Lease | Type::TaskSlot)
 }
 
 impl<'a> Scope<'a> {
@@ -102,11 +114,29 @@ impl<'a> Scope<'a> {
         Self {
             layout: SlotScope::new(parent.map(|s| &s.layout), body),
             parent,
-            inferred: HashSet::new(),
+            ..Self::default()
         }
     }
 
+    fn tail_drops(&self) -> String {
+        let mut drops = String::new();
+        let mut scope = Some(self);
+        while let Some(current) = scope {
+            for slot in &current.drop_slots {
+                write!(drops, "drop(v{slot});").unwrap();
+            }
+            if let Some(slot) = current.drop_cursor {
+                write!(drops, "drop(cursor{slot});").unwrap();
+            }
+            scope = current.parent;
+        }
+        drops
+    }
+
     fn define(&mut self, name: &'a str, ty: Type, mutable: bool, annotated: bool) -> usize {
+        if observable_drop(&ty) {
+            self.drop_slots.push(self.layout.slots);
+        }
         let index = self.layout.define(name, ty, mutable);
         if !annotated {
             self.inferred.insert(index);
@@ -129,6 +159,7 @@ impl<'a> Scope<'a> {
 #[derive(Clone, Copy)]
 enum Symbol {
     Function(usize),
+    Builtin(crate::stdlib::Builtin),
     Struct {
         id: StructId,
         constructor: Option<usize>,
@@ -141,7 +172,7 @@ impl Symbol {
         match self {
             Self::Function(id) => Some(id),
             Self::Struct { constructor, .. } => constructor,
-            Self::Global(_) => None,
+            Self::Global(_) | Self::Builtin(_) => None,
         }
     }
 }
@@ -156,6 +187,11 @@ type Symbols<'a> = HashMap<&'a str, Binding>;
 
 #[derive(Default)]
 struct Definitions {
+    resources: bool,
+    tasks: bool,
+    cleanup: bool,
+    reusable: HashSet<(Owner, *const Expr)>,
+    tail_exits: HashSet<(Owner, *const Expr)>,
     functions: Vec<Signature>,
     // Specializations of direct calls, and all resolved instance method calls.
     sites: Sites,
@@ -190,6 +226,25 @@ struct Context<'a> {
 }
 
 impl Context<'_> {
+    fn can_reuse(&self, expr: &Expr) -> bool {
+        !self.defs.cleanup
+            || self
+                .defs
+                .reusable
+                .contains(&(self.owner, expr as *const Expr))
+    }
+
+    // Rust can extend a borrowed temporary to the end of the enclosing
+    // statement. In JX a consumed operand (possibly containing a lease)
+    // is gone before evaluation of the next sibling expression.
+    fn consume(&self, text: String) -> String {
+        if self.defs.resources {
+            format!("{{ let result = {text}; result }}")
+        } else {
+            text
+        }
+    }
+
     fn target(&self, name: &str, expr: &Expr) -> Option<usize> {
         let id = self.symbols.get(name)?.symbol.function_id()?;
         self.specialization(id, expr)
@@ -300,6 +355,12 @@ fn rust_type(ty: &Type) -> String {
         Type::I32 => "i32".into(),
         Type::Bool => "bool".into(),
         Type::String => "Rc<str>".into(),
+        Type::Buffer => "resource::Buffer".into(),
+        Type::Lease => "resource::Lease".into(),
+        Type::TaskSlot => "task::Slot".into(),
+        Type::Ticket => "task::Ticket".into(),
+        Type::Work => "worker::Work".into(),
+        Type::Kernel => "fn(i32) -> Result<i32, &'static str>".into(),
         Type::Array(elem, len) => format!("Array<{}, {len}>", rust_type(elem)),
         Type::DynArray(elem) => format!("DynArray<{}>", rust_type(elem)),
         Type::Struct(_) if poly::bound_id(ty).is_some() => "Poly".into(),
@@ -317,6 +378,12 @@ fn type_label(ty: &Type) -> String {
         Type::I32 => "I32".into(),
         Type::Bool => "Bool".into(),
         Type::String => "String".into(),
+        Type::Buffer => "buffer".into(),
+        Type::Lease => "buffer lease".into(),
+        Type::TaskSlot => "task slot".into(),
+        Type::Ticket => "task ticket".into(),
+        Type::Work => "worker handle".into(),
+        Type::Kernel => "scalar function".into(),
         Type::Array(elem, len) => format!("Array({}, {len})", type_label(elem)),
         Type::DynArray(elem) => format!("DynArray({})", type_label(elem)),
         Type::Struct(_) => "struct".into(),
@@ -397,7 +464,7 @@ fn lower_binary(
         }
         return Ok((
             Type::Bool,
-            format!("{{ let _ = {a}; let _ = {b}; {} }}", op == "!=="),
+            format!("{{ let _ = (&({a}), &({b})); {} }}", op == "!=="),
         ));
     }
     if matches!(op, "&" | "|" | "^" | "<<" | ">>" | ">>>") {
@@ -430,6 +497,9 @@ fn lower_binary(
             require(&ty, &Type::I32, pos)?;
             let at = ctx.location(pos);
             let method = match op {
+                // Only emitted for a proven relative subscript. Admission
+                // guarantees 0 <= start + i < end <= i32::MAX.
+                "#loan_add" => return Ok((ty, format!("({a} + {b})"))),
                 "+" => "checked_add",
                 "-" => "checked_sub",
                 "*" => "checked_mul",
@@ -452,7 +522,7 @@ fn lower_index(
     match ty {
         Type::Array(elem, _) | Type::DynArray(elem) => Ok((
             elem.as_ref().clone(),
-            format!("({target}).get({index}, {at})"),
+            ctx.consume(format!("({target}).get({index}, {at})")),
         )),
         Type::String => Ok((
             Type::String,
@@ -484,7 +554,7 @@ fn lower_property(
         }
         (Type::Array(..) | Type::DynArray(_), "length") => Ok((
             Type::I32,
-            format!("({target}).length({})", ctx.location(pos)),
+            ctx.consume(format!("({target}).length({})", ctx.location(pos))),
         )),
         (Type::String, "length") => Ok((
             Type::I32,
@@ -603,6 +673,46 @@ fn call_slots(name: &str, args: &CallArgs, f: &Signature, pos: Pos) -> Result<Ve
         return Ok((0..got).collect());
     }
     bind_named(name, &f.param_names, f.required, got, &args.named, pos)
+}
+
+fn capture_names(count: usize) -> String {
+    (0..count)
+        .map(|i| format!("captured{i}"))
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+// Evaluate all arguments before checking the call limit, as the VM does.
+// A trampoline transition or deferred registration does not enter a frame.
+fn invoke(
+    ctx: &Context,
+    vars: &Scope,
+    expr: &Expr,
+    target: String,
+    count: usize,
+    values: &str,
+) -> String {
+    // Trampoline transitions already drop locals. For ordinary Rust calls
+    // in tail position, keep only the newly evaluated arguments alive.
+    let drops = if ctx
+        .defs
+        .tail_exits
+        .contains(&(ctx.owner, expr as *const Expr))
+    {
+        vars.tail_drops()
+    } else {
+        String::new()
+    };
+    let frame = if ctx.can_reuse(expr) {
+        if drops.is_empty() {
+            return format!("{target}(env,{values})");
+        }
+        String::new()
+    } else {
+        format!("let _frame = CallFrame::enter({});", ctx.location(expr.pos))
+    };
+    let names = capture_names(count);
+    format!("{{ let ({names}) = ({values}); {frame}{drops} {target}(env,{names}) }}")
 }
 
 enum Callee<'a> {
@@ -728,6 +838,121 @@ fn lower_array_write_value(
     }
 }
 
+fn lower_loan(
+    kind: loan::Kind,
+    args: &CallArgs,
+    pos: Pos,
+    vars: &Scope,
+    ctx: &Context,
+) -> Result<(Type, String)> {
+    let (operands, message) = kind.operands(args, pos)?;
+    if matches!(kind, loan::Kind::Scalar) {
+        let value = lower(&operands[0], vars, ctx)?;
+        if !matches!(value.0, Type::I32 | Type::Bool | Type::String) {
+            return Err(pos.error(loan::SCALAR_ERROR));
+        }
+        return Ok(value);
+    }
+    // Like other calls with known results, operand dependencies and checks
+    // are not needed to infer a global's type. Emission checks them all.
+    if ctx.inferring_globals && !matches!(kind, loan::Kind::Move | loan::Kind::FieldGuard) {
+        return Ok((Type::I32, String::new()));
+    }
+    let source = crate::module::diagnostic_text(ctx.source);
+    let at = format!("{:?}", format!("{source}:{pos}"));
+    let index = |e| {
+        let (ty, text) = lower_expected(e, vars, ctx, Some(&Type::I32))?;
+        if ty != Type::I32 {
+            return Err(pos.error(loan::INDEX_ERROR));
+        }
+        Ok(text)
+    };
+    if matches!(kind, loan::Kind::Offset) {
+        let lo = index(&operands[0])?;
+        let hi = index(&operands[1])?;
+        let i = index(&operands[2])?;
+        let error = loan::OFFSET_ERROR;
+        return Ok((
+            Type::I32,
+            format!(
+                "{{ let (lo, hi, i) = ({lo}, {hi}, {i}); if i < 0 || i >= hi - lo {{ fail({at}, {error:?}); }} lo + i }}"
+            ),
+        ));
+    }
+    let (old_ty, old) = lower(&operands[0], vars, ctx)?;
+    let array = |ty: &Type| matches!(ty, Type::Array(..) | Type::DynArray(_));
+    if matches!(kind, loan::Kind::Index | loan::Kind::Range) {
+        if !matches!(old_ty, Type::Array(elem, _) | Type::DynArray(elem) if *elem == Type::I32) {
+            return Err(pos.error(loan::ARRAY_ERROR));
+        }
+        let i = index(&operands[1])?;
+        if matches!(kind, loan::Kind::Range) {
+            let end = index(&operands[2])?;
+            let error = loan::RANGE_ERROR;
+            return Ok((
+                Type::I32,
+                format!(
+                    "{{ let (a, lo, hi) = ({old}, {i}, {end}); if lo < 0 || hi < lo || hi as usize > a.iter_len() {{ fail({at}, {error:?}); }} hi }}"
+                ),
+            ));
+        }
+        // The element is statically i32, but even fixed arrays must check
+        // the captured index now, before any access through the loan.
+        return Ok((
+            Type::I32,
+            format!("{{ let (a, i) = ({old}, {i}); check_index(i, a.iter_len(), {at}); i }}"),
+        ));
+    }
+    let (new_ty, bindings, values, overlap) = if let loan::Kind::Guard { left, right } = kind {
+        // The last operand is the original index or the checked end of the
+        // new range. Evaluate it once, then pass it back to the caller.
+        let other = 2 + usize::from(left);
+        let mut values = vec![old];
+        for e in &operands[1..other] {
+            values.push(index(e)?);
+        }
+        let (ty, new) = lower(&operands[other], vars, ctx)?;
+        values.push(new);
+        for e in &operands[other + 1..] {
+            values.push(index(e)?);
+        }
+        let (bindings, test) = match (left, right) {
+            (false, false) => ("a, i, b, j", "i == j && "),
+            (true, false) => ("a, i, end, b, j", "i <= j && j < end && "),
+            (false, true) => ("a, i, b, start, j", "start <= i && i < j && "),
+            (true, true) => ("a, i, end, b, start, j", "i.max(start) < end.min(j) && "),
+        };
+        (ty, bindings, values.join(", "), test)
+    } else {
+        let (ty, new) = lower(&operands[1], vars, ctx)?;
+        (ty, "a, b", format!("{old}, {new}"), "")
+    };
+    // Compare backing nodes, not contents, even across different layouts.
+    // For arrays do not re-check the captured bounds.
+    let comparable = if matches!(kind, loan::Kind::FieldGuard) {
+        matches!((&old_ty, &new_ty), (Type::Struct(_), Type::Struct(_)))
+    } else {
+        array(&old_ty) && array(&new_ty)
+    };
+    let conflict = if comparable {
+        format!("{overlap}same_node(&a, &b)")
+    } else {
+        "false".into()
+    };
+    let message = crate::module::diagnostic_text(message.unwrap());
+    let (ty, result) = if matches!(kind, loan::Kind::Guard { .. }) {
+        (Type::I32, "j")
+    } else {
+        (new_ty, "b")
+    };
+    Ok((
+        ty,
+        format!(
+            "{{ let ({bindings}) = ({values}); if {conflict} {{ fail({at}, {message:?}); }} {result} }}"
+        ),
+    ))
+}
+
 // Never splice user identifiers, unvalidated operators or unescaped strings into Rust.
 fn lower_expr(
     expr: &Expr,
@@ -741,6 +966,14 @@ fn lower_expr(
     Ok(match &expr.kind {
         Expression::Literal(v) => match v {
             Value::Undefined => return Err(pos.error("strict AOT does not support undefined")),
+            Value::Buffer(_)
+            | Value::Lease(_)
+            | Value::TaskSlot(_)
+            | Value::Ticket(_)
+            | Value::Work(_) => {
+                return Err(pos.error("resource handles cannot be literals"));
+            }
+            Value::Kernel(kernel) => (Type::Kernel, kernel.native()),
             Value::Int(n) => (Type::I32, format!("({n}i32)")),
             Value::Bool(b) => (Type::Bool, b.to_string()),
             Value::Text(s) => (Type::String, format!("std::rc::Rc::<str>::from({s:?})")),
@@ -847,7 +1080,9 @@ fn lower_expr(
                 return Err(pos.error("bitwise operators require i32 operands"));
             }
             require(&ty, &operand, pos)?;
-            if matches!(*op, "!" | "~") {
+            if *op == "#loan_i32" {
+                (ty, value)
+            } else if matches!(*op, "!" | "~") {
                 // Rust uses ! for both boolean negation and bitwise complement.
                 (ty, format!("(!{value})"))
             } else {
@@ -867,7 +1102,12 @@ fn lower_expr(
             };
             let a = lower_expected(lhs, vars, ctx, hint)?;
             let b = lower_expected(rhs, vars, ctx, hint)?;
-            lower_binary(op, a, b, pos, ctx)?
+            let (ty, text) = lower_binary(op, a, b, pos, ctx)?;
+            if matches!(*op, "===" | "!==") {
+                (ty, ctx.consume(text))
+            } else {
+                (ty, text)
+            }
         }
         Expression::Choose(test, yes, no) => {
             let (cond, test) = lower_expected(test, vars, ctx, Some(&Type::Bool))?;
@@ -900,6 +1140,9 @@ fn lower_expr(
             (Type::String, text)
         }
         Expression::Call(name, args) => {
+            if let Some(kind) = loan::Kind::from_name(name) {
+                return lower_loan(kind, args, pos, vars, ctx);
+            }
             if let Some(v) = vars.layout.resolve(name, pos)? {
                 if v.initialized {
                     return Err(pos.error(format!("'{name}' is not callable")));
@@ -907,16 +1150,16 @@ fn lower_expr(
                 // A shadowed call fails while reading the callee, before its arguments.
                 // The parameter's own type says nothing about the result of a
                 // call that can never happen. Pick a contextual result type.
-                let ty =
-                    expected
-                        .cloned()
-                        .unwrap_or_else(|| match ctx.symbols.get(name.as_str()) {
-                            Some(_) => ctx
-                                .target(name, expr)
-                                .map_or(Type::I32, |id| ctx.defs.functions[id].result.clone()),
-                            None if name == "String" => Type::String,
-                            _ => Type::I32,
-                        });
+                let ty = expected.cloned().unwrap_or_else(|| {
+                    match ctx.symbols.get(name.as_str()).map(|b| b.symbol) {
+                        Some(Symbol::Builtin(f)) => f.signature().1,
+                        Some(_) => ctx
+                            .target(name, expr)
+                            .map_or(Type::I32, |id| ctx.defs.functions[id].result.clone()),
+                        None if name == "String" => Type::String,
+                        _ => Type::I32,
+                    }
+                });
                 let text = format!(
                     "read_uninitialized::<{}>({}, {name:?})",
                     rust_type(&ty),
@@ -938,9 +1181,22 @@ fn lower_expr(
                 let text = if ty == Type::String {
                     value
                 } else {
-                    format!("Rc::<str>::from(({value}).to_string())")
+                    ctx.consume(format!("Rc::<str>::from(({value}).to_string())"))
                 };
                 return Ok((Type::String, text));
+            }
+            if let Some(Symbol::Builtin(f)) = ctx.symbols.get(name.as_str()).map(|b| b.symbol) {
+                let result = f.check(args.values.len(), !args.named.is_empty(), pos)?;
+                if ctx.inferring_globals {
+                    return Ok((result, String::new()));
+                }
+                let values = args
+                    .values
+                    .iter()
+                    .zip(f.signature().0)
+                    .map(|(arg, ty)| lower_expected(arg, vars, ctx, Some(ty)))
+                    .collect::<Result<Vec<_>>>()?;
+                return Ok((result, f.lower(&values, &ctx.location(pos), pos)?));
             }
             let Some(id) = ctx.target(name, expr) else {
                 return Err(unknown_call(ctx.defs, ctx.symbols, name, pos));
@@ -950,7 +1206,14 @@ fn lower_expr(
                 return Ok((f.result.clone(), String::new()));
             }
             let text = lower_call(Callee::Direct(name), args, f, pos, vars, ctx, |values| {
-                format!("m{}_f{id}(env,{values})", f.module)
+                invoke(
+                    ctx,
+                    vars,
+                    expr,
+                    format!("m{}_f{id}", f.module),
+                    f.params.len(),
+                    values,
+                )
             })?;
             (f.result.clone(), text)
         }
@@ -1126,7 +1389,14 @@ fn lower_method(
                 ctx.defs.used_dispatches.borrow_mut().insert((id, group));
                 match group {
                     Some(group) => format!("dispatch{id}_step{group}(env,{values})"),
-                    None => use_as.complete(format!("dispatch{id}(env,{values})")),
+                    None => use_as.complete(invoke(
+                        ctx,
+                        vars,
+                        expr,
+                        format!("dispatch{id}"),
+                        f.params.len(),
+                        values,
+                    )),
                 }
             },
         )?;
@@ -1164,7 +1434,14 @@ fn lower_method(
                 {
                     format!("Tail{group}::F{id}({values})")
                 } else {
-                    use_as.complete(format!("m{}_f{id}(env,{values})", f.module))
+                    use_as.complete(invoke(
+                        ctx,
+                        vars,
+                        expr,
+                        format!("m{}_f{id}", f.module),
+                        f.params.len(),
+                        values,
+                    ))
                 }
             },
         )?;
@@ -1174,7 +1451,7 @@ fn lower_method(
         return Err(pos.error(format!("method '{method}' does not accept named arguments")));
     }
     let (ty, text) = lower_builtin_method(method, receiver, explicit, pos, vars, ctx)?;
-    Ok((ty, use_as.complete(text)))
+    Ok((ty, use_as.complete(ctx.consume(text))))
 }
 
 fn lower_builtin_method(
@@ -1436,10 +1713,6 @@ impl<T: NativeValue> DynArray<T> {
             .unwrap_or_else(|| fail(pos, "cannot pop an empty array"))
     }
 }
-fn fail(pos: &str, message: &str) -> ! {
-    eprintln!("{pos}: {message}");
-    std::process::exit(1)
-}
 fn uninitialized(pos: &str, name: &str) -> ! {
     fail(pos, &format!("cannot access '{name}' before initialization"))
 }
@@ -1562,13 +1835,29 @@ struct Prepared<'a> {
 }
 
 fn prepare(graph: &ModuleGraph) -> ModuleResult<Prepared<'_>> {
-    let mut defs = Definitions::default();
+    let includes = |builtin| graph.modules.iter().any(|m| m.builtins.contains(&builtin));
+    let tasks = includes(crate::stdlib::Builtin::Slot);
+    let mut defs = Definitions {
+        resources: tasks || includes(crate::stdlib::Builtin::Buffer),
+        tasks,
+        cleanup: graph.modules.iter().any(|m| tail::has_cleanup(&m.body)),
+        ..Definitions::default()
+    };
     let mut linked = HashMap::<&Path, usize>::new();
     let mut modules: Vec<Linked> = Vec::new();
     let mut declarations = Vec::new();
     for (index, module) in graph.modules.iter().enumerate() {
         let located = |e| ModuleError::new(&module.source, e);
         let mut symbols = Symbols::new();
+        for &function in module.builtins {
+            symbols.insert(
+                function.name(),
+                Binding {
+                    symbol: Symbol::Builtin(function),
+                    imported: false,
+                },
+            );
+        }
         for import in &module.imports {
             let dependency = &modules[linked[import.target.as_path()]];
             let source = &dependency.module.source;
@@ -1679,6 +1968,45 @@ pub fn generate(graph: &ModuleGraph) -> ModuleResult<String> {
     let prepared = prepare(graph)?;
     let defs = &prepared.defs;
     let mut code = String::from(RUNTIME);
+    if graph.modules.iter().any(|m| !m.builtins.is_empty()) {
+        code.push_str("mod jx_std {\n");
+        code.push_str(include_str!("stdlib/ops.rs"));
+        code.push_str("}\n");
+    }
+    for (enabled, module, source, types) in [
+        (
+            defs.resources,
+            "resource",
+            include_str!("stdlib/resource.rs"),
+            &["Buffer", "Lease"][..],
+        ),
+        (
+            defs.tasks,
+            "task",
+            include_str!("stdlib/task.rs"),
+            &["Slot", "Ticket"][..],
+        ),
+        (
+            defs.tasks,
+            "waits",
+            include_str!("stdlib/waits.rs"),
+            &[][..],
+        ),
+        (
+            defs.tasks,
+            "worker",
+            include_str!("stdlib/worker.rs"),
+            &["Work"][..],
+        ),
+    ] {
+        if !enabled {
+            continue;
+        }
+        writeln!(code, "mod {module} {{\n{source}\n}}").unwrap();
+        for ty in types {
+            writeln!(code, "impl NativeValue for {module}::{ty} {{ fn item(&self) -> Item {{ Item::Text(self.to_string().into()) }} }}").unwrap();
+        }
+    }
     for def in &defs.structs {
         if !defs.interfaces.contains(&def.id) {
             emit_struct(&mut code, def);
@@ -1696,7 +2024,26 @@ pub fn generate(graph: &ModuleGraph) -> ModuleResult<String> {
         let ty = rust_type(global.ty.as_ref().unwrap());
         writeln!(code, "g{id}: RefCell<Option<{ty}>>,").unwrap();
     }
-    code.push_str("}\nfn main() {\nlet env = Env::default();\n");
+    code.push_str("}\n");
+    if defs.cleanup {
+        code.push_str(if defs.tasks {
+            "use worker::stop_unwinding;\n"
+        } else {
+            "fn stop_unwinding() {}\n"
+        });
+        code.push_str(include_str!("native/cleanup_runtime.rs"));
+        code.push_str("fn program() {\n");
+    } else {
+        code.push_str(
+            r#"fn fail(pos: &str, message: &str) -> ! {
+    eprintln!("{pos}: {message}");
+    std::process::exit(1)
+}
+fn main() {
+"#,
+        );
+    }
+    code.push_str("let env = Env::default();\n");
     for index in 0..graph.modules.len() {
         writeln!(code, "init_m{index}(&env);").unwrap();
     }
@@ -2197,6 +2544,9 @@ fn emit_function(
         ..Scope::default()
     };
     for (i, p) in params.iter().enumerate() {
+        if observable_drop(&sig.params[i]) {
+            param_scope.drop_slots.push(i);
+        }
         if p.ty == Type::Dynamic {
             param_scope.inferred.insert(i);
         }
@@ -2250,6 +2600,12 @@ fn emit_function(
         .unwrap();
         param_scope.layout.initialize_param(&p.name);
     }
+    // Do not move a lease into Rust's return place before a fallible
+    // cleanup. An initialized local survives the guards and is dropped on
+    // unwind before the caller runs its own cleanups.
+    if ctx.defs.cleanup && !sig.unit {
+        code.push_str("let jx_result; 'jx_return: {\n");
+    }
     let mut vars = Scope::new(Some(&param_scope), body);
     for stmt in body {
         statement(code, ctx, &mut vars, stmt, &sig.result)?;
@@ -2258,6 +2614,9 @@ fn emit_function(
         // JX proves value functions return on all paths. Rust cannot infer
         // that from the lowered case guards or first-iteration flags.
         code.push_str("unreachable!();\n");
+        if ctx.defs.cleanup {
+            code.push_str("}\njx_result\n");
+        }
     }
     code.push_str("}\n");
     Ok(())
@@ -2280,6 +2639,7 @@ fn lower_tail(
 ) -> Result<(Type, String)> {
     let pos = expr.pos;
     if let Expression::Call(name, args) = &expr.kind
+        && ctx.can_reuse(expr)
         && vars.lookup(name, pos)?.is_none()
         && let Some(id) = ctx.target(name, expr)
         && ctx.defs.functions[id].tail_group == Some(group)
@@ -2297,11 +2657,12 @@ fn lower_tail(
     }
     match &expr.kind {
         Expression::MethodCall { method, args }
-            if ctx
-                .dispatch(expr)
-                .map(|id| &ctx.defs.dispatches[id].sig)
-                .or_else(|| ctx.site(expr).map(|id| &ctx.defs.functions[id]))
-                .is_some_and(|f| &f.result == result) =>
+            if ctx.can_reuse(expr)
+                && ctx
+                    .dispatch(expr)
+                    .map(|id| &ctx.defs.dispatches[id].sig)
+                    .or_else(|| ctx.site(expr).map(|id| &ctx.defs.functions[id]))
+                    .is_some_and(|f| &f.result == result) =>
         {
             lower_method(method, args, expr, vars, ctx, MethodUse::Tail(group))
         }
@@ -2368,6 +2729,7 @@ fn for_in_scope<'a>(
     let (source_ty, text) = lower_operand(source)?;
     writeln!(code, "'jx_exit: {{\nlet iter_source = {text};").unwrap();
 
+    let mut iteration = Scope::new(Some(vars), &[]);
     let (item_ty, item) = if let Some(end) = end {
         if source_ty != Type::I32 {
             return Err(type_error());
@@ -2384,10 +2746,16 @@ fn for_in_scope<'a>(
             Type::Array(elem, _) | Type::DynArray(elem) => {
                 // Range captures the initial length. Clone just the current
                 // element, dropping the RefCell borrow before the body runs.
-                code.push_str(
-                    "'jx_loop: for iter_index in 0..iter_source.iter_len() {\n\
-                     let Some(iter_item) = iter_source.iter_get(iter_index) else { break 'jx_loop; };\n",
-                );
+                let source = if observable_drop(&elem) {
+                    let slot = vars.layout.slots;
+                    iteration.drop_cursor = Some(slot);
+                    writeln!(code, "let cursor{slot} = iter_source;").unwrap();
+                    format!("cursor{slot}")
+                } else {
+                    "iter_source".into()
+                };
+                writeln!(code, "'jx_loop: for iter_index in 0..{source}.iter_len() {{\n\
+                     let Some(iter_item) = {source}.iter_get(iter_index) else {{ break 'jx_loop; }};").unwrap();
                 (*elem, "iter_item")
             }
             Type::String => {
@@ -2398,7 +2766,6 @@ fn for_in_scope<'a>(
         }
     };
 
-    let mut iteration = Scope::new(Some(vars), &[]);
     let slot = iteration.define("#item", item_ty, false, false);
     writeln!(code, "let v{slot} = {item};").unwrap();
     if indexed {
@@ -2441,6 +2808,78 @@ fn define_pattern<'a>(
     }
     writeln!(code, ") = {text};").unwrap();
     Ok(())
+}
+
+// Each guard captures already evaluated values, never a reference to a local
+// slot. The generated lexical scopes also cover break/continue and return.
+fn deferred_call(call: &Expr, on_error: bool, vars: &Scope, ctx: &Context) -> Result<String> {
+    let Expression::Call(name, args) = &call.kind else {
+        unreachable!()
+    };
+    let pos = call.pos;
+    if name == "#parallelAll" || name == "#parallel" {
+        let fast = name == "#parallel";
+        // Without std.task in the graph there is nothing to launch.
+        if !ctx.defs.tasks {
+            return Ok("()".into());
+        }
+        let at = ctx.location(pos);
+        return Ok(format!(
+            "{{ let mut group = worker::Group::enter({fast}); Cleanup(false, Some(move |failing| {{ if let Err(e) = group.finish(failing) {{ fail({at}, &e); }} }})) }}"
+        ));
+    }
+    let capture = |values: &str, count: usize, invoke: &dyn Fn(&str) -> String| {
+        let names = capture_names(count);
+        let action = invoke(&names);
+        format!(
+            "{{ let ({names}) = ({values}); Cleanup({on_error}, Some(move |_| {{ {action} }})) }}"
+        )
+    };
+    if name == "#print" {
+        let values = args
+            .values
+            .iter()
+            .map(|e| lower(e, vars, ctx).map(|(_, v)| v))
+            .collect::<Result<Vec<_>>>()?;
+        let format = vec!["{}"; values.len()].join(" ");
+        return Ok(capture(&values.join(","), values.len(), &|names| {
+            format!(
+                "output({}, format_args!({format:?},{names}));",
+                ctx.location(pos)
+            )
+        }));
+    }
+    if vars.layout.resolve(name, pos)?.is_some() {
+        return Err(pos.error(format!("'{name}' is not callable")));
+    }
+    if let Some(Symbol::Builtin(f)) = ctx.symbols.get(name.as_str()).map(|b| b.symbol) {
+        f.check(args.values.len(), !args.named.is_empty(), pos)?;
+        let mut inputs = Vec::new();
+        let mut captured = Vec::new();
+        for (i, (e, ty)) in args.values.iter().zip(f.signature().0).enumerate() {
+            let (actual, value) = lower_expected(e, vars, ctx, Some(ty))?;
+            inputs.push(value);
+            captured.push((actual, format!("captured{i}")));
+        }
+        let at = ctx.location(pos);
+        let body = f.lower(&captured, &at, pos)?;
+        return Ok(capture(&inputs.join(","), inputs.len(), &|_| {
+            format!("cleanup_call({at}, || {{ let _ = {body}; }});")
+        }));
+    }
+    let id = ctx
+        .target(name, call)
+        .ok_or_else(|| pos.error("defer requires a direct JX function or print"))?;
+    let f = &ctx.defs.functions[id];
+    let at = ctx.location(pos);
+    lower_call(Callee::Direct(name), args, f, pos, vars, ctx, |values| {
+        capture(values, f.params.len(), &|names| {
+            format!(
+                "cleanup_call({at}, || {{ let _ = m{}_f{id}(env,{names}); }});",
+                f.module
+            )
+        })
+    })
 }
 
 fn statement<'a>(
@@ -2740,7 +3179,11 @@ fn statement<'a>(
                 ctx.defs.require_subtype(&ty, bound, *pos)?;
             }
             let text = ctx.defs.convert(&ty, result, text, *pos)?;
-            writeln!(code, "return {text};").unwrap();
+            if ctx.defs.cleanup {
+                writeln!(code, "jx_result = {text}; break 'jx_return;").unwrap();
+            } else {
+                writeln!(code, "return {text};").unwrap();
+            }
         }
         // Rust resolves these lexically: every breakable construct shadows
         // jx_exit, but only loops shadow jx_loop.
@@ -2754,7 +3197,13 @@ fn statement<'a>(
             };
             code.push_str(&format!("let _ = {text};\n"));
         }
-        Statement::Print(args) if args.is_empty() => code.push_str("println!();\n"),
+        Statement::Defer { on_error, call } => {
+            let guard = deferred_call(call, *on_error, vars, ctx)?;
+            writeln!(code, "let _cleanup = {guard};").unwrap();
+        }
+        Statement::Print(args) if args.is_empty() && !ctx.defs.cleanup => {
+            code.push_str("println!();\n")
+        }
         Statement::Print(args) => {
             let mut formats = Vec::new();
             let mut values = Vec::new();
@@ -2764,7 +3213,17 @@ fn statement<'a>(
                 values.push(s);
             }
             let format = formats.join(" ");
-            code.push_str(&format!("println!(\"{format}\", {});\n", values.join(",")));
+            let values = values.join(",");
+            if ctx.defs.cleanup {
+                writeln!(
+                    code,
+                    "output({}, format_args!({format:?}, {values}));",
+                    ctx.location(*pos)
+                )
+                .unwrap();
+            } else {
+                writeln!(code, "println!({format:?}, {values});").unwrap();
+            }
         }
     }
     Ok(())
@@ -2824,8 +3283,203 @@ mod tests {
     fn generate_source(source: &str) -> ModuleResult<String> {
         let program = parse(source).unwrap();
         let graph =
-            ModuleGraph::from_program(program, "test.jx", Path::new(""), |_| false).unwrap();
+            ModuleGraph::from_program(program, "test.jx", Path::new(""), None, |_| None).unwrap();
         generate(&graph)
+    }
+
+    // The parser cannot spell these names; simulate the frontend's AST output.
+    fn loan_graph(source: &str) -> ModuleGraph {
+        fn inject(body: &mut [Stmt]) {
+            for stmt in body {
+                let expr = match &mut stmt.kind {
+                    Statement::Define(_, _, expr) | Statement::Evaluate(expr) => expr,
+                    Statement::Function(_, _, _, body) => {
+                        inject(body);
+                        continue;
+                    }
+                    _ => continue,
+                };
+                if let Expression::Call(name, _) = &mut expr.kind
+                    && matches!(name.as_str(), "loan_index" | "loan_guard" | "loan_move")
+                {
+                    name.insert(0, '#');
+                }
+            }
+        }
+        let mut program = parse(source).unwrap();
+        inject(&mut program.body);
+        ModuleGraph::from_program(program, "loans.jx", Path::new(""), None, |_| None).unwrap()
+    }
+
+    #[test]
+    fn range_loop_keeps_admission_and_alias_guards_but_not_proven_offsets() {
+        let source = include_str!("../examples/bench/ranges.jx");
+        let code = generate_source(source).unwrap();
+        // src and dst are unrelated inputs. The inner loop can nevertheless
+        // use both equal-width spans and its rotated neighbor without checks.
+        assert!(code.contains(loan::RANGE_ERROR));
+        assert!(code.contains("borrow conflict"));
+        assert!(!code.contains(loan::OFFSET_ERROR));
+
+        let shorter = generate_source(&source.replace("dst + 8", "dst + 7")).unwrap();
+        assert!(shorter.contains(loan::OFFSET_ERROR));
+        let split = generate_source(include_str!("../examples/ranges.jx")).unwrap();
+        assert!(split.contains(loan::RANGE_ERROR));
+        assert!(!split.contains("borrow conflict"));
+    }
+
+    #[test]
+    fn internal_array_loans_match_vm_and_strict_aot() {
+        let prefix = r#"
+            const a:i32[] = [10, 20]
+            const alias = a
+            const copy:i32[] = [10, 20]
+            const fixed:[i32;2] = [10, 20]
+            fn index(n, add:i32=0) { print(n); return n+add }
+            fn capture(arr:i32[], n:i32) {
+                const captured = loan_index(arr, index(n, add:0))
+                return captured
+            }
+            const i = capture(a, 1)
+            const j = loan_index(fixed, 0)
+            loan_guard(a, i, alias, j, "different indices")
+            loan_guard(a, i, copy, i, "different containers")
+            loan_move(a, fixed, "different layouts")
+            loan_move(a, copy, "different containers")
+            print(i, j)
+        "#;
+        for (case, (suffix, printed, failure)) in [
+            ("", "1\n1 0\n", None),
+            (
+                r#"loan_guard(a, i, alias, i, 'same "slot"\n')"#,
+                "1\n1 0\n",
+                Some("same \"slot\"\\n"),
+            ),
+            (
+                "loan_move(a, alias, 'same array')",
+                "1\n1 0\n",
+                Some("same array"),
+            ),
+            ("capture(a, 2)", "1\n1 0\n2\n", Some("index out of bounds")),
+            (
+                "capture(a, -1)",
+                "1\n1 0\n-1\n",
+                Some("index out of bounds"),
+            ),
+            (
+                "const bad = loan_index(fixed, 2)",
+                "1\n1 0\n",
+                Some("index out of bounds"),
+            ),
+            (
+                "a.pop(); loan_guard(a, i, alias, j, 'different indices'); print(99); print(a[i])",
+                "1\n1 0\n99\n",
+                Some("index out of bounds"),
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let source = format!("{prefix}\n{suffix}");
+            let graph = loan_graph(&source);
+            let code = generate(&graph).unwrap();
+            assert!(
+                type_hints(&graph)
+                    .unwrap()
+                    .iter()
+                    .any(|(_, text)| text == "fn capture(arr: i32[], n: i32): i32")
+            );
+            let mut vm_output = Vec::new();
+            let vm_result = crate::vm::Vm::default().execute_graph(graph, false, &mut vm_output);
+            assert_eq!(vm_output, printed.as_bytes());
+
+            let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("target");
+            fs::create_dir_all(&dir).unwrap();
+            let binary = dir.join(format!("array-loans-{}-{case}", process::id()));
+            build(&code, &binary).unwrap();
+            let aot = Command::new(&binary).output();
+            fs::remove_file(&binary).unwrap();
+            let aot = aot.unwrap();
+            assert_eq!(aot.stdout, vm_output);
+            if let Some(message) = failure {
+                let err = vm_result.unwrap_err();
+                assert_eq!(err.error.message, message);
+                assert_eq!(aot.stderr, format!("{err}\n").as_bytes());
+                assert_eq!(aot.status.code(), Some(1));
+            } else {
+                vm_result.unwrap();
+                assert!(aot.status.success());
+                assert!(aot.stderr.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn parent_panic_survives_defer_failure_and_joins_before_outer_cleanup() {
+        // An ordinary Rust panic does not pass through JX fail(). Inject one
+        // in a subprocess so a double panic cannot abort the test harness.
+        let code = generate_source(
+            r#"
+            import { buffer } from 'std.resource'
+            import { slot, submit, startScan, planScan, join, joined } from 'std.task'
+            fn inspect(w) { print(join(w)); return 0 }
+            fn seed(q) { parallel all { submit(q, buffer(0)); return startScan(q) } }
+            fn report(a) { print(joined(a[0])); return 0 }
+            fn secondary() { return 1%0 }
+            const q = slot()
+            const jobs = [seed(q)]
+            errdefer report(jobs)
+            parallel all {
+                submit(q, buffer(1048576))
+                jobs[0] = planScan(q)
+                errdefer inspect(jobs[0])
+                defer secondary()
+                print("inject")
+            }
+        "#,
+        )
+        .unwrap()
+        .replace(
+            "use std::io::Write;\n    if let Err(error) = writeln!",
+            r#"use std::io::Write;
+    if line.to_string() == "inject" { panic!("injected parent fault"); }
+    if let Err(error) = writeln!"#,
+        );
+        // build() stages in a per-process directory next to the output.
+        // Isolate this test from other native builds in the same process.
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join(format!("worker-unwind-{}", process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let binary = dir.join("app");
+        build(&code, &binary).unwrap();
+        let result = Command::new(&binary).output();
+        fs::remove_file(&binary).unwrap();
+        fs::remove_dir(dir).unwrap();
+        let out = result.unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(101), "{err}");
+        assert!(err.contains("injected parent fault"), "{err}");
+        assert_eq!(out.stdout, b"cancelled\ntrue\n");
+    }
+
+    #[test]
+    fn internal_array_loan_index_validates_types() {
+        for (array, index, message) in [
+            ("'text'", "0", loan::ARRAY_ERROR),
+            ("[false]", "0", loan::ARRAY_ERROR),
+            ("[5]", "false", loan::INDEX_ERROR),
+        ] {
+            let graph = loan_graph(&format!(
+                "const a = {array}; const i = loan_index(a, {index})"
+            ));
+            let strict = generate(&graph).unwrap_err();
+            let vm = crate::vm::Vm::default()
+                .execute_graph(graph, false, &mut Vec::new())
+                .unwrap_err();
+            assert_eq!(vm.error.message, message);
+            assert_eq!(strict.to_string(), vm.to_string());
+        }
     }
 
     #[test]
@@ -2892,6 +3546,8 @@ mod tests {
                     source: "lib.jx".into(),
                     imports: vec![],
                     exports: lib.exports,
+                    loans: Default::default(),
+                    builtins: &[],
                     parents: Default::default(),
                     interfaces: Default::default(),
                     implements: Default::default(),
@@ -2908,6 +3564,8 @@ mod tests {
                         names: entry.imports.into_iter().next().unwrap().names,
                     }],
                     exports: entry.exports,
+                    loans: Default::default(),
+                    builtins: &[],
                     parents: Default::default(),
                     interfaces: Default::default(),
                     implements: Default::default(),
@@ -3106,7 +3764,7 @@ mod tests {
         let executable = fixture.0.join("app");
         build(&code, &executable).unwrap();
         let output = Command::new(executable).output().unwrap();
-        assert!(output.status.success(), "{:?}", output);
+        assert!(output.status.success(), "{output:?}");
         assert_eq!(output.stdout, b"true 7 7 7 2\nd7MD! r7! 7 true 200000\n");
     }
 

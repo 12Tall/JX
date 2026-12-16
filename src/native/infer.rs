@@ -116,7 +116,9 @@ pub(super) fn resolve(
     }
     for (i, decl) in decls.iter().enumerate() {
         let f = &solver.defs.functions[i];
-        if f.template && !solver.instances.contains_key(&i) {
+        // A public borrow formula is closed and validated before linking.
+        // It needs no runtime instance when no borrower calls it.
+        if f.template && !solver.instances.contains_key(&i) && !decl.name.ends_with("#borrow") {
             return Err(ModuleError::new(
                 &modules[f.module].module.source,
                 decl.pos.error(format!(
@@ -600,7 +602,19 @@ impl Probe<'_, '_> {
                     let ty = self.expr_hint(e, vars, hint.as_ref(), false)?;
                     self.result = self.join(self.result.clone(), ty, hint.as_ref());
                 }
-                Evaluate(e) => {
+                Defer {
+                    call:
+                        Expr {
+                            kind: Expression::Call(n, args),
+                            ..
+                        },
+                    ..
+                } if matches!(n.as_str(), "#print" | "#parallelAll" | "#parallel") => {
+                    for e in &args.values {
+                        self.expr(e, vars)?;
+                    }
+                }
+                Evaluate(e) | Defer { call: e, .. } => {
                     self.expr_used(e, vars, true)?;
                 }
                 Assign(_, e) => {
@@ -729,6 +743,7 @@ impl Probe<'_, '_> {
         })?;
         Ok(match &e.kind {
             Literal(Value::Int(_)) => Type::I32,
+            Literal(Value::Kernel(_)) => Type::Kernel,
             Literal(Value::Bool(_)) => Type::Bool,
             Literal(Value::Text(_)) => Type::String,
             Literal(Value::Number(_)) => {
@@ -844,6 +859,21 @@ impl Probe<'_, '_> {
             }
             MethodCall { method, args } => self.method_call(method, args, e, vars, discard)?,
             Call(name, args) => {
+                if let Some(kind) = loan::Kind::from_name(name) {
+                    let (operands, _) = kind.operands(args, pos)?;
+                    let mut last = Type::Dynamic;
+                    for (i, arg) in operands.iter().enumerate() {
+                        let hint = kind.is_index(i).then_some(&Type::I32);
+                        last = self.expr_hint(arg, vars, hint, false)?;
+                    }
+                    return Ok(match kind {
+                        loan::Kind::Scalar | loan::Kind::Move | loan::Kind::FieldGuard => last,
+                        loan::Kind::Index
+                        | loan::Kind::Range
+                        | loan::Kind::Offset
+                        | loan::Kind::Guard { .. } => Type::I32,
+                    });
+                }
                 if let Some(v) = vars.resolve(name, pos)? {
                     if v.initialized {
                         return Err(pos.error(format!("'{name}' is not callable")));
@@ -859,6 +889,10 @@ impl Probe<'_, '_> {
                     || (name == "String" && !self.symbols.contains_key(name.as_str()))
                 {
                     Type::String
+                } else if let Some(Symbol::Builtin(f)) =
+                    self.symbols.get(name.as_str()).map(|b| b.symbol)
+                {
+                    f.check(values.len(), !args.named.is_empty(), pos)?
                 } else {
                     let id = self
                         .symbols

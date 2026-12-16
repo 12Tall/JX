@@ -1,6 +1,24 @@
 //! Keep the argument storage of each trampoline local to its recursive cycle.
 use super::{Definitions, Expression, FunctionDecl, Linked, Owner};
-use crate::syntax::visit_returns;
+use crate::syntax::{Expr, visit_exits};
+use std::collections::HashSet;
+
+// A trampoline would discard cleanup guards before calling the successor.
+pub(super) fn has_cleanup(body: &[crate::syntax::Stmt]) -> bool {
+    use crate::syntax::Statement::*;
+    body.iter().any(|s| match &s.kind {
+        Defer { .. } => true,
+        Function(_, _, _, b)
+        | Block(b)
+        | While(_, b)
+        | DoWhile(_, b)
+        | For { body: b, .. }
+        | ForIn { body: b, .. } => has_cleanup(b),
+        If(_, a, b) => has_cleanup(a) || has_cleanup(b),
+        Switch(_, arms) => arms.iter().any(|a| has_cleanup(&a.body)),
+        _ => false,
+    })
+}
 
 // Method dispatch may call back into an importing module via a specialized
 // parameter. Iterate over the whole call graph, whose depth is not bounded
@@ -11,6 +29,8 @@ pub(super) fn group_cycles(
     declarations: &[FunctionDecl],
 ) {
     let n = defs.functions.len();
+    let mut reusable = HashSet::new();
+    let mut tail_exits = HashSet::new();
     let mut edges = vec![Vec::new(); n];
     let mut incoming = vec![Vec::new(); n];
     for (i, sig) in defs
@@ -24,16 +44,27 @@ pub(super) fn group_cycles(
             continue;
         }
         let mut pending = Vec::new();
-        visit_returns(declarations[sig.decl].body, &mut |expr| {
+        visit_exits(declarations[sig.decl].body, true, &mut |expr| {
             pending.push(expr);
         });
         while let Some(expr) = pending.pop() {
+            if defs.resources
+                && matches!(
+                    expr.kind,
+                    Expression::Call(..) | Expression::MethodCall { .. }
+                )
+            {
+                tail_exits.insert((ctx.owner, expr as *const Expr));
+            }
             let id = match &expr.kind {
                 Expression::Call(name, _) => ctx.target(name, expr),
                 Expression::MethodCall { .. } => {
                     if let Some(id) = ctx.dispatch(expr) {
                         let dispatch = &defs.dispatches[id];
                         if dispatch.sig.result == sig.result {
+                            if defs.cleanup {
+                                reusable.insert((ctx.owner, expr as *const Expr));
+                            }
                             for arm in &dispatch.arms {
                                 let target = arm.target;
                                 if defs.functions[target].result == sig.result {
@@ -54,11 +85,22 @@ pub(super) fn group_cycles(
             if let Some(id) = id
                 && defs.functions[id].result == sig.result
             {
+                if defs.cleanup {
+                    reusable.insert((ctx.owner, expr as *const Expr));
+                }
                 edges[i].push(id);
                 incoming[id].push(i);
             }
         }
     }
+
+    // A compatible direct return also reuses the logical call depth when
+    // the callee is outside the caller's recursive component.
+    defs.reusable = reusable;
+
+    // Lifetime is a property of the source exit, not of whether the
+    // callee needs a conversion or belongs to the same recursive group.
+    defs.tail_exits = tail_exits;
 
     // Kosaraju: finish order, then components on the reversed graph.
     let mut seen = vec![false; n];

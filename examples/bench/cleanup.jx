@@ -1,0 +1,23 @@
+// Each batch needs one or two slots. Return them on both exit paths.
+fn put(free: i32[], slot: i32): i32 {
+    return free.push(slot)
+}
+
+fn batch(free: i32[], n: i32): i32 {
+    const first = free.pop()
+    defer put(free, first)
+    if n % 5 == 0 {
+        return first + n
+    }
+    const second = free.pop()
+    defer put(free, second)
+    return first * n + second
+}
+
+const free: i32[] = [3, 5, 7]
+let digest = 0
+for n in 0..16384 {
+    const result = batch(free, n)
+    digest = (digest * 31 + result) % 1000003
+}
+print(free.length, free[0], free[1], free[2], digest)

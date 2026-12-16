@@ -16,6 +16,7 @@
 | `jx run 文件.jx` | 执行 UTF-8 源文件；也可省略 `run`，如 `jx 文件.jx`。不接受 `.js`。 |
 | `jx -e 'print(6 * 7)'` | 按 JX 语义执行一段命令行源码，输出 `42`。裸表达式不自动打印。 |
 | `jx build 文件.jx --aot=strict -o 输出路径` | 严格 AOT 编译。`--aot=strict` 可省略，`-o` 必填。 |
+| `jx check 文件.jx [--explain]` | 不执行程序，检查可证明的容器循环引用；可显示别名和直接读取位置。 |
 | `jx fmt 文件.jx` | 预览排版改动，`--write` 才写入。用 `jx fmt --help` 查看全部选项。 |
 | `jx update --check` | 联网检查是否有更新的稳定版；只获取校验清单，不下载程序，也不修改安装。 |
 | `jx update` | 仅在有更高的稳定版时更新当前程序，不会自动降级。 |
@@ -24,6 +25,140 @@
 | `jx --version` / `jx -V` | 显示版本。 |
 
 文件和 `-e` 会先解析整段源码；语法错误会在执行前报告。错误通常带有来源、行号和列号（`-e` 的来源显示为 `<eval>`）；命令失败时返回非零状态。
+
+### 可选静态检查（当前源码新增）
+
+```sh
+jx check main.jx
+jx check main.jx --explain
+jx run main.jx --check-safety
+jx build main.jx --aot=strict --check-safety -o app
+```
+
+`check` 只读 `.jx` 入口和它的依赖，先做模块链接、静态分析和 VM 编译准备，不执行任何模块初始化，也不调用 rustc。`run` 和 `build` 可显式加 `--check-safety`：发现冲突时在执行或生成文件前失败，成功时不额外打印分析结果。不加选项时保留原有行为。正式 v0.1.5 尚无这些选项。
+
+```jx
+const items = [0]
+const alias = items
+alias[0] = items
+```
+
+这里 `alias` 与 `items` 是同一个数组。检查会在第 3 行报告 `array assignment would create a cycle` 并指出第 1 行的数组来源。还检查对象或结构体字段写入和已知数组的 `push`，包括经其他容器间接引用自身的情形。判断以**执行到该操作**为前提：未调用的函数体、不能排除的分支也会分析。已知布尔值的未选分支可以跳过。
+
+`--explain` 列出文件、行列、所在函数或 `<module>`、可追踪的来源和词法绑定的最后直接读取。位置以语句或条件为单位，不保证是该语句里最后一个子表达式的位置。不同分支可以各有最后读取；`before reassignment` 表示重绑定前旧值的最后读取。别名、容器、返回值或其他函数可能仍持有该数据，**不能把最后直接读取当作释放指令**。
+
+检查器可以跟踪跨模块的实时绑定、部分函数对参数及全局变量的修改、返回的嵌套引用和默认值。具体接收者已知时，还能跟踪重写、接口调用、`super` 和组合转发。比如：
+
+```jx
+class Shelf(rows) {
+    first() => rows[0]
+}
+const item = {}
+const shelf = Shelf([item])
+shelf.first().owner = shelf
+```
+
+最后一行会成环：`shelf` 已经通过 `rows[0]` 持有 `item`，`first()` 返回的是这个对象本身。改成 `shelf.first().label = "A"` 则允许。`--explain` 中的 `beyond the callee frame` 表示返回值可继续在调用者中使用，并不表示复制或转移了所有权。
+
+成功仅表示未证明存在这样的循环，不是类型正确、无数据竞争或无死锁的证明。动态下标或遍历有多个可能目标时，不能只因其中一个目标冲突就拒绝。一般循环、递归、无法确定的分派和过长的调用链可能只能部分追踪；未能证明的情形保留原有动态检查。检查有独立工作量上限；超限会报告 `safety analysis limit exceeded`，不会假装检查成功。此项可选检查不控制下面的局部借用规则。
+
+### 局部安全借用（当前源码，正式 v0.1.5 不含）
+
+```jx
+fn swap(a: i32[], i: i32, j: i32): i32 {
+    const left = &a[i]
+    const right = &a[j]
+    const saved = raw left[0]
+    raw left[0] = raw right[0]
+    raw right[0] = saved
+    return a.push(42)
+}
+const values: i32[] = [7, 11]
+print(swap(values, 0, 1), values) // 3 [11, 7, 42]
+```
+
+`&a[i]` 在声明时只计算一次 `i` 并检查边界。`[0]` 表示所借的那个元素，不是原数组的第 0 项。上例若改为 `swap(values, 0, 0)`，第二个借用会在交换之前报 `borrow conflict`。最后一次使用后，数组可再次扩容。执行、检查和严格编译都会检查借用，无需 `--check-safety`。`jx check` 不执行程序，因而不能排除取决于实参的动态冲突。
+
+- 块或普通函数内可用 `const p = &x` 或 `let p = &x`，不写指针类型。`x` 必须是同一分析体内已声明的标量变量或普通形参；动态值须实际为整数、浮点数、布尔或字符串。严格 AOT 仍不支持浮点。`const x` 只可读；`const p` 不禁止修改可写目标。
+- 多个只读借用可以共存。编译器依据是否存在 `raw p[0] = ...`、复合赋值或自增自减来判定独占写借用，从声明开始禁止其他读写。`raw` 只标记此次访问，不取消借用、边界、类型或溢出检查。原有二元 `&`、`&=` 和名为 `raw` 的普通变量、函数仍可用。
+- `&a[i]` 要求明确的 `i32[]` 或 `[i32; N]` 绑定、可追踪的常量别名及 `i32` 下标。`const` 数组绑定不冻结元素。不同元素允许同时写，同一数组在借用期间不得 `push`、`pop`，也不能重绑借用来源。检查也覆盖经其他受支持数组绑定的访问。
+- 自动结束借用不等于释放底层存储。分析考虑分支、循环回边和提前返回，通常以语句为单位；新借用的下标求值与准入、普通赋值的读与最终写可分别判断。复杂表达式可拆为独立语句。无法证明调用效果、找不到原始绑定或无法追踪的聚合访问会被保守拒绝。
+- 借用本身不能重绑、复制或放入容器。只有下文列出的函数形式支持借用参数和返回借用；可以返回 `raw p[0]` 读出的标量。暂不支持顶层借用声明、类内借用、参数默认值中的借用和 `for` 头部的借用声明。REPL 中将目标和借用放在同一个块或函数里。
+
+这不是通用 `ptr<T>`、裸地址、指针运算或跨任务借用；没有 `raw { ... }`、C 调用、`pin` 或手写生命周期。`--explain` 展示的是转换后的普通绑定读取与容器关系，而非指针释放时间。
+
+### 数组区间借用（当前源码，尚未发布）
+
+```jx
+{
+    const a: i32[] = [10, 20, 30, 40]
+    const left = &a[0..2]
+    const right = &a[2..4]
+    for i in 0..left.length {
+        raw right[i] += raw left[i]
+    }
+    print(a) // [10, 20, 40, 60]
+}
+```
+
+- `&a[lo..hi]` 借用原数组的半开区间，含 `lo`、不含 `hi`，不复制元素。两个端点都要写，按从左到右的顺序各求值一次。创建时检查 `0 <= lo <= hi <= a.length`，即使之后没用到也检查。端点和相对下标要求 `i32`。
+- `p.length` 是 `hi - lo`。`raw p[i]` 先验证 `0 <= i < p.length`，再访问 `a[lo + i]`。空区间合法，长度为零，不能读写任何元素。普通元素、标量和字段借用仍只接受 `raw p[0]`。
+- 两个只读区间可以重叠；有一方可写时，**整个所借区间**都需要独占。将上例改成 `&a[1..3]` 就会冲突，即使实际只写了 `raw right[1]`。检查也覆盖单元素借用、普通下标读写和数组别名。相邻区间不冲突。
+- 查看长度也算使用；最后一次使用前禁止重绑来源或通过别名 `push`、`pop`，空区间也一样。区间不是可复制的数组值，不能保存、再借用或传给未经检查的函数。`a[lo..hi]` 不是普通切片语法。见[区间交换](../examples/ranges.jx)和[双区轮换](../examples/bench/ranges.jx)。
+
+编译器会自动省去能证明多余的检查。例如 `for i in 0..left.length` 中，只要 `i` 没被改写，`raw left[i]` 就不需要每轮再检查相对下标。上例中两个区间都长 2，所以 `raw right[i]` 也安全。如果右边更短，仍会检查右边的下标。对 `&a[0..n]` 和 `&a[n..end]`，只要能证明两处 `n` 是同一个不变的 `i32` 值，也不用在运行时比较区间是否重叠。这些优化不关闭普通数组边界检查，也不会跳过端点计算中的错误。
+
+### 借用参数、返回与字段（当前源码，尚未发布）
+
+```jx
+struct Pair { x: i32, y: i32 }
+fn horizontal(a: Pair) => &a.x
+fn add(p, n: i32) { raw p[0] += n }
+fn sum(p, q) => raw p[0] + raw q[0]
+
+{
+    const a = Pair { x: 3, y: 4 }
+    const x = horizontal(a)
+    const y = &a.y
+    add(x, 5)
+    print(sum(x, y)) // 12
+    add(&a.y, 2)
+    print(a.x, a.y) // 8 6
+}
+```
+
+`horizontal(a)` 返回的是调用者对象的 `x` 字段借用，不是 `horizontal` 内的临时变量。`add` 写回原字段；即使 `x` 声明为 `const`，它指向的字段也可以写。把 `&a.y` 改为 `&a.x` 会与 `x` 的独占写冲突。不同实例的同名字段互不影响，不能静态判断时比较实际对象身份。
+
+- **形参**：从 `raw p[0]` 推断借用，不加指针或生命周期标注。支持私有或导出的普通函数，最多 64 个必选普通形参，无默认值和解构。读取函数体是一条返回表达式，写入函数体是一条对借用目标的赋值或更新，只作独立语句调用。表达式仅使用形参、字面量、算术、比较、位运算或条件选择等，不能调用其他函数、访问全局或保留借用。可传多个读借用和至多一个写目标，不能把同一借用同时当作读、写两个实参。支持命名实参；通常先声明借用再传入。独立调用还可将第一个位置实参写成 `&x`、`&a[i]`、`&a[lo..hi]` 或 `&a.x`。把区间传给使用 `raw p[0]` 的助手时，访问的是区间首元素。
+- **返回**：`fn at(a: i32[], i: i32) => &a[i]`、`fn first(a) => &a[0]` 和示例中的 `horizontal` 均可使用。还可直接返回第一个形参的区间，如 `fn window(a: i32[], lo: i32, hi: i32) => &a[lo..hi]` 或 `fn prefix(a, n) => &a[0..n]`。下标和端点只能是整数字面量或其余形参；形参须按声明顺序各用一次。调用时使用位置参数，首参必须是可追踪的绑定，结果直接初始化局部借用，例如 `const p = at(items, i)`。显式标注的来源类型须与调用处已知类型一致；显式 `i32` 下标按普通形参规则转换。不能返回 `&局部变量`、`&形参槽`、任意动态选择的地址或把借用传给未知函数。
+- **字段**：仅具名 `struct` 的 `i32` 字段。支持已知类型的绑定和可追踪的结构体字面量。暂不含类、动态对象或任意层字段路径。
+
+### 跨模块借用（当前源码，尚未发布）
+
+将下面的两个文件放在同一目录，然后运行 `jx main.jx`，或用 `jx build main.jx --aot=strict -o app` 编译。
+
+```jx
+// ops.jx
+export struct Counter { count: i32 }
+export fn value(c: Counter) => &c.count
+export fn add(p, n: i32) { raw p[0] += n }
+```
+
+```jx
+// main.jx
+import { Counter as Meter, value, add as increase } from './ops'
+{
+    const meter = Meter { count: 40 }
+    const p = value(meter)
+    increase(p, 2)
+    print(meter.count) // 42
+}
+```
+
+- `value` 的返回来源是 `meter.count`。把 `print` 移到 `increase` 之前会触发独占写冲突，即使调用文件中没有 `&` 或 `raw`。只导入返回借用的助手也会照常初始化依赖模块，`jx check` 则不执行初始化。
+- `Meter` 仍是 `ops.jx` 定义的 `Counter`。同一类型用两个名字导入时，仍可能指向同一个对象；从其他文件导入的同名同字段结构体不能冒充它。
+- 导出的是助手而非借用值。必须直接调用，不能复制助手、把借用存入模块变量或从普通函数再转交借用。助手内仍禁止嵌套调用、读写全局和保留借用；不支持在形参默认值或类内调用。
+- REPL 成功导入的助手可以在下一次输入中使用；失败的导入不占用名字。借用本身仍须在同一个局部块或函数内使用。完整示例见[发货助手](../examples/bench/dispatch/slots.jx)和[调用文件](../examples/bench/dispatch/main.jx)。
 
 ### 格式化、纠错与类型展示
 
@@ -193,6 +328,33 @@ for {name: who, age}, i in users { print(i, who, age) }
 - 数组或字符串表达式只求值一次。字符串按 Unicode 标量遍历，索引不是 UTF-8 字节偏移。数组以初始长度为上限，轮到某个位置才读取它；写入后续元素会生效，超过原长度的新增项不遍历，若下一个位置已经不存在则结束。重新绑定源变量不会切换正在遍历的数组。
 - 每轮创建新的局部变量，可遮蔽外层同名变量。给元素或索引重新赋值不会改写原数组或迭代进度；若元素本身是共享对象，修改其字段仍对其他引用可见。
 
+### 块级清理：`defer` 与 `errdefer`（当前源码，尚未发布）
+
+```jx
+fn put(free: i32[], slot: i32): i32 {
+    return free.push(slot)
+}
+
+fn work(free: i32[], n: i32): i32 {
+    const slot = free.pop()
+    defer put(free, slot)
+    errdefer print("回滚", slot)
+    return slot % n
+}
+
+const free: i32[] = [5, 7]
+print(work(free, 3), free) // 1 [5, 7]
+```
+
+`work` 先取出 7，计算返回值 1，再归还 7，调用方看到的是恢复后的数组。把 `3` 改成 `0`，取模出错，先输出 `回滚 7`，再归还 7；调用方的 `print` 不执行。`errdefer` 只执行指定的补救动作，不会自动撤销之前的修改。
+
+- **登记**：写 `defer print(...)` 或 `defer 函数名(...)`，`errdefer` 同理。关键字和调用名在同一行。支持位置实参、跨模块的普通 JX 函数和具名导入的标准库函数（例如 `defer close(b)`），暂不支持方法、命名实参、借用助手作为清理目标或任意语句块。`defer(...)` 仍是对名为 `defer` 的函数的普通调用。
+- **求值**：显式实参在登记时从左到右各计算一次，包括 `errdefer`。实参出错则不登记这一条。保存的是值而非变量槽；数组、结构体仍共享对象，重新绑定变量不会改换已保存的对象。函数体和省略参数的默认表达式等到清理时才执行，返回值丢弃。
+- **顺序**：离开当前块时按登记的逆序检查每条记录。普通结束、`return`、`break`、`continue` 和 `switch` 贯穿只执行所离开作用域的 `defer`。每轮循环、每个分支都有自己的作用域。顶层在该模块初始化结束时清理，REPL 在每次输入结束时清理。`jx check`、格式化和编译本身不执行清理。
+- **失败**：出现 JX 运行时错误后，尚未处理的 `defer` 和 `errdefer` 都会执行。若清理本身出错，保留首次出错的位置与原因，继续处理剩余记录；已经跳过的记录不会重放。清理函数按自身的成功或失败决定是否执行内部的 `errdefer`。清理函数嵌套上限为 16 层，同一层多条登记不累计深度。
+- **借用**：可以用 `defer print(raw p[0])` 保存读出的标量，不能保存借用 `p`。若退出内层块时调用的函数可能破坏后续仍要使用的外层借用，编译器会拒绝。仅在出错时执行的清理不会影响正常路径上的后续访问。
+- 每条登记最多调用一次；对同一资源登记两次是两个独立调用。此功能不提供唯一所有权、强制关闭或进程崩溃后的清理保证。异步取消尚未接入。另见[提前返回示例](../examples/cleanup.jx)和[批量槽位归还](../examples/bench/cleanup.jx)。
+
 ### 函数声明
 
 函数只能在顶层声明，写作 `function 名称(参数: 类型, ...): 返回类型 { … }`（VM 可省略类型，也可用 `fn` 代替 `function`）。支持多条语句、局部变量、提前返回和递归。调用时必须提供所有必选参数，不能多传。同一模块的函数可以前向调用；函数访问的顶层变量必须已执行完初始化。`return` 只能用于函数内，返回表达式必须从同一行开始。未标注返回类型时，`return;` 或自然结束会返回 `undefined`；标注后所有路径都必须返回值，静态检查把 `while` 和 `for` 视为可能执行零次；`do…while` 的循环体至少执行一次。
@@ -235,7 +397,7 @@ print(sum(100)) // 5050
 - 每个实现都必须在所有路径返回同一静态类型。递归可从基础分支推断；纯循环依赖、没有任何调用的未标注参数、缺少元素类型的空数组等可能需要补充标注。例如 `fn first(xs: i32[]) => xs[0]`。
 - 编译器限制推断工作量，当前每个函数最多生成 64 个按参数推断的实现，整个模块图最多 4096 个。严格构建不支持的类型（例如 `f64`）不会因为省略标注而变成 `i32`。
 
-`return f(x);` 中 `f` 的调用处于尾位置；`return 1 + f(x);` 则不是。VM 在尾位置且调用方与被调用方的返回类型相同时复用调用帧（两个都未标注也算匹配）。这也适用于在返回位置的三元表达式中直接调用函数的分支。普通调用有 1024 层深度限制。下面的相互尾递归可运行一百万步。严格 AOT 将返回类型相同、目标可确定的直接或相互尾递归编译成循环，包括函数与实例方法之间的跨模块尾调用；非尾递归仍使用原生栈，没有 VM 的 1024 层保护。
+`return f(x);` 中 `f` 的调用处于尾位置；`return 1 + f(x);` 则不是。VM 在尾位置、当前没有待执行的清理且调用方与被调用方的返回类型相同时复用调用帧（两个都未标注也算匹配）。这也适用于在返回位置的三元表达式中直接调用函数的分支。普通调用有 1024 层深度限制。下面的相互尾递归可运行一百万步。严格 AOT 将返回类型相同、目标可确定的直接或相互尾递归编译成循环，包括函数与实例方法之间的跨模块尾调用；有待执行清理的返回路径必须先等被调用方返回，不能复用帧。非尾递归仍使用原生栈。含清理的严格 AOT 程序会检查普通调用的 1024 层上限，但这不保证原生栈永不耗尽。
 
 ```typescript
 function even(n: i32): bool {
@@ -488,8 +650,348 @@ print(p.x + p.y, created, p === alias); // 42 1 true
 
 - `import` 和 `export` 只能写在顶层。`import` 在换行或文件末尾可省略分号；同一行还有语句时须用分号隔开。可以导出 `function`、`fn`、`const`、`let`、`struct`、`class` 和 `interface`。`import { User as Member } from "./user"` 同时导入类型与构造入口，可写 `const u: Member = Member("张三")`。别名不改变类型身份；分别声明的类或结构体即使同名也不是同一类型。
 - 可写 `import { Point as P, point as make, created as count } from "./geometry";`。`as` 只改变本地名字，类型身份不变，导入仍然只读且实时。不同导入不能占用同一个本地名字。
-- 路径须以 `./` 或 `../` 开头，相对于导入文件的实际目录解析；`-e` 和 REPL 以启动目录为基准。省略扩展名时只补全 `.jx`，不允许其他扩展名、裸包名或循环导入。路径解析不是沙箱，`../` 和符号链接可以指向项目外部。
+- 本地文件路径须以 `./` 或 `../` 开头，相对于导入文件的实际目录解析；`-e` 和 REPL 以启动目录为基准。省略扩展名时只补全 `.jx`，不允许其他扩展名、裸包名或循环导入。路径解析不是沙箱，`../` 和符号链接可以指向项目外部。
 - 依赖先于导入方初始化，按规范化路径去重。多个模块导入同一个文件只初始化一次。REPL 缓存成功加载的模块，改动已加载的文件后需重启会话。
+
+### 内置标准模块
+
+```typescript
+import { min, max, isEven, isOdd } from "std.math"
+import { isAscii, toUpper, toLower, codeAt, fromCode } from "std.ascii"
+
+print(min(4, 7), max(-3, -5), isEven(0), isOdd(-3)) // 4 -3 true true
+print(isAscii("JX"), isAscii("中文"))                // true false
+print(toUpper("Jx-42"), toLower("Jx-42"))          // JX-42 jx-42
+print(codeAt("JX", 0), fromCode(88))                // 74 X
+```
+
+`std.math`、`std.ascii`、`std.resource` 和 `std.task` 由 JX 内置，不需要安装包或另附源文件。它们与 `./std.math.jx` 等本地模块不同。支持 `import { min as smaller } from "std.math"`，导入名只读。标准库函数只接受位置参数。未知的 `std.*` 模块直接报错，不搜索文件系统。
+
+- `min(a, b)` 和 `max(a, b)`：两个 `i32` 返回 `i32`。VM 中任一参数为 `f64` 时结果为 `f64`，即使选中的是整数也一样；任一参数为 `NaN` 时返回 `NaN`。比较正负零时最小值取负零，最大值取正零。严格 AOT 只支持整数版本。
+- `isEven(n)` 和 `isOdd(n)`：接收 `i32`，零为偶数，负数也按整除关系判断。不隐式截断浮点数。
+- `isAscii(s)`：字符串全部为 ASCII（码值 0–127，包括控制字符）时返回 `true`，空串也成立。遇到非 ASCII 字符返回 `false`。
+- `toUpper(s)` 和 `toLower(s)`：只转换 ASCII 英文字母，其他 ASCII 字符保持不变。`codeAt(s, i)` 返回下标 `i` 处的 `i32` 码值，下标为从零开始的 `i32`，越界报错。三个函数都会检查整个字符串，含任何非 ASCII 字符就报错，不做替换或截断。
+- `fromCode(n)`：把 0–127 的 `i32` 转为一个字符的字符串，包括 `fromCode(0)`；越界报错。这里使用普通 JX `string`，没有引入以 NUL 结尾的 C 字符串。原有字符串长度、下标、切片和遍历仍按 Unicode 标量处理。
+
+### `std.resource`：受管缓冲区与租约（当前源码，尚未发布）
+
+```typescript
+import { buffer, borrowRead, borrowWrite, read, write, release, close, tryClose, state } from "std.resource"
+const b = buffer(1)
+{
+    const w = borrowWrite(b)
+    defer release(w)
+    write(w, 0, 42)
+}
+{
+    const a = borrowRead(b)
+    defer release(a)
+    print(tryClose(b), state(b)) // false open
+    const c = borrowRead(b)
+    defer release(c)
+    print(close(b), state(b)) // false closing
+    print(read(c, 0), release(a), release(a)) // 42 true false
+}
+print(state(b), close(b)) // closed true
+```
+
+| 调用 | 约定 |
+| --- | --- |
+| `buffer(n)` | 创建固定长度、全零的 `i32` 缓冲区。`n` 必须是 `i32`，允许 0 到 1,048,576 个元素，含两端。限制按单次分配计算。 |
+| `borrowRead(b)`、`borrowWrite(b)` | 分别取得共享读租约、独占读写租约。检查覆盖整个缓冲区，不按下标分区；租约冲突或句柄不在 `open` 状态时立即报错，不排队等待。 |
+| `read(l, i)`、`write(l, i, v)` | 只通过有效租约访问，`i` 和 `v` 都必须是 `i32`，`0 <= i < n`。写入还要求写租约，并返回写入的值。参数按源码顺序求值后再检查租约是否有效。 |
+| `release(l)` | 首次归还返回 `true`，重复归还返回 `false`。此后所有别名读写都报错；重新申请也不会让旧租约恢复有效。 |
+| `tryClose(b)` | 已转出或有活动租约时返回 `false`，状态不变。否则立即关闭并返回 `true`。 |
+| `close(b)` | 已转出时只返回 `false`。否则停止接收新租约，已有租约可继续按原权限访问，最后一份归还才释放存储。返回值表示此刻是否已经关闭，不表示请求是否已收到。 |
+| `transfer(b)` | 仅限开放且无活动租约的缓冲区。返回新句柄，把原存储和清理责任交给它；不满足条件则报错，不改变原状态。 |
+| `tryTransfer(b)` | 成功时与 `transfer` 一样。遇忙、关闭中、已关闭或已转出时原样返回输入句柄；不会等待、强制归还租约或重新开放资源。参数类型错误仍报错。 |
+| `state(b)` | 返回字符串 `open`、`closing`、`closed` 或 `transferred`。已关闭时两种关闭操作都返回 `true`；已转出时都返回 `false`，不会影响接收方。 |
+
+缓冲区和租约是两种不同的不透明值，类型由调用推断，不添加同名类型关键字。打印只显示 `<buffer>` 或 `<lease>`，相等比较看身份。可通过函数、模块、数组和清理记录保存同一份租约；复制只增加别名，不会产生新的借用。需要独立归还的读者应分别调用 `borrowRead`。这与不能逃逸的 `&` 局部借用不同。运行时的权限、关闭和边界检查不依赖 `--check-safety`。
+
+建议取得租约后立即登记 `defer release(l)`，需要负责关闭的一方登记 `defer close(b)`。两者可按任一顺序执行，但只有归还完毕才会看到 `closed`。`errdefer` 只覆盖失败路径。没有显式归还时，最后一个租约别名消失会自动归还，不按源码中的最后一次读取提前归还。块内局部值与清理记录按声明或登记的逆序退出；先声明租约、后登记观察函数，函数仍能观察到占用。顶层变量可由模块或 REPL 继续持有，不能把一次输入结束当成所有变量销毁。失败输入的名称回滚不会撤销已执行的关闭。
+
+普通实参会保留到调用，临时租约被 `read` 消耗且没有其他别名时可在下一个实参求值前归还。没有待执行清理的 JX 函数尾调用在求完实参后释放调用方局部值，传给被调用方的值仍有效。有清理的返回路径先计算结果，结果中的租约保留到本帧清理结束；清理失败时不把结果交给调用方。
+
+#### 转移与重试
+
+```typescript
+import { buffer, borrowWrite, borrowRead, write, read, release, transfer, tryTransfer, close, state } from "std.resource"
+fn send(source) {
+    defer close(source)
+    const writer = borrowWrite(source)
+    write(writer, 0, 42)
+    const attempt = tryTransfer(source)
+    print(attempt == source, state(source)) // true open
+    release(writer)
+    return transfer(source)
+}
+const old = buffer(1)
+const copies = [old]
+const next = send(old)
+defer close(next)
+print(state(copies[0]), close(old), state(next)) // transferred false open
+print(read(borrowRead(next), 0)) // 42
+```
+
+- **判断结果**：保存输入再比较句柄身份。`const next = tryTransfer(old)` 后，`next != old` 才算成功。失败时返回的是原句柄，不是空值，也不是新的所有者。`open` 仍可能有活动租约，不能只靠状态判断能否转移。需要重试时应先归还全部租约；同一块内尚未执行的 `defer release(l)` 不算已归还。
+- **谁能操作**：同一份存储同时只有一代有效句柄，同代仍允许别名。交接不复制元素。新旧句柄不相等；旧句柄的变量、数组元素、模块导入和已捕获实参都永久处于 `transferred`。不能再通过它们申请读写租约或执行 `transfer`，即使新句柄后来关闭也不例外。重复交接不会让更早的别名重新有效。这是运行时检查，不是编译期禁止复制变量。
+- **谁负责关闭**：发送方可以预先登记 `defer close(source)`。交接被拒绝时它仍负责原句柄；成功后该调用只返回 `false`，接收方应对新句柄重新登记清理。`defer close(transfer(b))` 登记时就交接，退出时关闭新句柄。不要用 `defer transfer(b)` 发送资源：它会在退出时才尝试交接，返回值会被丢弃。
+- **提交时机**：交接调用成功就是提交点，不等待外层调用、赋值或整行 REPL 输入成功。之后的错误和名称回滚不会恢复旧句柄。没有保留新句柄及其租约时，存储随最后一份持有关系销毁。
+
+`std.resource` 仅支持内存缓冲区，不包含原生地址、跨线程共享租约、文件操作及通用 `move` 语法。独占存储交接与任务等待由下节的 `std.task` 提供。见[关闭示例](../examples/resources.jx)、[所有权转移示例](../examples/ownership.jx)、[双读者基准](../examples/bench/resources.jx)和[接力基准](../examples/bench/ownership.jx)。
+
+### `std.task`：单槽投递与接收前取消（当前源码，尚未发布）
+
+一个槽位最多保管一份尚未接收的缓冲区。提交、接收和取消都是同步操作，不等待槽位腾空或新数据到达。它们不创建任务、线程或协程。
+
+```typescript
+import { buffer, state, close } from "std.resource"
+import { slot, submit, status, cancel, receive, shutdown } from "std.task"
+const q = slot()
+defer shutdown(q)
+const a = buffer(1)
+const b = buffer(1)
+defer close(a)
+defer close(b)
+const first = submit(q, a)
+const refused = submit(q, b)
+print(status(first), state(a), status(refused), state(b)) // queued transferred full open
+print(cancel(first), status(first)) // true cancelled
+const retry = submit(q, b)
+const owner = receive(q)
+defer close(owner)
+print(status(retry), cancel(first), cancel(retry)) // received false false
+```
+
+| 调用 | 约定 |
+| --- | --- |
+| `slot()` | 创建一个空槽。槽位可有多个别名，所有别名操作同一个槽。 |
+| `submit(q, b)` | 每次提交都返回独立票据。接受时原句柄立即转出，数据留在槽内；拒绝时不改变资源、已有投递或清理责任。参数类型或数量不对仍报错。 |
+| `status(t)` | 返回该次提交的状态字符串。只有 `queued` 还可能变化，其他结果都是终态。 |
+| `pending(q)` | 此刻是否有待接收的数据，不预留接收权。空槽与已断开的槽都返回 `false`。 |
+| `receive(q)` | 取出唯一一份待接收的数据，返回新的缓冲区句柄，票据变为 `received`。空槽报 `task slot is empty`，断开时报 `task slot is disconnected`。 |
+| `cancel(t)` | 只有该次投递仍在等待接收时才回收其存储、腾空槽位，票据变为 `cancelled`，返回 `true`。其他情况均返回 `false`，不会影响后来提交的资源。 |
+| `shutdown(q)` | 首次永久断开返回 `true`，重复断开返回 `false`。尚未接收的数据被回收，票据变为 `discarded`。不影响已经接收的资源。 |
+
+**如何处理拒绝**：先看槽位，已断开返回 `disconnected`，已占用返回 `full`。槽位可用时才看来源：`closing`、`closed`、`transferred` 表示句柄不可用，`borrowed` 表示仍有租约。以上均为拒绝票据，可在解除占用、归还租约或更换槽位后用仍有效的来源重试。判断是否接受要用票据，不要把 `state(b) == "transferred"` 当作证明：传入的可能已经是旧句柄。
+
+**谁回收**：成功提交就是交接点。发送方保留的旧别名、原有 `defer close(b)` 都不能再操作数据。取消不会把所有权退回发送方。接收后由接收方负责关闭；接收前可用 `errdefer cancel(t)` 在失败路径取消。丢弃票据不等于取消，它也不会令槽位保活。最后一个槽位别名销毁时，尚未接收的数据自动回收，效果与 `shutdown` 对待收数据的处理相同。因此 `status(submit(slot(), buffer(1)))` 是 `discarded`，需要接收时请保留槽位。
+
+`submit` 只在两个实参都成功求值后检查准入；之后的错误或 REPL 名称回滚不会撤销已完成的提交。若槽位仍可访问，投递仍可接收，除非清理已经将它取消或断开。槽位和票据均为不透明身份值，打印为 `<task slot>` 和 `<ticket>`。见[示例](../examples/handoff.jx)与[投递基准](../examples/bench/handoff.jx)。
+
+### `parallel`、`parallel all` 与 `std.task` 后台扫描（当前源码，尚未发布）
+
+要让原生线程处理一份投递，在 `parallel` 或 `parallel all` 内调用 `startScan(q)`。它计算**包含当前位置**的 `i32` 前缀和，例如 `[5, -2, 7]` 变为 `[5, 3, 10]`。允许空缓冲区，每次加法都检查溢出。块内的普通 JX 语句仍按顺序执行；只有显式启动的扫描或标量变换在其他线程工作。
+
+```typescript
+import { buffer, borrowWrite, borrowRead, write, read, close } from "std.resource"
+import { slot, submit, status, startScan, join, joined, resultBuffer } from "std.task"
+
+fn launch() {
+    const q = slot()
+    const b = buffer(3)
+    write(borrowWrite(b), 0, 5)
+    write(borrowWrite(b), 1, -2)
+    write(borrowWrite(b), 2, 7)
+    const t = submit(q, b)
+    parallel all {
+        const w = startScan(q)
+        print(status(t), joined(w)) // started false
+        return w
+    }
+}
+const w = launch()
+print(joined(w), join(w)) // true completed
+const sums = resultBuffer(w)
+defer close(sums)
+print(read(borrowRead(sums), 2)) // 10
+```
+
+| 调用 | 约定 |
+| --- | --- |
+| `startScan(q)` | 从槽中独占取出已提交的数据，返回不透明句柄 `<work>`。投递票据终态为 `started`，槽可立即复用。此后 `cancel(t)`、`shutdown(q)` 和销毁槽位都不影响扫描。 |
+| `startMap(q, f)` | 与 `startScan` 使用相同的交接、等待和结果规则，但对每一项独立执行指定的 JX 标量函数。 |
+| `requestStop(w)` | 仅首次在结果提交前赢得竞争的请求返回 `true`。线程每处理至多 256 项检查一次，并在提交前再次仲裁。接受请求不表示已经退出，不能据此回收数据。 |
+| `joined(w)` | 是否已经等待线程退出并保存终态。即使实际计算已结束，尚未等待也返回 `false`。不是进度查询。 |
+| `join(w)` | 阻塞至线程退出，返回 `completed`、`cancelled` 或 `expired`。失败时报错，例如 `worker i32 overflow`。所有别名重复等待得到相同终态，不重复回收。 |
+| `resultBuffer(w)` | 先等线程退出，再从成功结果取得新缓冲区。再次提取报 `worker result already taken`；单任务主动停止报 `worker was cancelled`；组取消、到期或同组失败导致的中断报告原始原因。取消或失败都不会交出半成品。 |
+
+**启动与拒绝**：调用时须处于任务组中，包括由组内调用的函数或导入助手。按最内层组归属，同一 JX 执行线程的所有嵌套组合计最多 16 个尚未等待的任务。即使线程已经算完，仍需 `join`、确认完成的 `joinFor` 或 `resultBuffer` 才腾出名额。先检查组、已记录的快速失败或停止原因和名额，再检查断开和空槽；任何拒绝或创建线程失败均不取走原投递，不撤销先前的 `submit`。失败后能否接收仍取决于槽位是否保留。
+
+**退出顺序**：组在进入块时登记，块内后来登记的清理先按逆序执行，随后组等待，再执行外层清理。普通结束、`return`、`break` 和 `continue` 都会等全部子任务；`parallel all` 将未显式等待的失败按组内启动序号汇总，不会因其中一个子任务失败取消其他子任务；`parallel` 的失败处理见下节。组退出时才发现的失败能触发外层 `errdefer`，不会重放内层已跳过的清理。父代码、显式等待或清理报错时，在下一条清理执行前，所有正在退出的任务组先停止接收工作并向未结束的子任务请求停止。已提交的结果不撤销。清理仍按原顺序执行，随后逐组等待线程退出，保留首错。单任务 `requestStop` 成功本身不是父作用域错误。
+
+**在错误清理中等待**：例如 `after(a, b)` 之后又执行 `after(b, a)` 导致死锁错误，此时 `errdefer` 里的 `join(a)` 会等到 `cancelled`，不会隐式放行原计划。正常返回时登记的 `defer` 仍可等待并放行计划。不要直接在报错的组内补提工作：`startScan` 等启动调用会被拒绝，原投递仍在槽内。确需由清理函数启动工作时，可以在该函数内另建 `parallel` 块；新组不继承父错误导致的禁止准入，但仍继承父组的绝对期限和已生效的整组停止。
+
+丢弃句柄不会脱离任务组。可以把句柄存入数组或返回给调用者，但线程不会越过所属组的退出点。未取走的成功结果随最后一个持有者销毁而释放。REPL 失败输入同样执行组清理，已经启动的投递不回滚。当前没有通用 JX 回调调度、脱离任务或协程。见[双任务示例](../examples/workers.jx)与[四路前缀和基准](../examples/bench/workers.jx)。
+
+### 任务依赖与死锁检测（当前源码，尚未发布）
+
+需要指定计算顺序时，先把任务放进同一批计划，再声明依赖。**依赖只规定顺序，不转交前驱的数据，也不代表它成功了。** 不需要依赖的任务仍可用 `startScan` 或 `startMap` 立即运行。
+
+```typescript
+import { buffer } from "std.resource"
+import { slot, submit, planScan, after, afterEither, runPlan, join } from "std.task"
+
+fn prepare(q) {
+    submit(q, buffer(1))
+    return planScan(q)
+}
+const q = slot()
+parallel {
+    const a = prepare(q)
+    const b = prepare(q)
+    const c = prepare(q)
+    afterEither(a, b, c)
+    after(b, a)
+    // C 能独立完成，所以顺序是 C、A、B。此处再加 after(c, b) 会报死锁。
+    runPlan()
+    print(join(b), join(a), join(c)) // completed completed completed
+}
+```
+
+| 调用 | 约定 |
+| --- | --- |
+| `planScan(q)`、`planMap(q, f)` | 像对应的 `start` 操作一样立即创建原生线程、移交存储、将票据置为 `started` 并占用一个未等待名额。线程先等放行，不执行扫描或变换。`planMap` 与 `startMap` 使用相同的函数检查。 |
+| `after(w, a)` | `w` 在 `a` 提交终态后计算。 |
+| `afterBoth(w, a, b)` | 两个前驱都提交后计算。 |
+| `afterEither(w, a, b)` | 任一前驱提交即可计算；不会取消另一个前驱。 |
+| `runPlan()` | 封闭并放行最内层组当前批次，返回 `true`；没有待放行任务时返回 `false`。不等待结果。此后新建任务属于下一批。 |
+
+每个任务最多登记一条规则，成功返回 `true`。所有实参都必须属于当前最内层组同一个待放行批次。别名指向同一任务，两个前驱相同相当于只等一个。已放行、已停止或立即执行的任务不能登记新依赖。登记时就检查能否排出完成顺序，不依赖 `--check-safety`。没有可完成路径时报 `task dependency deadlock`，指出从本次登记出发的任务链和文件行列。截止时间可以终止整组，但不能使不可能的执行顺序合法。普通 `timeout` 不是死锁证据。
+
+- `join`、`joinFor`（包括零毫秒轮询）或 `resultBuffer` 等待仍待放行的任务时，自动放行它所在的整个批次。等待已停止的任务或旧批次不会启动新批次。正常离组时剩余计划在块内清理之后自动放行；错误退出则请求停止并等待退出。
+- 前驱失败或取消也会提交终态。`parallel all` 中下游可继续，`parallel` 中失败触发同组快速停止。`requestStop` 只是请求，不能立刻解除其他任务的等待。取消组或组到期会唤醒未放行的线程。
+- 依赖解除不等于 `join`：此时 `joined` 仍可能是 `false`，不能据此释放名额。只有父线程确认退出后才能提取结果。计划不允许工作函数自行调用 `join`，也不检测外部程序、系统锁或网络通信中的死锁。
+
+完整示例见[四任务依赖](../examples/waits.jx)和[四路依赖基准](../examples/bench/waits.jx)。
+
+### `startMap`：隔离的标量变换与快速失败（当前源码，尚未发布）
+
+```typescript
+import { buffer, borrowWrite, write, borrowRead, read, close } from "std.resource"
+import { slot, submit, startMap, resultBuffer } from "std.task"
+
+fn magnitude(x: i32): i32 => x < 0 ? -x : x
+const q = slot()
+const b = buffer(2)
+write(borrowWrite(b), 0, -7)
+submit(q, b)
+parallel {
+    const job = startMap(q, magnitude)
+    const result = resultBuffer(job)
+    defer close(result)
+    print(read(borrowRead(result), 0)) // 7
+}
+```
+
+第二个实参是**顶层函数名**，不是 `magnitude()` 的调用结果，也不是字符串。可使用导入别名或后声明的函数。入口及其助手都只接受一个显式标注的 `i32` 参数和显式 `i32` 返回类型。支持箭头表达式或全部路径都返回的函数块。空缓冲区不执行函数体。
+
+**局部常量与纯函数组合**：可用 `const` 保存 `i32` 或 `bool` 中间值，类型可推断，也可显式标注。支持嵌套块、`if` / `else` 和提前 `return`。助手使用单个位置实参直接调用，不能把函数存入变量。下面的标定函数先过滤缺测值，避免对不需要的输入执行校正：
+
+```typescript
+import { buffer, borrowWrite, write, borrowRead, read, close } from "std.resource"
+import { slot, submit, startMap, resultBuffer } from "std.task"
+
+fn calibrate(x: i32): i32 {
+    const missing: bool = x < 0
+    if missing { return 0 }
+    const corrected = adjust(x)
+    if corrected > 100 { return 100 }
+    return corrected
+}
+fn adjust(x: i32): i32 => x * 2 + 3
+const q = slot()
+const b = buffer(1)
+write(borrowWrite(b), 0, 7)
+submit(q, b)
+parallel {
+    const result = resultBuffer(startMap(q, calibrate))
+    defer close(result)
+    print(read(borrowRead(result), 0), calibrate(7)) // 17 17
+}
+```
+
+- 支持整数和布尔常量、一元负号、`+ - * % & | ^`、整数比较和三元选择。条件必须为布尔值。运行时只计算选中分支；被执行的初始化式、实参和操作数按顺序各算一次，即使结果没有被使用，溢出和取模零也会报错。助手返回只结束本次调用。
+- 块内声明从块首遮蔽外层同名变量或函数。初始化完成前不能读它或把同名外层函数当作调用目标。导入的变换使用声明模块中的助手，包括没有导出的私有助手。
+- 每项变换最多 **64 个展开节点**，入口算第一层，最多 **8 层调用**。每个表达式节点、`const` 声明、`if` 和独立嵌套块各算一个，`return` 只计算返回表达式。两个分支都计入；每处调用除实参和调用节点外，还要计入被调用函数的全部成本。此上限不限制普通 JX 调用或缓冲区元素数。
+- 不支持 `let`、赋值、解构、循环、不可达的后续语句、默认参数、捕获全局变量、容器、资源、递归、方法、间接调用或内置函数（包括 `join` 和再次启动任务）。即使不启用 `--check-safety`，不合格的变换也在模块运行前被拒绝。见[完整标定示例](../examples/kernels.jx)及[双路基准](../examples/bench/kernels.jx)。
+
+REPL 中助手应在同次输入或更早的输入中定义。普通输入运行到报错时已保留的函数仍能用作变换；含导入的输入失败时，新函数与其变换摘要一起回滚。
+
+**如何选择任务组**：
+
+- `parallel { ... }`：以第一个提交失败的子任务为准，不以启动顺序为准。失败线程立即请求停止本组仍在运行的兄弟任务，未开始等待也生效。已完成的结果不撤销。记录失败后再启动会报告原始原因，不取走待收投递。与失败并发、已获准的启动可能返回一个随后被取消的任务。`join` 对因兄弟失败而中断的任务返回 `cancelled`，`resultBuffer` 则报告根因。主动 `requestStop` 不会引发连锁取消。
+- `parallel all { ... }`：继续运行其他任务，离组时按启动顺序汇总子任务错误。适用于希望各路独立完成的工作。
+
+两种模式都不会强制中断父线程的普通语句。父路径自身已报错时保留父错误，包括显式等待时报出的错误。嵌套组独立处理失败；内层错误传回父路径后才使外层沿错误路径退出。当前不提供脱离任务或任意 JX 闭包。见[双路变换](../examples/parallel.jx)和[四路基准](../examples/bench/parallel.jx)。
+
+### 限时等待、任务组截止时间与取消传播（当前源码，尚未发布）
+
+```typescript
+import { buffer, close } from "std.resource"
+import { slot, submit, startScan, setDeadline, joinFor, join, resultBuffer } from "std.task"
+
+const q = slot()
+submit(q, buffer(8192))
+parallel all {
+    print(setDeadline(30000)) // true
+    parallel {
+        print(setDeadline(60000)) // false，不能延长继承的期限
+        const w = startScan(q)
+        if joinFor(w, 0) == "timeout" {
+            join(w)
+        }
+        print(joinFor(w, 0), close(resultBuffer(w))) // completed true
+    }
+}
+```
+
+时长均为非负 `i32` 毫秒，使用单调时钟。**`timeout` 表示本次观察没有等到结果，`expired` 表示任务已因组期限而停止并确认退出。**
+
+| 调用 | 约定 |
+| --- | --- |
+| `joinFor(w, ms)` | 在这次等待的预算内确认退出就与 `join(w)` 相同，包括报告任务错误；否则返回 `timeout`。不会发出停止请求、消费结果、改变 `joined` 或腾出组名额。可以对任一别名重试。 |
+| `setDeadline(ms)` | 从调用时刻起，尝试为最内层组设置更早的截止时间。首次设置或确实缩短返回 `true`，相同或更晚、组已停止或已快速失败返回 `false`。`0` 表示立即到期。 |
+| `cancelGroup()` | 首次成功请求停止整个当前组返回 `true`；重复请求、已有更早到期或快速失败返回 `false`。与 `requestStop(w)` 不同，整组取消使该组退出时报错。 |
+
+**何时可重试**：`joinFor(w, 0)` 只轮询已确认的结果，不等待计算或线程本地析构。计算结束并不等于线程已经退出。首次轮询即使遇到已算完的线程，也可能只启动退出确认并返回 `timeout`。所有别名共用至多一个按需创建的等待辅助线程；创建失败时报 `cannot start timed wait observer`，普通等待和离组回收责任仍在。观察截止后才确认的结果留给下次等待。线程创建、调度和清理有开销，时长不是硬实时返回保证。
+
+**何时停止**：两种组都支持期限和取消，组外调用 `setDeadline` 或 `cancelGroup` 报错。内层继承外层的绝对截止时间和已生效的整组取消，内层缩短期限不会修改外层。父线程上的普通语句不会被抢占。组在准入、每批至多 256 项的检查点、提交及退出时检查期限。到期和组取消都拒绝新的启动且不取走待收数据；仍在运行的工作协作停止，已提交的结果不被撤销。
+
+**何时清理**：等待超时不会触发清理。组期限涵盖整个块，包括父代码、块内清理及等待时间。即使没有子任务，到期或整组取消仍会在退出时报 `task group deadline exceeded` 或 `task group cancelled`，并触发外层 `errdefer`。`join` 对因组取消停止的工作返回 `cancelled`，因组到期停止的工作返回 `expired`。`parallel all` 保留此前已提交的任务失败并附上组停止原因；父路径本来就有错误时仍保留首错。离开任务组一定会等全部线程退出，可能超过设定期限。
+
+见[限时等待示例](../examples/deadline.jx)和[双路基准](../examples/bench/deadline.jx)。
+
+### 串联两个后台任务（当前源码，尚未发布）
+
+依赖只规定前后顺序。要让第二个任务处理第一个任务的结果，由父线程调用 `resultBuffer` 取得新句柄，再用 `submit` 转交。每一次转交都要求没有活动租约。下面把 `[7, -3, 5]` 先变换成 `[14, 0, 10]`，再求前缀和：
+
+```typescript
+import { buffer, borrowRead, borrowWrite, read, write, release, close } from "std.resource"
+import { slot, submit, planMap, resultBuffer, startScan } from "std.task"
+fn positive(x: i32): i32 => x < 0 ? 0 : x * 2
+const q = slot()
+const input = buffer(3)
+const w = borrowWrite(input)
+write(w, 0, 7)
+write(w, 1, -3)
+write(w, 2, 5)
+release(w)
+parallel {
+    submit(q, input)
+    const mapped = resultBuffer(planMap(q, positive))
+    defer close(mapped)
+    submit(q, mapped)
+    const sums = resultBuffer(startScan(q))
+    defer close(sums)
+    const r = borrowRead(sums)
+    defer release(r)
+    print(read(r, 0), read(r, 1), read(r, 2)) // 14 14 24
+}
+```
+
+`defer close(mapped)` 只负责该代句柄；成功转出后不会关闭 `sums`。示例使用私有空槽。若槽可能已有待收投递，须检查 `status(submit(...))`，拒绝时仍由原持有者处理缓冲区。参见[重试与限时等待示例](../examples/audit.jx)、[四路基准](../examples/bench/audit.jx)和[并发安全验收记录](concurrency-audit.md)。
 
 ## 7. 严格 AOT
 
@@ -511,7 +1013,7 @@ jx build answer.jx --aot=strict -o ./answer
 两种执行方式都应输出 `JX 42`。构建时需可调用 `rustc`，并安装 `x86_64-unknown-linux-musl` 目标标准库及所需链接工具。JX 共用同一个语法前端，生成有类型的 Rust 代码并链接成独立的 Linux x86-64 musl ELF；运行产物不需要 JX、Rust 或原始源码。输出目录须已存在，且不会覆盖已有输出文件。
 
 - **支持**：多个 `.jx` 模块、具名结构体、`i32`、`bool`、`string`（内部用 `Rc<str>`）及由这些类型组成的定长、动态和嵌套数组。支持局部类型推断、按调用点推断函数参数和返回值、静态递归与相互递归、分支、循环、数组及字符串操作、检查溢出的整数算术（除法除外）。数组字面量须有一致的元素类型；空数组字面量需要能从声明等上下文确定元素类型，例如 `let a: i32[] = [];`。
-- **约束**：变量推断出的类型不能在之后赋值时改变；三元表达式两支需要统一的类型，可以是共同的父类或显式指定的接口。条件必须是 `bool`，索引与切片端点必须是 `i32`。函数可访问定义模块的顶层绑定。需要反复赋值 `[]` 时应显式标注数组类型，不能只靠先前值的推断类型。对于嵌套数组，`[row]` 中的 `row` 即使是 `i32[]`，也不会自动约束外层数组。若希望 `rows[0] = [1]` 写入可扩容的行，请明确标注 `rows: [i32[]; 1]`，或先把新行声明为 `i32[]` 再写入。严格 AOT 无法证明约束时会拒绝该写入。可确定目标且返回类型一致的直接或相互尾递归会编译成循环，非尾递归使用原生栈，不能依赖 VM 的 1024 层检查；深层遍历建议用循环。共享对象按每个引用展开显示，打印整个对象图可能产生大量输出。
+- **约束**：变量推断出的类型不能在之后赋值时改变；三元表达式两支需要统一的类型，可以是共同的父类或显式指定的接口。条件必须是 `bool`，索引与切片端点必须是 `i32`。函数可访问定义模块的顶层绑定。需要反复赋值 `[]` 时应显式标注数组类型，不能只靠先前值的推断类型。对于嵌套数组，`[row]` 中的 `row` 即使是 `i32[]`，也不会自动约束外层数组。若希望 `rows[0] = [1]` 写入可扩容的行，请明确标注 `rows: [i32[]; 1]`，或先把新行声明为 `i32[]` 再写入。严格 AOT 无法证明约束时会拒绝该写入。无待执行清理、可确定目标且返回类型一致的直接或相互尾递归会编译成循环。非尾递归使用原生栈，未使用清理的严格 AOT 程序没有 VM 的 1024 层检查；深层遍历建议用循环。共享对象按每个引用展开显示，打印整个对象图可能产生大量输出。
 - **不支持**：动态对象、`f64` 与浮点字面量、`/` 和 `/=`、`undefined`、无法推断出完整静态签名的函数、隐式类型转换或隐式字符串拼接。即使代码在未执行的分支里，也要通过静态检查。遇到不支持的代码直接报错，不回退到 VM，不留下残缺的输出文件。
 
 完整 ECMAScript、Node.js API、闭包、异常处理、JIT、混合 AOT、并发调度与完整标准库不属于当前版本的能力。

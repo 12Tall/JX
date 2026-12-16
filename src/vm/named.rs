@@ -53,7 +53,7 @@ pub(super) struct NamedStack {
     // Reused scratch space, empty between calls. Only sparse calls need to
     // keep values across execution of defaults, in reverse parameter order.
     ordered: Vec<Option<Value>>,
-    pending: Vec<(usize, usize, Value)>, // call depth, parameter slot, value
+    pub(super) pending: Vec<(usize, usize, Value)>, // call depth, parameter slot, value
 }
 
 impl NamedStack {

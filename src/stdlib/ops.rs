@@ -1,0 +1,55 @@
+pub fn min(a: i32, b: i32) -> i32 {
+    a.min(b)
+}
+
+pub fn max(a: i32, b: i32) -> i32 {
+    a.max(b)
+}
+
+pub fn is_even(x: i32) -> bool {
+    x % 2 == 0
+}
+
+pub fn is_odd(x: i32) -> bool {
+    !is_even(x)
+}
+
+pub fn is_ascii(s: &str) -> bool {
+    s.is_ascii()
+}
+
+fn require_ascii(s: &str) -> Result<(), &'static str> {
+    if is_ascii(s) {
+        Ok(())
+    } else {
+        Err("expected an ASCII string")
+    }
+}
+
+pub fn to_upper(s: &str) -> Result<String, &'static str> {
+    require_ascii(s)?;
+    Ok(s.to_ascii_uppercase())
+}
+
+pub fn to_lower(s: &str) -> Result<String, &'static str> {
+    require_ascii(s)?;
+    Ok(s.to_ascii_lowercase())
+}
+
+pub fn code_at(s: &str, i: i32) -> Result<i32, &'static str> {
+    require_ascii(s)?;
+    if i < 0 {
+        return Err("ASCII index out of bounds");
+    }
+    s.as_bytes()
+        .get(i as usize)
+        .map(|&byte| i32::from(byte))
+        .ok_or("ASCII index out of bounds")
+}
+
+pub fn from_code(code: i32) -> Result<String, &'static str> {
+    if !(0..=127).contains(&code) {
+        return Err("ASCII code must be in 0..127");
+    }
+    Ok((code as u8 as char).to_string())
+}

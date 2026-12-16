@@ -6,34 +6,66 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
 // Keep language suites under one test binary: release.py verifies its complete result.
+#[path = "cli/audit.rs"]
+mod audit;
 #[path = "cli/bitwise.rs"]
 mod bitwise;
 #[path = "cli/classes.rs"]
 mod classes;
+#[path = "cli/cleanup.rs"]
+mod cleanup;
 #[path = "cli/composition.rs"]
 mod composition;
 #[path = "cli/concise.rs"]
 mod concise;
 #[path = "cli/control.rs"]
 mod control;
+#[path = "cli/deadline.rs"]
+mod deadline;
 #[path = "cli/defaults.rs"]
 mod defaults;
 #[path = "cli/destructuring.rs"]
 mod destructuring;
 #[path = "cli/formatter.rs"]
 mod formatter;
+#[path = "cli/handoff.rs"]
+mod handoff;
 #[path = "cli/inference.rs"]
 mod inference;
 #[path = "cli/inheritance.rs"]
 mod inheritance;
 #[path = "cli/interfaces.rs"]
 mod interfaces;
+#[path = "cli/interloan.rs"]
+mod interloan;
 #[path = "cli/iteration.rs"]
 mod iteration;
+#[path = "cli/kernels.rs"]
+mod kernels;
+#[path = "cli/loans.rs"]
+mod loans;
 #[path = "cli/methods.rs"]
 mod methods;
+#[path = "cli/moduleloan.rs"]
+mod moduleloan;
 #[path = "cli/operators.rs"]
 mod operators;
+#[path = "cli/ownership.rs"]
+mod ownership;
+#[path = "cli/parallel.rs"]
+mod parallel;
+#[path = "cli/rangeloan.rs"]
+mod rangeloan;
+#[path = "cli/resources.rs"]
+mod resources;
+#[path = "cli/safety.rs"]
+mod safety;
+#[path = "cli/stdlib.rs"]
+mod stdlib;
+#[path = "cli/waits.rs"]
+mod waits;
+#[path = "cli/workers.rs"]
+mod workers;
 
 const JX: &str = env!("CARGO_BIN_EXE_jx");
 
@@ -194,6 +226,10 @@ check repl re
 check --version --v
 check source.jx sour
 check source.jx run sour
+check source.jx check sour
+check --explain check source.jx --ex
+check --check-safety run source.jx --ch
+check --check-safety build source.jx --ch
 check source.jx build s
 check fmt fm
 check source.jx fmt sour

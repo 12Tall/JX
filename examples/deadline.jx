@@ -1,0 +1,18 @@
+import { buffer, borrowRead, read, close } from "std.resource"
+import { slot, submit, startMap, joined, joinFor, join, resultBuffer, setDeadline } from "std.task"
+
+fn adjust(x: i32): i32 => x + 7
+const q = slot()
+submit(q, buffer(8192))
+parallel {
+    setDeadline(30000)
+    const job = startMap(q, adjust)
+    const observation = joinFor(job, 0)
+    if observation == "timeout" {
+        // A wait timed out, not the task. Keep the handle and wait again.
+        join(job)
+    }
+    const owner = resultBuffer(job)
+    defer close(owner)
+    print(joined(job), joinFor(job, 0), read(borrowRead(owner), 8191)) // true completed 7
+}

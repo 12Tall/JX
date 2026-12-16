@@ -1,0 +1,29 @@
+import { buffer, borrowRead, borrowWrite, write, read, release, close } from "std.resource"
+import { slot, submit, startMap, resultBuffer } from "std.task"
+
+fn calibrate(x: i32): i32 {
+    const invalid: bool = x < 0
+    if invalid { return 0 }
+    const corrected = offset(x)
+    if corrected > 100 { return 100 }
+    return corrected
+}
+
+fn offset(x: i32): i32 => x * 2 + 3
+
+const q = slot()
+const b = buffer(3)
+const writer = borrowWrite(b)
+write(writer, 0, -5)
+write(writer, 1, 7)
+write(writer, 2, 80)
+release(writer)
+submit(q, b)
+parallel {
+    const job = startMap(q, calibrate)
+    const result = resultBuffer(job)
+    defer close(result)
+    const r = borrowRead(result)
+    defer release(r)
+    print(read(r, 0), read(r, 1), read(r, 2)) // 0 17 100
+}

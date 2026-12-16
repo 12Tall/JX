@@ -1,0 +1,422 @@
+//! Closed registry of standard modules. File paths cannot match these names.
+mod ops;
+#[cfg(test)]
+mod ops_tests;
+pub(crate) mod resource;
+pub(crate) mod task;
+#[cfg(test)]
+mod task_tests;
+mod waits;
+pub(crate) mod worker;
+
+use crate::lexer::{Pos, Result};
+use crate::value::{Type, Value};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Builtin {
+    Min,
+    Max,
+    IsEven,
+    IsOdd,
+    IsAscii,
+    ToUpper,
+    ToLower,
+    CodeAt,
+    FromCode,
+    Buffer,
+    BorrowRead,
+    BorrowWrite,
+    Read,
+    Write,
+    Release,
+    Close,
+    TryClose,
+    Transfer,
+    TryTransfer,
+    State,
+    Slot,
+    Submit,
+    Pending,
+    Receive,
+    Cancel,
+    Status,
+    Shutdown,
+    StartScan,
+    StartMap,
+    PlanScan,
+    PlanMap,
+    After,
+    AfterBoth,
+    AfterEither,
+    RunPlan,
+    RequestStop,
+    Join,
+    JoinFor,
+    SetDeadline,
+    CancelGroup,
+    Joined,
+    ResultBuffer,
+}
+
+pub(crate) fn exports(module: &str) -> Option<&'static [Builtin]> {
+    use Builtin::*;
+    match module {
+        "std.math" => Some(&[Min, Max, IsEven, IsOdd]),
+        "std.ascii" => Some(&[IsAscii, ToUpper, ToLower, CodeAt, FromCode]),
+        "std.task" => Some(&[
+            Slot,
+            Submit,
+            Pending,
+            Receive,
+            Cancel,
+            Status,
+            Shutdown,
+            StartScan,
+            StartMap,
+            PlanScan,
+            PlanMap,
+            After,
+            AfterBoth,
+            AfterEither,
+            RunPlan,
+            RequestStop,
+            Join,
+            JoinFor,
+            SetDeadline,
+            CancelGroup,
+            Joined,
+            ResultBuffer,
+        ]),
+        "std.resource" => Some(&[
+            Buffer,
+            BorrowRead,
+            BorrowWrite,
+            Read,
+            Write,
+            Release,
+            Close,
+            TryClose,
+            Transfer,
+            TryTransfer,
+            State,
+        ]),
+        _ => None,
+    }
+}
+
+impl Builtin {
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::Min => "min",
+            Self::Max => "max",
+            Self::IsEven => "isEven",
+            Self::IsOdd => "isOdd",
+            Self::IsAscii => "isAscii",
+            Self::ToUpper => "toUpper",
+            Self::ToLower => "toLower",
+            Self::CodeAt => "codeAt",
+            Self::FromCode => "fromCode",
+            Self::Buffer => "buffer",
+            Self::BorrowRead => "borrowRead",
+            Self::BorrowWrite => "borrowWrite",
+            Self::Read => "read",
+            Self::Write => "write",
+            Self::Release => "release",
+            Self::Close => "close",
+            Self::TryClose => "tryClose",
+            Self::Transfer => "transfer",
+            Self::TryTransfer => "tryTransfer",
+            Self::State => "state",
+            Self::Slot => "slot",
+            Self::Submit => "submit",
+            Self::Pending => "pending",
+            Self::Receive => "receive",
+            Self::Cancel => "cancel",
+            Self::Status => "status",
+            Self::Shutdown => "shutdown",
+            Self::StartScan => "startScan",
+            Self::StartMap => "startMap",
+            Self::PlanScan => "planScan",
+            Self::PlanMap => "planMap",
+            Self::After => "after",
+            Self::AfterBoth => "afterBoth",
+            Self::AfterEither => "afterEither",
+            Self::RunPlan => "runPlan",
+            Self::RequestStop => "requestStop",
+            Self::Join => "join",
+            Self::JoinFor => "joinFor",
+            Self::SetDeadline => "setDeadline",
+            Self::CancelGroup => "cancelGroup",
+            Self::Joined => "joined",
+            Self::ResultBuffer => "resultBuffer",
+        }
+    }
+
+    // The static subset has only i32 numbers. The VM also selects a floating
+    // overload for min/max if either operand is a floating-point value.
+    pub(crate) fn signature(self) -> (&'static [Type], Type) {
+        use Type::{Bool, I32, String};
+        match self {
+            Self::Min | Self::Max => (&[I32, I32], I32),
+            Self::IsEven | Self::IsOdd => (&[I32], Bool),
+            Self::IsAscii => (&[String], Bool),
+            Self::ToUpper | Self::ToLower => (&[String], String),
+            Self::CodeAt => (&[String, I32], I32),
+            Self::FromCode => (&[I32], String),
+            Self::Buffer => (&[I32], Type::Buffer),
+            Self::BorrowRead | Self::BorrowWrite => (&[Type::Buffer], Type::Lease),
+            Self::Read => (&[Type::Lease, I32], I32),
+            Self::Write => (&[Type::Lease, I32, I32], I32),
+            Self::Release => (&[Type::Lease], Bool),
+            Self::Close | Self::TryClose => (&[Type::Buffer], Bool),
+            Self::Transfer | Self::TryTransfer => (&[Type::Buffer], Type::Buffer),
+            Self::State => (&[Type::Buffer], String),
+            Self::Slot => (&[], Type::TaskSlot),
+            Self::Submit => (&[Type::TaskSlot, Type::Buffer], Type::Ticket),
+            Self::Receive => (&[Type::TaskSlot], Type::Buffer),
+            Self::Pending | Self::Shutdown => (&[Type::TaskSlot], Bool),
+            Self::Cancel => (&[Type::Ticket], Bool),
+            Self::Status => (&[Type::Ticket], String),
+            Self::StartScan | Self::PlanScan => (&[Type::TaskSlot], Type::Work),
+            Self::StartMap | Self::PlanMap => (&[Type::TaskSlot, Type::Kernel], Type::Work),
+            Self::After => (&[Type::Work, Type::Work], Bool),
+            Self::AfterBoth | Self::AfterEither => (&[Type::Work, Type::Work, Type::Work], Bool),
+            Self::RequestStop | Self::Joined => (&[Type::Work], Bool),
+            Self::Join => (&[Type::Work], String),
+            Self::JoinFor => (&[Type::Work, I32], String),
+            Self::SetDeadline => (&[I32], Bool),
+            Self::CancelGroup | Self::RunPlan => (&[], Bool),
+            Self::ResultBuffer => (&[Type::Work], Type::Buffer),
+        }
+    }
+
+    pub(crate) fn check(self, argc: usize, named: bool, pos: Pos) -> Result<Type> {
+        let (params, result) = self.signature();
+        if named {
+            return Err(pos.error(format!("{} does not accept named arguments", self.name())));
+        }
+        if argc != params.len() {
+            let count = match params.len() {
+                0 => "no arguments",
+                1 => "one argument",
+                2 => "two arguments",
+                3 => "three arguments",
+                _ => unreachable!(),
+            };
+            return Err(pos.error(format!("{} expects {count}", self.name())));
+        }
+        Ok(result)
+    }
+
+    fn wrong_type(self, pos: Pos) -> crate::lexer::Error {
+        let expected = match self {
+            Self::Min | Self::Max => "two numbers",
+            Self::IsEven | Self::IsOdd | Self::FromCode => "an i32",
+            Self::IsAscii | Self::ToUpper | Self::ToLower => "a string",
+            Self::CodeAt => "a string and an i32 index",
+            Self::Buffer => "an i32 size",
+            Self::Slot | Self::CancelGroup | Self::RunPlan => "no arguments",
+            Self::After => "two worker handles",
+            Self::AfterBoth | Self::AfterEither => "three worker handles",
+            Self::JoinFor => "a worker handle and an i32 timeout",
+            Self::SetDeadline => "an i32 timeout",
+            Self::Submit => "a task slot and a buffer",
+            Self::StartMap | Self::PlanMap => "a task slot and a scalar function",
+            Self::Receive | Self::Pending | Self::Shutdown | Self::StartScan | Self::PlanScan => {
+                "a task slot"
+            }
+            Self::RequestStop | Self::Joined | Self::Join | Self::ResultBuffer => "a worker handle",
+            Self::Cancel | Self::Status => "a task ticket",
+            Self::BorrowRead
+            | Self::BorrowWrite
+            | Self::Close
+            | Self::TryClose
+            | Self::Transfer
+            | Self::TryTransfer
+            | Self::State => "a buffer",
+            Self::Release => "a buffer lease",
+            Self::Read => "a buffer lease and an i32 index",
+            Self::Write => "a buffer lease, an i32 index and an i32 value",
+        };
+        pos.error(format!("{} expects {expected}", self.name()))
+    }
+
+    pub(crate) fn call(self, args: &[Value], named: bool, pos: Pos, source: &str) -> Result<Value> {
+        use Value::{Bool, Int, Number, Text};
+        self.check(args.len(), named, pos)?;
+        let error = |message| pos.error(message);
+        Ok(match (self, args) {
+            (Self::Min, [Int(a), Int(b)]) => Int(ops::min(*a, *b)),
+            (Self::Max, [Int(a), Int(b)]) => Int(ops::max(*a, *b)),
+            (Self::Min | Self::Max, [a, b]) => {
+                let number = |v: &Value| match v {
+                    Int(i) => Ok(f64::from(*i)),
+                    Number(n) => Ok(*n),
+                    _ => Err(self.wrong_type(pos)),
+                };
+                let (a, b) = (number(a)?, number(b)?);
+                // Propagate NaN, and distinguish -0 from +0 on ties.
+                Number(if a.is_nan() || b.is_nan() {
+                    f64::NAN
+                } else if matches!(self, Self::Min) {
+                    if a.total_cmp(&b).is_lt() { a } else { b }
+                } else if a.total_cmp(&b).is_gt() {
+                    a
+                } else {
+                    b
+                })
+            }
+            (Self::IsEven, [Int(x)]) => Bool(ops::is_even(*x)),
+            (Self::IsOdd, [Int(x)]) => Bool(ops::is_odd(*x)),
+            (Self::IsAscii, [Text(s)]) => Bool(ops::is_ascii(s)),
+            (Self::ToUpper, [Text(s)]) => Text(ops::to_upper(s).map_err(error)?.into()),
+            (Self::ToLower, [Text(s)]) => Text(ops::to_lower(s).map_err(error)?.into()),
+            (Self::CodeAt, [Text(s), Int(i)]) => Int(ops::code_at(s, *i).map_err(error)?),
+            (Self::FromCode, [Int(x)]) => Text(ops::from_code(*x).map_err(error)?.into()),
+            (Self::Buffer, [Int(n)]) => Value::Buffer(resource::Buffer::new(*n).map_err(error)?),
+            (Self::BorrowRead | Self::BorrowWrite, [Value::Buffer(b)]) => Value::Lease(
+                b.acquire(matches!(self, Self::BorrowWrite))
+                    .map_err(error)?,
+            ),
+            (Self::Read, [Value::Lease(l), Int(i)]) => Int(l.read(*i).map_err(error)?),
+            (Self::Write, [Value::Lease(l), Int(i), Int(v)]) => {
+                Int(l.write(*i, *v).map_err(error)?)
+            }
+            (Self::Release, [Value::Lease(l)]) => Bool(l.release()),
+            (Self::Close, [Value::Buffer(b)]) => Bool(b.close()),
+            (Self::TryClose, [Value::Buffer(b)]) => Bool(b.try_close()),
+            (Self::Transfer, [Value::Buffer(b)]) => Value::Buffer(b.transfer().map_err(error)?),
+            (Self::TryTransfer, [Value::Buffer(b)]) => Value::Buffer(b.try_transfer()),
+            (Self::State, [Value::Buffer(b)]) => Text(b.state().into()),
+            (Self::Slot, []) => Value::TaskSlot(task::Slot::default()),
+            (Self::Submit, [Value::TaskSlot(s), Value::Buffer(b)]) => Value::Ticket(s.submit(b)),
+            (Self::Pending, [Value::TaskSlot(s)]) => Bool(s.pending()),
+            (Self::Receive, [Value::TaskSlot(s)]) => Value::Buffer(s.receive().map_err(error)?),
+            (Self::Shutdown, [Value::TaskSlot(s)]) => Bool(s.shutdown()),
+            (Self::Cancel, [Value::Ticket(t)]) => Bool(t.cancel()),
+            (Self::Status, [Value::Ticket(t)]) => Text(t.status().into()),
+            (Self::StartScan, [Value::TaskSlot(s)]) => {
+                Value::Work(worker::start_scan(s).map_err(error)?)
+            }
+            (Self::PlanScan, [Value::TaskSlot(s)]) => {
+                Value::Work(worker::plan_scan(s).map_err(error)?)
+            }
+            (Self::PlanMap, [Value::TaskSlot(s), Value::Kernel(kernel)]) => {
+                let kernel = kernel.clone();
+                Value::Work(worker::plan_map(s, move |x| kernel.eval(x)).map_err(error)?)
+            }
+            (Self::RunPlan, []) => Bool(worker::run_plan().map_err(error)?),
+            (Self::After, [Value::Work(w), Value::Work(a)]) => Bool(
+                worker::after(w, a, None, false, &format!("{source}:{pos}"))
+                    .map_err(|e| pos.error(e))?,
+            ),
+            (
+                Self::AfterBoth | Self::AfterEither,
+                [Value::Work(w), Value::Work(a), Value::Work(b)],
+            ) => Bool(
+                worker::after(
+                    w,
+                    a,
+                    Some(b),
+                    self == Self::AfterEither,
+                    &format!("{source}:{pos}"),
+                )
+                .map_err(|e| pos.error(e))?,
+            ),
+            (Self::StartMap, [Value::TaskSlot(s), Value::Kernel(kernel)]) => {
+                let kernel = kernel.clone();
+                Value::Work(worker::start_map(s, move |x| kernel.eval(x)).map_err(error)?)
+            }
+            (Self::RequestStop, [Value::Work(w)]) => Bool(w.request_stop()),
+            (Self::Joined, [Value::Work(w)]) => Bool(w.joined()),
+            (Self::Join, [Value::Work(w)]) => Text(w.join().map_err(error)?.into()),
+            (Self::JoinFor, [Value::Work(w), Int(ms)]) => {
+                Text(w.join_for(*ms).map_err(error)?.into())
+            }
+            (Self::SetDeadline, [Int(ms)]) => Bool(worker::set_deadline(*ms).map_err(error)?),
+            (Self::CancelGroup, []) => Bool(worker::cancel_group().map_err(error)?),
+            (Self::ResultBuffer, [Value::Work(w)]) => Value::Buffer(w.result().map_err(error)?),
+            _ => return Err(self.wrong_type(pos)),
+        })
+    }
+
+    // One occurrence of each already-lowered argument, in source order. The
+    // only Rust identifiers substituted here are selected by the registry.
+    pub(crate) fn lower(self, args: &[(Type, String)], location: &str, pos: Pos) -> Result<String> {
+        let (params, _) = self.signature();
+        if args.iter().map(|(ty, _)| ty).ne(params.iter()) {
+            return Err(self.wrong_type(pos));
+        }
+        let a = args.first().map_or("", |(_, text)| text.as_str());
+        let b = || &args[1].1;
+        let checked = |call: String| format!("{call}.unwrap_or_else(|e| fail({location}, e))");
+        let text = |call| format!("Rc::<str>::from({})", checked(call));
+        Ok(match self {
+            Self::Min => format!("jx_std::min({a}, {})", b()),
+            Self::Max => format!("jx_std::max({a}, {})", b()),
+            Self::IsEven => format!("jx_std::is_even({a})"),
+            Self::IsOdd => format!("jx_std::is_odd({a})"),
+            Self::IsAscii => format!("jx_std::is_ascii(&({a}))"),
+            Self::ToUpper => text(format!("jx_std::to_upper(&({a}))")),
+            Self::ToLower => text(format!("jx_std::to_lower(&({a}))")),
+            Self::CodeAt => checked(format!("jx_std::code_at(&({a}), {})", b())),
+            Self::FromCode => text(format!("jx_std::from_code({a})")),
+            Self::Buffer => checked(format!("resource::Buffer::new({a})")),
+            Self::BorrowRead | Self::BorrowWrite => checked(format!(
+                "({a}).acquire({})",
+                matches!(self, Self::BorrowWrite)
+            )),
+            // An owned receiver local ends at this call, even in a larger
+            // expression. A temporary lease must not survive into the next argument.
+            Self::Read => checked(format!("{{ let lease = {a}; lease.read({}) }}", b())),
+            Self::Write => checked(format!(
+                "{{ let lease = {a}; lease.write({}, {}) }}",
+                b(),
+                args[2].1
+            )),
+            Self::Release => format!("({a}).release()"),
+            Self::Close => format!("({a}).close()"),
+            Self::TryClose => format!("({a}).try_close()"),
+            Self::Transfer => checked(format!("({a}).transfer()")),
+            Self::TryTransfer => format!("({a}).try_transfer()"),
+            Self::State => format!("Rc::<str>::from(({a}).state())"),
+            Self::Slot => "task::Slot::default()".into(),
+            // End temporary slot ownership at the call, not at the end of
+            // an outer print, argument list, or expression.
+            Self::Submit => format!("{{ let slot = {a}; slot.submit(&({})) }}", b()),
+            Self::Receive => checked(format!("{{ let slot = {a}; slot.receive() }}")),
+            Self::Pending => format!("{{ let slot = {a}; slot.pending() }}"),
+            Self::Shutdown => format!("{{ let slot = {a}; slot.shutdown() }}"),
+            Self::Cancel => format!("({a}).cancel()"),
+            Self::Status => format!("Rc::<str>::from(({a}).status())"),
+            Self::StartScan => checked(format!("{{ let slot = {a}; worker::start_scan(&slot) }}")),
+            Self::PlanScan => checked(format!("{{ let slot = {a}; worker::plan_scan(&slot) }}")),
+            Self::PlanMap => checked(format!(
+                "{{ let slot = {a}; worker::plan_map(&slot, {}) }}",
+                b()
+            )),
+            Self::RunPlan => checked("worker::run_plan()".into()),
+            Self::After | Self::AfterBoth | Self::AfterEither => {
+                let other = args
+                    .get(2)
+                    .map_or_else(|| "None".into(), |(_, c)| format!("Some(&({c}))"));
+                format!(
+                    "worker::after(&({a}), &({}), {other}, {}, {location}).unwrap_or_else(|e| fail({location}, &e))",
+                    b(),
+                    self == Self::AfterEither
+                )
+            }
+            Self::StartMap => checked(format!(
+                "{{ let slot = {a}; worker::start_map(&slot, {}) }}",
+                b()
+            )),
+            Self::RequestStop => format!("({a}).request_stop()"),
+            Self::Joined => format!("({a}).joined()"),
+            Self::Join => text(format!("({a}).join()")),
+            Self::JoinFor => text(format!("({a}).join_for({})", b())),
+            Self::SetDeadline => checked(format!("worker::set_deadline({a})")),
+            Self::CancelGroup => checked("worker::cancel_group()".into()),
+            Self::ResultBuffer => checked(format!("({a}).result()")),
+        })
+    }
+}

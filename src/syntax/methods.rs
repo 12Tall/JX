@@ -419,6 +419,12 @@ impl Members<'_> {
                 self.expr(scope, target, 1)?;
                 self.expr(scope, rhs, 1)?;
             }
+            Defer { call, .. } => {
+                self.expr(scope, call, 1)?;
+                if !matches!(call.kind, Expression::Call(..)) {
+                    return Err(call.pos.error("defer requires a direct function call"));
+                }
+            }
             Print(args) => self.exprs(scope, args, 1)?,
             Block(body) => self.block(scope, body)?,
             If(test, yes, no) => {

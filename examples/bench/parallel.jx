@@ -1,0 +1,48 @@
+// Apply four independent scalar functions, checking every cell in launch order.
+import { buffer, borrowRead, borrowWrite, write, read, release, close } from "std.resource"
+import { slot, submit, startMap, resultBuffer } from "std.task"
+
+fn clamp(x: i32): i32 => x < -250 ? -250 : (x > 250 ? 250 : x)
+fn energy(x: i32): i32 => x * x
+fn adjust(x: i32): i32 => x * 7 + 13
+fn magnitude(x: i32): i32 => x < 0 ? -x : x
+
+fn prepare(q, k: i32) {
+    const b = buffer(8192)
+    const w = borrowWrite(b)
+    for i in 0..8192 {
+        write(w, i, (37 * i + 17 * k) % 1009 - 504)
+    }
+    release(w)
+    return submit(q, b)
+}
+
+fn compute() {
+    const q = slot()
+    parallel {
+        prepare(q, 0)
+        const a = startMap(q, clamp)
+        prepare(q, 1)
+        const b = startMap(q, energy)
+        prepare(q, 2)
+        const c = startMap(q, adjust)
+        prepare(q, 3)
+        const d = startMap(q, magnitude)
+        return [a, b, c, d]
+    }
+}
+
+let total = 0
+let digest = 0
+for job in compute() {
+    const owner = resultBuffer(job)
+    defer close(owner)
+    const r = borrowRead(owner)
+    defer release(r)
+    for i in 0..8192 {
+        const value = read(r, i)
+        total = total + value
+        digest = (digest * 31 + 1000003 + value) % 1000003
+    }
+}
+print(total, digest)

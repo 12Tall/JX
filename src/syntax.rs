@@ -248,6 +248,11 @@ pub enum Statement {
     Break,
     Continue,
     Print(Vec<Expr>),
+    // Explicit arguments are captured at registration, the call runs on exit.
+    Defer {
+        on_error: bool,
+        call: Expr,
+    },
     Evaluate(Expr),
 }
 
@@ -292,21 +297,28 @@ fn then(exits: u8, next: u8) -> u8 {
 }
 
 pub fn visit_returns<'a>(body: &'a [Stmt], visit: &mut impl FnMut(&'a Expr)) {
+    visit_exits(body, false, visit);
+}
+
+// In tail-only mode a registration blocks later returns in this block and
+// its children, not returns in sibling branches or after the block ends.
+pub fn visit_exits<'a>(body: &'a [Stmt], tail_only: bool, visit: &mut impl FnMut(&'a Expr)) {
     for stmt in body {
         match &stmt.kind {
+            Statement::Defer { .. } if tail_only => break,
             Statement::Return(expr) => visit(expr),
             Statement::If(_, yes, no) => {
-                visit_returns(yes, visit);
-                visit_returns(no, visit);
+                visit_exits(yes, tail_only, visit);
+                visit_exits(no, tail_only, visit);
             }
             Statement::Block(body)
             | Statement::While(_, body)
             | Statement::DoWhile(_, body)
             | Statement::For { body, .. }
-            | Statement::ForIn { body, .. } => visit_returns(body, visit),
+            | Statement::ForIn { body, .. } => visit_exits(body, tail_only, visit),
             Statement::Switch(_, arms) => {
                 for arm in arms {
-                    visit_returns(&arm.body, visit);
+                    visit_exits(&arm.body, tail_only, visit);
                 }
             }
             _ => {}
@@ -515,6 +527,10 @@ pub struct Composition {
 // execution, and export is metadata on an ordinary declaration.
 #[derive(Default)]
 pub struct Program {
+    // Imported helpers can introduce loans even in a file with no `&` or
+    // `raw`. Lower only after the dependency summaries are available.
+    pub module_loans: bool,
+    pub loan_functions: HashSet<Pos>,
     pub body: Vec<Stmt>,
     pub imports: Vec<ImportDecl>,
     pub exports: HashSet<String>,
@@ -571,6 +587,7 @@ struct Parser<'a> {
     // Bare-name updates share the Assign AST with simple assignments. Keep
     // their operator positions until method lowering can resolve the target.
     method_updates: Option<HashSet<Pos>>,
+    loan_syntax: Option<Pos>,
 }
 
 enum ExprStmtContext {
@@ -584,6 +601,8 @@ enum ExprContext {
     Normal,
     BeforeBlock,
     ForHead, // BeforeBlock, with '..' reserved as a header delimiter.
+    Borrow,  // Only a borrowed place may have a range subscript.
+    Bound,   // Normal expression, with '..' reserved as a range delimiter.
 }
 
 const POSTFIX_UPDATE_CONTEXT: &str =
@@ -601,6 +620,7 @@ impl<'a> Parser<'a> {
             switches: 0,
             function_result: None,
             method_updates: None,
+            loan_syntax: None,
             marks: None,
         }
     }
@@ -925,13 +945,26 @@ impl<'a> Parser<'a> {
                     )));
                 }
             }
-            let (stmt, generated) = if self.starts_class() {
+            let is_class = self.starts_class();
+            let (stmt, generated) = if is_class {
                 self.class(&mut program.parents, &mut program.components)?
             } else if self.starts_interface() {
                 (self.interface(&mut program.interfaces)?, Vec::new())
             } else {
                 (self.statement()?, Vec::new())
             };
+            if let Some(at) = self.loan_syntax.take() {
+                if is_class {
+                    return Err(
+                        at.error("scoped borrows are not yet supported in class declarations")
+                    );
+                }
+                if matches!(stmt.kind, Statement::Function(..)) {
+                    program.loan_functions.insert(stmt.pos);
+                } else {
+                    program.module_loans = true;
+                }
+            }
             let mut names = stmt.kind.declared_names().peekable();
             if exported && names.peek().is_none() {
                 return Err(pos.error("expected a declaration after 'export'"));
@@ -1077,6 +1110,9 @@ impl<'a> Parser<'a> {
 
     fn function_tail(&mut self, pos: Pos) -> Result<(Vec<Param>, TypeRef, Vec<Stmt>)> {
         let params = self.parameters(None)?;
+        if let Some(pos) = self.loan_syntax {
+            return Err(pos.error("scoped borrows are not allowed in parameter defaults"));
+        }
         let result = self.annotation()?;
         let body = if self.take("=>") {
             let pos = self.peek().pos;
@@ -1440,6 +1476,36 @@ impl<'a> Parser<'a> {
             let name = self.name()?;
             let (params, result, body) = self.function_tail(pos)?;
             Statement::Function(name, params, result, body)
+        } else if matches!(&self.peek().kind, Kind::Word(word) if word == "parallel")
+            && self.tokens[1].pos.line == pos.line
+            && (self.tokens[1].kind == Kind::Symbol("{")
+                || (matches!(&self.tokens[1].kind, Kind::Word(word) if word == "all")
+                    && matches!(self.tokens.get(2).map(|t| &t.kind), Some(Kind::Symbol("{")))))
+        {
+            self.bump();
+            let all = self.take("all");
+            self.expect("{")?;
+            // An unspellable leading cleanup owns the dynamic task group.
+            // Existing exit edges cover return, break, continue and errors.
+            let marker = Stmt {
+                pos,
+                kind: Statement::Defer {
+                    on_error: false,
+                    call: Expr {
+                        pos,
+                        kind: Expression::Call(
+                            if all { "#parallelAll" } else { "#parallel" }.into(),
+                            Box::new(CallArgs {
+                                values: vec![],
+                                named: vec![],
+                            }),
+                        ),
+                    },
+                },
+            };
+            let body = self.statements(vec![marker], &[], false)?;
+            self.expect("}")?;
+            Statement::Block(body)
         } else if self.peek().kind == Kind::Symbol("{") {
             Statement::Block(self.block(&[])?)
         } else if self.take("if") {
@@ -1470,6 +1536,35 @@ impl<'a> Parser<'a> {
             Statement::Switch(value, arms)
         } else if self.take("for") {
             self.for_statement(pos)?
+        } else if (self.starts_declaration("defer") || self.starts_declaration("errdefer"))
+            && self.tokens[1].pos.line == pos.line
+        {
+            let on_error = self.take("errdefer");
+            if !on_error {
+                self.expect("defer")?;
+            }
+            let at = self.peek().pos;
+            let call = match self.expression_statement(ExprStmtContext::Standalone)? {
+                Statement::Print(values) => Expr {
+                    pos: at,
+                    kind: Expression::Call(
+                        "#print".into(),
+                        Box::new(CallArgs {
+                            values,
+                            named: vec![],
+                        }),
+                    ),
+                },
+                Statement::Evaluate(e) if matches!(&e.kind, Expression::Call(_, args) if args.named.is_empty()) => {
+                    e
+                }
+                _ => {
+                    return Err(at.error(
+                        "defer requires print or a direct function call with positional arguments",
+                    ));
+                }
+            };
+            Statement::Defer { on_error, call }
         } else if self.take("return") {
             let Some(ref result) = self.function_result else {
                 return Err(pos.error("return outside a function"));
@@ -1652,6 +1747,25 @@ impl<'a> Parser<'a> {
         }
         let var = self.param(false)?;
         self.expect("=")?;
+        if self.take("&") {
+            let pos = self.last.pos;
+            if !allow_pattern {
+                return Err(pos.error("declare the borrow in a block, not a for header"));
+            }
+            if let Some(marks) = &mut self.marks {
+                marks.unary.insert(pos);
+            }
+            self.loan_syntax = Some(pos);
+            let target = self.expr_in_context(0, ExprContext::Borrow)?.0;
+            return Ok(Statement::Define(
+                var,
+                mutable,
+                Expr {
+                    pos,
+                    kind: Expression::Unary("&", Box::new(target)),
+                },
+            ));
+        }
         Ok(Statement::Define(var, mutable, self.expr(0)?))
     }
 
@@ -1909,10 +2023,10 @@ impl<'a> Parser<'a> {
             .map_err(|_| pos.error("invalid number"))
     }
 
-    // Outside the outer loop head, preserve `1..name` as `(1.).name`.
+    // Outside range syntax, preserve `1..name` as `(1.).name`.
     // The numeric token must touch the dots and cannot already be a float.
     fn legacy_decimal_dot(&self, text: &str, context: ExprContext) -> bool {
-        !matches!(context, ExprContext::ForHead)
+        !matches!(context, ExprContext::ForHead | ExprContext::Bound)
             && !text.contains(['.', 'e'])
             && self.peek().kind == Kind::Symbol("..")
             && self.last.end_line == self.peek().pos.line
@@ -2013,14 +2127,52 @@ impl<'a> Parser<'a> {
                 self.bump();
                 Expression::Literal(Value::Bool(s == "true"))
             }
+            Kind::Word(s)
+                if s == "raw"
+                    && self.tokens.get(1).is_some_and(|t| {
+                        t.pos.line == pos.line && matches!(t.kind, Kind::Word(_))
+                    })
+                    && self
+                        .tokens
+                        .get(2)
+                        .is_some_and(|t| t.kind == Kind::Symbol("[")) =>
+            {
+                self.bump();
+                self.loan_syntax = Some(pos);
+                let start = self.peek().pos;
+                let name = self.name()?;
+                height = 2;
+                Expression::Unary(
+                    "#raw",
+                    Box::new(Expr {
+                        pos: start,
+                        kind: Expression::Name(name),
+                    }),
+                )
+            }
+            // A borrow is not an operator operand. In particular, don't
+            // silently parse `a && b` as bitwise AND with an address.
+            Kind::Symbol("&") if precedence == 0 => {
+                self.bump();
+                if let Some(marks) = &mut self.marks {
+                    marks.unary.insert(pos);
+                }
+                self.loan_syntax = Some(pos);
+                let (operand, operand_height) =
+                    self.expr_in_context(PREFIX_PRECEDENCE, ExprContext::Borrow)?;
+                height = Self::nest_expr(pos, operand_height)?;
+                Expression::Unary("&", Box::new(operand))
+            }
             Kind::Word(_) => {
                 let name = self.name()?;
                 if self.take("(") {
                     let (args, args_height) = self.args(Some(&name))?;
                     height = Self::nest_expr(pos, args_height)?;
                     Expression::Call(name, Box::new(args))
-                } else if matches!(context, ExprContext::Normal)
-                    && self.peek().pos.line == pos.line
+                } else if matches!(
+                    context,
+                    ExprContext::Normal | ExprContext::Bound | ExprContext::Borrow
+                ) && self.peek().pos.line == pos.line
                     && self.take("{")
                 {
                     let (record, h) = self.record(RecordKind::Named(name), pos)?;
@@ -2092,7 +2244,26 @@ impl<'a> Parser<'a> {
         loop {
             let suffix_pos = self.peek().pos;
             if self.take("[") {
-                let (index, index_height) = self.expr_with_height(0)?;
+                let (index, index_height) = if matches!(context, ExprContext::Borrow) {
+                    let (lo, h) = self.expr_in_context(0, ExprContext::Bound)?;
+                    if self.take("..") {
+                        let pos = self.last.pos;
+                        let (hi, k) = self.expr_in_context(0, ExprContext::Bound)?;
+                        // Internal only: the loan pass must consume both bounds
+                        // before ordinary expression lowering.
+                        (
+                            Expr {
+                                pos,
+                                kind: Expression::Binary("#range", Box::new(lo), Box::new(hi)),
+                            },
+                            Self::nest_expr(pos, h.max(k))?,
+                        )
+                    } else {
+                        (lo, h)
+                    }
+                } else {
+                    self.expr_with_height(0)?
+                };
                 self.expect("]")?;
                 height = Self::nest_expr(suffix_pos, height.max(index_height))?;
                 let idx_pos = self.last.pos;
@@ -2121,7 +2292,7 @@ impl<'a> Parser<'a> {
                     kind,
                 };
             } else if self.peek().kind == Kind::Symbol("..")
-                && !matches!(context, ExprContext::ForHead)
+                && !matches!(context, ExprContext::ForHead | ExprContext::Bound)
             {
                 // Outside a range the first dot starts member access. Report
                 // the second dot where the property name was expected.

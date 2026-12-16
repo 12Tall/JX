@@ -1,0 +1,33 @@
+import { buffer, borrowWrite, borrowRead, write, read, release, close } from "std.resource"
+import { slot, submit, status, startScan, joined, join, resultBuffer } from "std.task"
+
+fn packet(n: i32) {
+    const b = buffer(3)
+    const w = borrowWrite(b)
+    defer release(w)
+    write(w, 0, n)
+    write(w, 1, 3)
+    write(w, 2, -1)
+    return b
+}
+
+fn launchPair() {
+    const q = slot()
+    parallel all {
+        const t = submit(q, packet(2))
+        const a = startScan(q)
+        submit(q, packet(7))
+        const b = startScan(q)
+        print(status(t), joined(a), joined(b)) // started false false
+        return [a, b]
+    }
+}
+
+const pair = launchPair()
+for job in pair {
+    const b = resultBuffer(job)
+    defer close(b)
+    const r = borrowRead(b)
+    defer release(r)
+    print(joined(job), join(job), read(r, 0), read(r, 1), read(r, 2))
+}

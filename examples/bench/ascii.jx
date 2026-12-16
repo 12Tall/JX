@@ -1,0 +1,43 @@
+import {min, max, isEven, isOdd} from "std.math"
+import {isAscii, toUpper, toLower, codeAt, fromCode} from "std.ascii"
+
+// Normalize wire headers to a lowercase field and an uppercase channel (A–H).
+// Each record reports two readings; aggregate their spans by channel parity.
+let accepted = 0
+let rejected = 0
+let lowest = 1024
+let highest = -1024
+let evenSpans = 0
+let oddSpans = 0
+let checksum = 0
+let last = ""
+for n in 0..8192 {
+    const field = n % 3 == 0 ? "X-TeMp:" : "x-fLoW:"
+    const prefix = n % 17 == 0 ? "X-Témp:" : field
+    const channelBase = n % 5 < 2 ? 65 : 97
+    const wire = prefix + fromCode(channelBase + (n * 5 + 3) % 8)
+    if !isAscii(wire) {
+        rejected += 1
+        continue
+    }
+
+    const header = toLower(wire.slice(0, 7)) + toUpper(wire.slice(7, 8))
+    const channel = codeAt(header, 7) - 65
+    const a = (n * 37 + 11) % 1009 - 504
+    const b = (n * 53 + 23) % 997 - 498
+    const low = min(a, b)
+    const high = max(a, b)
+    const span = high - low
+    lowest = min(lowest, low)
+    highest = max(highest, high)
+    if isEven(channel) {
+        evenSpans += span
+    }
+    if isOdd(channel) {
+        oddSpans += span
+    }
+    accepted += 1
+    checksum = (checksum * 31 + 17 * codeAt(header, 2) + channel + span) % 1000003
+    last = header
+}
+print(last, accepted, rejected, lowest, highest, evenSpans, oddSpans, checksum)

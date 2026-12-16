@@ -1,0 +1,33 @@
+import { buffer, borrowWrite, borrowRead, write, read, close } from "std.resource"
+import { slot, submit, planMap, planScan, after, afterEither, afterBoth, runPlan, resultBuffer } from "std.task"
+
+fn double(x: i32): i32 => x * 2
+
+fn prepare(q, x: i32) {
+    const b = buffer(1)
+    write(borrowWrite(b), 0, x)
+    submit(q, b)
+    return planMap(q, double)
+}
+
+fn value(job): i32 {
+    const b = resultBuffer(job)
+    defer close(b)
+    return read(borrowRead(b), 0)
+}
+
+const q = slot()
+parallel {
+    const a = prepare(q, 3)
+    const b = prepare(q, 5)
+    const c = prepare(q, 7)
+    submit(q, buffer(1))
+    const d = planScan(q)
+
+    // C can finish independently, releasing A, then B, then D.
+    afterEither(a, b, c)
+    after(b, a)
+    afterBoth(d, a, b)
+    runPlan()
+    print(value(d), value(a), value(b), value(c))
+}

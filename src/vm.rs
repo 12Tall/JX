@@ -1,13 +1,16 @@
 //! Stack bytecode for the interpreter. JX calls use explicit frames, not the Rust call stack.
+mod cleanup;
 mod dispatch;
+pub(crate) mod loan;
 mod named;
 use crate::inheritance::{self, Classes};
 use crate::lexer::{Pos, Result};
 use crate::module::{Module, ModuleError, ModuleGraph, ModuleResult};
 use crate::scope::Scope;
+use crate::stdlib::Builtin;
 use crate::syntax::{
-    Expr, Expression, Param, Pattern, PatternKind, Program, RecordKind, Statement, Stmt, SwitchArm,
-    TypeRef, parse,
+    CallArgs, Expr, Expression, Param, Pattern, PatternKind, Program, RecordKind, Statement, Stmt,
+    SwitchArm, TypeRef, parse,
 };
 use crate::value::{ArrayConstraintUndo, BinaryOp, Cursor, StructDef, StructId, Type, Value};
 use dispatch::MethodSite;
@@ -219,6 +222,7 @@ impl Resolver<'_> {
             Statement::DefinePattern(_, _, expr)
             | Statement::Assign(_, expr)
             | Statement::Return(expr)
+            | Statement::Defer { call: expr, .. }
             | Statement::Evaluate(expr) => self.expr(expr)?,
             Statement::Print(args) => self.exprs(args)?,
             Statement::AssignIndex {
@@ -314,12 +318,24 @@ enum Op {
     JumpUnlessLocalLocal(usize, BinaryOp, usize, usize),
     JumpCase(usize),
     Jump(usize),
-    IterStart { range: bool },
-    IterNext { indexed: bool, exit: usize },
-    EndIters(usize),
+    IterStart {
+        range: bool,
+    },
+    IterNext {
+        indexed: bool,
+        exit: usize,
+    },
+    EndIter,
     Truncate(usize),
     Discard,
     Print(usize),
+    Defer {
+        argc: usize,
+        on_error: bool,
+        action: Rc<Code>,
+    },
+    EnterGroup(bool), // fast failure
+    Leave(usize),
     Fail(String),
     ToText,
     JoinText(usize),
@@ -328,6 +344,14 @@ enum Op {
     MakeObject(Vec<String>),
     Destructure(PatternKind, Vec<(Option<String>, Pos)>),
     Index,
+    LoanScalar,
+    LoanIndex,
+    LoanRange,
+    LoanOffset,
+    LoanCompare {
+        kind: loan::Kind,
+        message: Rc<str>,
+    },
     ReadIndexForUpdate,
     Property(String),
     LocalProperty(usize, String),
@@ -338,10 +362,11 @@ enum Op {
     AssignIndex,
     MethodCall(Box<MethodSite>),
     Call(Box<CallSite>),
-    DeferOptional(usize), // move supplied optional arguments past pattern locals
-    Default(usize, usize), // parameter slot, jump past its initializer
-    Source(usize),        // diagnostic module of an inherited default expression
-    Return,
+    Builtin(Builtin, usize, bool), // function, argument count, has labels
+    DeferOptional(usize),          // move supplied optional arguments past pattern locals
+    Default(usize, usize),         // parameter slot, jump past its initializer
+    Source(usize),                 // diagnostic module of an inherited default expression
+    Return(usize),
 }
 
 // Keep the alias for diagnostics even when the defining function is known.
@@ -358,6 +383,7 @@ type Code = Vec<(Pos, Op)>;
 
 struct Control {
     slots: usize,
+    pending: usize,
     breaks: Vec<usize>,
     continues: Option<Vec<usize>>, // Only loops accept continue.
 }
@@ -370,7 +396,7 @@ enum LoopTest<'a> {
 struct Compiler<'a> {
     code: Code,
     controls: Vec<Control>,
-    iter_depth: usize,
+    pending: usize,
     imports: &'a Imports,
     layouts: &'a HashMap<StructId, &'a StructDef>,
     super_class: Option<StructId>,
@@ -384,7 +410,7 @@ impl Compiler<'_> {
         Compiler {
             code: Vec::new(),
             controls: Vec::new(),
-            iter_depth: 0,
+            pending: 0,
             imports,
             layouts,
             super_class: None,
@@ -460,6 +486,10 @@ impl Compiler<'_> {
                 Ok(None) => Op::Global(name.clone()),
                 Err(e) => Op::Fail(e.message),
             },
+            Expression::Unary("#loan_i32", e) => {
+                self.expr(scope, e, false);
+                Op::Cast(Type::I32)
+            }
             Expression::Unary(op, e) => {
                 if let Expression::Name(name) = &e.kind
                     && let Ok(Some(local)) = scope.lookup(name, e.pos)
@@ -552,6 +582,11 @@ impl Compiler<'_> {
             Expression::MethodCall { method: name, args } | Expression::Call(name, args) => {
                 let method = matches!(expr.kind, Expression::MethodCall { .. });
                 if !method {
+                    if let Some(kind) = loan::Kind::from_name(name) {
+                        let op = self.loan(scope, kind, args, pos);
+                        self.emit(pos, op);
+                        return;
+                    }
                     let failure = match scope.lookup(name, pos) {
                         Err(e) => Some(e.message),
                         Ok(Some(_)) => Some(format!("'{name}' is not callable")),
@@ -588,6 +623,30 @@ impl Compiler<'_> {
         self.emit(pos, op);
     }
 
+    fn loan(&mut self, scope: &Scope, kind: loan::Kind, args: &CallArgs, pos: Pos) -> Op {
+        let (operands, message) = match kind.operands(args, pos) {
+            Ok(call) => call,
+            Err(error) => return Op::Fail(error.message),
+        };
+        for arg in operands {
+            self.expr(scope, arg, false);
+        }
+        if let Some(message) = message {
+            Op::LoanCompare {
+                kind,
+                message: Rc::clone(message),
+            }
+        } else {
+            match kind {
+                loan::Kind::Scalar => Op::LoanScalar,
+                loan::Kind::Index => Op::LoanIndex,
+                loan::Kind::Range => Op::LoanRange,
+                loan::Kind::Offset => Op::LoanOffset,
+                _ => unreachable!("comparison without diagnostic"),
+            }
+        }
+    }
+
     fn destructure(&mut self, scope: &Scope, pattern: &Pattern, rhs: &Expr) {
         self.expr(scope, rhs, false);
         let reads = pattern
@@ -598,11 +657,20 @@ impl Compiler<'_> {
         self.emit(pattern.pos, Op::Destructure(pattern.kind, reads));
     }
 
+    fn leave(&mut self, pos: Pos, saved: usize) {
+        if self.pending > saved {
+            self.emit(pos, Op::Leave(self.pending - saved));
+            self.pending = saved;
+        }
+    }
+
     fn block(&mut self, pos: Pos, parent: &Scope, body: &[Stmt]) -> Result<()> {
         let mut scope = Scope::new(Some(parent), body);
+        let saved = self.pending;
         for stmt in body {
             self.statement(&mut scope, stmt)?;
         }
+        self.leave(pos, saved);
         if scope.slots > parent.slots {
             self.emit(pos, Op::Truncate(parent.slots));
         }
@@ -620,6 +688,7 @@ impl Compiler<'_> {
         let start = self.code.len();
         let mut control = Control {
             slots: scope.slots,
+            pending: self.pending,
             breaks: Vec::new(),
             continues: Some(Vec::new()),
         };
@@ -671,6 +740,7 @@ impl Compiler<'_> {
         let next = self.emit(pos, Op::IterNext { indexed, exit: 0 });
         self.controls.push(Control {
             slots: scope.slots,
+            pending: self.pending,
             breaks: vec![next],
             continues: Some(Vec::new()),
         });
@@ -682,12 +752,11 @@ impl Compiler<'_> {
             header.define("#index", Type::I32, false);
         }
         let mut iteration = Scope::new(Some(&header), body);
-        self.iter_depth += 1;
         for stmt in body {
             self.statement(&mut iteration, stmt)?;
         }
-        self.iter_depth -= 1;
         let control = self.controls.pop().unwrap();
+        self.leave(pos, control.pending);
         self.emit(pos, Op::Truncate(scope.slots));
         for jump in control.continues.unwrap() {
             self.patch(jump);
@@ -696,7 +765,7 @@ impl Compiler<'_> {
         for jump in control.breaks {
             self.patch(jump);
         }
-        self.emit(pos, Op::EndIters(1));
+        self.emit(pos, Op::EndIter);
         Ok(())
     }
 
@@ -722,6 +791,7 @@ impl Compiler<'_> {
         let mut has_default = false;
         self.controls.push(Control {
             slots: scope.slots,
+            pending: self.pending,
             breaks: Vec::new(),
             continues: None,
         });
@@ -878,6 +948,10 @@ impl Compiler<'_> {
                     .iter_mut()
                     .rfind(|target| is_break || target.continues.is_some())
                     .unwrap();
+                if self.pending > current.pending {
+                    self.code
+                        .push((pos, Op::Leave(self.pending - current.pending)));
+                }
                 if scope.slots > current.slots {
                     self.code.push((pos, Op::Truncate(current.slots)));
                 }
@@ -890,13 +964,44 @@ impl Compiler<'_> {
                 self.emit(pos, Op::Jump(0));
             }
             Statement::Return(expr) => {
-                // A tail call can replace this frame before Op::Return. Drop its
-                // cursors now, without removing any locals used by the expression.
-                if self.iter_depth != 0 {
-                    self.emit(pos, Op::EndIters(self.iter_depth));
+                self.expr(scope, expr, self.pending == 0);
+                self.emit(pos, Op::Return(self.pending));
+            }
+            Statement::Defer { on_error, call } => {
+                if let Expression::Call(name, _) = &call.kind
+                    && matches!(name.as_str(), "#parallelAll" | "#parallel")
+                {
+                    self.emit(pos, Op::EnterGroup(name == "#parallel"));
+                    self.pending += 1;
+                    return Ok(());
                 }
-                self.expr(scope, expr, true);
-                self.emit(pos, Op::Return);
+                // Compile the arguments normally. Save just the terminal call
+                // for execution in its original module, not a caller frame.
+                self.expr(scope, call, false);
+                let Some((at, Op::Call(_))) = self.code.last() else {
+                    // A lexical lookup failure has already emitted Op::Fail.
+                    debug_assert!(matches!(self.code.last(), Some((_, Op::Fail(_)))));
+                    return Ok(());
+                };
+                let at = *at;
+                let (_, Op::Call(site)) = self.code.pop().unwrap() else {
+                    unreachable!()
+                };
+                let argc = site.argc;
+                let action = if site.name == "#print" {
+                    vec![(at, Op::Print(argc))]
+                } else {
+                    vec![(at, Op::Call(site)), (at, Op::Discard)]
+                };
+                self.emit(
+                    pos,
+                    Op::Defer {
+                        argc,
+                        on_error: *on_error,
+                        action: Rc::new(action),
+                    },
+                );
+                self.pending += 1;
             }
             Statement::Print(args) => {
                 for arg in args {
@@ -994,10 +1099,12 @@ type Imports = HashMap<String, (usize, String)>;
 
 struct Namespace {
     source: String,
+    loans: crate::safety::functions::Scope,
     imports: Imports,
     exports: HashSet<String>,
     global_slots: HashMap<String, usize>,
     functions: HashMap<String, usize>,
+    builtins: &'static [Builtin],
     bodies: Vec<Function>,
     structs: Structs,
     classes: Classes,
@@ -1008,9 +1115,11 @@ impl Namespace {
         Self {
             source,
             imports: Imports::new(),
+            loans: Default::default(),
             exports: HashSet::new(),
             global_slots: HashMap::new(),
             functions: HashMap::new(),
+            builtins: &[],
             bodies: Vec::new(),
             structs: Structs::new(),
             classes: Classes::default(),
@@ -1019,9 +1128,14 @@ impl Namespace {
 
     fn contains(&self, name: &str) -> bool {
         self.imports.contains_key(name)
+            || self.loans.aliases.contains_key(name)
             || self.global_slots.contains_key(name)
             || self.functions.contains_key(name)
             || self.structs.contains_key(name)
+    }
+
+    fn builtin(&self, name: &str) -> Option<Builtin> {
+        self.builtins.iter().copied().find(|f| f.name() == name)
     }
 
     fn definition<'a>(&'a self, module: usize, name: &'a str) -> (usize, &'a str) {
@@ -1101,6 +1215,7 @@ struct Frame<'a> {
     source: usize,
     pc: usize,
     base: usize,
+    cursor_base: usize,
     result: &'a Type,
     // A typed interface bridge can tail-call a dynamic implementation. Its
     // return conversion must still run at the original source location.
@@ -1120,7 +1235,14 @@ impl Vm {
         // particular a failed importer must not undo a successful dependency.
         let mut undo = ArrayConstraintUndo::new(self.next_run);
         self.next_run += 1;
-        self.run_code(module, code, &mut active, out, &mut undo)
+        let mut runtime = Runtime {
+            modules: &self.modules,
+            methods: &self.methods,
+            globals: &mut self.globals,
+            next_run: self.next_run,
+        };
+        cleanup::Execution::default()
+            .run(&mut runtime, module, code, &mut active, out, &mut undo)
             .map_err(|e| {
                 let err = ModuleError::new(&self.modules[active].source, e);
                 discard_failed_scope(self);
@@ -1133,7 +1255,17 @@ impl Vm {
                 err
             })
     }
+}
 
+// Nested cleanups share mutable globals and the same rollback journal. Code
+// and method tables remain immutable while any caller holds a frame.
+struct Runtime<'a> {
+    modules: &'a [Namespace],
+    methods: &'a HashMap<StructId, Methods>,
+    globals: &'a mut [Globals],
+    next_run: usize,
+}
+impl Runtime<'_> {
     fn run_code(
         &mut self,
         module: usize,
@@ -1141,6 +1273,7 @@ impl Vm {
         active: &mut usize,
         out: &mut impl Write,
         undo: &mut ArrayConstraintUndo,
+        execution: &mut cleanup::Execution,
     ) -> Result<()> {
         let mut frame = Frame {
             code,
@@ -1148,15 +1281,17 @@ impl Vm {
             source: module,
             pc: 0,
             base: 0,
+            cursor_base: 0,
             result: &Type::Dynamic,
             deferred_return: None,
         };
         let mut callers = Vec::new();
-        let mut stack: Vec<Value> = Vec::new();
-        let mut named = NamedStack::default();
-        let mut cursors = Vec::new();
-        // Each frame holds arguments, live locals, then temporary expression values.
+        // Preserve live locals and iterators across error unwinding. A lease
+        // held by either can still be observed by a pending cleanup.
         while let Some((pos, op)) = frame.code.get(frame.pc) {
+            let stack = &mut execution.stack;
+            let cursors = &mut execution.cursors;
+            let named = &mut execution.named;
             frame.pc += 1;
             match op {
                 Op::Push(v) => stack.push(v.clone()),
@@ -1271,7 +1406,9 @@ impl Vm {
                         frame.pc = *exit;
                     }
                 }
-                Op::EndIters(count) => cursors.truncate(cursors.len() - count),
+                Op::EndIter => {
+                    cursors.pop();
+                }
                 Op::Truncate(slots) => stack.truncate(frame.base + slots),
                 Op::Discard => {
                     stack.pop().unwrap();
@@ -1330,6 +1467,71 @@ impl Vm {
                     let arr = stack.pop().unwrap();
                     stack.push(arr.index(&idx, *pos)?);
                 }
+                Op::LoanScalar => {
+                    if !matches!(
+                        stack.last(),
+                        Some(Value::Int(_) | Value::Number(_) | Value::Bool(_) | Value::Text(_))
+                    ) {
+                        return Err(pos.error(loan::SCALAR_ERROR));
+                    }
+                }
+                Op::LoanIndex => {
+                    let idx = stack.pop().unwrap();
+                    let arr = stack.pop().unwrap();
+                    if !matches!(arr, Value::Array(_)) {
+                        return Err(pos.error(loan::ARRAY_ERROR));
+                    }
+                    let Value::Int(i) = idx else {
+                        return Err(pos.error(loan::INDEX_ERROR));
+                    };
+                    let len = arr
+                        .i32_array_len()
+                        .ok_or_else(|| pos.error(loan::ARRAY_ERROR))?;
+                    if i < 0 || i as usize >= len {
+                        return Err(pos.error("index out of bounds"));
+                    }
+                    stack.push(idx);
+                }
+                Op::LoanRange => {
+                    let end = stack.pop().unwrap();
+                    let start = stack.pop().unwrap();
+                    let len = stack
+                        .pop()
+                        .unwrap()
+                        .i32_array_len()
+                        .ok_or_else(|| pos.error(loan::ARRAY_ERROR))?;
+                    let (Value::Int(lo), Value::Int(hi)) = (start, end) else {
+                        return Err(pos.error(loan::INDEX_ERROR));
+                    };
+                    if lo < 0 || hi < lo || hi as usize > len {
+                        return Err(pos.error(loan::RANGE_ERROR));
+                    }
+                    stack.push(Value::Int(hi));
+                }
+                Op::LoanOffset => {
+                    let offset = stack.pop().unwrap();
+                    let end = stack.pop().unwrap();
+                    let start = stack.pop().unwrap();
+                    let (Value::Int(lo), Value::Int(hi), Value::Int(i)) = (start, end, offset)
+                    else {
+                        return Err(pos.error(loan::INDEX_ERROR));
+                    };
+                    // Bounds are already validated. Check before addition so a
+                    // hostile index cannot overflow or reach the next span.
+                    if i < 0 || i >= hi - lo {
+                        return Err(pos.error(loan::OFFSET_ERROR));
+                    }
+                    stack.push(Value::Int(lo + i));
+                }
+                Op::LoanCompare { kind, message } => {
+                    let start = stack.len() - kind.arity();
+                    if kind.conflict(&stack[start..], *pos)? {
+                        return Err(pos.error(message.as_ref()));
+                    }
+                    let operand = stack.pop().unwrap();
+                    stack.truncate(start);
+                    stack.push(operand);
+                }
                 Op::ReadIndexForUpdate => {
                     // Retain the destination, but only an owned old value crosses the RHS.
                     let [target, idx] = &stack[stack.len() - 2..] else {
@@ -1367,16 +1569,29 @@ impl Vm {
                     let arr = stack.pop().unwrap();
                     arr.set_index(&idx, val, *pos, undo)?;
                 }
-                Op::Print(argc) => {
-                    let fields = stack
-                        .drain(stack.len() - argc..)
-                        .map(|v| v.to_string())
-                        .collect::<Vec<_>>();
-                    writeln!(out, "{}", fields.join(" ")).map_err(|e| pos.error(e.to_string()))?;
+                Op::Print(argc) => cleanup::print(stack.drain(stack.len() - argc..), *pos, out)?,
+                Op::Defer {
+                    argc,
+                    on_error,
+                    action,
+                } => {
+                    execution.register(
+                        frame.module,
+                        *on_error,
+                        cleanup::Action::Call(Rc::clone(action)),
+                        *argc,
+                    );
                 }
+                Op::EnterGroup(fast) => execution.register(
+                    frame.module,
+                    false,
+                    cleanup::Action::Group(*pos, crate::stdlib::worker::Group::enter(*fast)),
+                    0,
+                ),
+                Op::Leave(n) => execution.leave(*n, self, active, out, undo)?,
                 Op::Fail(message) => return Err(pos.error(message.clone())),
                 Op::DeferOptional(required) => {
-                    named.defer_optional(&mut stack, frame.base, *required, callers.len());
+                    named.defer_optional(stack, frame.base, *required, callers.len());
                 }
                 Op::Source(id) => {
                     frame.source = *id;
@@ -1387,6 +1602,17 @@ impl Vm {
                         stack.push(value);
                         frame.pc = *end;
                     }
+                }
+                Op::Builtin(f, argc, named) => {
+                    let base = stack.len() - argc;
+                    let result = f.call(
+                        &stack[base..],
+                        *named,
+                        *pos,
+                        &self.modules[frame.source].source,
+                    )?;
+                    stack.truncate(base);
+                    stack.push(result);
                 }
                 Op::Call(_) | Op::MethodCall(_) => {
                     let site = match op {
@@ -1400,7 +1626,7 @@ impl Vm {
                         let base = stack.len() - site.argc;
                         let name = &site.name;
                         if let Some(target) =
-                            method.lookup(&self.methods, self.next_run, &mut stack[base], *pos)?
+                            method.lookup(self.methods, self.next_run, &mut stack[base], *pos)?
                         {
                             target
                         } else {
@@ -1431,6 +1657,18 @@ impl Vm {
                             continue;
                         }
                         let (module, original) = namespace.definition(frame.module, name);
+                        if let Some(f) = self.modules[module].builtin(original) {
+                            let base = stack.len() - site.argc;
+                            let result = f.call(
+                                &stack[base..],
+                                site.named.is_some(),
+                                *pos,
+                                &self.modules[frame.source].source,
+                            )?;
+                            stack.truncate(base);
+                            stack.push(result);
+                            continue;
+                        }
                         let slot = self.modules[module]
                             .functions
                             .get(original)
@@ -1447,8 +1685,15 @@ impl Vm {
                             if *frame.result == Type::Dynamic {
                                 return None;
                             }
-                            match frame.code.get(frame.pc) {
-                                Some((pos, Op::Return)) => Some((frame.source, *pos)),
+                            // A true ternary branch can jump over one or
+                            // more false branches on the way to its return.
+                            let mut pc = frame.pc;
+                            while let Some((_, Op::Jump(end))) = frame.code.get(pc) {
+                                debug_assert!(*end > pc);
+                                pc = *end;
+                            }
+                            match frame.code.get(pc) {
+                                Some((pos, Op::Return(_))) => Some((frame.source, *pos)),
                                 _ => None,
                             }
                         })
@@ -1469,7 +1714,7 @@ impl Vm {
                         if depth > 1024 {
                             return Err(pos.error("call depth exceeded"));
                         }
-                        named.arrange(&mut stack, &slots, f, depth, *pos, undo)?
+                        named.arrange(stack, &slots, f, depth, *pos, undo)?
                     } else {
                         let pc = f.entry(&site.name, site.argc, *pos)?;
                         if depth > 1024 {
@@ -1485,10 +1730,15 @@ impl Vm {
                         }
                         pc
                     };
-                    if reuse_frame {
+                    if site.tail {
+                        // A conversion bridge may need this frame's result
+                        // check but never its locals. End leases independently
+                        // of annotations, after evaluating all arguments.
+                        cursors.truncate(frame.cursor_base);
                         stack.drain(frame.base..base);
                         base = frame.base;
-                    } else {
+                    }
+                    if !reuse_frame {
                         callers.push(frame);
                     }
                     // Attribute errors to the callee only after all argument
@@ -1500,33 +1750,43 @@ impl Vm {
                         source: module,
                         pc,
                         base,
+                        cursor_base: cursors.len(),
                         result,
                         deferred_return,
                     };
                 }
-                Op::Return => {
+                Op::Return(count) => {
                     let mut value = stack.pop().unwrap();
                     if !matches!(frame.result, Type::Dynamic) {
                         let (module, at) = frame.deferred_return.unwrap_or((frame.source, *pos));
                         *active = module;
                         value = value.cast(frame.result, at, undo)?;
                     }
-                    stack.truncate(frame.base);
-                    stack.push(value);
+                    if *count != 0 {
+                        execution.leave(*count, self, active, out, undo)?;
+                    }
+                    execution.cursors.truncate(frame.cursor_base);
+                    execution.stack.truncate(frame.base);
+                    execution.stack.push(value);
                     frame = callers.pop().unwrap();
                     *active = frame.source;
                 }
             }
         }
-        debug_assert!(callers.is_empty() && stack.is_empty() && cursors.is_empty());
+        debug_assert!(
+            callers.is_empty() && execution.stack.is_empty() && execution.cursors.is_empty()
+        );
         Ok(())
     }
+}
 
+impl Vm {
     fn prepare(
         &mut self,
         mut module: Module,
         staged: &HashMap<PathBuf, usize>,
         echo: bool,
+        linked: Option<Classes>,
     ) -> ModuleResult<Prepared> {
         let dependency_id =
             |path: &Path| staged.get(path).or_else(|| self.loaded.get(path)).copied();
@@ -1535,14 +1795,19 @@ impl Vm {
             .is_none()
             .then_some(&self.modules[SESSION].classes);
         let session_string = session_classes.is_some() && self.modules[SESSION].contains("String");
-        let classes = inheritance::link(&mut module, session_classes, session_string, |path| {
-            dependency_id(path).map(|id| &self.modules[id].classes)
-        })?;
+        let classes = match linked {
+            Some(classes) => classes,
+            None => inheritance::link(&mut module, session_classes, session_string, |path| {
+                dependency_id(path).map(|id| &self.modules[id].classes)
+            })?,
+        };
         let Module {
             path,
             source,
             imports,
             exports,
+            loans,
+            builtins,
             parents,
             components: _,
             mut forwards,
@@ -1554,12 +1819,19 @@ impl Vm {
         let mut namespace = Namespace::new(source);
         namespace.classes = classes;
         namespace.exports = exports;
+        namespace.loans = loans;
+        namespace.builtins = builtins;
         let mut globals = Globals::new();
         let session = path.is_none().then(|| &self.modules[SESSION]);
         let session_contains = |name: &str| session.is_some_and(|scope| scope.contains(name));
         let global_base = session.map_or(0, |_| self.globals[SESSION].len());
         let located = |e| ModuleError::new(&namespace.source, e);
 
+        for (alias, pos) in &namespace.loans.aliases {
+            if session_contains(alias) {
+                return Err(located(pos.error(format!("'{alias}' is already defined"))));
+            }
+        }
         let mut lexical = HashMap::new();
         for (alias, source, original) in hidden {
             if source == path.as_deref().unwrap_or(Path::new("")) {
@@ -1737,7 +2009,7 @@ impl Vm {
                     }
                     if result == Type::Dynamic {
                         compiler.emit(pos, Op::Push(Value::Undefined));
-                        compiler.emit(pos, Op::Return);
+                        compiler.emit(pos, Op::Return(compiler.pending));
                     }
                     let slot = session.map_or(0, |s| s.bodies.len()) + namespace.bodies.len();
                     // Methods share function bodies but are never free functions
@@ -1787,6 +2059,9 @@ impl Vm {
                     .statement(&mut Scope::default(), &stmt)
                     .map_err(located)?,
             }
+        }
+        if let Some((pos, _)) = init.code.last() {
+            init.leave(*pos, 0);
         }
         // Dependencies are already staged, and all local declarations (including
         // forward references) now have stable slots. Do not resolve missing names
@@ -1841,6 +2116,10 @@ impl Vm {
                         ));
                     }
                     site.target = if let Some((id, original)) = visible_imports.get(&site.name) {
+                        if let Some(f) = self.modules[*id].builtin(original) {
+                            *op = Op::Builtin(f, site.argc, site.named.is_some());
+                            continue;
+                        }
                         self.modules[*id]
                             .functions
                             .get(original)
@@ -1886,6 +2165,26 @@ impl Vm {
         echo: bool,
         out: &mut impl Write,
     ) -> ModuleResult<()> {
+        self.process_graph(graph, echo, Some(out), None)
+    }
+
+    // Checking uses a fresh VM for the ordinary front-end validations, but
+    // never enters a module initializer or the execution loop.
+    pub(crate) fn process_graph(
+        &mut self,
+        mut graph: ModuleGraph,
+        echo: bool,
+        out: Option<&mut impl Write>,
+        safety: Option<&mut crate::safety::Analysis>,
+    ) -> ModuleResult<()> {
+        let mut linked = if let Some(pass) = safety {
+            // The checked CLI paths always start with a fresh file VM.
+            let classes = inheritance::link_all(&mut graph)?;
+            pass.analyze(&graph)?;
+            Some(classes.into_iter())
+        } else {
+            None
+        };
         // Link and compile every new module and the entry before running any
         // initializer. Nothing staged is visible to the session on failure.
         let start = self.modules.len();
@@ -1896,7 +2195,12 @@ impl Vm {
         for (i, module) in graph.modules.into_iter().enumerate() {
             let path = module.path.clone();
             let has_imports = !module.imports.is_empty();
-            let prepared = match self.prepare(module, &staged, echo && i + 1 == count) {
+            let prepared = match self.prepare(
+                module,
+                &staged,
+                echo && i + 1 == count,
+                linked.as_mut().and_then(Iterator::next),
+            ) {
                 Ok(prepared) => prepared,
                 Err(err) => {
                     self.truncate_modules(start);
@@ -1913,6 +2217,10 @@ impl Vm {
                 session = Some((prepared, has_imports));
             }
         }
+        let Some(out) = out else {
+            self.truncate_modules(start);
+            return Ok(());
+        };
         for (id, (path, init)) in (start..).zip(files) {
             // Keep completed dependencies, but not the failed module or
             // any of the not-yet-initialized modules after it.
@@ -1973,7 +2281,7 @@ impl Vm {
         let previous_globals = self.globals[SESSION].len();
         scope.global_slots.extend(namespace.global_slots);
         self.globals[SESSION].extend(globals);
-        self.run(SESSION, &init, out, |vm| {
+        let result = self.run(SESSION, &init, out, |vm| {
             let scope = &mut vm.modules[SESSION];
             let globals = &mut vm.globals[SESSION];
             if has_imports {
@@ -1995,7 +2303,14 @@ impl Vm {
                 globals.pop();
             }
             scope.global_slots.retain(|_, slot| *slot < globals.len());
-        })
+        });
+        // Match runtime declaration visibility: an import transaction rolls
+        // back its entire namespace; a plain submission keeps its functions
+        // even if a later statement fails. Keep their summaries in lockstep.
+        if result.is_ok() || !has_imports {
+            self.modules[SESSION].loans.extend(namespace.loans);
+        }
+        result
     }
 
     pub fn execute_submission(
@@ -2006,9 +2321,13 @@ impl Vm {
         echo: bool,
         out: &mut impl Write,
     ) -> ModuleResult<()> {
-        let graph = ModuleGraph::from_program(program, source, base, |path| {
-            self.loaded.contains_key(path)
-        })?;
+        let graph = ModuleGraph::from_program(
+            program,
+            source,
+            base,
+            Some(&self.modules[SESSION].loans),
+            |path| self.loaded.get(path).map(|&id| &self.modules[id].loans),
+        )?;
         self.execute_graph(graph, echo, out)
     }
 
@@ -2268,6 +2587,50 @@ print(row.push(7),child.rows)
         );
         assert_eq!(err.error.pos.to_string(), "2:10");
         assert_eq!(err.error.message, "unknown variable 'missing'");
+    }
+
+    #[test]
+    fn cached_worker_helpers_keep_their_private_callees_after_file_replacement() {
+        let dir = Fixture::new();
+        dir.write(
+            "lib.jx",
+            "print('loaded'); export fn adjust(x:i32):i32=>hidden(x)+1\nfn hidden(x:i32):i32=>x+7",
+        );
+        let mut vm = Vm::default();
+        let mut out = Vec::new();
+        let mut line = |s| submit(&mut vm, &dir, s, &mut out);
+        line("import {adjust} from './lib'").unwrap();
+        dir.write("lib.jx", "export fn adjust(x:i32):i32=>x-99");
+        line("import {adjust as again} from './lib.jx'").unwrap();
+        line("import {slot,submit,startMap,resultBuffer} from 'std.task'").unwrap();
+        line("import {buffer,borrowRead,read} from 'std.resource'").unwrap();
+        line("fn hidden(x:i32):i32=>x+100").unwrap();
+        line("fn both(x:i32):i32{const y=adjust(x);return again(y)}").unwrap();
+        line("const q=slot();const t=submit(q,buffer(1))").unwrap();
+        line("parallel { const w=startMap(q,both); print(both(0),read(borrowRead(resultBuffer(w)),0)) }").unwrap();
+        assert_eq!(out, b"loaded\n16 16\n");
+    }
+
+    #[test]
+    fn cached_borrow_effects_match_initialized_code_even_after_file_replacement() {
+        let dir = Fixture::new();
+        dir.write(
+            "lib.jx",
+            "print('loaded')\nexport fn at(a)=>&a[0]\nexport fn bump(p){raw p[0]++;}",
+        );
+        let mut vm = Vm::default();
+        let mut out = Vec::new();
+        let mut line = |s| submit(&mut vm, &dir, s, &mut out);
+        line("import {at} from './lib'").unwrap();
+        dir.write(
+            "lib.jx",
+            "export fn at(a)=>&a[1]\nexport fn bump(p)=>raw p[0]",
+        );
+        line("import {at as first,bump} from './lib.jx'").unwrap();
+        let err = line("{const a:i32[]=[1,2];const p=first(a);print(a[0]);bump(p);}").unwrap_err();
+        assert!(err.error.message.contains("borrow conflict"));
+        line("{const a:i32[]=[1,2];const p=first(a);bump(p);print(a);}").unwrap();
+        assert_eq!(out, b"loaded\n[2, 2]\n");
     }
 
     #[test]

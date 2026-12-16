@@ -1,0 +1,11 @@
+import { min, max, isEven, isOdd } from "std.math"
+import { isAscii, toUpper, toLower, codeAt, fromCode } from "std.ascii"
+
+fn clamp(value, low, high) => min(max(value, low), high)
+print(clamp(120, 0, 100), isEven(42), isOdd(-3))
+
+const label = "Jx-42"
+if isAscii(label) {
+    print(toUpper(label), toLower(label), codeAt(label, 0), fromCode(88))
+}
+print(isAscii("中文"))

@@ -1,0 +1,54 @@
+// Four independent channels, each transformed and then scanned in place.
+import { buffer, borrowWrite, borrowRead, read, write, release, close } from "std.resource"
+import { slot, submit, planMap, afterEither, afterBoth, after, setDeadline, runPlan, joinFor, resultBuffer, startScan } from "std.task"
+
+fn score(x: i32): i32 {
+    if x < 0 { return 0 }
+    return 2 * x + 1
+}
+
+fn prepare(q, channel: i32) {
+    const b = buffer(4096)
+    const w = borrowWrite(b)
+    for i in 0..4096 {
+        write(w, i, (i + channel * 11) % 61 - 9)
+    }
+    release(w)
+    submit(q, b)
+    return planMap(q, score)
+}
+
+fn scan(q, work) {
+    const b = resultBuffer(work)
+    defer close(b)
+    submit(q, b)
+    return startScan(q)
+}
+
+const q = slot()
+let total = 0
+let digest = 0
+parallel all {
+    setDeadline(60000)
+    const a = prepare(q, 0)
+    const b = prepare(q, 1)
+    const c = prepare(q, 2)
+    const d = prepare(q, 3)
+    afterEither(a, b, c)
+    after(b, a)
+    afterBoth(d, a, b)
+    runPlan()
+    joinFor(d, 30000)
+    const scans = [scan(q, a), scan(q, b), scan(q, c), scan(q, d)]
+    for job in scans {
+        const sums = resultBuffer(job)
+        defer close(sums)
+        const r = borrowRead(sums)
+        defer release(r)
+        total += read(r, 4095)
+        for i in 0..4096 {
+            digest = (31 * digest + read(r, i)) % 1000003
+        }
+    }
+}
+print(total, digest)

@@ -1,0 +1,7 @@
+export struct Dock { shipped: i32 }
+
+export fn counter(d: Dock) => &d.shipped
+export fn bin(stock: [i32; 4], i: i32) => &stock[i]
+export fn take(p, n: i32) { raw p[0] -= n }
+export fn put(p, n: i32) { raw p[0] += n }
+export fn read(p) => raw p[0]

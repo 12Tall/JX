@@ -71,7 +71,15 @@ fn jx_type(ty: &Type, names: &TypeNames<'_>) -> Option<String> {
         Type::DynArray(elem) => format!("{}[]", jx_type(elem, names)?),
         // An inaccessible name might refer to a different type in the entry.
         Type::Struct(id) => names.get(&poly::layout(*id))?.to_string(),
-        Type::Dynamic | Type::Number | Type::Named(_) => return None,
+        Type::Dynamic
+        | Type::Number
+        | Type::Buffer
+        | Type::Lease
+        | Type::TaskSlot
+        | Type::Ticket
+        | Type::Work
+        | Type::Kernel
+        | Type::Named(_) => return None,
     })
 }
 
@@ -89,7 +97,10 @@ fn signature_hint(
     sig: &Signature,
     names: &TypeNames<'_>,
 ) -> Option<String> {
-    if !base.inferred_result && !decl.params.iter().any(|p| p.ty == Type::Dynamic) {
+    // The private value helper's signature is not the source borrow contract.
+    if decl.name.ends_with("#borrow")
+        || (!base.inferred_result && !decl.params.iter().any(|p| p.ty == Type::Dynamic))
+    {
         return None;
     }
     let (prefix, skip) = if base.method_of.is_some() {
@@ -180,10 +191,13 @@ mod tests {
     }
 
     fn source_hints(source: &str) -> ModuleResult<Vec<(Pos, String)>> {
-        let graph =
-            ModuleGraph::from_program(parse(source).unwrap(), "entry.jx", Path::new(""), |_| {
-                false
-            })?;
+        let graph = ModuleGraph::from_program(
+            parse(source).unwrap(),
+            "entry.jx",
+            Path::new(""),
+            None,
+            |_| None,
+        )?;
         linked_hints(graph)
     }
 
@@ -272,6 +286,8 @@ mod tests {
             source: source.into(),
             imports: Vec::new(),
             exports: program.exports,
+            loans: Default::default(),
+            builtins: &[],
             parents: program.parents,
             components: program.components,
             interfaces: program.interfaces,

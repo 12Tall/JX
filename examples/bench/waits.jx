@@ -1,0 +1,45 @@
+// Four independent frames. C can satisfy the choice even while B needs A.
+import { buffer, borrowRead, borrowWrite, read, write, release, close } from "std.resource"
+import { slot, submit, planMap, after, afterBoth, afterEither, runPlan, resultBuffer } from "std.task"
+
+fn normalize(x: i32): i32 {
+    const distance = x - 128
+    return distance * distance
+}
+
+fn prepare(q, channel: i32) {
+    const b = buffer(4096)
+    const w = borrowWrite(b)
+    for i in 0..4096 {
+        write(w, i, (13 * i + channel * 79) % 257)
+    }
+    release(w)
+    submit(q, b)
+    return planMap(q, normalize)
+}
+
+const q = slot()
+let total = 0
+let digest = 0
+parallel {
+    const a = prepare(q, 0)
+    const b = prepare(q, 1)
+    const c = prepare(q, 2)
+    const d = prepare(q, 3)
+    afterEither(a, b, c)
+    after(b, a)
+    afterBoth(d, a, b)
+    runPlan()
+    for job in [d, a, b, c] {
+        const frame = resultBuffer(job)
+        defer close(frame)
+        const r = borrowRead(frame)
+        defer release(r)
+        for i in 0..4096 {
+            const v = read(r, i)
+            total += v
+            digest = (digest * 17 + v) % 1000003
+        }
+    }
+}
+print(total, digest)

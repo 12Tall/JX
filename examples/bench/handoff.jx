@@ -1,0 +1,39 @@
+// Retry the second delivery only after the first has been claimed.
+import { slot, submit, cancel, status, receive, shutdown } from "std.task"
+import { buffer, borrowWrite, borrowRead, write, read, close } from "std.resource"
+
+fn packet(value: i32) {
+    const b = buffer(1)
+    write(borrowWrite(b), 0, value)
+    return b
+}
+
+fn take(q): i32 {
+    const b = receive(q)
+    defer close(b)
+    return read(borrowRead(b), 0)
+}
+
+const q = slot()
+defer shutdown(q)
+let received = 0
+let cancelled = 0
+let full = 0
+let digest = 0
+for n in 0..8192 {
+    const t = submit(q, packet((n * 17 + 9) % 997))
+    const second = packet((n * 29 + 5) % 991)
+    const attempt = submit(q, second)
+    if status(attempt) == "full" { full++ }
+    if n % 3 == 0 {
+        if cancel(t) { cancelled++ }
+    } else {
+        digest = (digest * 37 + take(q)) % 1000003
+        received++
+    }
+    const retry = submit(q, second)
+    if cancel(t) { cancelled++ }
+    digest = (digest * 37 + take(q)) % 1000003
+    if status(retry) == "received" { received++ }
+}
+print(received, cancelled, full, digest)

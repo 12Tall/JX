@@ -1,0 +1,12 @@
+fn total(counts: i32[]): i32 {
+    let sum = 0
+    for count in counts {
+        sum += count
+    }
+    return sum
+}
+
+const stock: i32[] = [4, 8, 3]
+const shelf = stock
+shelf[1] += 2
+print("stock", stock, "total", total(stock))

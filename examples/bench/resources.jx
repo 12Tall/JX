@@ -1,0 +1,29 @@
+// A producer publishes a pair. Readers can drain it after admission closes.
+import { buffer, borrowRead, borrowWrite, read, write, release, close, tryClose, state } from 'std.resource'
+
+fn consume(b, n: i32): i32 {
+    {
+        const w = borrowWrite(b)
+        defer release(w)
+        write(w, 0, (n * 17 + 5) % 997)
+        write(w, 1, (n * 31 + 3) % 991)
+    }
+    const a = borrowRead(b)
+    defer release(a)
+    if tryClose(b) { return -1 }
+    const c = borrowRead(b)
+    defer release(c)
+    if close(b) { return -1 }
+    if state(b) != "closing" { return -1 }
+    return read(a, 0) * 3 + read(c, 1) * 7
+}
+
+let closed = 0
+let digest = 0
+for n in 0..8192 {
+    const b = buffer(2)
+    const score = consume(b, n)
+    if state(b) == "closed" { closed++ }
+    digest = (digest * 37 + score) % 1000003
+}
+print(closed, digest)

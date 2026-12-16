@@ -1,0 +1,20 @@
+import { Dock as Port, counter, bin, take, put as credit, read } from './slots'
+
+fn ship(port: Port, stock: [i32; 4], i: i32, requested: i32): i32 {
+    const available = bin(stock, i)
+    const shipped = counter(port)
+    const count = read(available) < requested ? read(available) : requested
+    take(available, count)
+    credit(shipped, count)
+    return read(available) + read(shipped)
+}
+
+const east = Port { shipped: 0 }
+const west = Port { shipped: 0 }
+const stock: [i32; 4] = [12000, 16000, 20000, 24000]
+let checksum = 0
+for i in 0..16384 {
+    const result = ship(i % 5 < 2 ? east : west, stock, i % 4, 1 + i % 9)
+    checksum = (checksum * 31 + result) % 1000003
+}
+print(east.shipped, west.shipped, stock[0], stock[1], stock[2], stock[3], checksum)

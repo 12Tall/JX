@@ -1,0 +1,12 @@
+[package]
+name = "jx-concurrency-probe"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.88"
+publish = false
+
+# Standalone experiment. No build or runtime dependency from JX.
+[workspace]
+
+[lints.rust]
+unsafe_code = "forbid"

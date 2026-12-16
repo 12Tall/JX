@@ -18,7 +18,7 @@ class WorkloadTests(unittest.TestCase):
 
     def test_manifest_and_public_report(self):
         cases = benchmark.CASES
-        self.assertEqual(len(cases), 20)
+        self.assertEqual(len(cases), 35)
         self.assertEqual(len({c.source for c in cases}), len(cases))
         for c in cases:
             self.assertTrue(c.features and c.expected.endswith('\n'))
@@ -37,6 +37,193 @@ class WorkloadTests(unittest.TestCase):
             row, = (r for r in rows if r.startswith(f'| {c.label} |'))
             self.assertEqual(row.count('—'), 0 if c.aot else 3)
             self.assertEqual(row.count('|'), 8)
+
+    def test_audit_by_closed_form_prefix(self):
+        # Each complete period contributes the first 52 odd numbers.
+        # Difference of prefixes gives any rotated interval without
+        # materializing either stage of the JX computation.
+        def prefix(length):
+            periods, remainder = divmod(length, 61)
+            return periods * 52**2 + max(0, remainder - 9)**2
+
+        total = digest = 0
+        for start in (0, 11, 22, 33):
+            base = prefix(start)
+            total += prefix(start + 4096) - base
+            for end in range(start + 1, start + 4097):
+                digest = (31 * digest + prefix(end) - base) % 1000003
+        self.assertEqual(self.expected('audit.jx'), f'{total} {digest}\n')
+
+    def test_waits_by_rotated_square_period(self):
+        # Every channel visits the same 257 squared distances in a
+        # different rotation. Results are read in D, A, B, C order.
+        squares = [((i * 13) % 257 - 128) ** 2 for i in range(257)]
+        frames = []
+        for channel in (3, 0, 1, 2):
+            start = channel * 79 * pow(13, -1, 257) % 257
+            frames.extend((squares * 17)[start:start + 4096])
+        digest = sum(v * pow(17, i, 1000003)
+                     for i, v in enumerate(reversed(frames))) % 1000003
+        self.assertEqual(self.expected('waits.jx'), f'{sum(frames)} {digest}\n')
+
+    def test_kernels_by_sensor_residue_table(self):
+        # Work in raw residues instead of invoking the three JX helpers.
+        # Missing: r < 24. Dead band: |r - 515| < 20.
+        table = [0 if r < 24 or 496 <= r <= 534 else min(1000, 3*abs(r-515) + 7)
+                 for r in range(1009)]
+        values = [table[(37*i + offset) % 1009]
+                  for offset in (0, 83) for i in range(8192)]
+        mod = 1000003
+        digest = sum(v * pow(31, i, mod) for i, v in enumerate(reversed(values))) % mod
+        self.assertEqual(self.expected('kernels.jx'),
+                         f'{values.count(0)} {values.count(1000)} {sum(values)} {digest}\n')
+
+    def test_deadline_by_periodic_prefixes(self):
+        # Period 31 permits a closed-form prefix for every index. Neither
+        # timer scheduling nor the number of polls is part of the answer.
+        period = [(19*i + 7) % 31 for i in range(31)]
+        cycle = sum(period)
+        prefixes = [(n // 31) * cycle + sum(period[:n % 31])
+                    for n in range(1, 8193)]
+        projected = [2*period[i % 31] + 1 for i in range(8192)]
+        values = prefixes + projected
+        mod = 1000003
+        digest = sum(v * pow(31, i, mod) for i, v in enumerate(reversed(values))) % mod
+        self.assertEqual(self.expected('deadline.jx'), f'{sum(values)} {digest}\n')
+
+    def test_parallel_by_independent_weighted_rows(self):
+        # Compute each row by its mathematical definition, then weight
+        # positions directly rather than folding a running hash.
+        transforms = (lambda x: sorted((-250, x, 250))[1], lambda x: x**2,
+                      lambda x: 13 + 7*x, abs)
+        rows = [[f((37*i + 17*k) % 1009 - 504) for i in range(8192)]
+                for k, f in enumerate(transforms)]
+        total = sum(map(sum, rows))
+        mod = 1000003
+        digest = sum(x * pow(31, (3-k)*8192 + 8191-i, mod)
+                     for k, row in enumerate(rows) for i, x in enumerate(row)) % mod
+        self.assertEqual(self.expected('parallel.jx'), f'{total} {digest}\n')
+
+    def test_workers_by_weighted_differences(self):
+        # One input contributes to every remaining prefix of its row. Sum
+        # the corresponding polynomial weights backwards, without scanning
+        # the data in place or creating any threads or handles.
+        mod = 1000003
+        digest = total = 0
+        power = 1
+        for k in reversed(range(4)):
+            weight = 0
+            for i in reversed(range(8192)):
+                weight = (weight + power) % mod
+                power = power * 31 % mod
+                delta = (i * 17 + k * 13) % 97 - 46
+                total += delta
+                digest = (digest + delta * weight) % mod
+        self.assertEqual(self.expected('workers.jx'), f'{total} {digest}\n')
+
+    def test_handoff_by_filtered_delivery_stream(self):
+        # Each second packet eventually arrives. Skip cancelled first packets
+        # and evaluate the digest as a polynomial over the filtered stream.
+        batches, modulus = 8192, 1000003
+        stream = [(17*n + 9) % 997 if k == 0 else (29*n + 5) % 991
+                  for n in range(batches) for k in range(2) if k or n % 3]
+        score = sum(v * pow(37, i, modulus) for i, v in enumerate(reversed(stream)))
+        self.assertEqual(self.expected('handoff.jx'),
+                         f'{len(stream)} {2*batches-len(stream)} {batches} {score % modulus}\n')
+
+    def test_ownership_by_per_slot_prefix_sums(self):
+        # Derive four independent histories, then weight each observation by
+        # its position in the digest. No handles or handoffs in the oracle.
+        steps, modulus = 16384, 1000003
+        histories = [list(accumulate((13*n + 7) % 251 for n in range(i, steps, 4)))
+                     for i in range(4)]
+        digest = sum(score * pow(17, steps-1-4*k-i, modulus)
+                     for i, history in enumerate(histories) for k, score in enumerate(history))
+        final = ' '.join(str(history[-1]) for history in histories)
+        self.assertEqual(self.expected('ownership.jx'), f'{steps} {final} {digest % modulus}\n')
+
+    def test_resources_by_independent_column_checksums(self):
+        # No mutable storage or lease model: weight each column separately.
+        batches, modulus = 8192, 1000003
+        def column(step, offset, period):
+            return sum(((step*i + offset) % period) * pow(37, batches-1-i, modulus)
+                       for i in range(batches))
+        total = 3 * column(17, 5, 997) + 7 * column(31, 3, 991)
+        self.assertEqual(self.expected('resources.jx'), f'{batches} {total % modulus}\n')
+
+    def test_cleanup_by_restored_slot_order(self):
+        # With LIFO cleanup the pool must start every batch as [3, 5, 7].
+        batches, modulus = 16384, 1000003
+        total = sum((7*n + 5 if n % 5 else 7 + n) * pow(31, batches-1-n, modulus)
+                    for n in range(batches))
+        self.assertEqual(self.expected('cleanup.jx'), f'3 3 5 7 {total % modulus}\n')
+
+    def test_ranges_by_rotated_vectors(self):
+        # No shared backing array: rotate an immutable snapshot each turn.
+        current = (2, 3, 5, 7, 11, 13, 17, 19)
+        totals = []
+        for step in range(8192):
+            previous = current
+            neighbors = previous[1:] + previous[:1]
+            current = tuple((3*x + y + step) % 65521 for x, y in zip(previous, neighbors))
+            totals.append(sum(current))
+        modulus = 1000003
+        digest = sum(v * pow(31, i, modulus) for i, v in enumerate(reversed(totals)))
+        answer = (current[0], current[-1], previous[0], previous[-1], digest % modulus)
+        self.assertEqual(self.expected('ranges.jx'), ' '.join(map(str, answer)) + '\n')
+
+    def test_dispatch_by_capped_demand_prefixes(self):
+        # Reconstruct each bin independently, then group actual deliveries by port.
+        n, modulus = 16384, 1000003
+        remaining, shipped = [0] * n, [0] * n
+        for bin_id, capacity in enumerate((12000, 16000, 20000, 24000)):
+            times = range(bin_id, n, 4)
+            demand = accumulate(1 + i % 9 for i in times)
+            totals = [0] + [min(capacity, count) for count in demand]
+            for i, (before, after) in zip(times, pairwise(totals)):
+                remaining[i], shipped[i] = capacity - after, after - before
+        ports, checksum = [], 0
+        for east in (True, False):
+            times = [i for i in range(n) if (i % 5 < 2) == east]
+            totals = list(accumulate(shipped[i] for i in times))
+            ports.append(totals[-1])
+            for i, total in zip(times, totals):
+                checksum += (remaining[i] + total) * pow(31, n - i - 1, modulus)
+        self.assertEqual(sum(ports) + sum(remaining[-4:]), 72000)
+        result = [*ports, *remaining[-4:], checksum % modulus]
+        self.assertEqual(self.expected('dispatch/main.jx'), ' '.join(map(str, result)) + '\n')
+
+    def test_readings_by_separate_meter_prefixes(self):
+        n, modulus = 16384, 1000003
+        final, checksum = [], 0
+        for primary in (True, False):
+            times = [i for i in range(n) if (i % 3 == 0) == primary]
+            samples = [(17*i + 3) % 101 * (2*(i % 4) + 1) for i in times]
+            for count, (i, total) in enumerate(zip(times, accumulate(samples)), 1):
+                checksum += (count + total) * pow(31, n - 1 - i, modulus)
+            final.extend([len(times), sum(samples)])
+        final.append(checksum % modulus)
+        self.assertEqual(self.expected('readings.jx'), ' '.join(map(str, final)) + '\n')
+
+    def test_transfers_by_per_bin_prefix_sums(self):
+        # Reconstruct each bin independently, rather than updating two
+        # references in place. Check the sum for every transfer, not only at exit.
+        pairs = [0] * 32768
+        final = []
+        for slot in range(8):
+            balance = 100000
+            for i in range(len(pairs)):
+                debit = (5*i + 3) % 8
+                credit = (5*i + 4 + i % 7) % 8
+                if slot in (debit, credit):
+                    balance += (1 + i % 13) * (1 if slot == credit else -1)
+                    pairs[i] += balance
+            final.append(balance)
+        modulus = 1000003
+        checksum = sum(v * pow(31, i, modulus) for i, v in enumerate(reversed(pairs))) % modulus
+        self.assertEqual(sum(final), 800000)
+        self.assertEqual(self.expected('loans.jx'),
+                         f'{final[0]} {final[3]} {final[7]} {sum(final)} {checksum}\n')
 
     def test_inference_manifest(self):
         self.assertEqual(benchmark.CASES[14].source, 'bench/inference.jx')
@@ -209,6 +396,30 @@ class WorkloadTests(unittest.TestCase):
                 digest += (bill + distance) * pow(31, rounds - 1 - n, modulus)
         rows.append(f'{cents} {depot_remainder} {digest % modulus}')
         self.assertEqual(self.expected('fleet.jx'), '\n'.join(rows) + '\n')
+
+    def test_ascii_manifest(self):
+        case = benchmark.CASES[20]
+        self.assertEqual(case.source, 'bench/ascii.jx')
+        self.assertEqual(case.node, 'node/ascii.js')
+        self.assertTrue(case.aot)
+
+    def test_ascii_by_canonical_fields_and_absolute_differences(self):
+        rounds, modulus = 8192, 1000003
+        # Generate only valid records from the fixture rule, directly in canonical
+        # form. No mixed-case strings or positional channel decoding are needed.
+        rows = [('x-temp' if n % 3 == 0 else 'x-flow', (5*n + 3) % 8,
+                 (37*n + 11) % 1009 - 504, (53*n + 23) % 997 - 498)
+                for n in range(rounds) if n % 17]
+        spans = [sum(abs(a - b) for _, c, a, b in rows if c % 2 == parity)
+                 for parity in (0, 1)]
+        readings = [value for _, _, a, b in rows for value in (a, b)]
+        field_ids = {'x-temp': 116, 'x-flow': 102}
+        digest = sum((17 * field_ids[field] + c + abs(a - b)) * pow(31, k, modulus)
+                     for k, (field, c, a, b) in enumerate(reversed(rows))) % modulus
+        field, c, _, _ = rows[-1]
+        last = f'{field}:{"ABCDEFGH"[c]}'
+        summary = (len(rows), rounds - len(rows), min(readings), max(readings), *spans, digest)
+        self.assertEqual(self.expected('ascii.jx'), last + ' ' + ' '.join(map(str, summary)) + '\n')
 
     def test_packets_unsigned_reference(self):
         mask = 2**32 - 1

@@ -1,0 +1,22 @@
+// Each round reads one half of the array and writes the other half.
+fn sweep(data: [i32; 16], src: i32, dst: i32, round: i32): i32 {
+    const input = &data[src..src + 8]
+    const output = &data[dst..dst + 8]
+    let sum = 0
+    for i in 0..input.length {
+        const next = (i + 1) % input.length
+        const value = (3 * raw input[i] + raw input[next] + round) % 65521
+        raw output[i] = value
+        sum += value
+    }
+    return sum
+}
+
+const data: [i32; 16] = [2, 3, 5, 7, 11, 13, 17, 19, 0, 0, 0, 0, 0, 0, 0, 0]
+let checksum = 0
+for round in 0..8192 {
+    const src = (round % 2) * 8
+    const sum = sweep(data, src, 8 - src, round)
+    checksum = (31 * checksum + sum) % 1000003
+}
+print(data[0], data[7], data[8], data[15], checksum)

@@ -1,0 +1,22 @@
+import { buffer, borrowWrite, borrowRead, read, write, release, transfer, tryTransfer, close, state } from "std.resource"
+
+fn publish(b) {
+    defer close(b) // Captures the old handle, not its successor.
+    {
+        const w = borrowWrite(b)
+        defer release(w)
+        write(w, 0, 42)
+        const attempt = tryTransfer(b)
+        print(attempt == b, state(b)) // true open
+    }
+    return transfer(b)
+}
+
+const original = buffer(1)
+const alias = original
+const received = publish(original)
+defer close(received)
+print(state(alias), close(alias), state(received)) // transferred false open
+const reader = borrowRead(received)
+defer release(reader)
+print(read(reader, 0)) // 42

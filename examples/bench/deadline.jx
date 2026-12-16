@@ -1,0 +1,40 @@
+// One shared group budget. Timeouts are never used as evidence of completion.
+import { buffer, borrowRead, borrowWrite, read, write, release, close } from "std.resource"
+import { slot, submit, startMap, startScan, setDeadline, joinFor, join, resultBuffer } from "std.task"
+
+fn adjust(x: i32): i32 => x * 2 + 1
+fn prepare(q) {
+    const b = buffer(8192)
+    const writer = borrowWrite(b)
+    for i in 0..8192 {
+        write(writer, i, (i * 19 + 7) % 31)
+    }
+    release(writer)
+    return submit(q, b)
+}
+
+const q = slot()
+parallel all {
+    setDeadline(60000)
+    prepare(q)
+    const sums = startScan(q)
+    prepare(q)
+    const values = startMap(q, adjust)
+    let digest = 0
+    let total = 0
+    for job in [sums, values] {
+        if joinFor(job, 1000) == "timeout" {
+            join(job)
+        }
+        const b = resultBuffer(job)
+        defer close(b)
+        const r = borrowRead(b)
+        defer release(r)
+        for i in 0..8192 {
+            const v = read(r, i)
+            total = total + v
+            digest = (digest * 31 + v) % 1000003
+        }
+    }
+    print(total, digest)
+}

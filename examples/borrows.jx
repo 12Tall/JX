@@ -1,0 +1,19 @@
+fn swap(values: i32[], i: i32, j: i32): i32 {
+    const left = &values[i]
+    const right = &values[j]
+    const saved: i32 = raw left[0]
+    raw left[0] = raw right[0]
+    raw right[0] = saved
+    // The last access through either borrow is above this line.
+    return values.push(42)
+}
+
+fn increment(x: i32): i32 {
+    let value = x
+    const p = &value
+    raw p[0]++
+    return value
+}
+
+const values: i32[] = [7, 11]
+print(swap(values, 0, 1), values, increment(41))

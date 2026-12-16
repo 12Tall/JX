@@ -1,0 +1,34 @@
+import { buffer, borrowRead, borrowWrite, read, write, release, close } from "std.resource"
+import { slot, submit, startMap, joined, resultBuffer } from "std.task"
+
+fn magnitude(x: i32): i32 => x < 0 ? -x : x
+fn adjust(x: i32): i32 => x * 3 + 1
+
+fn packet() {
+    const b = buffer(3)
+    const w = borrowWrite(b)
+    defer release(w)
+    write(w, 0, -4)
+    write(w, 1, 0)
+    write(w, 2, 7)
+    return b
+}
+
+fn launch() {
+    const q = slot()
+    parallel {
+        submit(q, packet())
+        const a = startMap(q, magnitude)
+        submit(q, packet())
+        const b = startMap(q, adjust)
+        return [a, b]
+    }
+}
+
+for job in launch() {
+    const owner = resultBuffer(job)
+    defer close(owner)
+    const r = borrowRead(owner)
+    defer release(r)
+    print(joined(job), read(r, 0), read(r, 1), read(r, 2))
+}

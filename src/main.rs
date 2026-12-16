@@ -4,7 +4,9 @@ mod lexer;
 mod module;
 mod native;
 mod repl;
+mod safety;
 mod scope;
+mod stdlib;
 mod syntax;
 mod update;
 mod value;
@@ -20,6 +22,8 @@ use vm::Vm;
 const USAGE: &str = "JX — Linux x86-64 MVP
   jx [repl]                       interactive JX, .exit to quit
   jx [run] FILE                   run a .jx source file
+  jx check FILE [--explain]      inspect container aliases without executing
+  jx run FILE --check-safety     check before running; also available on build
   jx -e SOURCE                    evaluate JX source
   jx build FILE -o OUT [--aot=strict]  compile a static .jx subset (rustc + musl)
   jx fmt FILE [--write] [--interactive] [--fix] [--types] [--migrate] [--all]
@@ -36,7 +40,7 @@ _jx() {
     COMPREPLY=()
 
     if (( COMP_CWORD == 1 )); then
-        words='repl run build fmt update completions -e --help -h --version -V'
+        words='repl run build check fmt update completions -e --help -h --version -V'
         files=source
     else
         case "${COMP_WORDS[1]}" in
@@ -50,12 +54,15 @@ _jx() {
                     words=strict
                     cur=${cur#=}
                 else
-                    words='--aot=strict -o'
+                    words='--aot=strict --check-safety -o'
                     if (( COMP_CWORD == 2 )); then files=source; fi
                 fi
                 ;;
-            run)
-                if (( COMP_CWORD == 2 )); then files=source; fi
+            run|check)
+                if (( COMP_CWORD == 2 )); then files=source
+                elif (( COMP_CWORD == 3 )); then
+                    if [[ ${COMP_WORDS[1]} == check ]]; then words=--explain; else words=--check-safety; fi
+                fi
                 ;;
             fmt)
                 words='--write --interactive --fix --types --migrate --all --help'
@@ -100,9 +107,11 @@ fn build(args: &[String]) -> Result<(), String> {
     let mut args = args.iter();
     let path = args.next().ok_or(USAGE)?;
     let mut output = None;
+    let mut check = false;
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--aot=strict" => {}
+            "--check-safety" if !check => check = true,
             "-o" if output.is_none() => {
                 output = Some(args.next().ok_or("missing output path after -o")?)
             }
@@ -113,6 +122,11 @@ fn build(args: &[String]) -> Result<(), String> {
     let graph = ModuleGraph::from_file(Path::new(path)).map_err(|e| e.to_string())?;
     let mut graph = graph;
     inheritance::link_graph(&mut graph).map_err(|e| e.to_string())?;
+    if check {
+        safety::Analysis::new(false)
+            .analyze(&graph)
+            .map_err(|e| e.to_string())?;
+    }
     let code = native::generate(&graph).map_err(|e| e.to_string())?;
     native::build(&code, Path::new(output)).map_err(|e| format!("{output}: {e}"))
 }
@@ -143,6 +157,18 @@ fn cli(args: &[String]) -> Result<(), String> {
             Ok(())
         }
         Some("build") => build(&args[1..]),
+        Some("check") => safety::check(&args[1..]),
+        Some("run") if args.len() == 3 && args[2] == "--check-safety" => {
+            let graph = ModuleGraph::from_file(Path::new(&args[1])).map_err(|e| e.to_string())?;
+            Vm::default()
+                .process_graph(
+                    graph,
+                    false,
+                    Some(&mut io::stdout().lock()),
+                    Some(&mut safety::Analysis::new(false)),
+                )
+                .map_err(|e| e.to_string())
+        }
         Some("fmt") => formatter::run(&args[1..]),
         Some("update") => update::run(&args[1..]),
         Some("completions") => completions(&args[1..]),

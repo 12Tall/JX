@@ -1,0 +1,36 @@
+// Four independent inclusive prefix sums. Check every returned cell in launch order.
+import { buffer, borrowWrite, borrowRead, write, read, release, close } from "std.resource"
+import { slot, submit, startScan, resultBuffer } from "std.task"
+
+fn prepare(q, k: i32) {
+    const b = buffer(8192)
+    const w = borrowWrite(b)
+    for i in 0..8192 {
+        write(w, i, (i * 17 + k * 13) % 97 - 46)
+    }
+    release(w)
+    submit(q, b)
+    return startScan(q)
+}
+
+fn compute() {
+    const q = slot()
+    parallel all {
+        return [prepare(q, 0), prepare(q, 1), prepare(q, 2), prepare(q, 3)]
+    }
+}
+
+const jobs = compute()
+let total = 0
+let digest = 0
+for job in jobs {
+    const b = resultBuffer(job)
+    defer close(b)
+    const r = borrowRead(b)
+    defer release(r)
+    for i in 0..8192 {
+        digest = (digest * 31 + 1000003 + read(r, i)) % 1000003
+    }
+    total = total + read(r, 8191)
+}
+print(total, digest)

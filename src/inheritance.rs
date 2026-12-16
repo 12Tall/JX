@@ -131,14 +131,25 @@ impl Names<'_> {
 }
 
 pub fn link_graph(graph: &mut ModuleGraph) -> ModuleResult<()> {
+    link_all(graph).map(drop)
+}
+
+// Checked file execution borrows the complete linked graph for analysis
+// before the VM consumes its AST. Keep the corresponding namespaces so the
+// VM does not expand constructors or install interface bridges twice.
+pub(crate) fn link_all(graph: &mut ModuleGraph) -> ModuleResult<Vec<Classes>> {
     let mut loaded = HashMap::new();
+    let mut indexed = Vec::with_capacity(graph.modules.len());
     for module in &mut graph.modules {
-        let classes = link(module, None, false, |path| loaded.get(path))?;
+        let classes = link(module, None, false, |path| {
+            loaded.get(path).map(|&i| &indexed[i])
+        })?;
         if let Some(path) = &module.path {
-            loaded.insert(path.clone(), classes);
+            loaded.insert(path.clone(), indexed.len());
         }
+        indexed.push(classes);
     }
-    Ok(())
+    Ok(indexed)
 }
 
 pub fn link<'a>(

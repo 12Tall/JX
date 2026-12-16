@@ -1,0 +1,21 @@
+import { buffer, borrowWrite, borrowRead, read, write, release, close, state } from "std.resource"
+import { slot, submit, pending, receive, cancel, status, shutdown } from "std.task"
+
+const q = slot()
+defer shutdown(q)
+const first = buffer(1)
+const second = buffer(1)
+defer close(first)
+defer close(second)
+write(borrowWrite(second), 0, 42)
+
+const t = submit(q, first)
+const refused = submit(q, second)
+print(status(t), state(first), status(refused), state(second)) // queued transferred full open
+print(cancel(t), status(t), pending(q)) // true cancelled false
+
+const retry = submit(q, second)
+print(cancel(t), status(retry)) // false queued
+const received = receive(q)
+defer close(received)
+print(status(retry), cancel(retry), read(borrowRead(received), 0)) // received false 42
