@@ -1,6 +1,11 @@
 //! Black-box checks: no toolchain on PATH and no reliance on compiler internals.
 use super::*;
 
+#[path = "machine_data.rs"]
+mod data;
+#[path = "machine_windows.rs"]
+mod windows;
+
 fn isolated(project: &Project, args: &[&str]) -> Output {
     Command::new(JX)
         .current_dir(&project.0)
@@ -10,12 +15,16 @@ fn isolated(project: &Project, args: &[&str]) -> Output {
         .output()
         .unwrap()
 }
-fn compile(p: &Project) -> Output {
+pub(super) fn compile(p: &Project) -> Output {
     isolated(p, &["build", "main.jx", "--backend=jx", "-o", "app"])
 }
 fn jit(p: &Project) -> Output {
     isolated(p, &["run", "main.jx", "--jit", "--jit-stats"])
 }
+
+const LINUX: &str = "--target=x86_64-linux";
+const AARCH64: &str = "--target=aarch64-linux";
+const VIRT: &str = "--target=aarch64-none-virt";
 
 #[test]
 fn scalar_elf_needs_neither_toolchain_nor_source() {
@@ -32,8 +41,211 @@ fn scalar_elf_needs_neither_toolchain_nor_source() {
     let text = success(headers);
     assert!(!text.contains("NEEDED") && !text.contains("INTERP") && !text.contains("RWE"));
     assert!(text.contains("GNU_STACK"));
+    success(isolated(
+        &p,
+        &["build", "main.jx", LINUX, "--backend=jx", "-o", "explicit"],
+    ));
+    assert_eq!(fs::read(p.0.join("explicit")).unwrap(), bytes);
     fs::remove_file(p.0.join("main.jx")).unwrap();
     assert_eq!(success(p.app()), "42\n");
+    assert_eq!(
+        success(
+            Command::new(p.0.join("explicit"))
+                .env_clear()
+                .output()
+                .unwrap()
+        ),
+        "42\n"
+    );
+}
+
+#[test]
+fn aarch64_scalar_cross_build_needs_no_toolchain() {
+    let p = Project::new("jx-arm-scalar");
+    p.write("main.jx", include_str!("../../examples/scalar.jx"));
+    success(isolated(
+        &p,
+        &["build", "main.jx", "--backend=jx", AARCH64, "-o", "app"],
+    ));
+    let bytes = fs::read(p.0.join("app")).unwrap();
+    assert_eq!(&bytes[..7], b"\x7fELF\x02\x01\x01"); // ELF64, little endian
+    assert_eq!(&bytes[16..20], &[2, 0, 183, 0]); // ET_EXEC, EM_AARCH64
+    let headers = success(
+        Command::new("readelf")
+            .args(["-lWd", "app"])
+            .env("LC_ALL", "C")
+            .current_dir(&p.0)
+            .output()
+            .unwrap(),
+    );
+    assert!(headers.contains("LOAD") && headers.contains("GNU_STACK"));
+    for forbidden in ["INTERP", "DYNAMIC", "NEEDED", "RWE"] {
+        assert!(!headers.contains(forbidden), "{headers}");
+    }
+}
+
+#[test]
+fn aarch64_unsupported_types_fail_before_publication() {
+    let p = Project::new("jx-arm-unsupported");
+    for source in [r#"print("text")"#, "print(1.25)"] {
+        p.write("main.jx", source);
+        let out = isolated(
+            &p,
+            &["build", "main.jx", "--backend=jx", AARCH64, "-o", "app"],
+        );
+        assert!(out.stdout.is_empty());
+        failure(out, "aarch64-linux");
+        assert!(!p.0.join("app").exists());
+        assert_eq!(fs::read_dir(&p.0).unwrap().count(), 1);
+    }
+}
+
+#[test]
+fn virt_reset_elf_has_symbols_and_static_storage_without_a_toolchain() {
+    let p = Project::new("jx-virt-elf");
+    p.write(
+        "boot.jx",
+        "fn main(input:i32,initial:i32,zero:i32):i32 {return input+initial+zero}",
+    );
+    success(isolated(
+        &p,
+        &["build", "boot.jx", "--backend=jx", VIRT, "-o", "firmware"],
+    ));
+    let bytes = fs::read(p.0.join("firmware")).unwrap();
+    assert_eq!(&bytes[..7], b"\x7fELF\x02\x01\x01");
+    assert_eq!(&bytes[16..20], &[2, 0, 183, 0]); // ET_EXEC, EM_AARCH64
+    assert_eq!(&bytes[24..32], &[0; 8]); // reset vector in flash
+    let report = success(
+        Command::new("readelf")
+            .args(["-SlrsWd", "firmware"])
+            .env("LC_ALL", "C")
+            .current_dir(&p.0)
+            .output()
+            .unwrap(),
+    );
+    assert!(report.contains("LOAD") && report.contains("There are no relocations"));
+    for forbidden in ["INTERP", "DYNAMIC", "NEEDED", "RWE"] {
+        assert!(!report.contains(forbidden), "{report}");
+    }
+    for (name, kind) in [
+        (".text", "PROGBITS"),
+        (".data", "PROGBITS"),
+        (".bss", "NOBITS"),
+        (".result", "NOBITS"),
+        (".stack", "NOBITS"),
+    ] {
+        assert!(
+            report
+                .lines()
+                .any(|line| line.split_whitespace().any(|s| s == name) && line.contains(kind)),
+            "{report}"
+        );
+    }
+    let symbol = |name: &str| {
+        let line = report
+            .lines()
+            .find(|s| s.split_whitespace().last() == Some(name))
+            .unwrap_or_else(|| panic!("missing {name} in {report}"));
+        assert!(!line.contains("UND"), "{line}");
+        u64::from_str_radix(line.split_whitespace().nth(1).unwrap(), 16).unwrap()
+    };
+    assert_eq!(symbol("_start"), 0);
+    assert_eq!(symbol("vectors"), 0x800);
+    assert!(symbol("__data_load") >= 0x1000);
+    assert_eq!(symbol("__stack_top"), 0x40210000);
+    assert!((1..=65536).contains(&symbol("__stack_required")));
+}
+
+#[test]
+fn virt_rejects_bad_entries_unbounded_stack_and_missing_services_before_publication() {
+    let p = Project::new("jx-virt-rejections");
+    p.write("existing", "keep");
+    for (source, message) in [
+        ("print(42)", "main"),
+        ("fn main(a:i32,b:i32):i32 => a+b", ""),
+        ("fn main(a:bool,b:i32,c:i32):i32 => b+c", ""),
+        ("fn main(a:i32,b:i32,c:i32):bool => a==b", ""),
+        (
+            "fn f(n:i32):i32 => n==0 ? 0 : 1+f(n-1)\nfn main(a:i32,b:i32,c:i32):i32 => f(a)",
+            "stack",
+        ),
+        (
+            "const xs:i32[]=[1];fn main(a:i32,b:i32,c:i32):i32 => xs[0]",
+            "",
+        ),
+        (
+            "fn main(a:i32,b:i32,c:i32):i32 {if a==0 {errdefer print(String(b))} return c}",
+            "",
+        ),
+        (
+            "import {setDeadline} from 'std.task'\nfn main(a:i32,b:i32,c:i32):i32 {parallel all {setDeadline(500)} return c}",
+            "",
+        ),
+    ] {
+        p.write("boot.jx", source);
+        for name in ["firmware", "existing"] {
+            let out = isolated(&p, &["build", "boot.jx", "--backend=jx", VIRT, "-o", name]);
+            assert!(out.stdout.is_empty() && !out.stderr.is_empty(), "{source}");
+            failure(out, message);
+            assert!(!p.0.join("firmware").exists(), "{source}");
+            assert_eq!(fs::read(p.0.join("existing")).unwrap(), b"keep");
+            assert_eq!(fs::read_dir(&p.0).unwrap().count(), 2);
+        }
+    }
+}
+
+#[test]
+fn invalid_targets_never_publish_or_replace_an_output() {
+    let p = Project::new("jx-target-errors");
+    p.write("main.jx", "print(42)");
+    p.write("existing", "keep");
+    for flags in [
+        &["--backend=jx", "--target=unknown"][..],
+        &["--backend=jx", "--target"],
+        &["--backend=jx", "--target="],
+        &[LINUX, "--backend=jx", LINUX],
+        &[LINUX],
+    ] {
+        for name in ["new", "existing"] {
+            let mut args = vec!["build", "main.jx", "-o", name];
+            args.extend_from_slice(flags);
+            let out = isolated(&p, &args);
+            assert!(out.stdout.is_empty() && !out.stderr.is_empty());
+            // In particular, a missing backend must fail before trying rustc.
+            assert!(!String::from_utf8_lossy(&out.stderr).contains("cannot launch rustc"));
+            failure(out, "");
+            assert!(!p.0.join("new").exists());
+            assert_eq!(fs::read(p.0.join("existing")).unwrap(), b"keep");
+            assert_eq!(fs::read_dir(&p.0).unwrap().count(), 2);
+        }
+    }
+}
+
+#[test]
+fn explicit_target_survives_in_runtime_repro_after_relocation() {
+    let p = Project::new("jx-target-repro");
+    p.write("main.jx", "print(42)\nprint(1%0)");
+    success(isolated(
+        &p,
+        &[
+            "--diagnostic=json",
+            "build",
+            "main.jx",
+            "--backend=jx",
+            LINUX,
+            "-o",
+            "original",
+        ],
+    ));
+    fs::rename(p.0.join("original"), p.0.join("app")).unwrap();
+    fs::remove_file(p.0.join("main.jx")).unwrap();
+    let out = p.app();
+    assert_eq!(out.stdout, b"42\n");
+    let report = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(report.lines().count(), 1);
+    assert!(report.contains(r#""mode":"jx-aot","phase":"runtime""#));
+    assert!(report.contains(r#""repro":[["jx","--diagnostic=json","build","main.jx","--backend=jx","--target=x86_64-linux","-o","./jx-repro"],["./jx-repro"]]"#), "{report}");
+    failure(out, r#""code":"JX1002""#);
 }
 
 #[test]
@@ -404,10 +616,10 @@ fn scalar_faults_propagate_without_hardware_traps_or_replay() {
         success(compile(&p));
         let eager = jit(&p);
         let hot = isolated(&p, &["run", "main.jx", "--jit-hot=2", "--jit-stats"]);
-        assert!(eager.stderr.starts_with(b"jit: compiled=1 calls=2\n"));
+        assert!(eager.stderr.starts_with(b"jit: compiled=2 calls=2\n"));
         assert!(
             hot.stderr
-                .starts_with(b"jit: compiled=1 calls=1 cold=1 declined=0 bytes=4096\n")
+                .starts_with(b"jit: compiled=1 calls=1 cold=2 declined=0 bytes=4096\n")
         );
         for out in [vm, eager, hot, p.app()] {
             assert_eq!(out.status.code(), Some(1));
@@ -450,21 +662,85 @@ print(outer(3,2,5,6))
     let out = jit(&p);
     assert!(out.status.success());
     assert_eq!(out.stdout, expected.as_bytes());
-    assert_eq!(out.stderr, b"jit: compiled=1 calls=3\n");
+    // Two entries into outer, not three VM calls to inner.
+    assert_eq!(out.stderr, b"jit: compiled=2 calls=2\n");
     success(compile(&p));
     assert_eq!(success(p.app()), expected);
+}
+
+#[test]
+fn linked_groups_support_general_recursion_and_mutual_tail_jumps() {
+    let p = Project::new("scalar-call-groups");
+    let source = include_str!("../../examples/recursion.jx");
+    assert_eq!(success(p.run(source)), "144\n89\n");
+    assert_eq!(success(p.native()), "144\n89\n");
+    let out = jit(&p);
+    assert!(out.status.success());
+    assert_eq!(out.stdout, b"144\n89\n");
+    assert_eq!(out.stderr, b"jit: compiled=4 calls=2\n");
+    success(compile(&p));
+    let headers = success(
+        Command::new("readelf")
+            .args(["-lW", "app"])
+            .current_dir(&p.0)
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(
+        headers.lines().filter(|line| line.contains("LOAD")).count(),
+        2
+    );
+    assert!(!headers.contains("RWE"));
+    assert_eq!(success(p.app()), "144\n89\n");
+}
+
+#[test]
+fn recursive_limits_include_vm_frames_and_do_not_replay() {
+    let p = Project::new("scalar-depth");
+    let sum = "fn sum(n:i32):i32 => n==0 ? 0 : n + sum(n-1)\n";
+    let vm = p.run(&format!("{sum}print(sum(1023))\nprint(sum(1024))"));
+    let rust = p.native();
+    success(compile(&p));
+    for out in [
+        vm,
+        rust,
+        jit(&p),
+        isolated(&p, &["run", "main.jx", "--jit-hot=2"]),
+        p.app(),
+    ] {
+        assert_eq!(out.stdout, b"523776\n");
+        failure(out, "1:37: call depth exceeded");
+    }
+    let p = Project::new("scalar-depth-outer");
+    let vm = p.run(&format!(
+        "{sum}fn outer(n:i32):i32 {{print(7);return sum(n)+1}}\nprint(outer(1023))"
+    ));
+    for out in [vm, jit(&p), p.native()] {
+        assert_eq!(out.stdout, b"7\n");
+        failure(out, "1:37: call depth exceeded");
+    }
+}
+
+#[test]
+fn jit_rejects_transitive_effects_without_losing_unrelated_entries() {
+    let p = Project::new("scalar-effect-closure");
+    let src = "fn top(n:i32):i32 => middle(n)+2\nfn middle(n:i32):i32 => effect(n)\nfn effect(n:i32):i32 {print(9);return pure(n)}\nfn pure(n:i32):i32 => n*2\nprint(top(20))";
+    assert_eq!(success(p.run(src)), "9\n42\n");
+    let out = jit(&p);
+    assert!(out.status.success());
+    assert_eq!(out.stdout, b"9\n42\n");
+    assert_eq!(out.stderr, b"jit: compiled=1 calls=1\n");
+    success(compile(&p));
+    assert_eq!(success(p.app()), "9\n42\n");
 }
 
 #[test]
 fn strict_backend_refuses_unsupported_sources_and_never_replaces_output() {
     let p = Project::new("jx-scalar-refusal");
     for source in [
-        "print(1.25)",
-        "fn f(n:i32):i32 {return n/2}\nprint(f(5))",
         "fn f(n:i32):i32 {return n & true}\nprint(f(5))",
         "print(unknown)",
         "fn f(x:i32):i32 {return f(x)}\nprint(f(1))",
-        "fn f(x:i32):i32 {return x==0 ? 0 : f(x-1)+1}\nprint(f(1))",
         "fn f(x:i32):i32 {return g(x)}\nfn g(x:i32):i32 {return f(x)}\nprint(f(1))",
         "fn f(x:i32):i32 {let f=1;return x==0 ? 0 : f(x-1)}\nprint(f(1))",
         "fn f(x:i32):i32 {for(let i=0;i<x;i+=1){};return i}\nprint(f(2))",

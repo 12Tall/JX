@@ -7,7 +7,7 @@ fn standard_modules_work_in_scripts_eval_and_native_programs() {
     let expected = "100 true true\nJX-42 jx-42 74 X\nfalse\n";
     assert_eq!(success(jx(&["-e", source])), expected);
     p.write("main.jx", source);
-    assert_eq!(success(p.both()), expected);
+    assert_eq!(success(p.backends()), expected);
     let hints = success(p.jx(&["fmt", "main.jx", "--types"]));
     assert!(
         hints.contains("fn clamp(value: i32, low: i32, high: i32): i32"),
@@ -42,7 +42,33 @@ fn standard_imports_are_distinct_from_files_and_keep_lexical_bindings() {
         print(min(3, 4), least(3, 4), read(50))
     "#,
     );
-    assert_eq!(success(p.both()), "4 JX 8 ab AB\n7 3 42\n");
+    assert_eq!(success(p.backends()), "4 JX 8 ab AB\n7 3 42\n");
+}
+
+#[test]
+fn standalone_links_math_and_ascii_by_module_not_local_spelling() {
+    let p = Project::new("standard-standalone");
+    p.write("std.math.jx", "export fn min(a,b) => a+b");
+    p.write(
+        "dep.jx",
+        "import {min as pick} from 'std.math'\nexport fn least(x:i32,y:i32):i32 => pick(x,y)",
+    );
+    p.write(
+        "main.jx",
+        r#"
+        import {least} from './dep'
+        import {min} from './std.math.jx'
+        import {max as pick,isEven,isOdd} from 'std.math'
+        import {toUpper as String, toLower} from 'std.ascii'
+        fn note(n:i32):i32 {print(n);return n}
+        print(min(3,4),least(8,4),pick(8,4),String('ab'),toLower('')=='')
+        print(least(2147483647,-2147483648),pick(-2147483648,2147483647))
+        print(isEven(-2147483648),isOdd(-3),isEven(-1),isOdd(0))
+        print(pick(note(-1),note(-2)))
+    "#,
+    );
+    let expected = "7 4 8 AB true\n-2147483648 2147483647\ntrue true false false\n-1\n-2\n-1\n";
+    assert_eq!(success(p.backends()), expected);
 }
 
 #[test]
@@ -118,7 +144,7 @@ fn ascii_round_trips_every_code_without_changing_unicode_strings() {
             i.to_ascii_lowercase()
         ));
     }
-    assert_eq!(success(p.both()), expected);
+    assert_eq!(success(p.backends()), expected);
 }
 
 #[test]
@@ -134,7 +160,7 @@ fn ascii_errors_are_lazy_and_match_native_source_positions() {
         ("fromCode(128)", "ASCII code must be in 0..127"),
     ] {
         p.write("main.jx", &format!("import {{toUpper,toLower,codeAt,fromCode}} from 'std.ascii'\nif false {{ print({expr}) }}\nprint('before')\nprint({expr})"));
-        let output = p.both();
+        let output = p.backends();
         assert_eq!(output.stdout, b"before\n");
         failure(output, &format!("main.jx:4:7: {message}"));
     }
@@ -167,6 +193,14 @@ fn standard_modules_reject_bad_names_writes_labels_and_arguments() {
         (
             "import {min} from 'std.math'; min = 2",
             "read-only import 'min'",
+        ),
+        (
+            "import {deepEqual as eq} from 'std.compare'; print(eq(1))",
+            "deepEqual expects two arguments",
+        ),
+        (
+            "import {deepEqual} from 'std.compare'; deepEqual(a:1,b:1)",
+            "deepEqual does not accept named arguments",
         ),
         (
             "import {min} from 'std.math'; print(min(3))",
@@ -217,7 +251,7 @@ fn shadowed_standard_calls_in_defaults_trap_only_when_evaluated() {
         ("inner()", "later"),
     ] {
         p.write("main.jx", &format!("{source}\nprint({call})"));
-        let out = p.both();
+        let out = p.backends();
         assert_eq!(out.stdout, b"42 true 7 false ok\n");
         failure(
             out,

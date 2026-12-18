@@ -1,4 +1,5 @@
 //! Closed registry of standard modules. File paths cannot match these names.
+pub(crate) mod compare;
 mod ops;
 #[cfg(test)]
 mod ops_tests;
@@ -15,6 +16,7 @@ use crate::value::{Type, Value};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Builtin {
+    DeepEqual,
     Min,
     Max,
     IsEven,
@@ -65,6 +67,7 @@ pub(crate) enum Builtin {
 pub(crate) fn exports(module: &str) -> Option<&'static [Builtin]> {
     use Builtin::*;
     match module {
+        "std.compare" => Some(&[DeepEqual]),
         "std.math" => Some(&[Min, Max, IsEven, IsOdd]),
         "std.ascii" => Some(&[IsAscii, ToUpper, ToLower, CodeAt, FromCode]),
         "std.task" => Some(&[
@@ -114,6 +117,7 @@ pub(crate) fn exports(module: &str) -> Option<&'static [Builtin]> {
 impl Builtin {
     pub(crate) fn name(self) -> &'static str {
         match self {
+            Self::DeepEqual => "deepEqual",
             Self::Min => "min",
             Self::Max => "max",
             Self::IsEven => "isEven",
@@ -167,6 +171,8 @@ impl Builtin {
     pub(crate) fn signature(self) -> (&'static [Type], Type) {
         use Type::{Bool, I32, String};
         match self {
+            // Dynamic here means either argument keeps its own type.
+            Self::DeepEqual => (&[Type::Dynamic, Type::Dynamic], Bool),
             Self::Min | Self::Max => (&[I32, I32], I32),
             Self::IsEven | Self::IsOdd => (&[I32], Bool),
             Self::IsAscii => (&[String], Bool),
@@ -224,6 +230,7 @@ impl Builtin {
 
     fn wrong_type(self, pos: Pos) -> crate::lexer::Error {
         let expected = match self {
+            Self::DeepEqual => "two values",
             Self::Min | Self::Max => "two numbers",
             Self::IsEven | Self::IsOdd | Self::FromCode => "an i32",
             Self::IsAscii | Self::ToUpper | Self::ToLower => "a string",
@@ -263,6 +270,9 @@ impl Builtin {
         self.check(args.len(), named, pos)?;
         let error = |message| pos.error(message);
         Ok(match (self, args) {
+            (Self::DeepEqual, [a, b]) => {
+                Bool(compare::deep_equal(a.clone(), b.clone()).map_err(error)?)
+            }
             (Self::Min, [Int(a), Int(b)]) => Int(ops::min(*a, *b)),
             (Self::Max, [Int(a), Int(b)]) => Int(ops::max(*a, *b)),
             (Self::Min | Self::Max, [a, b]) => {
@@ -368,7 +378,12 @@ impl Builtin {
     // only Rust identifiers substituted here are selected by the registry.
     pub(crate) fn lower(self, args: &[(Type, String)], location: &str, pos: Pos) -> Result<String> {
         let (params, _) = self.signature();
-        if args.iter().map(|(ty, _)| ty).ne(params.iter()) {
+        if args.len() != params.len()
+            || args
+                .iter()
+                .zip(params)
+                .any(|((ty, _), expected)| *expected != Type::Dynamic && ty != expected)
+        {
             return Err(self.wrong_type(pos));
         }
         let a = args.first().map_or("", |(_, text)| text.as_str());
@@ -376,6 +391,7 @@ impl Builtin {
         let checked = |call: String| format!("{call}.unwrap_or_else(|e| fail({location}, e))");
         let text = |call| format!("Rc::<str>::from({})", checked(call));
         Ok(match self {
+            Self::DeepEqual => format!("deep_equal({a}, {}, {location})", b()),
             Self::Min => format!("jx_std::min({a}, {})", b()),
             Self::Max => format!("jx_std::max({a}, {})", b()),
             Self::IsEven => format!("jx_std::is_even({a})"),

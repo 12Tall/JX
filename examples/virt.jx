@@ -1,0 +1,7 @@
+// QEMU virt firmware. The UART supplies one raw byte after the '>' prompt.
+// A byte of 0x02 plus the initialized word and the zeroed word gives 42.
+fn main(input:i32, initial:i32, zero:i32):i32 {
+    const result = input + initial + zero
+    print(result)
+    return result
+}

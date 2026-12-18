@@ -1,10 +1,52 @@
-//! Linux x86-64. Slots without a register or immediate keep a 4-byte stack home.
+//! x86-64. Slots without a register or immediate keep a 4-byte stack home.
 //! SysV integer arguments; RAX contains a low 32-bit result or an error index
-//! in its high half. Only caller-saved registers and a saved RBP are used.
-use super::ir::{Function, Op, Slot};
+//! in its high half. F64 uses RDX for the full payload on success. Only
+//! caller-saved registers and a saved RBP are used by JIT. An ELF with
+//! owned records or dynamic text also reserves R12 for its private free list.
+use super::abi::Convention;
+use super::ir::{Candidate, Function, Kind, Op, Program, Slot, Write};
 use crate::lexer::Pos;
+use std::collections::HashMap;
+mod array;
+mod batches;
+mod builtin;
+mod cleanup;
+mod compare;
+mod display;
+mod float;
+mod graph;
+mod inline;
+mod kernel;
 mod layout;
+mod mailbox;
+mod resource;
+mod runtime;
+pub(super) use runtime::Runtime;
+mod text;
+mod text_heap;
+mod text_ops;
+mod windows;
+mod worker;
+pub(super) use layout::Frame;
 use layout::Home;
+
+// The VM entry matches the first four SysV integer registers. R8 and R9
+// carry arena bounds. Only internal ELF calls can also use R10/R11 and
+// the transfer area. Neither convention describes an external C function.
+pub(super) const INTERNAL: Convention = Convention {
+    registers: &[7, 6, 2, 1, 10, 11],
+    volatile_locals: &[8, 9, 10, 11],
+    frame_limit: super::MAX_STRIDE as u32,
+    float_alignment: 4,
+    transfer_width: 8,
+    transfer_limit: i32::MAX as u32,
+};
+pub(super) const JIT_ENTRY: Convention = Convention {
+    registers: &[7, 6, 2, 1],
+    frame_limit: super::STRIDE as u32,
+    transfer_limit: 0,
+    ..INTERNAL
+};
 
 // Low nibble shared by SETcc and Jcc. Flipping bit zero inverts the test.
 fn comparison(op: &str) -> Option<u8> {
@@ -22,10 +64,35 @@ fn comparison(op: &str) -> Option<u8> {
 #[derive(Default)]
 pub(super) struct Code {
     pub bytes: Vec<u8>,
-    pub errors: Vec<(Pos, &'static str)>,
+    pub errors: Vec<(Pos, std::borrow::Cow<'static, str>)>,
+    error_functions: Vec<usize>,
     homes: Vec<Home>,
+    arena: bool,
+    stride: i32,
+    arena_bytes: usize,
     calls: Vec<(usize, usize)>,
     prints: Vec<usize>,
+    decimal_calls: Vec<usize>,
+    text_prints: Vec<usize>,
+    record_prints: Vec<usize>,
+    comparisons: Vec<usize>,
+    stdout_writes: Vec<usize>,
+    pool: text::Pool,
+    array_literals: Vec<(usize, Vec<u32>)>,
+    text: text_heap::Heap,
+    pub(super) arrays: usize,
+    windows: Option<windows::Links>,
+    arg_buffer: Option<(u32, u32)>,
+    string_sink: Option<u32>,
+    globals: HashMap<usize, (u32, Kind)>,
+    arena_base: u64,
+    array_base: u64,
+    batches: batches::Batches,
+    handlers: Vec<cleanup::Handler>,
+    secondary: Option<Vec<usize>>,
+    grows: Vec<usize>,
+    workers: worker::Workers,
+    worker_scalar: bool,
 }
 
 impl Code {
@@ -57,34 +124,112 @@ impl Code {
         match self.homes[slot.0] {
             Home::Register(r) => self.emit(&[0x41, opcode, 0xc0 | (reg << 3) | r]),
             Home::Eax => debug_assert_eq!(reg, 0),
-            Home::Stack => {
-                let disp = -4 * (slot.0 as i32 + 1);
-                if let Ok(byte) = i8::try_from(disp) {
-                    self.emit(&[opcode, 0x45 | (reg << 3), byte as u8]);
-                } else {
-                    self.emit(&[opcode, 0x85 | (reg << 3)]);
-                    self.emit(&disp.to_le_bytes());
-                }
+            Home::Double(disp) => {
+                self.emit(&[0x48, opcode, 0x85 | (reg << 3)]);
+                self.emit(&disp.to_le_bytes());
             }
-            Home::Literal(_) | Home::Flags(_) => unreachable!("no physical slot"),
+            Home::Stack(disp) => self.stack_word(opcode, reg, disp),
+            Home::Unassigned
+            | Home::Literal(_)
+            | Home::Inline { .. }
+            | Home::Flags(_)
+            | Home::Batch => {
+                unreachable!("no physical slot")
+            }
+        }
+    }
+    fn stack_word(&mut self, opcode: u8, reg: u8, disp: i32) {
+        if let Ok(byte) = i8::try_from(disp) {
+            self.emit(&[opcode, 0x45 | (reg << 3), byte as u8]);
+        } else {
+            self.emit(&[opcode, 0x85 | (reg << 3)]);
+            self.emit(&disp.to_le_bytes());
+        }
+    }
+    // REX.R selects R8D..R11D in the ModRM reg field. No scratch
+    // register is needed, so RAX and the f64 return in RDX stay intact.
+    fn transfer_locals(&mut self, saves: &[layout::Spill], pc: usize, dst: Slot, opcode: u8) {
+        for spill in saves {
+            if spill.live_across(pc, dst) {
+                self.emit(&[0x44]);
+                self.stack_word(opcode, spill.reg, spill.disp);
+            }
         }
     }
     fn load(&mut self, reg: u8, slot: Slot) {
-        if let Home::Literal(n) = self.homes[slot.0] {
-            self.emit(&[0xb8 + reg]);
-            self.emit(&n.to_le_bytes());
-        } else {
-            self.slot(0x8b, reg, slot);
-        }
+        let immediate = match self.homes[slot.0] {
+            Home::Literal(n) => n,
+            Home::Inline { first, .. } => i32::from(first),
+            _ => return self.slot(0x8b, reg, slot),
+        };
+        self.emit(&[0xb8 + reg]);
+        self.emit(&immediate.to_le_bytes());
     }
     fn save(&mut self, reg: u8, slot: Slot) {
         self.slot(0x89, reg, slot);
     }
-    fn guard(&mut self, success: u8, pos: Pos, message: &'static str) {
-        self.errors.push((pos, message));
-        self.emit(&[success, 12, 0x48, 0xb8]); // jcc ok; movabs rax,error<<32
+    // EAX contains either a borrowed load or a transferred result.
+    fn save_result(&mut self, op: &Op) {
+        match op.effects().output {
+            Some(Write::Borrowed(slot)) => self.save_borrowed(slot),
+            Some(Write::Value(slot)) => self.save_owned(slot),
+            _ => unreachable!("instruction without a value result"),
+        }
+    }
+    fn ret(&mut self) {
+        // In an arena RBP points into data, not at the saved host frame.
+        self.emit(&[if self.arena { 0x5d } else { 0xc9 }, 0xc3]);
+    }
+    fn guard(&mut self, success: u8, pos: Pos, message: impl Into<std::borrow::Cow<'static, str>>) {
+        if self.secondary.is_some() {
+            // The primary error is already on the stack. A failing deferred
+            // builtin skips to its epilogue instead of leaving this frame.
+            let at = self.offset(&[0x0f, (success ^ 1) + 0x10]);
+            self.secondary.as_mut().unwrap().push(at);
+            return;
+        }
+        if self.worker_scalar {
+            let status = match message.into().as_ref() {
+                "i32 overflow" => 3,
+                "remainder by zero" => 4,
+                _ => unreachable!("unsupported worker arithmetic fault"),
+            };
+            self.emit(&[success, 12, 0x48, 0xb8, 0, 0, 0, 0, status, 0, 0, 0]);
+            self.ret();
+            return;
+        }
+        self.errors.push((pos, message.into()));
+        self.emit(&[success, 10 + self.failure_len(), 0x48, 0xb8]); // jcc ok; movabs rax,error<<32
         self.emit(&((self.errors.len() as u64) << 32).to_le_bytes());
-        self.emit(&[0xc9, 0xc3]);
+        self.failure();
+    }
+    // Signed remainder truncates toward zero. Bias negative inputs before
+    // masking, then undo the bias. Only a positive divisor is eligible.
+    fn remainder_mask(&mut self, divisor: i32) -> bool {
+        if divisor <= 0 || !(divisor as u32).is_power_of_two() {
+            return false;
+        }
+        if divisor == 1 {
+            self.emit(&[0x31, 0xc0]);
+            return true;
+        }
+        if divisor == 2 {
+            // Negation preserves parity. Give the low bit the dividend's sign.
+            self.emit(&[0x99, 0x83, 0xe0, 1, 0x31, 0xd0, 0x29, 0xd0]);
+            return true;
+        }
+        let mask = divisor - 1;
+        self.emit(&[0x99]); // cdq
+        if let Ok(byte) = i8::try_from(mask) {
+            self.emit(&[0x83, 0xe2, byte as u8, 0x01, 0xd0, 0x83, 0xe0, byte as u8]);
+        } else {
+            self.emit(&[0x81, 0xe2]);
+            self.emit(&mask.to_le_bytes());
+            self.emit(&[0x01, 0xd0, 0x25]);
+            self.emit(&mask.to_le_bytes());
+        }
+        self.emit(&[0x29, 0xd0]); // sub eax,edx
+        true
     }
     fn arithmetic(&mut self, op: &str, pos: Pos) -> Result<(), String> {
         // EAX = left, ECX = right. EDX is scratch for signed division.
@@ -96,6 +241,10 @@ impl Code {
                     _ => self.emit(&[0x0f, 0xaf, 0xc1]),
                 }
                 self.guard(0x71, pos, "i32 overflow"); // jno
+            }
+            "#range_index" => {
+                self.emit(&[0x29, 0xc8]);
+                self.guard(0x71, pos, "iteration index exceeds i32");
             }
             "&" => self.emit(&[0x21, 0xc8]),
             "|" => self.emit(&[0x09, 0xc8]),
@@ -129,21 +278,148 @@ impl Code {
         }
         Ok(())
     }
-    fn function(&mut self, f: &Function) -> Result<(), String> {
-        f.verify()?;
-        self.homes = layout::plan(f);
-        const ARGS: [u8; 4] = [7, 6, 2, 1]; // edi, esi, edx, ecx
-        self.emit(&[
-            0xf3, 0x0f, 0x1e, 0xfa, 0x55, 0x48, 0x89, 0xe5, 0x48, 0x81, 0xec,
-        ]); // endbr64; frame
-        self.emit(&((f.slots.len() * 4).next_multiple_of(16) as u32).to_le_bytes());
-        for (i, reg) in ARGS.iter().take(f.params).enumerate() {
-            self.save(*reg, Slot(i, f.slots[i]));
+    fn transfer_base(&self, count: usize) -> Result<u32, String> {
+        let bytes = INTERNAL
+            .transfer_bytes(count)
+            .ok_or("argument displacement overflow")?;
+        self.arg_buffer
+            .filter(|&(_, capacity)| bytes <= capacity)
+            .map(|(base, _)| base)
+            .ok_or_else(|| "missing or undersized argument transfer area".into())
+    }
+    fn arg_slot(&mut self, opcode: u8, index: usize) {
+        // transfer_base checked the complete span against signed disp32.
+        let disp = (index as u32 * INTERNAL.transfer_width) as i32;
+        if let Ok(byte) = i8::try_from(disp) {
+            self.emit(&[0x48, opcode, 0x47, byte as u8]);
+        } else {
+            self.emit(&[0x48, opcode, 0x87]);
+            self.emit(&disp.to_le_bytes());
         }
+    }
+    fn load_args(&mut self, args: &[Slot]) -> Result<(), String> {
+        if args.len() > INTERNAL.registers.len() {
+            let base = self.transfer_base(args.len())?;
+            self.data_address(7, base);
+            for (i, &arg) in args.iter().skip(INTERNAL.registers.len()).enumerate() {
+                self.load(0, arg);
+                self.arg_slot(0x89, i); // mov [rdi + i*8], rax
+            }
+        }
+        for (&arg, reg) in args.iter().zip(INTERNAL.registers.iter().copied()) {
+            if reg < 8 {
+                self.load(reg, arg);
+            } else {
+                self.load(0, arg);
+                self.emit(&[0x49, 0x89, 0xc0 | (reg & 7)]); // mov r10/r11,rax
+            }
+        }
+        Ok(())
+    }
+    fn check_depth(&mut self, pos: Pos) {
+        if self.arena {
+            self.emit(&[0x4c, 0x39, 0xc5]); // cmp rbp,r8
+            self.guard(0x72, pos, "call depth exceeded");
+        }
+    }
+    // A module cell owns its current value for the lifetime of the program.
+    // Byte 8 is a separate initialized flag: zero is a valid value.
+    fn global(
+        &mut self,
+        id: usize,
+        kind: Kind,
+        name: Option<&str>,
+        pos: Pos,
+    ) -> Result<(), String> {
+        let addr = if let Some(&(addr, ty)) = self.globals.get(&id) {
+            if ty != kind {
+                return Err("inconsistent IR global type".into());
+            }
+            addr
+        } else {
+            let addr = self.reserve_cell()?;
+            self.globals.insert(id, (addr, kind));
+            addr
+        };
+        self.data_address(7, addr);
+        if let Some(name) = name {
+            self.emit(&[0x80, 0x7f, 8, 0]);
+            self.guard(
+                0x75,
+                pos,
+                format!("cannot access '{name}' before initialization"),
+            );
+        }
+        Ok(())
+    }
+    fn function(
+        &mut self,
+        f: &Function,
+        frame: Frame,
+        leaves: &HashMap<usize, inline::Leaf>,
+    ) -> Result<(), String> {
+        if let [(_, Op::Route(arms))] = f.ops.as_slice() {
+            // Tail branch without a prologue: the caller already owns the
+            // depth check, return address and argument references. The set of
+            // tags is closed and verified by the module linker.
+            self.emit(&[0x89, 0xf8, 0xf7, 0xd8]); // eax = -edi
+            for (i, (layout, target)) in arms.iter().enumerate() {
+                let at = if i + 1 == arms.len() {
+                    self.offset(&[0xe9])
+                } else {
+                    self.emit(&[0x81, 0x78, 8]);
+                    self.emit(&(!(layout.0 as u32)).to_le_bytes());
+                    self.offset(&[0x0f, 0x84])
+                };
+                self.calls.push((at, *target));
+            }
+            return Ok(());
+        }
+        self.homes = frame.homes;
+        self.emit(&[0xf3, 0x0f, 0x1e, 0xfa, 0x55]); // endbr64; push rbp
+        if self.arena {
+            // R8 = exclusive data limit, R9 = incoming frame base. No
+            // dynamic stack allocation: host stack cost is 16 bytes/call.
+            self.emit(&[0x49, 0x8d, 0xa9]); // lea rbp,[r9 + stride]
+            self.emit(&self.stride.to_le_bytes());
+        } else {
+            self.emit(&[0x48, 0x89, 0xe5, 0x48, 0x81, 0xec]);
+            self.emit(&(frame.bytes.next_multiple_of(16) as u32).to_le_bytes());
+        }
+        for (i, reg) in INTERNAL
+            .registers
+            .iter()
+            .copied()
+            .take(f.params)
+            .enumerate()
+        {
+            let slot = Slot(i, f.slots[i]);
+            if reg < 8 {
+                self.save(reg, slot);
+            } else {
+                self.emit(&[0x4c, 0x89, 0xc0 | ((reg & 7) << 3)]); // mov rax,r10/r11
+                self.save(0, slot);
+            }
+        }
+        if f.params > INTERNAL.registers.len() {
+            let base = self.transfer_base(f.params)?;
+            self.data_address(7, base);
+            for (i, &kind) in f.slots[..f.params]
+                .iter()
+                .enumerate()
+                .skip(INTERNAL.registers.len())
+            {
+                self.arg_slot(0x8b, i - INTERNAL.registers.len()); // mov rax, [rdi + j*8]
+                self.save(0, Slot(i, kind));
+            }
+        }
+        self.begin_text_frame(f.params, frame.roots);
+        let definition = self.workers.function;
         let mut labels = Vec::new();
         let mut jumps = Vec::new();
-        for (pos, op) in &f.ops {
+        for (index, (pos, op)) in f.ops.iter().enumerate() {
             labels.push(self.bytes.len());
+            let errors_before = self.errors.len();
             match op {
                 Op::Imm(dst, n) => {
                     if matches!(self.homes[dst.0], Home::Literal(_)) {
@@ -153,14 +429,171 @@ impl Code {
                     self.emit(&n.to_le_bytes());
                     self.save(0, *dst);
                 }
-                Op::Copy(dst, arg) => {
-                    self.load(0, *arg);
+                Op::Float(dst, n) => {
+                    self.emit(&[0x48, 0xb8]);
+                    self.emit(&n.to_le_bytes());
                     self.save(0, *dst);
+                }
+                Op::Narrow(dst, src) => {
+                    self.load(0, *src);
+                    self.narrow(*pos);
+                    self.save(0, *dst);
+                }
+                Op::Widen(dst, src) => {
+                    self.load(0, *src);
+                    self.widen(0);
+                    self.save(0, *dst);
+                }
+                Op::Negate(dst, src) => {
+                    self.load(0, *src);
+                    self.emit(&[0x48, 0x0f, 0xba, 0xf8, 63]); // btc rax,63 (preserve signed zero)
+                    self.save(0, *dst);
+                }
+                Op::Text(_, text) => {
+                    let offset = self.pool.intern(text)?;
+                    self.emit(&[0xb8]);
+                    self.emit(&offset.to_le_bytes());
+                    self.save_result(op);
+                }
+                Op::Builtin(dst, b, args) => self.builtin(*dst, *b, args, *pos)?,
+                Op::Group(fast) => self.enter_group(*fast, *pos),
+                Op::Kernel(dst, k) => self.kernel(*dst, k, *pos)?,
+                Op::Omitted(dst) => self.clear_root(*dst),
+                Op::Stringify(dst, src) => self.stringify(*dst, *src, *pos)?,
+                Op::Slice(dst, src, start, end) => self.slice(*dst, *src, *start, *end, *pos)?,
+                Op::Find(dst, src, needle) => self.find_text(*dst, *src, *needle)?,
+                Op::Length(dst, src) if src.1 == Kind::Text => self.length(*dst, *src),
+                Op::Length(dst, src) => self.array_length(*dst, *src),
+                Op::Global(dst, id, name) => {
+                    self.global(*id, dst.1, Some(name), *pos)?;
+                    if dst.1 == Kind::Float {
+                        self.emit(&[0x48]);
+                    }
+                    self.emit(&[0x8b, 0x07]);
+                    self.save_result(op);
+                }
+                Op::SetGlobal(id, value, name) => {
+                    self.global(*id, value.1, name.as_deref(), *pos)?;
+                    self.load(0, *value);
+                    if name.is_none() {
+                        self.emit(&[0xc6, 0x47, 8, 1]);
+                    }
+                    if self.text.managed && value.1.managed() {
+                        self.retain_text();
+                        self.emit(&[0x87, 0x07]);
+                        self.release_text();
+                    } else {
+                        if value.1 == Kind::Float {
+                            self.emit(&[0x48]);
+                        }
+                        self.emit(&[0x89, 0x07]);
+                    }
+                }
+                Op::Route(_) => return Err("invalid mixed IR route".into()),
+                Op::Record(dst, values) => {
+                    let Kind::Record(id) = dst.1 else {
+                        return Err("invalid IR record".into());
+                    };
+                    self.emit(&[0xb9]);
+                    self.emit(&(8 + 4 * values.len() as u32).to_le_bytes());
+                    self.alloc_text();
+                    self.emit(&[0x85, 0xc0]);
+                    self.guard(0x75, *pos, "record allocation failed");
+                    self.emit(&[0xc7, 0x40, 8]);
+                    let tag = !(i32::try_from(id.0).map_err(|_| "invalid record layout")? as u32);
+                    if tag <= mailbox::TICKET {
+                        return Err("invalid record layout".into());
+                    }
+                    self.emit(&tag.to_le_bytes());
+                    self.emit(&[0x48, 0xc7, 0x40, 12, 0, 0, 0, 0]); // graph links
+                    self.emit(&[0x89, 0xc2]); // edx = parent
+                    let mut children = Vec::new();
+                    for (i, value) in values.iter().enumerate() {
+                        let offset = 20 + 4 * i as u32;
+                        self.load(0, *value);
+                        if value.1.managed() {
+                            self.retain_text();
+                            children.push(offset);
+                        }
+                        self.emit(&[0x89, 0x82]); // [rdx + offset] = eax
+                        self.emit(&offset.to_le_bytes());
+                    }
+                    if !children.is_empty() {
+                        self.text.children.insert(tag, children);
+                    }
+                    self.emit(&[0x89, 0xd0, 0xf7, 0xd8]); // tag the low address
+                    self.save_result(op);
+                }
+                Op::Field(_, base, i) => {
+                    self.load(0, *base);
+                    self.emit(&[0xf7, 0xd8, 0x8b, 0x80]); // eax = [untag(base) + offset]
+                    self.emit(&(20 + 4 * *i as u32).to_le_bytes());
+                    self.save_result(op);
+                }
+                Op::SetField(base, i, value) => {
+                    self.check_edge(
+                        *base,
+                        *value,
+                        *pos,
+                        "property assignment would create a cycle",
+                    );
+                    self.load(2, *base);
+                    self.load(0, *value);
+                    let managed = self.text.managed && value.1.managed();
+                    if managed {
+                        self.retain_text();
+                    }
+                    self.emit(&[0xf7, 0xda, if managed { 0x87 } else { 0x89 }, 0x82]);
+                    self.emit(&(20 + 4 * *i as u32).to_le_bytes());
+                    if managed {
+                        self.release_text();
+                    }
+                }
+                Op::Fixed(dst, values) => self.fixed(*dst, values)?,
+                Op::Stage(batch, values) => {
+                    self.stage_array(*batch, values);
+                    if op.effects().owns_batch() {
+                        self.register_action(
+                            *pos,
+                            true,
+                            cleanup::Action::ReleaseBatch(*batch),
+                            &[],
+                        );
+                    }
+                }
+                Op::Pack(dst, values) => self.array_new(*dst, values, *pos)?,
+                Op::Index(_, base, index) => {
+                    self.array_index(*base, *index, *pos);
+                    self.save_result(op);
+                }
+                Op::Store(base, index, value) => self.array_store(*base, *index, *value, *pos),
+                Op::Push(dst, base, value) => self.array_push(*dst, *base, *value, *pos)?,
+                Op::Pop(_, base) => {
+                    self.array_pop(*base, *pos);
+                    self.save_result(op);
+                }
+                Op::View(_, arg) | Op::Copy(_, arg) => {
+                    self.load(0, *arg);
+                    self.save_result(op);
+                }
+                Op::Binary(dst, op, a, b) if a.1 == Kind::Text && self.text.managed => {
+                    self.text_binary(*dst, op, *a, *b, *pos)?;
                 }
                 Op::Binary(dst, op, l, r) => {
                     self.load(0, *l);
+                    if *op == "%"
+                        && l.1 == Kind::Int
+                        && let Home::Literal(divisor) = self.homes[r.0]
+                        && self.remainder_mask(divisor)
+                    {
+                        self.save(0, *dst);
+                        continue;
+                    }
                     self.load(1, *r);
-                    if matches!(self.homes[dst.0], Home::Flags(_)) {
+                    if l.1 == Kind::Float {
+                        self.float_binary(op)?;
+                        self.save(0, *dst);
+                    } else if matches!(self.homes[dst.0], Home::Flags(_)) {
                         self.emit(&[0x39, 0xc8]); // cmp eax,ecx
                     } else {
                         self.arithmetic(op, *pos)?;
@@ -178,46 +611,288 @@ impl Code {
                     jumps.push((self.offset(&[0x0f, 0x80 | inverse]), *to));
                 }
                 Op::Jump(to) => jumps.push((self.offset(&[0xe9]), *to)),
-                Op::Call(dst, callee, args) => {
-                    for (arg, reg) in args.iter().zip(ARGS) {
-                        self.load(reg, *arg);
+                Op::Require(test, message) => {
+                    self.load(0, *test);
+                    self.emit(&[0x85, 0xc0]);
+                    self.guard(0x75, *pos, message.to_string());
+                }
+                Op::Source(module) => {
+                    self.error_functions
+                        .resize(self.errors.len(), self.workers.function);
+                    self.workers.function = module.unwrap_or(definition);
+                }
+                Op::CheckDepth => self.check_depth(*pos),
+                Op::Call(_, callee, args) | Op::TailView(_, _, callee, args) => {
+                    let dst = match op {
+                        Op::Call(dst, ..) => dst,
+                        _ => &None,
+                    };
+                    if let Some(dst) = dst {
+                        self.check_depth(*pos);
+                        // Preserve the original depth failure even when the
+                        // callee needs neither a new frame nor argument moves.
+                        if let Some(leaf) = leaves.get(callee) {
+                            self.emit_leaf(leaf, *callee, args)?;
+                            self.save_result(op);
+                            continue;
+                        }
+                        self.transfer_locals(&frame.spills, index + 1, *dst, 0x89);
+                        self.ordinary_args(args)?;
+                    } else {
+                        self.retain_args(args);
+                        // Keep arguments live while dropping the old frame, then
+                        // reload their still-intact slots into incoming registers.
+                        self.release_frame();
+                        self.load_args(args)?;
+                    }
+                    let Some(dst) = dst else {
+                        if !self.arena {
+                            return Err("tail transfer without frame arena".into());
+                        }
+                        self.emit(&[0x4c, 0x8d, 0x8d]); // lea r9,[rbp - stride]
+                        self.emit(&(-self.stride).to_le_bytes());
+                        self.emit(&[0x5d]); // restore caller RBP, retain return address
+                        let at = self.offset(&[0xe9]);
+                        self.calls.push((at, *callee));
+                        continue;
+                    };
+                    if self.arena {
+                        self.emit(&[0x49, 0x89, 0xe9]); // mov r9,rbp
                     }
                     let at = self.offset(&[0xe8]);
                     self.calls.push((at, *callee));
-                    // Propagate an error unchanged before using the low word.
-                    self.emit(&[0x48, 0x89, 0xc2, 0x48, 0xc1, 0xea, 32, 0x74, 2, 0xc9, 0xc3]);
-                    self.save(0, *dst);
+                    self.propagate();
+                    self.transfer_locals(&frame.spills, index + 1, *dst, 0x8b);
+                    if dst.1 == Kind::Float {
+                        self.save(2, *dst);
+                    } else {
+                        self.save_result(op);
+                    }
                 }
                 Op::Return(src) => {
-                    self.load(0, *src);
-                    self.emit(&[0xc9, 0xc3]);
+                    if src.1 == Kind::Float {
+                        self.load(2, *src);
+                        self.emit(&[0x31, 0xc0]);
+                    } else {
+                        self.load(0, *src);
+                        if self.text.managed && src.1.managed() {
+                            self.retain_text();
+                        }
+                    }
+                    self.frame_exit();
                 }
-                Op::Print(src) => {
-                    self.load(7, *src);
-                    let at = self.offset(&[0xe8]);
-                    self.prints.push(at);
+                Op::Defer {
+                    on_error,
+                    target,
+                    args,
+                } => self.register(*pos, *on_error, *target, args),
+                Op::Drop(s) => self.register_action(*pos, false, cleanup::Action::Drop(*s), &[]),
+                Op::Temporary(s) => {
+                    self.register_action(*pos, false, cleanup::Action::Temporary(*s), &[])
                 }
+                Op::DeferBuiltin(dst, b, args, on_error) => {
+                    self.register_action(*pos, *on_error, cleanup::Action::Builtin(*dst, *b), args)
+                }
+                Op::Leave { count, end } => self.leave(*count, *end)?,
+                Op::Print(values) => self.print_values(*pos, values, false)?,
             }
+            // Emitting a guard without an IR exceptional edge would let
+            // later analyses discard values needed during unwinding.
+            debug_assert!(self.errors.len() == errors_before || op.effects().may_fail);
+        }
+        if !self.handlers.is_empty() {
+            return Err("unterminated cleanup scope".into());
         }
         labels.push(self.bytes.len());
-        self.emit(&[0x31, 0xc0, 0xc9, 0xc3]); // successful initializer
+        self.emit(&[0x31, 0xc0]); // successful initializer
+        self.finish_frame()?;
         for (at, target) in jumps {
             self.patch(at, *labels.get(target).ok_or("invalid IR branch")?)?;
         }
         Ok(())
     }
-    pub fn leaf(f: &Function) -> Result<Self, String> {
-        let mut code = Self::default();
-        code.function(f)?;
-        if !code.calls.is_empty() || !code.prints.is_empty() {
-            return Err("not a leaf".into());
+    fn link<'a>(
+        &mut self,
+        functions: impl Iterator<Item = (usize, &'a Function)> + Clone,
+        frames: Vec<Frame>,
+        initializers: usize,
+    ) -> Result<(), String> {
+        let targets = functions.clone().collect::<HashMap<_, _>>();
+        let mut entries = HashMap::new();
+        if targets.len() != frames.len() {
+            return Err("inconsistent function layouts".into());
         }
+        // Only standalone programs have staged arrays and dense function
+        // ids. Build edges while checking every linked call, including
+        // dispatch, tail transfers and deferred calls.
+        let staged = self.array_base != 0 && functions.clone().any(|(_, f)| f.batch_count() != 0);
+        // The JIT entry is first even when its original module id is sparse.
+        // All AOT initializers are entered by the image startup code.
+        let mut single = HashMap::new();
+        for (id, _) in functions.clone().take(initializers.max(1)) {
+            single.insert(id, false);
+        }
+        let mut edges = Vec::new();
+        let mut widths = Vec::new();
+        for (id, f) in functions.clone() {
+            let mut calls = Vec::new();
+            f.verify_calls(&targets, |target, op| {
+                // Count all edges before deduplication. A second reference
+                // or even one tail, deferred or dispatch edge needs an entry.
+                single
+                    .entry(target)
+                    .and_modify(|possible| *possible = false)
+                    .or_insert(matches!(op, Op::Call(Some(_), ..)));
+                if staged {
+                    calls.push(target);
+                }
+            })?;
+            if staged {
+                if id != widths.len() {
+                    return Err("invalid standalone function order".into());
+                }
+                calls.sort_unstable();
+                calls.dedup();
+                edges.push(calls);
+                widths.push(f.batch_count() * super::ir::BATCH * 4);
+            }
+        }
+        let leaves = single
+            .into_iter()
+            .filter(|&(_, unique)| unique)
+            .filter_map(|(id, _)| inline::Leaf::plan(targets[&id]).map(|leaf| (id, leaf)))
+            .collect::<HashMap<_, _>>();
+        let locations = if staged {
+            self.batches
+                .plan(&widths, &edges, initializers, self.batch_frames())
+        } else {
+            Vec::new()
+        };
+        for ((id, f), frame) in functions.zip(frames) {
+            if leaves.contains_key(&id) {
+                continue;
+            }
+            if entries.insert(id, self.bytes.len()).is_some() {
+                return Err("duplicate IR function".into());
+            }
+            if staged {
+                self.batches.current = locations[id];
+            }
+            self.workers.function = id;
+            self.function(f, frame, &leaves)?;
+            self.error_functions.resize(self.errors.len(), id);
+        }
+        for (at, target) in std::mem::take(&mut self.calls) {
+            self.patch(at, *entries.get(&target).ok_or("unknown function")?)?;
+        }
+        Ok(())
+    }
+    pub fn jit(candidate: &Candidate) -> Result<Self, String> {
+        if candidate
+            .group
+            .iter()
+            .any(|(_, f)| f.ops.iter().any(|(_, op)| op.allocates()))
+        {
+            return Err("heap allocation requires standalone storage".into());
+        }
+        let mut code = Self {
+            arena: candidate.group[0].1.has_calls(),
+            stride: super::STRIDE,
+            arena_bytes: super::ARENA_BYTES,
+            ..Self::default()
+        };
+        let frames = candidate
+            .group
+            .iter()
+            .map(|(_, f)| Frame::jit(f, code.arena))
+            .collect::<Result<_, _>>()?;
+        code.link(
+            candidate.group.iter().map(|(id, f)| (*id, f.as_ref())),
+            frames,
+            0,
+        )?;
+        if !code.decimal_calls.is_empty()
+            || !code.prints.is_empty()
+            || !code.text_prints.is_empty()
+            || !code.record_prints.is_empty()
+            || code.arrays != 0
+            || !code.grows.is_empty()
+        {
+            return Err("impure JIT group".into());
+        }
+        code.finish_pool()?;
         Ok(code)
     }
     fn print_int(&mut self) -> Result<(), String> {
-        // Use the SysV red zone. Build decimal digits backwards, treating
-        // negated INT_MIN as an unsigned magnitude. RSI points to the bytes.
-        self.emit(&[0x48, 0x8d, 0x74, 0x24, 0xff, 0xc6, 0x06, 10]); // lea rsi,[rsp-1]; newline
+        // Build decimal digits backwards in a local 16-byte buffer so calling
+        // stdout_write never clobbers the digits.
+        self.emit(&[0x48, 0x83, 0xec, 16]); // sub rsp,16
+        self.emit(&[0x40, 0x88, 0x74, 0x24, 15]); // mov [rsp+15],sil (separator)
+        self.emit(&[0x48, 0x8d, 0x74, 0x24, 15]); // lea rsi,[rsp+15]
+        self.decimal_digits()?;
+        self.emit(&[0x48, 0x8d, 0x54, 0x24, 16, 0x48, 0x29, 0xf2]); // rdx=(rsp+16)-rsi
+        self.emit(&[0x80, 0x7c, 0x24, 15, 0, 0x75, 3, 0x48, 0xff, 0xca]); // omit NUL separator
+        self.call_stdout_write();
+        self.emit(&[0x48, 0x83, 0xc4, 16, 0xc3]); // add rsp,16; ret
+        Ok(())
+    }
+    pub(super) fn call_stdout_write(&mut self) {
+        let at = self.offset(&[0xe8]);
+        self.stdout_writes.push(at);
+    }
+    fn emit_stdout_write(&mut self) -> Result<(), String> {
+        for at in std::mem::take(&mut self.stdout_writes) {
+            self.here(at)?;
+        }
+        if let Some(sink) = self.string_sink {
+            self.emit(&[0x41, 0xba]); // mov r10d, sink (zero-extends to r10)
+            self.emit(&sink.to_le_bytes());
+            self.emit(&[0x41, 0x8b, 0x42, 16, 0x85, 0xc0]); // mov eax,[r10+16]; test eax,eax
+            let capture = self.offset(&[0x0f, 0x85]);
+            self.emit(&[0xbf, 1, 0, 0, 0]); // stdout
+            let failed = self.write_all()?;
+            self.here(failed)?;
+            self.emit(&[0xc3]);
+
+            self.here(capture)?;
+            self.emit(&[0x83, 0xf8, 1]); // cmp eax,1
+            let copy = self.offset(&[0x0f, 0x85]);
+
+            // Mode 1: measure UTF-8 byte count and Unicode scalar count.
+            self.emit(&[0x41, 0x8b, 0x42, 8, 0x48, 0x01, 0xd0]); // eax=[r10+8]; add rax,rdx
+            self.emit(&[0x48, 0x3d]); // cmp rax, i32::MAX - 12
+            self.emit(&((i32::MAX - 12) as u32).to_le_bytes());
+            let overflow = self.offset(&[0x0f, 0x87]);
+            self.emit(&[0x41, 0x89, 0x42, 8]); // [r10+8] = eax
+            self.emit(&[0x89, 0xd1, 0x41, 0x8b, 0x42, 12, 0x85, 0xc9]); // ecx=edx; eax=[r10+12]
+            let counted = self.offset(&[0x0f, 0x84]);
+            let next = self.bytes.len();
+            self.emit(&[
+                0x40, 0x8a, 0x3e, 0x40, 0x80, 0xe7, 0xc0, 0x40, 0x80, 0xff, 0x80,
+            ]); // mov dil,[rsi]; and dil,0xc0; cmp dil,0x80
+            self.emit(&[0x74, 2, 0xff, 0xc0]); // je +2; inc eax
+            self.emit(&[0x48, 0xff, 0xc6, 0xff, 0xc9]); // inc rsi; dec ecx
+            let more = self.offset(&[0x0f, 0x85]);
+            self.patch(more, next)?;
+            self.here(counted)?;
+            self.emit(&[0x41, 0x89, 0x42, 12, 0xb8, 1, 0, 0, 0, 0xc3]);
+
+            self.here(overflow)?;
+            self.emit(&[0xb8, 0xff, 0xff, 0xff, 0xff, 0xc3]);
+
+            // Mode 2: copy chunk into pre-allocated string payload.
+            self.here(copy)?;
+            self.emit(&[0x49, 0x8b, 0x3a, 0x48, 0x89, 0xd1, 0xf3, 0xa4]); // rdi=[r10]; rcx=rdx; rep movsb
+            self.emit(&[0x49, 0x89, 0x3a, 0xb8, 1, 0, 0, 0, 0xc3]); // [r10]=rdi; mov eax,1; ret
+            return Ok(());
+        }
+        self.emit(&[0xbf, 1, 0, 0, 0]); // stdout
+        let failed = self.write_all()?;
+        self.here(failed)?;
+        self.emit(&[0xc3]);
+        Ok(())
+    }
+    fn decimal_digits(&mut self) -> Result<(), String> {
         self.emit(&[0x89, 0xf8, 0x85, 0xff, 0x79, 2, 0xf7, 0xd8]); // eax=abs(edi)
         self.emit(&[0xb9, 10, 0, 0, 0]);
         let digit = self.bytes.len();
@@ -226,45 +901,104 @@ impl Code {
         let again = self.offset(&[0x0f, 0x85]);
         self.patch(again, digit)?;
         self.emit(&[0x85, 0xff, 0x79, 6, 0x48, 0xff, 0xce, 0xc6, 0x06, 45]); // negative sign
-        self.emit(&[0x48, 0x89, 0xe2, 0x48, 0x29, 0xf2]); // rdx=rsp-rsi
-        self.emit(&[0xbf, 1, 0, 0, 0]); // stdout
-        self.write_all()?;
-        self.emit(&[0xc3]);
         Ok(())
     }
-    fn write_all(&mut self) -> Result<(), String> {
+    // EAX retains either the positive final write count or Linux -errno.
+    // The caller restores its own stack before forwarding the failure.
+    fn write_all(&mut self) -> Result<usize, String> {
+        if self.windows.is_some() {
+            return Ok(self.call_windows_write());
+        }
         let retry = self.bytes.len();
         self.emit(&[0xb8, 1, 0, 0, 0, 0x0f, 0x05]); // Linux write
         self.emit(&[0x48, 0x83, 0xf8, 0xfc]); // EINTR
         let interrupted = self.offset(&[0x0f, 0x84]);
         self.patch(interrupted, retry)?;
-        self.emit(&[0x48, 0x85, 0xc0, 0x7f, 12]); // positive result
-        self.exit(1);
+        self.emit(&[0x48, 0x85, 0xc0]);
+        let failed = self.offset(&[0x0f, 0x8e]); // jle
         self.emit(&[0x48, 0x01, 0xc6, 0x48, 0x29, 0xc2]); // consume written prefix
         let more = self.offset(&[0x0f, 0x85]);
-        self.patch(more, retry)
+        self.patch(more, retry)?;
+        Ok(failed)
     }
     fn exit(&mut self, status: u8) {
+        if self.windows.is_some() {
+            return self.windows_exit(status);
+        }
         self.emit(&[0xbf, status, 0, 0, 0, 0xb8, 60, 0, 0, 0, 0x0f, 0x05]);
     }
     pub fn program(
-        functions: &[Function],
-        source: &str,
+        program: &Program<'_>,
+        frames: Vec<Frame>,
         header: Option<&str>,
-    ) -> Result<Vec<u8>, String> {
-        let mut c = Self::default();
-        let main = c.offset(&[0xe8]);
-        c.emit(&[0x48, 0xc1, 0xe8, 32]); // error ID, zero on success
-        let error = c.offset(&[0x0f, 0x85]);
-        c.exit(0);
-        c.here(main)?;
-        let mut entries = Vec::new();
-        for f in functions {
-            entries.push(c.bytes.len());
-            c.function(f)?;
+        area: super::target::FrameArea,
+        runtime: &Runtime,
+        needs: runtime::Needs,
+    ) -> Result<Self, String> {
+        let mut c = Self {
+            windows: runtime.windows.then(windows::Links::default),
+            arena: area.enabled,
+            arena_base: area.base,
+            stride: area.stride,
+            arena_bytes: area.arena_bytes,
+            array_base: area.cells,
+            ..Self::default()
+        };
+        c.text.managed = needs.managed;
+        if c.text.managed {
+            c.emit(&[0x45, 0x31, 0xe4]); // xor r12d,r12d
+            for (i, f) in program.functions.iter().enumerate() {
+                if f.result.is_some_and(Kind::managed) {
+                    c.text.returns.insert(i);
+                }
+            }
         }
-        for (at, target) in std::mem::take(&mut c.calls) {
-            c.patch(at, *entries.get(target).ok_or("unknown function")?)?;
+        if needs.workers {
+            c.worker_state(&program.sources, header.is_some())?;
+        }
+        // A single active JX execution context owns the area. Arguments
+        // remain in frame homes through evaluation, cleanup and retention.
+        // Only the final move uses this area; the callee consumes it before
+        // evaluating defaults or making another call. Workers cannot enter
+        // this calling convention. Reentrant targets need per-context storage.
+        let transfer = frames.iter().map(|f| f.transfer_bytes).max().unwrap_or(0);
+        if transfer != 0 {
+            let base = c.reserve_cell()?;
+            for _ in 1..(transfer as usize).div_ceil(super::ARRAY_RECORD) {
+                c.reserve_cell()?;
+            }
+            c.arg_buffer = Some((base, transfer));
+        }
+        if program.functions.iter().flat_map(|f| &f.ops).any(
+            |(_, op)| matches!(op, Op::Stringify(_, src) if src.1.array() || src.1.record_graph()),
+        ) {
+            let sink = c.reserve_cell()?;
+            c.reserve_cell()?;
+            c.string_sink = Some(sink);
+        }
+        let mut errors = Vec::new();
+        for init in 0..program.initializers {
+            if area.enabled {
+                // Reload both registers: the previous initializer can clobber R9.
+                c.data_address(9, area.base as u32);
+                c.data_address(8, (area.base + area.arena_bytes as u64) as u32);
+            }
+            let at = c.offset(&[0xe8]);
+            c.calls.push((at, init));
+            c.emit(&[0x48, 0xc1, 0xe8, 32]); // error ID, zero on success
+            errors.push(c.offset(&[0x0f, 0x85]));
+        }
+        c.exit(0);
+        c.link(
+            program.functions.iter().enumerate(),
+            frames,
+            program.initializers,
+        )?;
+        c.emit_heap()?;
+        c.emit_workers(runtime)?;
+        c.emit_display(program)?;
+        if !c.grows.is_empty() {
+            c.grow_arrays()?;
         }
         if !c.prints.is_empty() {
             for at in std::mem::take(&mut c.prints) {
@@ -272,18 +1006,42 @@ impl Code {
             }
             c.print_int()?;
         }
-        c.here(error)?;
-        if !c.errors.is_empty() {
+        if !c.text_prints.is_empty() {
+            for at in std::mem::take(&mut c.text_prints) {
+                c.here(at)?;
+            }
+            c.print_text()?;
+        }
+        c.emit_decimal(runtime)?;
+        if !c.stdout_writes.is_empty() {
+            c.emit_stdout_write()?;
+        }
+        for at in errors {
+            c.here(at)?;
+        }
+        if !runtime.write && !c.errors.is_empty() {
+            return Err("JX backend: x86_64-linux requires diagnostic output".into());
+        }
+        let location = |id: usize| {
+            let source = program.sources[id];
+            if header.is_some() {
+                crate::diagnostic::source(Some(source))
+            } else {
+                format!("{source}:")
+            }
+        };
+        let mut prefix = header.unwrap_or_default().to_owned();
+        if program.initializers == 1 {
+            prefix.push_str(&location(0));
+        }
+        if !c.errors.is_empty() && !prefix.is_empty() {
             // Preserve the error index across write(2). The prefix is shared
             // by all guards and does not require the original source at runtime.
-            let prefix = match header {
-                Some(h) => format!("{h}{}", crate::diagnostic::source(Some(source))),
-                None => format!("{source}:"),
-            };
             c.emit(&[0x50, 0xbf, 2, 0, 0, 0, 0xba]); // push rax; stderr
             c.emit(&(prefix.len() as u32).to_le_bytes());
             let text = c.offset(&[0x48, 0x8d, 0x35]);
-            c.write_all()?;
+            let failed = c.write_all()?;
+            c.here(failed)?;
             c.emit(&[0x58]); // pop rax
             let skip = c.offset(&[0xe9]);
             c.here(text)?;
@@ -292,15 +1050,49 @@ impl Code {
         }
         let mut writes = Vec::new();
         for (i, (pos, reason)) in std::mem::take(&mut c.errors).into_iter().enumerate() {
-            let message = if header.is_some() {
-                crate::diagnostic::detail(Some((pos.line, pos.col)), reason) + "\n"
+            let mut message = if program.initializers > 1 {
+                location(c.error_functions[i])
             } else {
-                format!("{pos}: {reason}\n")
+                String::new()
             };
+            if header.is_some() {
+                message.push_str(&crate::diagnostic::detail(
+                    Some((pos.line, pos.col)),
+                    &reason,
+                ));
+            } else {
+                message.push_str(&format!("{pos}: {reason}"));
+            }
+            message.push('\n');
             c.emit(&[0x3d]);
             c.emit(&((i + 1) as u32).to_le_bytes());
             let next = c.offset(&[0x0f, 0x85]);
-            c.emit(&[0xba]); // RDI still holds stderr
+            if prefix.is_empty() {
+                c.emit(&[0xbf, 2, 0, 0, 0]);
+            }
+            if c.workers.diagnostics.binary_search(&i).is_ok() {
+                // Only bounded ASCII from the worker formatter replaces this
+                // field; filenames and the JSON envelope remain pre-escaped.
+                let (before, after) = message
+                    .rsplit_once(reason.as_ref())
+                    .ok_or("missing group diagnostic")?;
+                c.emit(&[0xba]);
+                c.emit(&(before.len() as u32).to_le_bytes());
+                let text = c.offset(&[0x48, 0x8d, 0x35]);
+                let failed = c.write_all()?;
+                c.here(failed)?;
+                let skip = c.offset(&[0xe9]);
+                c.here(text)?;
+                c.emit(before.as_bytes());
+                c.here(skip)?;
+                c.emit(&[0xbe]);
+                c.emit(&(c.workers.state.unwrap() + 16).to_le_bytes());
+                c.emit(&[0x8b, 0x56, 0xfc]);
+                let failed = c.write_all()?;
+                c.here(failed)?;
+                message = after.to_owned();
+            }
+            c.emit(&[0xba]);
             c.emit(&(message.len() as u32).to_le_bytes());
             let text = c.offset(&[0x48, 0x8d, 0x35]);
             writes.push(c.offset(&[0xe9]));
@@ -313,9 +1105,20 @@ impl Code {
             for at in writes {
                 c.here(at)?;
             }
-            c.write_all()?;
+            let failed = c.write_all()?;
+            c.here(failed)?;
             c.exit(1);
         }
-        Ok(c.bytes)
+        c.emit_comparison(program, runtime)?;
+        c.finish_pool()?;
+        for (at, words) in std::mem::take(&mut c.array_literals) {
+            c.here(at)?;
+            for word in words {
+                c.emit(&word.to_le_bytes());
+            }
+        }
+        c.finish_batches()?;
+        c.finish_windows_write()?;
+        Ok(c)
     }
 }

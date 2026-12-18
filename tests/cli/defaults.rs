@@ -67,7 +67,7 @@ fn typed_defaults_evaluate_in_order_in_the_defining_module() {
     "#,
     );
     assert_eq!(
-        success(f.both()),
+        success(f.backends()),
         "25 [1, 11, 12]\n10 [1, 11, 12, 2, 3, 4]\n16 [1, 11, 12, 2, 3, 4, 4, 5, 6]\n"
     );
 }
@@ -93,7 +93,7 @@ fn typed_container_defaults_are_neither_shared_literals_nor_copied_aliases() {
     "#,
     );
     assert_eq!(
-        success(f.both()),
+        success(f.backends()),
         "false false false\ntrue true Pair {values: [7]} Pair {values: [7]} [7, 7]\n"
     );
 }
@@ -123,7 +123,7 @@ fn recursive_initializers_and_deep_mutual_tail_calls_with_omissions() {
         }
     "#,
     );
-    assert_eq!(success(f.both()), "7 50001 36 123\n");
+    assert_eq!(success(f.backends()), "7 50001 36 123\n");
 }
 
 #[test]
@@ -138,7 +138,7 @@ fn uninitialized_parameters_shadow_globals_and_functions_only_when_read() {
     );
     let prelude = "import {later, own, called} from './lib.jx';\nprint(later(true, 5), later(false), own(6), called(7));\n";
     f.write("main.jx", prelude);
-    assert_eq!(success(f.both()), "5 8 6 7\n");
+    assert_eq!(success(f.backends()), "5 8 6 7\n");
     for (call, error) in [
         (
             "later(true)",
@@ -154,7 +154,7 @@ fn uninitialized_parameters_shadow_globals_and_functions_only_when_read() {
         ),
     ] {
         f.write("main.jx", &format!("{prelude}print({call});\n"));
-        let out = f.both();
+        let out = f.backends();
         assert_eq!(out.stdout, b"5 8 6 7\n");
         failure(&out, error);
     }
@@ -172,7 +172,7 @@ fn unrelated_defaults_do_not_enlarge_recursive_frames() {
          print(depth(1000));"
         ),
     );
-    assert_eq!(success(f.both()), "1000\n");
+    assert_eq!(success(f.backends()), "1000\n");
 }
 
 #[test]
@@ -186,7 +186,7 @@ fn shadowed_call_in_nested_default_traps_only_if_evaluated() {
         print(f());
     "#,
     );
-    let out = f.both();
+    let out = f.backends();
     assert_eq!(out.stdout, b"ok\n");
     failure(&out, "cannot access 'String' before initialization");
 }
@@ -208,7 +208,7 @@ fn destructuring_preserves_array_target_annotations_including_defaults() {
         print(f(), b[0]);
     "#,
     );
-    assert_eq!(success(f.both()), "2 new\n");
+    assert_eq!(success(f.backends()), "2 new\n");
 }
 
 #[test]
@@ -218,7 +218,7 @@ fn forward_global_reads_still_check_initialization_at_runtime() {
         "main.jx",
         "print(read(5));\nprint(read());\nfn read(value: i32 = latest): i32 { return value; }\nconst latest = 42;\n",
     );
-    let out = f.both();
+    let out = f.backends();
     assert_eq!(out.stdout, b"5\n");
     failure(
         &out,

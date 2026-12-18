@@ -72,7 +72,7 @@ while (false) -1
 { print(5) }
 if ([true])[0] { print(6) }"#,
     );
-    assert_eq!(success(p.both()), "2 1\n3\n4\n5\n6\n");
+    assert_eq!(success(p.backends()), "2 1\n3\n4\n5\n6\n");
 }
 
 #[test]

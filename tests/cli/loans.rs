@@ -150,7 +150,7 @@ print(copy(a,b,0,0),copy(a,a,1,0),a,b)
 "#;
     p.write("main.jx", &format!("{header}print(copy(a,a,0,0));"));
     success(p.jx(&["check", "main.jx"]));
-    let out = p.both();
+    let out = p.backends();
     assert_eq!(out.stdout, b"6 11 [6, 11] [1, 2]\n");
     let message = String::from_utf8(out.stderr.clone()).unwrap();
     assert!(
@@ -178,7 +178,7 @@ fn resize_and_ordinary_element_access_respect_alias_permissions() {
             "fn edit(a:i32[],b:i32[],i:i32):i32 {{const p=&a[i];{action};raw p[0]++;return a[0];}}\nconst a:i32[]=[1,2];const b:i32[]=[1,2];print(edit(a,b,0));print(edit(a,a,0));"
         );
         p.write("main.jx", &src);
-        let out = p.both();
+        let out = p.backends();
         assert!(out.stdout.ends_with(b"2\n"));
         failure(out, expected);
     }
@@ -193,7 +193,7 @@ fn resize_and_ordinary_element_access_respect_alias_permissions() {
         "main.jx",
         "{const a:i32[]=[1,2];const p=&a[1];a[0]=3;raw p[0]=a[0]+1; a.push(5);print(a);}",
     );
-    assert_eq!(success(p.both()), "[3, 4, 5]\n");
+    assert_eq!(success(p.backends()), "[3, 4, 5]\n");
 }
 
 #[test]

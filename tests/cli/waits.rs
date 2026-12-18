@@ -6,7 +6,7 @@ const PREPARE: &str = "fn make(q){submit(q,buffer(1));return planScan(q)}\nconst
 fn checked(name: &str, body: &str) -> Output {
     let p = Project::new(name);
     p.write("main.jx", &format!("{IMPORT}{PREPARE}{body}"));
-    let out = p.both();
+    let out = p.backends();
     let safe = p.jx(&["run", "main.jx", "--check-safety"]);
     assert_eq!(out.status, safe.status, "{body}");
     assert_eq!(out.stdout, safe.stdout, "{body}");
@@ -18,10 +18,10 @@ fn checked(name: &str, body: &str) -> Output {
 fn independent_alternative_unlocks_a_cycle_and_both_consumers() {
     let p = Project::new("wait-example");
     p.write("main.jx", include_str!("../../examples/waits.jx"));
-    assert_eq!(success(p.both()), "0 6 10 14\n");
+    assert_eq!(success(p.backends()), "0 6 10 14\n");
     success(p.jx(&["check", "main.jx", "--explain"]));
     success(p.jx(&["fmt", "main.jx", "--write"]));
-    assert_eq!(success(p.both()), "0 6 10 14\n");
+    assert_eq!(success(p.backends()), "0 6 10 14\n");
 }
 
 #[test]
@@ -78,7 +78,7 @@ fn equal_line_numbers_in_imported_rules_keep_distinct_sources() {
         );
     }
     p.write("main.jx",&format!("{IMPORT}import {{link as first}} from './left'\nimport {{link as second}} from './right'\n{PREPARE}parallel {{const a=make(q);const b=make(q);first(a,b);second(b,a)}}"));
-    let out = p.both();
+    let out = p.backends();
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(
         err.contains("right.jx:2:28 -> #1 at ") && err.contains("left.jx:2:28 -> #2"),
@@ -242,7 +242,7 @@ fn see(w,n:i32){print(n);return w}
 export fn connect(a,b,c){return link(see(a,1),see(b,2),see(c,3))}"#,
     );
     p.write("main.jx",&format!("{IMPORT}import {{schedule,connect}} from './lib'\n{PREPARE}parallel {{const a=make(q);const b=make(q);submit(q,buffer(1));const c=schedule(q);print(connect(c,b,a),read(borrowRead(resultBuffer(c)),0))}}"));
-    assert_eq!(success(p.both()), "1\n2\n3\ntrue 18\n");
+    assert_eq!(success(p.backends()), "1\n2\n3\ntrue 18\n");
 }
 
 #[test]

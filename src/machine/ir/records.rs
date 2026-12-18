@@ -1,0 +1,292 @@
+//! Nominal layouts and checked views. Field order is declaration order; evaluating
+//! initializers in that order would incorrectly reorder observable effects.
+use super::{Expr, Kind, Lower, Op, Slot, Type};
+use crate::lexer::{Pos, Result};
+use crate::native::Prepared;
+use crate::syntax::{FieldInit, RecordKind, check_fields};
+use crate::value::{StructDef, StructId};
+
+fn layout<'a>(prepared: &'a Prepared<'_>, id: StructId, pos: Pos) -> Result<&'a StructDef> {
+    prepared
+        .record_fields(id)
+        .ok_or_else(|| pos.error("unsupported JX backend polymorphic layout"))
+}
+
+fn field_kind(def: &StructDef, i: usize, pos: Pos) -> Result<Kind> {
+    match def.field_types().get(i) {
+        Some(Type::I32) => Ok(Kind::Int),
+        Some(Type::Bool) => Ok(Kind::Bool),
+        Some(Type::String) => Ok(Kind::Text),
+        Some(ty @ (Type::DynArray(_) | Type::Array(..) | Type::Struct(_))) => super::kind(ty, pos),
+        _ => Err(pos.error("unsupported JX backend record field layout")),
+    }
+}
+
+impl<'a> Lower<'a> {
+    pub(super) fn annotation(&self, name: &str, pos: Pos) -> Result<StructId> {
+        self.module
+            .and_then(|(p, m)| p.annotation_id(m, name))
+            .ok_or_else(|| pos.error(format!("unknown type '{name}'")))
+    }
+    pub(super) fn named_record(&self, name: &str, pos: Pos) -> Result<&'a StructDef> {
+        let (prepared, module) = self
+            .module
+            .ok_or_else(|| pos.error("JX backend record requires a module"))?;
+        let id = prepared
+            .record_id(module, name)
+            .ok_or_else(|| pos.error(format!("unknown struct '{name}'")))?;
+        layout(prepared, id, pos)
+    }
+    pub(super) fn record(
+        &mut self,
+        kind: &RecordKind,
+        fields: &[FieldInit],
+        pos: Pos,
+    ) -> Result<Slot> {
+        let name = match kind {
+            RecordKind::Named(name) => name,
+            RecordKind::Struct(def) => &def.name,
+            RecordKind::Object => {
+                return Err(pos.error("unsupported JX backend dynamic object literal"));
+            }
+        };
+        let def = self.named_record(name, pos)?;
+        check_fields(def, name, fields, pos)?;
+        let mut ordered = vec![None; def.field_types().len()];
+        for f in fields {
+            let i = def.slot(&f.name).unwrap();
+            let expected = field_kind(def, i, f.pos)?;
+            let value = if expected.array() {
+                self.typed_expr(&f.value, expected)?
+            } else {
+                self.expr(&f.value)?
+            };
+            let value = self.convert(value, expected, f.pos)?;
+            if ordered[i].replace(value).is_some() {
+                return Err(f.pos.error(format!("duplicate field '{}'", f.name)));
+            }
+        }
+        let dst = self.slot(Kind::Record(def.id), pos)?;
+        self.emit(
+            pos,
+            Op::Record(dst, ordered.into_iter().map(Option::unwrap).collect()),
+        );
+        Ok(dst)
+    }
+    pub(super) fn field(&self, base: Slot, name: &str, pos: Pos) -> Result<(usize, Kind)> {
+        let (Kind::Record(id), Some((prepared, _))) = (base.1, self.module) else {
+            return Err(pos.error("unsupported JX backend property receiver"));
+        };
+        let def = layout(prepared, id, pos)?;
+        let i = def
+            .slot(name)
+            .ok_or_else(|| pos.error(format!("property '{name}' not found")))?;
+        Ok((i, field_kind(def, i, pos)?))
+    }
+    pub(super) fn property(&mut self, base: Slot, name: &str, pos: Pos) -> Result<Slot> {
+        if name == "length" && !matches!(base.1, Kind::Record(_)) {
+            return self.length(base, pos);
+        }
+        let (i, ty) = self.field(base, name, pos)?;
+        let dst = self.slot(ty, pos)?;
+        self.emit(pos, Op::Field(dst, base, i));
+        Ok(dst)
+    }
+    pub(super) fn set_field(
+        &mut self,
+        target: &Expr,
+        name: &str,
+        access: Pos,
+        rhs: &Expr,
+        update: Option<(&'static str, Pos)>,
+    ) -> Result<()> {
+        let base = self.expr(target)?;
+        let (i, ty) = self.field(base, name, access)?;
+        let value = if let Some((op, at)) = update {
+            if !(ty == Kind::Text && op == "+"
+                || ty == Kind::Int && super::binary_kind(op) == Some(Kind::Int))
+            {
+                return Err(at.error("unsupported JX backend field update"));
+            }
+            let old = self.slot(ty, access)?;
+            self.emit(access, Op::Field(old, base, i));
+            let value = self.typed_expr(rhs, ty)?;
+            let dst = self.slot(ty, at)?;
+            self.emit(at, Op::Binary(dst, op, old, value));
+            dst
+        } else {
+            let value = if ty.array() {
+                self.typed_expr(rhs, ty)?
+            } else {
+                self.expr(rhs)?
+            };
+            self.convert(value, ty, access)?
+        };
+        self.emit(access, Op::SetField(base, i, value));
+        Ok(())
+    }
+}
+
+pub(super) fn project(
+    prepared: &Prepared<'_>,
+    f: &mut super::Function,
+    mut base: Slot,
+    path: &[usize],
+    pos: Pos,
+) -> Result<Slot> {
+    for &i in path {
+        let Kind::Record(id) = base.1 else {
+            return Err(pos.error("invalid component receiver"));
+        };
+        let ty = field_kind(layout(prepared, id, pos)?, i, pos)?;
+        if !matches!(ty, Kind::Record(_)) {
+            return Err(pos.error("unsupported JX backend component projection"));
+        }
+        let dst = Slot(f.slots.len(), ty);
+        f.slots.push(ty);
+        f.ops.push((pos, Op::Field(dst, base, i)));
+        base = dst;
+    }
+    Ok(base)
+}
+
+// A route has the same ABI as every implementation and never enters an
+// extra logical frame. The front end enumerates every admissible layout.
+pub(super) fn route(
+    abi: super::Convention,
+    r: crate::native::Route<'_>,
+    signatures: &std::collections::HashMap<usize, super::Signature>,
+    index: usize,
+    prepared: &Prepared<'_>,
+    adapters: &mut Vec<super::Function>,
+) -> Result<(super::Signature, super::Function)> {
+    let p = r.pos;
+    if r.params.is_empty() || r.required > r.params.len() || r.arms.is_empty() {
+        return Err(p.error("unsupported JX backend virtual signature"));
+    }
+    // Omitted virtual arguments carry Dynamic at the dispatch site. Borrow
+    // the first implementation's layout only if every arm agrees below.
+    let args = r
+        .params
+        .iter()
+        .enumerate()
+        .map(|(i, t)| {
+            if i >= r.required && *t == Type::Dynamic {
+                signatures
+                    .get(&r.arms[0].1)
+                    .and_then(|sig| sig.args.get(i))
+                    .copied()
+                    .ok_or_else(|| p.error("missing JX backend virtual default"))
+            } else {
+                super::kind(t, p)
+            }
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let result = if r.unit {
+        Kind::Unit
+    } else {
+        super::kind(r.result, p)?
+    };
+    // The dispatch stub and component adapter must forward the masks without
+    // evaluating defaults. Only the selected implementation knows its scope.
+    let layout = abi
+        .layout(&args, r.required)
+        .ok_or_else(|| p.error("unsupported JX backend virtual signature"))?;
+    let mut slots = args.clone();
+    slots.extend(std::iter::repeat_n(Kind::Int, layout.masks));
+    let mut arms = Vec::new();
+    for (id, target, projected) in r.arms {
+        let Some(sig) = signatures.get(&target) else {
+            return Err(p.error("missing JX backend method"));
+        };
+        if sig.layout != Some(layout)
+            || sig.args.is_empty()
+            || sig.args[1..] != args[1..]
+            || sig.result != result
+            || sig.required != r.required
+        {
+            return Err(p.error("unsupported JX backend virtual method layout"));
+        }
+        let target = if projected.is_empty() {
+            if sig.args[0] != Kind::Record(id) {
+                return Err(p.error("unsupported JX backend receiver layout"));
+            }
+            sig.index
+        } else {
+            // Forward through a component while the parent is alive. The
+            // ordinary tail transfer retains the child before releasing it.
+            let mut f = super::Function {
+                slots: slots.clone(),
+                params: slots.len(),
+                result: Some(result),
+                ops: Vec::new(),
+            };
+            f.slots[0] = Kind::Record(id);
+            let mut call: Vec<_> = f
+                .slots
+                .iter()
+                .enumerate()
+                .map(|(i, &k)| Slot(i, k))
+                .collect();
+            call[0] = project(prepared, &mut f, call[0], projected, p)?;
+            call[0].expect(sig.args[0], p)?;
+            f.ops.push((p, Op::Call(None, sig.index, call)));
+            adapters.push(f);
+            index + adapters.len()
+        };
+        arms.push((id, target));
+    }
+    let sig = super::Signature {
+        layout: Some(layout),
+        index,
+        instance: None,
+        names: r.names.to_vec(),
+        required: r.required,
+        annotated: vec![true; args.len()],
+        args,
+        result,
+        inferred_result: false,
+    };
+    let f = super::Function {
+        params: slots.len(),
+        slots,
+        result: Some(result),
+        ops: vec![(p, Op::Route(arms))],
+    };
+    Ok((sig, f))
+}
+
+// Check offsets against the linked declaration, not against a shape guessed
+// independently at each use. No untyped field access reaches the encoder.
+pub(super) fn verify(prepared: &Prepared<'_>, pos: Pos, op: &Op) -> Result<()> {
+    let def = |base: Slot| match base.1 {
+        Kind::Record(id) => layout(prepared, id, pos),
+        _ => Err(pos.error("invalid IR record handle")),
+    };
+    match op {
+        Op::TailView(Kind::Record(from), Kind::Record(to), ..)
+        | Op::View(Slot(_, Kind::Record(to)), Slot(_, Kind::Record(from)))
+            if prepared.accepts_record(*from, *to) => {}
+        Op::TailView(..) | Op::View(..) => return Err(pos.error("invalid IR nominal conversion")),
+        Op::Record(base, values) => {
+            let record = def(*base)?;
+            if values.len() != record.field_types().len() || values.len() > super::MAX_SLOTS {
+                return Err(pos.error("JX backend record exceeds layout limits"));
+            }
+            for (i, v) in values.iter().enumerate() {
+                v.expect(field_kind(record, i, pos)?, pos)?;
+            }
+        }
+        Op::Field(v, base, i) | Op::SetField(base, i, v) => {
+            let ty = field_kind(def(*base)?, *i, pos)?;
+            if matches!(op, Op::SetField(..))
+                && def(*base)?.field_names()[*i].starts_with(crate::value::COMPONENT_PREFIX)
+            {
+                return Err(pos.error("cannot rebind a component"));
+            }
+            v.expect(ty, pos)?;
+        }
+        _ => (),
+    }
+    Ok(())
+}

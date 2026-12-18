@@ -32,7 +32,6 @@ pub(super) fn group_cycles(
     let mut reusable = HashSet::new();
     let mut tail_exits = HashSet::new();
     let mut edges = vec![Vec::new(); n];
-    let mut incoming = vec![Vec::new(); n];
     for (i, sig) in defs
         .functions
         .iter()
@@ -48,6 +47,11 @@ pub(super) fn group_cycles(
             pending.push(expr);
         });
         while let Some(expr) = pending.pop() {
+            // The sign test after compareTo keeps the caller live.
+            if matches!(&expr.kind, Expression::Arithmetic(op, _) if crate::syntax::infix_method(op) == Some("compareTo"))
+            {
+                continue;
+            }
             if defs.resources
                 && matches!(
                     expr.kind,
@@ -64,14 +68,11 @@ pub(super) fn group_cycles(
                     if let Some(id) = ctx.dispatch(expr) {
                         let dispatch = &defs.dispatches[id];
                         if dispatch.sig.result == sig.result {
-                            if defs.cleanup {
-                                reusable.insert((ctx.owner, expr as *const Expr));
-                            }
+                            reusable.insert((ctx.owner, expr as *const Expr));
                             for arm in &dispatch.arms {
                                 let target = arm.target;
                                 if defs.functions[target].result == sig.result {
                                     edges[i].push(target);
-                                    incoming[target].push(i);
                                 }
                             }
                         }
@@ -87,11 +88,8 @@ pub(super) fn group_cycles(
             if let Some(id) = id
                 && defs.functions[id].result == sig.result
             {
-                if defs.cleanup {
-                    reusable.insert((ctx.owner, expr as *const Expr));
-                }
+                reusable.insert((ctx.owner, expr as *const Expr));
                 edges[i].push(id);
-                incoming[id].push(i);
             }
         }
     }
@@ -104,33 +102,8 @@ pub(super) fn group_cycles(
     // callee needs a conversion or belongs to the same recursive group.
     defs.tail_exits = tail_exits;
 
-    // Kosaraju: finish order, then components on the reversed graph.
-    let mut seen = vec![false; n];
-    let mut order = Vec::with_capacity(n);
-    let mut work = Vec::new();
-    for start in 0..n {
-        work.push((start, false));
-        while let Some((i, leaving)) = work.pop() {
-            if leaving {
-                order.push(i);
-            } else if !std::mem::replace(&mut seen[i], true) {
-                work.push((i, true));
-                work.extend(edges[i].iter().map(|&j| (j, false)));
-            }
-        }
-    }
-    for start in order.into_iter().rev() {
-        if !seen[start] {
-            continue;
-        }
-        let mut component = Vec::new();
-        let mut pending = vec![start];
-        while let Some(i) = pending.pop() {
-            if std::mem::take(&mut seen[i]) {
-                component.push(i);
-                pending.extend(&incoming[i]);
-            }
-        }
+    crate::call_graph::visit_components(&edges, |component| {
+        let start = component[0];
         // Even without defaults, dropping reference-counted parameters can
         // prevent rustc from optimizing the recursive call into a jump.
         if component.len() > 1 || edges[start].contains(&start) {
@@ -139,5 +112,5 @@ pub(super) fn group_cycles(
             }
             defs.tail_groups.push(component);
         }
-    }
+    });
 }

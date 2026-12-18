@@ -1,3 +1,4 @@
+mod call_graph;
 mod cli_error;
 mod diagnostic;
 mod formatter;
@@ -31,8 +32,9 @@ const USAGE: &str = "JX — Linux x86-64 MVP
   jx run FILE --check-safety     check before running; also available on build
   jx -e SOURCE                    evaluate JX source
   jx build FILE -o OUT [--aot=strict]  compile a static .jx subset (rustc + musl)
-  jx build FILE -o OUT --backend=jx    experimental scalar ELF without rustc or libc
-  jx run FILE --jit [--jit-stats]      compile supported scalar leaves in memory
+  jx build FILE -o OUT --backend=jx [--target=x86_64-linux|x86_64-windows|aarch64-linux|aarch64-none-virt]
+                                  experimental ELF without rustc or libc (AArch64: scalar subset)
+  jx run FILE --jit [--jit-stats]      compile supported scalar call graphs in memory
   jx run FILE --jit-hot=N [--jit-stats]  compile each eligible function on call N
   jx run FILE --coroutines FN...       schedule named zero-argument VM functions
   jx run FILE --isolated=N [--task-stats] FN...  isolated VM workers (experimental)
@@ -58,13 +60,17 @@ _jx() {
                 if [[ $prev == -o ]]; then
                     files=any
                 # Bash normally treats '=' as a word break.
-                elif [[ $prev == = && ${COMP_WORDS[COMP_CWORD-2]} == --aot ]]; then
-                    words=strict
-                elif [[ $cur == =* && $prev == --aot ]]; then
-                    words=strict
+                elif [[ $prev == = || $cur == =* ]]; then
+                    local option=$prev
+                    if [[ $prev == = ]]; then option=${COMP_WORDS[COMP_CWORD-2]}; fi
+                    case "$option" in
+                        --aot) words=strict ;;
+                        --backend) words=jx ;;
+                        --target) words='x86_64-linux x86_64-windows aarch64-linux aarch64-none-virt' ;;
+                    esac
                     cur=${cur#=}
                 else
-                    words='--aot=strict --backend=jx --check-safety -o'
+                    words='--aot=strict --backend=jx --target=x86_64-linux --target=x86_64-windows --target=aarch64-linux --target=aarch64-none-virt --check-safety -o'
                     if (( COMP_CWORD == 2 )); then files=source; fi
                 fi
                 ;;
@@ -119,10 +125,18 @@ fn build(args: &[String], json: bool) -> Result<(), CliError> {
     let mut output = None;
     let mut check = false;
     let mut machine = false;
+    let mut target_name = None;
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--aot=strict" => {}
             "--backend=jx" if !machine => machine = true,
+            "--target" | "--target=" => return Err("--target requires a target name".into()),
+            option if option.starts_with("--target=") => {
+                if target_name.is_some() {
+                    return Err("duplicate --target".into());
+                }
+                target_name = option.strip_prefix("--target=");
+            }
             "--check-safety" if !check => check = true,
             "-o" if output.is_none() => {
                 output = Some(args.next().ok_or("missing output path after -o")?)
@@ -131,14 +145,20 @@ fn build(args: &[String], json: bool) -> Result<(), CliError> {
         }
     }
     let output = output.ok_or("build requires -o OUT")?;
+    let target = match (machine, target_name) {
+        (false, Some(_)) => return Err("--target requires --backend=jx".into()),
+        (false, None) => None,
+        (true, Some(name)) => Some(machine::Target::parse(name)?),
+        (true, None) => Some(machine::Target::default()),
+    };
     let mut graph = ModuleGraph::from_file(Path::new(path))?;
     inheritance::link_graph(&mut graph)?;
     if check {
         safety::Analysis::new(false).analyze(&graph)?;
     }
-    let header = json.then(|| cli_error::artifact_header(path, machine, check));
-    if machine {
-        return machine::build(&graph, Path::new(output), header.as_deref());
+    let header = json.then(|| cli_error::artifact_header(path, machine, target_name, check));
+    if let Some(target) = target {
+        return machine::build(&graph, Path::new(output), header.as_deref(), target);
     }
     let code = native::generate_with_diagnostics(&graph, header.as_deref())?;
     native::build(&code, Path::new(output)).map_err(|e| format!("{output}: {e}"))?;

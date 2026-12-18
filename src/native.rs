@@ -83,6 +83,7 @@ impl Signature {
 }
 
 struct Global {
+    captured: bool,   // function, import or read before initialization
     ty: Option<Type>, // Filled in before lowering any function body.
     class_bound: Option<Type>,
     annotated: bool,
@@ -187,6 +188,7 @@ type Symbols<'a> = HashMap<&'a str, Binding>;
 
 #[derive(Default)]
 struct Definitions {
+    machine: bool,
     resources: bool,
     tasks: bool,
     cleanup: bool,
@@ -227,11 +229,9 @@ struct Context<'a> {
 
 impl Context<'_> {
     fn can_reuse(&self, expr: &Expr) -> bool {
-        !self.defs.cleanup
-            || self
-                .defs
-                .reusable
-                .contains(&(self.owner, expr as *const Expr))
+        self.defs
+            .reusable
+            .contains(&(self.owner, expr as *const Expr))
     }
 
     // Rust can extend a borrowed temporary to the end of the enclosing
@@ -453,7 +453,7 @@ fn lower_binary(
     pos: Pos,
     ctx: &Context,
 ) -> Result<(Type, String)> {
-    if matches!(ty, Type::Struct(_)) && crate::syntax::operator_method(op).is_some() {
+    if matches!(ty, Type::Struct(_)) && crate::syntax::infix_method(op).is_some() {
         return Err(pos.error(crate::value::RESTRICTED_ARITHMETIC));
     }
     // Distinct exact layouts cannot share an instance, but two nominal
@@ -640,6 +640,17 @@ fn lower_pattern(
 
 fn lower(expr: &Expr, vars: &Scope, ctx: &Context) -> Result<(Type, String)> {
     lower_expected(expr, vars, ctx, None)
+}
+
+// A generic builtin accepts the independently inferred type of each
+// argument, including when the call is captured for deferred execution.
+fn lower_builtin_arg(
+    expr: &Expr,
+    ty: &Type,
+    vars: &Scope,
+    ctx: &Context,
+) -> Result<(Type, String)> {
+    lower_expected(expr, vars, ctx, (ty != &Type::Dynamic).then_some(ty))
 }
 
 fn is_component_field(name: &str) -> bool {
@@ -1106,14 +1117,16 @@ fn lower_expr(
         Expression::Arithmetic(op, args)
             if ctx.site(expr).is_some() || ctx.dispatch(expr).is_some() =>
         {
-            lower_method(
-                crate::syntax::operator_method(op).unwrap(),
-                args,
-                expr,
-                vars,
-                ctx,
-                MethodUse::Value,
-            )?
+            let name = crate::syntax::infix_method(op).unwrap();
+            let (ty, call) = lower_method(name, args, expr, vars, ctx, MethodUse::Value)?;
+            if name == "compareTo" {
+                if ty != Type::I32 {
+                    return Err(pos.error("compareTo must return i32"));
+                }
+                (Type::Bool, format!("(({call}) {op} 0i32)"))
+            } else {
+                (ty, call)
+            }
         }
         Expression::Binary(op, ..) | Expression::Arithmetic(op, _) => {
             let (lhs, rhs) = expr.kind.operands();
@@ -1126,7 +1139,7 @@ fn lower_expr(
             };
             let a = lower_expected(lhs, vars, ctx, hint)?;
             if matches!(a.0, Type::Struct(_)) && matches!(expr.kind, Expression::Arithmetic(..)) {
-                let method = crate::syntax::operator_method(op).unwrap();
+                let method = crate::syntax::infix_method(op).unwrap();
                 return Err(pos.error(format!("unknown method '{method}'")));
             }
             let b = lower_expected(rhs, vars, ctx, hint)?;
@@ -1222,7 +1235,7 @@ fn lower_expr(
                     .values
                     .iter()
                     .zip(f.signature().0)
-                    .map(|(arg, ty)| lower_expected(arg, vars, ctx, Some(ty)))
+                    .map(|(arg, ty)| lower_builtin_arg(arg, ty, vars, ctx))
                     .collect::<Result<Vec<_>>>()?;
                 return Ok((result, f.lower(&values, &ctx.location(pos), pos)?));
             }
@@ -1553,6 +1566,8 @@ type Cell<D> = Rc<RefCell<Storage<D>>>;
 
 trait Graph {
     fn record(&self) -> Option<&'static str>;
+    fn shape(&self) -> (Option<usize>, usize);
+    fn child(&self, index: usize) -> Option<Item>;
     fn item(&self, index: usize) -> Option<(&'static str, Item)>;
     fn edges(&self, pending: &mut Vec<Node>);
     fn drain(&self, pending: &mut Vec<Node>);
@@ -1560,6 +1575,8 @@ trait Graph {
 
 trait Layout: 'static {
     const RECORD: Option<&'static str> = None;
+    fn shape(&self) -> (Option<usize>, usize);
+    fn child(&self, index: usize) -> Option<Item> { self.item(index).map(|(_, item)| item) }
     fn item(&self, index: usize) -> Option<(&'static str, Item)>;
     fn edges(&self, pending: &mut Vec<Node>);
 }
@@ -1590,6 +1607,8 @@ impl<D: Layout> Drop for Storage<D> {
 }
 impl<D: Layout> Graph for RefCell<Storage<D>> {
     fn record(&self) -> Option<&'static str> { D::RECORD }
+    fn shape(&self) -> (Option<usize>, usize) { self.borrow().data().shape() }
+    fn child(&self, index: usize) -> Option<Item> { self.borrow().data().child(index) }
     fn item(&self, index: usize) -> Option<(&'static str, Item)> {
         self.borrow().data().item(index)
     }
@@ -1600,8 +1619,17 @@ fn container<D: Layout>(data: D) -> Cell<D> {
     Rc::new(RefCell::new(Storage(Some(data))))
 }
 
-// Item is only a formatting frame, never the representation of a program value.
-enum Item { Int(i32), Bool(bool), Text(Rc<str>), Node(Node) }
+// Item is a temporary graph view. Keep handles typed until the consumer
+// decides whether to display them or compare their identities.
+enum Item { Int(i32), Bool(bool), Text(Rc<str>), Node(Node), Handle(Box<dyn Handle>) }
+trait Handle: std::any::Any + fmt::Display {
+    fn same(&self, other: &dyn std::any::Any) -> bool;
+}
+impl<T: 'static + fmt::Display + PartialEq> Handle for T {
+    fn same(&self, other: &dyn std::any::Any) -> bool {
+        other.downcast_ref::<Self>() == Some(self)
+    }
+}
 trait NativeValue: Clone + 'static {
     fn node(&self) -> Option<Node> { None }
     fn item(&self) -> Item;
@@ -1653,6 +1681,7 @@ fn display(root: Node, f: &mut fmt::Formatter<'_>) -> fmt::Result {
             Item::Int(x) => write!(f, "{x}")?,
             Item::Bool(x) => write!(f, "{x}")?,
             Item::Text(x) => f.write_str(&x)?,
+            Item::Handle(x) => write!(f, "{x}")?,
             Item::Node(child) => {
                 open(&child, f)?;
                 frames.push((child, 0));
@@ -1682,6 +1711,7 @@ macro_rules! container_traits {
 
 struct Elements<T, A>(A, PhantomData<T>);
 impl<T: NativeValue, A: AsRef<[T]> + 'static> Layout for Elements<T, A> {
+    fn shape(&self) -> (Option<usize>, usize) { (None, self.0.as_ref().len()) }
     fn item(&self, index: usize) -> Option<(&'static str, Item)> {
         self.0.as_ref().get(index).map(|item| ("", item.item()))
     }
@@ -1836,8 +1866,10 @@ fn emit_struct(code: &mut String, def: &StructDef) {
     writeln!(
         code,
         "}}\nimpl Layout for S{id}Data {{\nconst RECORD: Option<&'static str> = Some({:?});\n\
+        fn shape(&self) -> (Option<usize>, usize) {{ (Some({id}), {}) }}\n\
         fn item(&self, index: usize) -> Option<(&'static str, Item)> {{ match index {{",
-        def.name
+        def.name,
+        def.field_types().len()
     )
     .unwrap();
     for (index, (slot, name)) in def
@@ -1849,23 +1881,46 @@ fn emit_struct(code: &mut String, def: &StructDef) {
     {
         writeln!(code, "{index} => Some(({name:?}, self.f{slot}.item())),").unwrap();
     }
-    code.push_str("_ => None,\n}}\nfn edges(&self, pending: &mut Vec<Node>) {\n");
+    code.push_str("_ => None,\n}}\n");
+    // A display index skips components. Comparison always uses the full
+    // concrete layout, including hidden fields at their original positions.
+    if def
+        .field_names()
+        .iter()
+        .any(|name| is_component_field(name))
+    {
+        code.push_str("fn child(&self, index: usize) -> Option<Item> { match index {\n");
+        for slot in 0..def.field_types().len() {
+            writeln!(code, "{slot} => Some(self.f{slot}.item()),").unwrap();
+        }
+        code.push_str("_ => None,\n}}\n");
+    }
+    code.push_str("fn edges(&self, pending: &mut Vec<Node>) {\n");
     for (slot, _) in def.field_types().iter().enumerate() {
         writeln!(code, "pending.extend(self.f{slot}.node());").unwrap();
     }
     code.push_str("}\n}\n");
 }
 
-struct Prepared<'a> {
+pub(crate) struct Prepared<'a> {
     defs: Definitions,
     modules: Vec<Linked<'a>>,
     declarations: Vec<FunctionDecl<'a>>,
 }
 
 fn prepare(graph: &ModuleGraph) -> ModuleResult<Prepared<'_>> {
+    prepare_for(graph, false)
+}
+
+pub(crate) fn prepare_machine(graph: &ModuleGraph) -> ModuleResult<Prepared<'_>> {
+    prepare_for(graph, true)
+}
+
+fn prepare_for(graph: &ModuleGraph, machine: bool) -> ModuleResult<Prepared<'_>> {
     let includes = |builtin| graph.modules.iter().any(|m| m.builtins.contains(&builtin));
     let tasks = includes(crate::stdlib::Builtin::Slot);
     let mut defs = Definitions {
+        machine,
         resources: tasks || includes(crate::stdlib::Builtin::Buffer),
         tasks,
         cleanup: graph.modules.iter().any(|m| tail::has_cleanup(&m.body)),
@@ -1942,10 +1997,14 @@ fn prepare(graph: &ModuleGraph) -> ModuleResult<Prepared<'_>> {
     // An importing module may request a new specialization in a dependency.
     // Resolve the whole graph before computing tail cycles or emitting bodies.
     infer::resolve(&mut defs, &modules, &declarations)?;
-    tail::group_cycles(&mut defs, &modules, &declarations);
-    for (index, linked) in modules.iter().enumerate() {
-        defs.resolve_globals(index, linked)
-            .map_err(|e| ModuleError::new(&linked.module.source, e))?;
+    // The native IR checks every initializer in order and links its own tail
+    // edges. Do not run the Rust expression emitter to infer machine globals.
+    if !machine {
+        tail::group_cycles(&mut defs, &modules, &declarations);
+        for (index, linked) in modules.iter().enumerate() {
+            defs.resolve_globals(index, linked)
+                .map_err(|e| ModuleError::new(&linked.module.source, e))?;
+        }
     }
     Ok(Prepared {
         defs,
@@ -1954,9 +2013,223 @@ fn prepare(graph: &ModuleGraph) -> ModuleResult<Prepared<'_>> {
     })
 }
 
-/// Reuse the linked signatures without emitting Rust for the scalar backend.
-pub(crate) fn check_signatures(graph: &ModuleGraph) -> ModuleResult<()> {
-    prepare(graph).map(|_| ())
+pub(crate) struct Captured<'a> {
+    pub id: usize,
+    pub ty: &'a Type,
+    pub annotated: bool,
+    pub mutable: bool,
+}
+
+pub(crate) struct Route<'a> {
+    pub id: usize,
+    pub module: usize,
+    pub pos: Pos,
+    pub params: &'a [Type],
+    pub names: &'a [String],
+    pub result: &'a Type,
+    pub unit: bool,
+    pub required: usize,
+    pub arms: Vec<(StructId, usize, &'a [usize])>,
+}
+
+/// A read-only view of one specialization. Both backends use the same
+/// declaration identity, inferred types and call-site selection. No Rust is
+/// emitted to build this view; unsupported layouts are rejected by the IR.
+pub(crate) struct Instance<'a> {
+    pub id: usize,
+    pub module: usize,
+    pub params: &'a [Param],
+    pub inputs: &'a [Type],
+    pub result: &'a Type,
+    pub unit: bool,
+    pub inferred_result: bool,
+    pub body: &'a [Stmt],
+    pub pos: Pos,
+}
+
+impl Prepared<'_> {
+    pub(crate) fn instances(&self) -> impl Iterator<Item = Instance<'_>> {
+        self.defs
+            .functions
+            .iter()
+            .enumerate()
+            .filter(|(_, sig)| !sig.template)
+            .map(|(id, sig)| {
+                let decl = &self.declarations[sig.decl];
+                Instance {
+                    id,
+                    module: sig.module,
+                    params: decl.params,
+                    inputs: &sig.params,
+                    result: &sig.result,
+                    unit: sig.unit,
+                    inferred_result: sig.inferred_result,
+                    body: decl.body,
+                    pos: decl.pos,
+                }
+            })
+    }
+
+    // Explicitly supplied unannotated arguments can have a different layout
+    // from the default. Such specializations have no default expression to emit.
+    pub(crate) fn supplied(&self, instance: usize, index: usize) -> bool {
+        self.defs.functions[instance].supplied.contains(&index)
+    }
+
+    // A board entry is selected by linked declaration, never by source order
+    // or a same-named import. Templates have no standalone machine address.
+    pub(crate) fn local_function(&self, module: usize, name: &str) -> Option<usize> {
+        let Symbol::Function(id) = self.modules[module].symbols.get(name)?.symbol else {
+            return None;
+        };
+        let sig = &self.defs.functions[id];
+        (sig.module == module && !sig.template).then_some(id)
+    }
+
+    pub(crate) fn builtin_target(
+        &self,
+        module: usize,
+        name: &str,
+    ) -> Option<crate::stdlib::Builtin> {
+        match self.modules[module].symbols.get(name)?.symbol {
+            Symbol::Builtin(b) => Some(b),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn source_module(&self, path: &std::path::Path) -> Option<usize> {
+        self.modules
+            .iter()
+            .position(|linked| linked.module.path.as_deref() == Some(path))
+    }
+
+    pub(crate) fn has_string_builtin(&self, module: usize) -> bool {
+        !self.modules[module].symbols.contains_key("String")
+    }
+
+    pub(crate) fn is_import(&self, module: usize, name: &str) -> bool {
+        self.modules[module]
+            .symbols
+            .get(name)
+            .is_some_and(|b| b.imported)
+    }
+    pub(crate) fn global_record(&self, module: usize, name: &str) -> Option<StructId> {
+        let Symbol::Global(id) = self.modules[module].symbols.get(name)?.symbol else {
+            return None;
+        };
+        match self.defs.globals[id].ty {
+            Some(Type::Struct(layout)) => Some(layout),
+            _ => None,
+        }
+    }
+    pub(crate) fn captured(&self, module: usize, name: &str) -> Option<Captured<'_>> {
+        let binding = self.modules[module].symbols.get(name)?;
+        let Symbol::Global(id) = binding.symbol else {
+            return None;
+        };
+        let g = &self.defs.globals[id];
+        if !g.captured {
+            return None;
+        }
+        Some(Captured {
+            id,
+            ty: g.ty.as_ref()?,
+            annotated: g.annotated,
+            mutable: g.mutable,
+        })
+    }
+
+    pub(crate) fn routes(&self) -> impl Iterator<Item = Route<'_>> {
+        let used: BTreeSet<_> = self.defs.dispatch_sites.values().copied().collect();
+        used.into_iter().map(|id| {
+            let d = &self.defs.dispatches[id];
+            Route {
+                id: self.defs.functions.len() + id,
+                module: d.module,
+                pos: d.pos,
+                params: &d.sig.params,
+                names: &d.sig.param_names,
+                result: &d.sig.result,
+                unit: d.sig.unit,
+                required: d.sig.required,
+                arms: d
+                    .arms
+                    .iter()
+                    .map(|a| (a.layout, a.target, a.fields.as_slice()))
+                    .collect(),
+            }
+        })
+    }
+    pub(crate) fn annotation_id(&self, module: usize, name: &str) -> Option<StructId> {
+        let Symbol::Struct { id, .. } = self.modules[module].symbols.get(name)?.symbol else {
+            return None;
+        };
+        let Type::Struct(id) = self.defs.annotation_type(Type::Struct(id)) else {
+            unreachable!()
+        };
+        Some(id)
+    }
+    pub(crate) fn projection(
+        &self,
+        receiver: StructId,
+        method: &str,
+        caller: Option<usize>,
+        module: usize,
+        pos: Pos,
+    ) -> Result<Vec<usize>> {
+        if poly::layout(receiver) != receiver {
+            return Ok(Vec::new());
+        }
+        let owner = caller.map_or(Owner::Module(module), Owner::Function);
+        Ok(self
+            .defs
+            .method(receiver, method, owner, pos)?
+            .map(|m| m.fields)
+            .unwrap_or_default())
+    }
+    pub(crate) fn accepts_record(&self, actual: StructId, expected: StructId) -> bool {
+        self.defs
+            .accepts(&Type::Struct(actual), &Type::Struct(expected))
+    }
+    pub(crate) fn record_id(&self, module: usize, name: &str) -> Option<StructId> {
+        match self.modules[module].symbols.get(name)?.symbol {
+            Symbol::Struct { id, .. } if !self.defs.interfaces.contains(&id) => Some(id),
+            _ => None,
+        }
+    }
+
+    // Inherited fields retain their base offsets. A nominal bound may read
+    // its declared fields, but is not an implicit cast to an exact layout.
+    pub(crate) fn record_fields(&self, id: StructId) -> Option<&StructDef> {
+        let id = poly::layout(id);
+        self.defs
+            .structs
+            .get(id.0)
+            .filter(|_| !self.defs.interfaces.contains(&id))
+    }
+
+    pub(crate) fn direct_target(
+        &self,
+        module: usize,
+        caller: Option<usize>,
+        name: &str,
+        expr: &Expr,
+    ) -> Option<usize> {
+        let owner = caller.map_or(Owner::Module(module), Owner::Function);
+        let ctx = self.modules[module].context(&self.defs, owner);
+        if matches!(
+            expr.kind,
+            Expression::MethodCall { .. } | Expression::Arithmetic(..)
+        ) {
+            // Append dispatch IDs after all ordinary specialization IDs.
+            return ctx
+                .site(expr)
+                .or_else(|| ctx.dispatch(expr).map(|id| self.defs.functions.len() + id));
+        }
+        // A class constructor is an ordinary linked function with a nominal
+        // record result. A plain struct has no callable symbol.
+        ctx.target(name, expr)
+    }
 }
 
 impl Prepared<'_> {
@@ -2041,6 +2314,16 @@ fn report(pos: &str, message: &str) -> String {
         code.push_str(include_str!("stdlib/ops.rs"));
         code.push_str("}\n");
     }
+    if graph
+        .modules
+        .iter()
+        .any(|m| m.builtins.contains(&crate::stdlib::Builtin::DeepEqual))
+    {
+        code.push_str("mod compare {\n");
+        code.push_str(include_str!("stdlib/compare.rs"));
+        code.push_str("\n}\n");
+        code.push_str(include_str!("native/compare_runtime.rs"));
+    }
     for (enabled, module, source, types) in [
         (
             defs.resources,
@@ -2073,7 +2356,7 @@ fn report(pos: &str, message: &str) -> String {
         }
         writeln!(code, "mod {module} {{\n{source}\n}}").unwrap();
         for ty in types {
-            writeln!(code, "impl NativeValue for {module}::{ty} {{ fn item(&self) -> Item {{ Item::Text(self.to_string().into()) }} }}").unwrap();
+            writeln!(code, "impl NativeValue for {module}::{ty} {{ fn item(&self) -> Item {{ Item::Handle(Box::new(self.clone())) }} }}").unwrap();
         }
     }
     for def in &defs.structs {
@@ -2094,6 +2377,13 @@ fn report(pos: &str, message: &str) -> String {
         writeln!(code, "g{id}: RefCell<Option<{ty}>>,").unwrap();
     }
     code.push_str("}\n");
+    writeln!(
+        code,
+        "const MAX_DEPTH: usize = {};",
+        crate::machine::MAX_DEPTH
+    )
+    .unwrap();
+    code.push_str(include_str!("native/depth_runtime.rs"));
     if defs.cleanup {
         code.push_str(if defs.tasks {
             "use worker::stop_unwinding;\n"
@@ -2146,6 +2436,14 @@ impl Linked<'_> {
 }
 
 impl Definitions {
+    fn scalar_annotation(&self, symbols: &Symbols, ty: &Type, pos: Pos) -> Result<Type> {
+        if self.machine && *ty == Type::Number {
+            Ok(Type::Number)
+        } else {
+            resolve_type(symbols, ty, pos)
+        }
+    }
+
     fn link_module<'a>(
         &mut self,
         module: &'a Module,
@@ -2221,6 +2519,7 @@ impl Definitions {
                             },
                         );
                         self.globals.push(Global {
+                            captured: false,
                             ty: None,
                             class_bound: None,
                             annotated,
@@ -2270,14 +2569,14 @@ impl Definitions {
                 kind.keyword()
             )));
         }
-        let annotation = |ty: &Type, pos| {
-            if *ty == Type::Dynamic {
-                Ok(Type::Dynamic)
-            } else {
-                resolve_type(&symbols, ty, pos)
-            }
-        };
         for (name, params, result, body, pos) in functions {
+            let annotation = |ty: &Type, pos| {
+                if *ty == Type::Dynamic {
+                    Ok(Type::Dynamic)
+                } else {
+                    self.scalar_annotation(&symbols, ty, pos)
+                }
+            };
             for default in params.iter().filter_map(|p| p.default.as_deref()) {
                 self.check_default_records(default, &symbols)?;
             }
@@ -2326,7 +2625,7 @@ impl Definitions {
                 && self.globals[decl.first].annotated
             {
                 self.globals[decl.first].ty =
-                    Some(resolve_type(&symbols, &param.ty, decl.stmt.pos)?);
+                    Some(self.scalar_annotation(&symbols, &param.ty, decl.stmt.pos)?);
             }
         }
         Ok(Linked {
@@ -2728,7 +3027,8 @@ fn lower_tail(
     }
     match &expr.kind {
         Expression::MethodCall { args, .. } | Expression::Arithmetic(_, args)
-            if ctx.can_reuse(expr)
+            if !matches!(&expr.kind, Expression::Arithmetic(op, _) if crate::syntax::infix_method(op) == Some("compareTo"))
+                && ctx.can_reuse(expr)
                 && ctx
                     .dispatch(expr)
                     .map(|id| &ctx.defs.dispatches[id].sig)
@@ -2933,7 +3233,7 @@ fn deferred_call(call: &Expr, on_error: bool, vars: &Scope, ctx: &Context) -> Re
         let mut inputs = Vec::new();
         let mut captured = Vec::new();
         for (i, (e, ty)) in args.values.iter().zip(f.signature().0).enumerate() {
-            let (actual, value) = lower_expected(e, vars, ctx, Some(ty))?;
+            let (actual, value) = lower_builtin_arg(e, ty, vars, ctx)?;
             inputs.push(value);
             captured.push((actual, format!("captured{i}")));
         }
@@ -3624,7 +3924,8 @@ mod tests {
         ));
         assert!(code.contains("let (arg0,arg1,) = (DynArray::<i32>::new(vec![]),check("));
         assert!(code.contains("Tail0::F0(arg1,None,Some(arg0))"));
-        assert!(code.contains("m0_f0(env,arg1,None,Some(arg0))"));
+        assert!(code.contains("let (captured0,captured1,captured2) = (arg1,None,Some(arg0)); let _frame = CallFrame::enter("));
+        assert!(code.contains("m0_f0(env,captured0,captured1,captured2)"));
     }
 
     fn generate_importing(
@@ -3722,8 +4023,12 @@ mod tests {
         assert!(code.contains("fn m0_f1(env: &Env, mut v0: S0, mut v1: i32) -> i32"));
         // Inferring types must not reorder initialization or skip the read.
         let init = code.split_once("fn init_m0").unwrap().1;
-        assert!(init.starts_with("(env: &Env) {\nlet value = m0_f1(env,get_global(&env.g1"));
-        assert!(init.contains("get_global(&env.g2"));
+        assert!(init.starts_with(
+            "(env: &Env) {\nlet value = { let (captured0,captured1) = (get_global(&env.g1"
+        ));
+        let (arguments, call) = init.split_once("let _frame = CallFrame::enter(").unwrap();
+        assert!(arguments.contains("get_global(&env.g2"));
+        assert!(call.contains("m0_f1(env,captured0,captured1)"));
     }
 
     #[test]
@@ -3912,8 +4217,16 @@ mod tests {
         );
         let code = generate_linked(&source).unwrap();
         assert!(code.contains("enum Poly {"));
-        assert!(code.contains("Poly::S0(m0_f0(env,"));
-        assert!(code.contains("Poly::S1(m0_f1(env,"));
+        for id in [0, 1] {
+            let arm = format!("Poly::S{id}({{ let () = (); let _frame = CallFrame::enter(");
+            let (_, body) = code.split_once(&arm).expect("guarded constructor");
+            assert!(
+                body.split_once('}')
+                    .unwrap()
+                    .0
+                    .contains(&format!("m0_f{id}(env,"))
+            );
+        }
 
         let source = fixture.write(
             "override.jx",

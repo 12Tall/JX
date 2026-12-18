@@ -1,0 +1,10 @@
+import { deepEqual } from "std.compare"
+
+struct Point { x: i32 }
+const p = Point{x: 7}
+const a = [p, p]
+const b: Point[] = [Point{x: 7}, Point{x: 7}]
+
+print(p == b[0], deepEqual(a, b)) // false true
+p.x++
+print(deepEqual(a, b), a[1].x, b[1].x) // false 8 7

@@ -25,7 +25,7 @@ print(Counter(1).add(n: 2).get(), c)
 "#,
     );
     assert_eq!(
-        success(p.both()),
+        success(p.backends()),
         "true 8 17 12 900 1000\n3 Counter {value: 12}\n"
     );
 }
@@ -101,12 +101,12 @@ fn method_result_types_break_lazy_global_cycles_without_skipping_checks() {
     let p = Project::new("methods-lazy-globals");
     let class = "class C { same(): C => this; take(x) => this }";
     p.write("main.jx", &format!("{class}\nconst a = true ? C() : a.same()\nconst b = false ? b.take(1) : a\nprint(a.same() == a, b == a)"));
-    assert_eq!(success(p.both()), "true true\n");
+    assert_eq!(success(p.backends()), "true true\n");
     p.write(
         "main.jx",
         &format!("{class}\nconst a = false ? C() : a.same()\na.take(1)"),
     );
-    failure(p.both(), "cannot access 'a' before initialization");
+    failure(p.backends(), "cannot access 'a' before initialization");
     p.write(
         "main.jx",
         &format!("{class}\nconst a = true ? C() : a.same(1)\na.take(1)"),
@@ -197,7 +197,7 @@ fn statement_methods_update_fields_without_fabricating_a_return_value() {
         "main.jx",
         &format!("{class}\nconst log = Log()\nlog.tick(0)\nlog.twice(9)\nprint(log.n)"),
     );
-    assert_eq!(success(p.both()), "18\n");
+    assert_eq!(success(p.backends()), "18\n");
     assert_eq!(
         success(p.run(&format!("{class}\nprint(Log().tick(2))"))),
         "undefined\n"
@@ -243,7 +243,7 @@ fn methods_reject_receiver_rebinding_member_collisions_and_premature_reads() {
         "main.jx",
         "class C(n:i32) { f(a:i32=n, n:i32=3) => a }\nprint(C(1).f(n:2))",
     );
-    failure(p.both(), "cannot access 'n' before initialization");
+    failure(p.backends(), "cannot access 'n' before initialization");
 }
 
 #[test]
@@ -262,7 +262,7 @@ const old = c.xs
 print(c.reset().append(9).xs, old, c.count, xs)
 "#,
     );
-    assert_eq!(success(p.both()), "[9] [7, 8] 2 shadowed\n");
+    assert_eq!(success(p.backends()), "[9] [7, 8] 2 shadowed\n");
 }
 
 #[test]

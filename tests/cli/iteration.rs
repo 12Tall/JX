@@ -26,7 +26,7 @@ for (let z = 0; z < 2; z++) { print(z) }
 "#,
     );
     assert_eq!(
-        success(p.both()),
+        success(p.backends()),
         "10\n12\n0 10\n1 11\n2 12\n-2147483648\n2147483645\n2147483646\n-2 0\n-1 1\n1 3\n10 42 2\n5\n6\n0\n1\n"
     );
 }

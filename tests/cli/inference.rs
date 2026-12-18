@@ -19,6 +19,8 @@ print(add("J", "X"), add(1, 2), fromInt(zero()), id([3, 4])[1])
     let dynamic = "fn add(x, y) => x+y\nprint(add(1,2),add(1.5,2),add('a','b'),add(2,3))";
     assert_eq!(success(p.run(dynamic)), "3 3.5 ab 5\n");
     p.rejects_build("strict AOT supports only i32 numeric literals");
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    check_float_elf(&p.0, "3 3.5 ab 5\n");
 }
 
 #[test]
@@ -91,11 +93,11 @@ print(pick("first"),pick(),pick(false),nested("Q"),nested(7))
 "#,
     );
     assert_eq!(
-        success(p.both()),
+        success(p.backends()),
         "9\n4\nB\nA\n13 AB\n3\nfirst 3 false Q 7\n"
     );
     p.write("main.jx", "fn f(x = y, y = 9) => x\nprint(f(y: 4))");
-    failure(p.both(), "cannot access 'y' before initialization");
+    failure(p.backends(), "cannot access 'y' before initialization");
 }
 
 #[test]
@@ -121,10 +123,18 @@ print(alias == a, first(a), first([true]), first("🙂x"), count([[0],[3],[4]]))
 print(a, change(a, 6).pop(), a.length)
 "#,
     );
-    assert_eq!(success(p.both()), "true 4 true 🙂 7\n[4, 5] 6 2\n");
+    assert_eq!(success(p.backends()), "true 4 true 🙂 7\n[4, 5] 6 2\n");
     let source = "fn reset(xs) { xs = []; return xs }\nlet a:i32[] = [7]\nprint(reset(a),a)";
     assert_eq!(success(p.run(source)), "[] [7]\n");
     p.rejects_build("element type for an empty array");
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    {
+        failure(
+            super::machine::compile(&p),
+            "main.jx:1:21: strict AOT requires an element type for an empty array literal; supply an explicit array type",
+        );
+        assert!(!p.0.join("app").exists());
+    }
 }
 
 #[test]
@@ -149,7 +159,7 @@ let row: i32[] = []
 print(f([row], 1), g([row], row), row)
 "#,
     );
-    assert_eq!(success(p.both()), "2 1 [3]\n");
+    assert_eq!(success(p.backends()), "2 1 [3]\n");
 }
 
 #[test]
@@ -166,9 +176,9 @@ fn skipped_defaults_still_link_records_and_keep_tdz_branches_lazy() {
     }
     let function = "fn f(b, x = b ? g() : 'ok', g = 1) => x";
     p.write("main.jx", &format!("{function}\nprint(f(false))"));
-    assert_eq!(success(p.both()), "ok\n");
+    assert_eq!(success(p.backends()), "ok\n");
     p.write("main.jx", &format!("{function}\nprint(f(true))"));
-    failure(p.both(), "cannot access 'g' before initialization");
+    failure(p.backends(), "cannot access 'g' before initialization");
 }
 
 #[test]
@@ -194,14 +204,14 @@ fn strict_inference_rejects_unresolved_and_conflicting_signatures() {
         ("fn f(x) => x\nf([])", "cannot infer argument"),
         ("fn f(x) => f([x])\nf(1)", "nesting limit"),
         ("fn f(x) => x\nprint(f({k:1}))", "dynamic object"),
-        (
-            "fn f(x) => x\nprint(f(1)/2)",
-            "unsupported strict AOT operator",
-        ),
     ] {
         p.write("main.jx", source);
         p.rejects_build(reason);
     }
+    p.write("main.jx", "fn f(x) => x\nprint(f(1)/2)");
+    p.rejects_build("unsupported strict AOT operator '/'");
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    check_float_elf(&p.0, "0.5\n");
 }
 
 #[test]
@@ -212,12 +222,12 @@ fn inferred_calls_keep_runtime_diagnostics_in_the_defining_module() {
         "main.jx",
         "import {add as plus} from './ops'\nprint(plus('A','B'))\nprint(plus(2147483647, 1))",
     );
-    let err = p.both();
+    let err = p.backends();
     assert_eq!(err.stdout, b"AB\n");
     failure(err, "ops.jx:1:26:");
     p.write(
         "main.jx",
         "fn id(x) => x\nconst a = id(b)\nconst b = 2\nprint(a)",
     );
-    failure(p.both(), "cannot access 'b' before initialization");
+    failure(p.backends(), "cannot access 'b' before initialization");
 }

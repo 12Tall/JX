@@ -24,7 +24,7 @@ struct Body {
 }
 
 #[derive(Debug)]
-enum Step {
+pub(crate) enum Step {
     Bind(usize, Node),
     Block(Vec<Step>),
     If(Node, Vec<Step>, Vec<Step>),
@@ -32,7 +32,7 @@ enum Step {
 }
 
 #[derive(Debug)]
-enum Node {
+pub(crate) enum Node {
     Local(usize),
     Constant(i32),
     Apply(Scalar, Box<Node>, Box<Node>),
@@ -73,6 +73,10 @@ impl Kernel {
                 break;
             }
         }
+    }
+
+    pub(crate) fn steps(&self) -> &[Step] {
+        &self.0.steps
     }
 
     pub(crate) fn eval(&self, x: i32) -> Execution<i32> {

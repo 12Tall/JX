@@ -1,99 +1,42 @@
-//! Opt-in Linux x86-64 scalar backend. AOT and JIT share the same checked IR
-//! and instruction selector; the ordinary VM and Rust AOT stay independent.
+//! AOT backends share checked IR. Only x86-64 also offers a host JIT.
+//! The ordinary VM and Rust AOT stay independent.
+mod aarch64;
+mod abi;
+mod elf;
+mod host;
 mod ir;
+mod pe;
+mod target;
+pub use target::Target;
 mod x64;
 
 use crate::lexer::Pos;
-use crate::module::{ModuleError, ModuleGraph};
-use crate::syntax::{Param, Stmt};
-use crate::value::{Type, Value};
-use std::cell::{Cell, OnceCell};
-use std::fs::{self, OpenOptions};
-use std::io::{self, Write};
-use std::os::unix::fs::OpenOptionsExt;
+use crate::module::ModuleGraph;
+use crate::syntax::Stmt;
+use crate::value::Value;
+use std::cell::{Cell, OnceCell, RefCell};
+use std::collections::HashMap;
 use std::path::Path;
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 
-fn elf(code: &[u8]) -> Vec<u8> {
-    const BASE: u64 = 0x400000;
-    const START: usize = 64 + 2 * 56;
-    let size = (START + code.len()) as u64;
-    let mut image = Vec::with_capacity(size as usize);
-    image.extend_from_slice(b"\x7fELF\x02\x01\x01\0\0\0\0\0\0\0\0\0");
-    // ET_EXEC, EM_X86_64, version, entry, program headers, no section table.
-    image.extend_from_slice(&[2, 0, 62, 0, 1, 0, 0, 0]);
-    for word in [BASE + START as u64, 64, 0] {
-        image.extend(word.to_le_bytes());
-    }
-    image.extend_from_slice(&[0, 0, 0, 0, 64, 0, 56, 0, 2, 0, 0, 0, 0, 0, 0, 0]);
-    // One RX PT_LOAD, plus an explicitly non-executable PT_GNU_STACK.
-    for word in [
-        (5u64 << 32) | 1,
-        0,
-        BASE,
-        BASE,
-        size,
-        size,
-        4096,
-        (6u64 << 32) | 0x6474e551,
-        0,
-        0,
-        0,
-        0,
-        0,
-        16,
-    ] {
-        image.extend(word.to_le_bytes());
-    }
-    debug_assert_eq!(image.len(), START);
-    image.extend_from_slice(code);
-    image
-}
-
-fn publish(output: &Path, bytes: &[u8]) -> io::Result<()> {
-    let temp = output.with_file_name(format!(".jx-elf-{}", std::process::id()));
-    if output.file_name() == temp.file_name() {
-        return Err(io::Error::other("reserved output path"));
-    }
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o755)
-        .open(&temp)?;
-    let result = file
-        .write_all(bytes)
-        .and_then(|()| file.sync_all())
-        .and_then(|()| {
-            drop(file);
-            fs::hard_link(&temp, output)
-        });
-    let removed = fs::remove_file(temp);
-    result.and(removed)
-}
+// One initializer plus the VM's maximum of 1024 non-tail frames. JIT keeps a
+// fixed 1024-byte frame stride; standalone ELF sizes its stride per program up
+// to MAX_STRIDE. Pages are demand-zero.
+const STRIDE: i32 = 256 * 4;
+const MAX_STRIDE: i32 = 65_536;
+const ARENA_BYTES: usize = (MAX_DEPTH + 1) * STRIDE as usize;
+const CLEANUP_LIMIT: usize = 16;
+const ARRAY_RECORD: usize = 16;
+pub(crate) const MAX_DEPTH: usize = 1024;
 
 pub fn build(
     graph: &ModuleGraph,
     output: &Path,
     header: Option<&str>,
+    target: Target,
 ) -> Result<(), crate::CliError> {
-    let [module] = graph.modules.as_slice() else {
-        return Err(ModuleError::at_start(
-            &graph.modules.last().expect("entry module").source,
-            "JX backend requires a single module",
-        )
-        .into());
-    };
-    if !module.imports.is_empty() || !module.builtins.is_empty() || !module.interfaces.is_empty() {
-        return Err(ModuleError::at_start(
-            &module.source,
-            "JX backend does not yet support imports or interfaces",
-        )
-        .into());
-    }
-    crate::native::check_signatures(graph)?;
-    let functions = ir::program(&module.body).map_err(|e| ModuleError::new(&module.source, e))?;
-    let code = x64::Code::program(&functions, &module.source, header)?;
-    publish(output, &elf(&code)).map_err(|e| format!("{}: {e}", output.display()))?;
+    let image = target.image(graph, header)?;
+    host::publish(output, &image).map_err(|e| format!("{}: {e}", output.display()))?;
     Ok(())
 }
 
@@ -105,26 +48,39 @@ const HOT_CODE_BYTES: usize = 1024 * 1024;
 #[derive(Default)]
 pub struct Jit {
     threshold: usize,
+    frames: RefCell<Weak<memory::Arena>>,
+    live_entries: Cell<usize>,
+    resident: Cell<usize>,
     pub compiled: Cell<usize>,
     pub calls: Cell<usize>,
     pub cold: Cell<usize>,
     pub declined: Cell<usize>,
-    pub bytes: Cell<usize>,
+    pub bytes: Cell<usize>, // peak resident RX bytes, retained for CLI statistics
+}
+
+// SysV returns this pair in RAX:RDX. The second word is interpreted only
+// for a successful f64 return. No NaN payload is reserved as an error tag.
+#[repr(C)]
+struct MachineResult {
+    word: u64,
+    bits: u64,
 }
 
 struct Native {
     page: Page,
-    errors: Vec<(Pos, &'static str)>,
+    size: usize,
+    arena: Option<Rc<memory::Arena>>,
+    errors: Vec<(Pos, std::borrow::Cow<'static, str>)>,
 }
 
-pub struct Leaf {
+pub struct Entry {
     // Per definition, not per spelling. Cache a failed attempt as well, so a
     // rejected mapping or a full cache never triggers a retry on each call.
     native: OnceCell<Option<Native>>,
-    pending: Cell<Option<Box<ir::Function>>>,
+    pending: Cell<Option<Box<ir::Candidate>>>,
     remaining: Cell<usize>,
-    args: Vec<Type>,
-    boolean: bool,
+    args: Vec<ir::Kind>,
+    result: ir::Kind,
     stats: Rc<Jit>,
 }
 
@@ -136,54 +92,83 @@ impl Jit {
         }
     }
 
-    fn install(&self, function: &ir::Function) -> Option<Native> {
-        if self.compiled.get() >= MAX_COMPILED {
+    fn install(&self, function: &ir::Candidate) -> Option<Native> {
+        if self.live_entries.get() >= MAX_COMPILED {
             return None;
         }
-        let code = x64::Code::leaf(function).ok()?;
+        let code = x64::Code::jit(function).ok()?;
         let size = code.bytes.len().checked_next_multiple_of(PAGE_SIZE)?;
-        let total = self.bytes.get().checked_add(size)?;
+        let total = self.resident.get().checked_add(size)?;
         if self.threshold != 0 && total > HOT_CODE_BYTES {
             return None;
         }
+        let arena = if function.group[0].1.has_calls() {
+            let mut frames = self.frames.borrow_mut();
+            if let Some(arena) = frames.upgrade() {
+                Some(arena)
+            } else {
+                let arena = Rc::new(memory::Arena::new()?);
+                *frames = Rc::downgrade(&arena);
+                Some(arena)
+            }
+        } else {
+            None
+        };
         let page = Page::new(&code.bytes)?;
-        self.bytes.set(total);
-        self.compiled.set(self.compiled.get() + 1);
+        self.live_entries.set(self.live_entries.get() + 1);
+        self.resident.set(total);
+        self.bytes.set(self.bytes.get().max(total));
+        self.compiled.set(self.compiled.get().saturating_add(1));
         Some(Native {
             page,
+            size,
+            arena,
             errors: code.errors,
         })
     }
 
-    pub fn prepare(
-        self: &Rc<Self>,
-        name: &str,
-        params: &[Param],
-        result: &Type,
-        body: &[Stmt],
-        pos: Pos,
-    ) -> Option<Box<Leaf>> {
-        if self.threshold == 0 && self.compiled.get() >= MAX_COMPILED {
-            return None;
-        }
-        let function = ir::leaf(name, params, result, body, pos).ok()?;
+    pub fn prepare(self: &Rc<Self>, body: &[Stmt]) -> HashMap<String, Box<Entry>> {
+        ir::candidates(body, x64::JIT_ENTRY)
+            .into_iter()
+            .filter_map(|(name, function)| self.prepare_entry(function).map(|entry| (name, entry)))
+            .collect()
+    }
+
+    fn prepare_entry(self: &Rc<Self>, mut function: ir::Candidate) -> Option<Box<Entry>> {
+        let args = std::mem::take(&mut function.args);
+        let result = function.result;
         let (native, pending) = if self.threshold == 0 {
             (OnceCell::from(Some(self.install(&function)?)), None)
         } else {
             (OnceCell::new(), Some(Box::new(function)))
         };
-        Some(Box::new(Leaf {
+        Some(Box::new(Entry {
             native,
             pending: Cell::new(pending),
             remaining: Cell::new(self.threshold.saturating_sub(1)),
-            args: params.iter().map(|p| p.ty.clone()).collect(),
-            boolean: *result == Type::Bool,
+            args,
+            result,
             stats: self.clone(),
         }))
     }
 }
 
-impl Leaf {
+impl Drop for Entry {
+    fn drop(&mut self) {
+        // The defining VM owns the entry. A call borrows it for the entire
+        // native activation, so this is also the first safe reclamation point.
+        if let Some(Some(native)) = self.native.take() {
+            let size = native.size;
+            drop(native);
+            self.stats.resident.set(self.stats.resident.get() - size);
+            self.stats
+                .live_entries
+                .set(self.stats.live_entries.get() - 1);
+        }
+    }
+}
+
+impl Entry {
     fn entry(&self) -> Option<&Native> {
         if let Some(code) = self.native.get() {
             return code.as_ref();
@@ -210,31 +195,37 @@ impl Leaf {
 
     // Only unconverted entry failures may fall back. A compiled overflow is a
     // language error at its original source position, never a request to replay.
-    pub fn call(&self, values: &[Value]) -> Option<crate::lexer::Result<Value>> {
-        if values.len() != self.args.len() {
+    pub fn call(&self, values: &[Value], depth: usize) -> Option<crate::lexer::Result<Value>> {
+        if values.len() != self.args.len() || depth > MAX_DEPTH {
             return None;
         }
         let mut args = [0; 4];
         for ((dest, ty), v) in args.iter_mut().zip(&self.args).zip(values) {
             *dest = match (ty, v) {
-                (Type::I32, Value::Int(n)) => *n,
-                (Type::Bool, Value::Bool(b)) => i32::from(*b),
+                (ir::Kind::Int, Value::Int(n)) => *n as u32 as u64,
+                (ir::Kind::Bool, Value::Bool(b)) => u64::from(*b),
+                (ir::Kind::Float, Value::Number(n)) => n.to_bits(),
                 _ => return None,
             };
         }
         let native = self.entry()?;
+        let base = native.arena.as_deref().map_or(0, memory::Arena::base);
         self.stats
             .calls
             .set(self.stats.calls.get().saturating_add(1));
-        let raw = native.page.run(args);
-        let error = (raw >> 32) as usize;
+        let raw = native
+            .page
+            .run(args, base + (MAX_DEPTH + 1 - depth) * STRIDE as usize, base);
+        let error = (raw.word >> 32) as usize;
         Some(if error != 0 {
-            let (pos, message) = native.errors[error - 1];
-            Err(pos.error(message))
-        } else if self.boolean {
-            Ok(Value::Bool(raw != 0))
+            let (pos, message) = &native.errors[error - 1];
+            Err(pos.error(message.as_ref()))
+        } else if self.result == ir::Kind::Bool {
+            Ok(Value::Bool(raw.word != 0))
+        } else if self.result == ir::Kind::Float {
+            Ok(Value::Number(f64::from_bits(raw.bits)))
         } else {
-            Ok(Value::Int(raw as i32))
+            Ok(Value::Int(raw.word as i32))
         })
     }
 }
@@ -317,6 +308,17 @@ mod memory {
         Some(use_slice(items))
     }
 
+    // One per single-threaded JIT. Generated code cannot call back into the
+    // VM, yield or reenter the arena. There is no Rust slice aliasing it.
+    pub(super) struct Arena(Mapping);
+    impl Arena {
+        pub(super) fn new() -> Option<Self> {
+            Mapping::allocate(super::ARENA_BYTES).map(Self)
+        }
+        pub(super) fn base(&self) -> usize {
+            self.0.ptr as usize
+        }
+    }
     pub(super) struct Page(Mapping);
     impl Page {
         pub(super) fn new(bytes: &[u8]) -> Option<Self> {
@@ -330,13 +332,19 @@ mod memory {
             }
             Some(Self(data))
         }
-        pub(super) fn run(&self, args: [i32; 4]) -> u64 {
-            // SAFETY: only x64::Code::leaf supplies these RX bytes. Each entry
-            // follows the scalar SysV ABI, has no calls, owns a bounded frame
-            // and returns before the borrowed mapping can be unmapped.
-            let entry: extern "C" fn(i32, i32, i32, i32) -> u64 =
+        pub(super) fn run(
+            &self,
+            args: [u64; 4],
+            limit: usize,
+            base: usize,
+        ) -> super::MachineResult {
+            // SAFETY: Code::jit links only verified, closed scalar functions.
+            // SysV arguments 5/6 carry the data limit and base. Each nested
+            // call checks capacity; tail transfers reuse the live frame.
+            // Both mappings stay owned by the entry/JIT until it returns.
+            let entry: extern "C" fn(u64, u64, u64, u64, usize, usize) -> super::MachineResult =
                 unsafe { std::mem::transmute(self.0.ptr) };
-            entry(args[0], args[1], args[2], args[3])
+            entry(args[0], args[1], args[2], args[3], limit, base)
         }
     }
     impl Drop for Mapping {
@@ -364,12 +372,21 @@ mod memory {
         values.resize(count, value);
         Some(use_slice(&mut values))
     }
+    pub(super) struct Arena;
+    impl Arena {
+        pub(super) fn new() -> Option<Self> {
+            None
+        }
+        pub(super) fn base(&self) -> usize {
+            unreachable!()
+        }
+    }
     pub(super) struct Page;
     impl Page {
         pub(super) fn new(_: &[u8]) -> Option<Self> {
             None
         }
-        pub(super) fn run(&self, _: [i32; 4]) -> u64 {
+        pub(super) fn run(&self, _: [u64; 4], _: usize, _: usize) -> super::MachineResult {
             unreachable!()
         }
     }
@@ -379,6 +396,30 @@ use memory::Page;
 #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
 mod memory_tests {
     use super::{MAX_SCRATCH, PAGE_SIZE, memory::with_scratch};
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn dropped_definitions_release_capacity_and_never_redirect_live_calls() {
+        use super::{Jit, MAX_COMPILED, PAGE_SIZE, Rc, Value};
+        let jit = Rc::new(Jit::new(1));
+        let first = crate::syntax::parse("fn f():i32 => g()\nfn g():i32 => 41").unwrap();
+        let second = crate::syntax::parse("fn f():i32 => g()\nfn g():i32 => 42").unwrap();
+        let old = jit.prepare(&first.body);
+        assert_eq!(old["f"].call(&[], 1).unwrap().unwrap(), Value::Int(41));
+        for _ in 0..MAX_COMPILED {
+            let new = jit.prepare(&second.body);
+            assert_eq!(new["f"].call(&[], 1).unwrap().unwrap(), Value::Int(42));
+            assert_eq!(jit.resident.get(), 2 * PAGE_SIZE);
+        }
+        assert_eq!(old["f"].call(&[], 1).unwrap().unwrap(), Value::Int(41));
+        assert_eq!(jit.live_entries.get(), 1);
+        drop(old);
+        assert_eq!(jit.resident.get(), 0);
+        assert_eq!(jit.live_entries.get(), 0);
+        assert!(jit.frames.borrow().upgrade().is_none());
+        assert_eq!(jit.bytes.get(), 2 * PAGE_SIZE);
+        assert_eq!(jit.compiled.get(), MAX_COMPILED + 1);
+    }
 
     #[test]
     fn data_scratch_is_aligned_initialized_and_bounded() {

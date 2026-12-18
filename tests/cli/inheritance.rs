@@ -19,7 +19,7 @@ print(trace, two)
 "#,
     );
     assert_eq!(
-        success(p.both()),
+        success(p.backends()),
         "132456 1 2 3 4 5 6\n798 Leaf {a: 1, x: 7, b: 2, y: 8, c: 3, z: 9}\n"
     );
 }
@@ -145,7 +145,7 @@ const b=Final(limit:20)
 print(a.read(), b.read(), a.tag==b.tag, calls, counter)
 "#,
     );
-    assert_eq!(success(p.both()), "ABC:21 ABC:32 false 2 100\n");
+    assert_eq!(success(p.backends()), "ABC:21 ABC:32 false 2 100\n");
 }
 
 #[test]
@@ -164,7 +164,7 @@ class Counter : Base {
 print(Counter(7).tick(100000))
 "#,
     );
-    assert_eq!(success(p.both()), "100007\n");
+    assert_eq!(success(p.backends()), "100007\n");
 }
 
 #[test]
@@ -264,7 +264,7 @@ class Also(Parent:i32):Parent(Parent)
 print(Sub(99).val,Sub(99).text,Next().text,Local(99).x,Child(98).x,Also(9).x,n)
 "#,
     );
-    assert_eq!(success(p.both()), "7 1 original 8 8 9 7\n");
+    assert_eq!(success(p.backends()), "7 1 original 8 8 9 7\n");
 }
 
 #[test]
@@ -348,7 +348,7 @@ fn forward_calls_wait_for_the_concrete_super_result_layout() {
             (classes, make)
         };
         p.write("main.jx", &format!("{first}\n{last}\nprint(B().get())"));
-        assert_eq!(success(p.both()), "B {}\n");
+        assert_eq!(success(p.backends()), "B {}\n");
     }
 }
 
@@ -364,7 +364,7 @@ fn inherited_default_failures_report_the_original_source_after_nested_calls() {
         "main.jx",
         "import {B} from './mid'\nclass C : B\nprint(C(x:3).x)\nprint(C().x)",
     );
-    let out = p.both();
+    let out = p.backends();
     assert_eq!(out.stdout, b"3\n");
     failure(out, "base.jx:2:");
 }
@@ -378,7 +378,7 @@ fn deep_inheritance_is_bounded_and_parent_arrays_dispatch_by_instance() {
     }
     src.push_str("print(C63().value())\n");
     p.write("main.jx", &src);
-    assert_eq!(success(p.both()), "1\n");
+    assert_eq!(success(p.backends()), "1\n");
     src.push_str("class C64 : C63");
     failure(p.run(&src), "inheritance depth exceeds 64 classes");
     p.rejects_build("inheritance depth exceeds 64 classes");

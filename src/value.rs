@@ -1,3 +1,4 @@
+mod compare;
 mod iter;
 use crate::lexer::{Pos, Result};
 pub(crate) use iter::Cursor;
@@ -1218,7 +1219,9 @@ impl Value {
         if matches!(op, Eq | Ne) {
             return Ok(Bool(self.strict_eq(rhs) == (op == Eq)));
         }
-        if matches!(self, Object(_)) && matches!(op, Add | Sub | Mul | Div | Rem) {
+        if matches!(self, Object(_))
+            && matches!(op, Add | Sub | Mul | Div | Rem | Lt | Le | Gt | Ge)
+        {
             return Err(pos.error(RESTRICTED_ARITHMETIC));
         }
         if op == Add && (matches!(self, Text(_)) || matches!(rhs, Text(_))) {

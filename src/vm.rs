@@ -314,6 +314,8 @@ enum Op {
     Unary(&'static str),
     LocalUnary(usize, &'static str),
     Binary(BinaryOp, Option<Box<MethodSite>>),
+    OrderCall(BinaryOp, Box<MethodSite>),
+    OrderResult(BinaryOp),
     LocalBinaryInt(usize, BinaryOp, i32, Option<Box<MethodSite>>),
     LocalBinaryLocal(usize, BinaryOp, usize, Option<Box<MethodSite>>),
     JumpUnless(usize),
@@ -505,10 +507,10 @@ impl Compiler<'_> {
             }
             Expression::Binary(op, ..) | Expression::Arithmetic(op, _) => {
                 let (a, b) = expr.kind.operands();
-                let method = matches!(expr.kind, Expression::Arithmetic(..)).then(|| {
+                let site = |name: &str, tail| {
                     Box::new(MethodSite::new(
                         CallSite {
-                            name: crate::syntax::operator_method(op).unwrap().into(),
+                            name: name.into(),
                             argc: 2,
                             named: None,
                             tail,
@@ -516,7 +518,29 @@ impl Compiler<'_> {
                         },
                         None,
                     ))
-                });
+                };
+                let method = match &expr.kind {
+                    Expression::Arithmetic(op, _) => crate::syntax::infix_method(op),
+                    _ => None,
+                };
+                let method = match method {
+                    Some("compareTo") => {
+                        // Keep fused branches for checked numeric locals. Otherwise
+                        // evaluate the pair once and dispatch only for objects.
+                        let numeric = matches!(&a.kind, Expression::Name(n) if scope.lookup(n, a.pos).ok().flatten()
+                            .is_some_and(|local| matches!(local.ty, Type::I32 | Type::Number)));
+                        if !numeric {
+                            self.expr(scope, a, false);
+                            self.expr(scope, b, false);
+                            let cmp = BinaryOp::decode(op);
+                            self.emit(pos, Op::OrderCall(cmp, site("compareTo", false)));
+                            self.emit(pos, Op::OrderResult(cmp));
+                            return;
+                        }
+                        None
+                    }
+                    other => other.map(|name| site(name, tail)),
+                };
                 let op = BinaryOp::decode(op);
                 let start = self.code.len();
                 self.expr(scope, a, false);
@@ -1038,7 +1062,7 @@ fn read_only_import(name: &str, pos: Pos) -> crate::lexer::Error {
 }
 
 struct Function {
-    jit: Option<Box<crate::machine::Leaf>>,
+    jit: Option<Box<crate::machine::Entry>>,
     names: Vec<String>,
     params: Vec<Type>,
     // Leading dynamic parameters never require conversion or array constraints.
@@ -1368,6 +1392,13 @@ impl<'vm> Runtime<'vm> {
                 Op::LocalUnary(i, op) => {
                     stack.push(stack[frame.base + i].unary(op, *pos)?);
                 }
+                Op::OrderResult(cmp) => {
+                    let result = stack.pop().unwrap();
+                    if !matches!(result, Value::Int(_)) {
+                        return Err(pos.error("compareTo must return i32"));
+                    }
+                    stack.push(result.binary(*cmp, &Value::Int(0), *pos)?);
+                }
                 Op::Jump(ip) => frame.pc = *ip,
                 Op::JumpUnless(ip) => {
                     if !stack.pop().unwrap().boolean(*pos)? {
@@ -1628,6 +1659,7 @@ impl<'vm> Runtime<'vm> {
                 }
                 Op::Call(_)
                 | Op::MethodCall(_)
+                | Op::OrderCall(..)
                 | Op::Binary(..)
                 | Op::LocalBinaryInt(..)
                 | Op::LocalBinaryLocal(..) => {
@@ -1663,6 +1695,16 @@ impl<'vm> Runtime<'vm> {
                             }
                             stack.extend([lhs.clone(), rhs.clone()]);
                             method.as_deref()
+                        }
+                        Op::OrderCall(cmp, method) => {
+                            if !matches!(stack[stack.len() - 2], Value::Object(_)) {
+                                let rhs = stack.pop().unwrap();
+                                let lhs = stack.pop().unwrap();
+                                stack.push(lhs.binary(*cmp, &rhs, *pos)?);
+                                frame.pc += 1; // skip the paired OrderResult
+                                continue;
+                            }
+                            Some(method.as_ref())
                         }
                         Op::MethodCall(method) => Some(method.as_ref()),
                         Op::Call(_) => None,
@@ -1781,13 +1823,13 @@ impl<'vm> Runtime<'vm> {
                     let mut base = stack.len() - site.argc;
                     let pc = if let Some(labels) = &site.named {
                         let slots = labels.bind(site, f, *pos)?;
-                        if depth > 1024 {
+                        if depth > crate::machine::MAX_DEPTH {
                             return Err(pos.error("call depth exceeded"));
                         }
                         named.arrange(stack, &slots, f, depth, *pos, undo)?
                     } else {
                         let pc = f.entry(&site.name, site.argc, *pos)?;
-                        if depth > 1024 {
+                        if depth > crate::machine::MAX_DEPTH {
                             return Err(pos.error("call depth exceeded"));
                         }
                         if site.argc > f.first_typed {
@@ -1811,8 +1853,8 @@ impl<'vm> Runtime<'vm> {
                         pc
                     };
                     if site.named.is_none()
-                        && let Some(leaf) = &f.jit
-                        && let Some(value) = leaf.call(&stack[base..])
+                        && let Some(entry) = &f.jit
+                        && let Some(value) = entry.call(&stack[base..], depth)
                     {
                         let value = value.inspect_err(|_| *active = module)?;
                         stack.truncate(base);
@@ -1997,6 +2039,11 @@ impl Vm {
             .chain(namespace.structs.values())
             .map(|def| (def.id, def.as_ref()))
             .collect();
+        let mut entries = self
+            .jit
+            .as_ref()
+            .map(|jit| jit.prepare(&body))
+            .unwrap_or_default();
         let mut init = Compiler::new(&visible_imports, &layouts);
         let owner = if session.is_some() {
             SESSION
@@ -2101,10 +2148,7 @@ impl Vm {
                         compiler.emit(pos, Op::Return(compiler.pending));
                     }
                     let slot = session.map_or(0, |s| s.bodies.len()) + namespace.bodies.len();
-                    let jit = self
-                        .jit
-                        .as_ref()
-                        .and_then(|jit| jit.prepare(&name, &params, &result, &body, pos));
+                    let jit = entries.remove(&name);
                     // Methods share function bodies but are never free functions
                     // or module exports. The receiver determines the method table.
                     if let Some((class, method)) =

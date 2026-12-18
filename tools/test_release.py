@@ -47,12 +47,16 @@ class ReleaseTests(unittest.TestCase):
         self.binary.write_bytes(b'test binary')
         self.out = Path(tmp.name) / 'out'
 
-    def test_release_notes_append_the_current_manual(self):
-        manual = (release.ROOT / 'docs/manual.md').read_text(encoding='utf-8')
-        release.package(self.out, 'v1.2.3', self.binary, 'preview\n')
-        notes = (self.out / 'notes.md').read_text(encoding='utf-8')
-        self.assertIn('# JX v1.2.3 语法说明与操作手册', notes)
-        self.assertEqual(notes, 'preview\n\n' + manual.replace('# JX ', '# JX v1.2.3 ', 1))
+    def test_release_body_keeps_progress_and_plan_but_not_the_manual(self):
+        roadmap = {'基础': {'a': '使用 `jx run main.jx` 运行脚本', 'b': '扩展模块支持'}}
+        notes = release.release_notes('v1.2.3', roadmap, {'a'})
+        self.assertTrue(notes.startswith('**JX v1.2.3 · Linux x86-64 musl**\n'))
+        self.assertIn('**基础**：1/2', notes)
+        self.assertIn('扩展模块支持', notes.split('## 下一阶段工作计划')[1])
+        for text in ('语法说明', '操作手册', 'manual.md', 'jx run', 'jx build', '--version'):
+            self.assertNotIn(text, notes.lower())
+        release.package(self.out, 'v1.2.3', self.binary, notes)
+        self.assertEqual((self.out / 'notes.md').read_text(encoding='utf-8'), notes)
 
     def test_bundle_is_scoped_and_checksums_cover_both_downloads(self):
         out, binary = self.out, self.binary
@@ -66,7 +70,9 @@ class ReleaseTests(unittest.TestCase):
             self.assertEqual(archive.getmember('MANUAL.md').mode, 0o644)
             manual = archive.extractfile('MANUAL.md').read().decode('utf-8')
             self.assertTrue(manual.startswith('# JX v1.2.3 语法说明与操作手册\n'))
-            self.assertEqual((out / 'notes.md').read_text(encoding='utf-8'), f'preview\n\n{manual}')
+            source = (release.ROOT / 'docs/manual.md').read_text(encoding='utf-8')
+            self.assertEqual(manual, source.replace('# JX ', '# JX v1.2.3 ', 1))
+            self.assertEqual((out / 'notes.md').read_text(encoding='utf-8'), 'preview')
         self.assertEqual((out / 'SHA256SUMS').read_text().splitlines(), [
             f'{hashlib.sha256((out / file).read_bytes()).hexdigest()}  {file}'
             for file in (name, name + '.tar.gz')

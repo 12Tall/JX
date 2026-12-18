@@ -52,7 +52,7 @@ fn header(mode: &str, phase: &str, args: &[String], artifact: bool) -> String {
     )
 }
 
-pub fn artifact_header(path: &str, machine: bool, check: bool) -> String {
+pub fn artifact_header(path: &str, machine: bool, target: Option<&str>, check: bool) -> String {
     let mut args = vec![
         "build".into(),
         path.into(),
@@ -63,6 +63,9 @@ pub fn artifact_header(path: &str, machine: bool, check: bool) -> String {
         }
         .into(),
     ];
+    if let Some(name) = target {
+        args.push(format!("--target={name}"));
+    }
     if check {
         args.push("--check-safety".into());
     }

@@ -1,0 +1,228 @@
+//! Container types describe both the storage and the exact element contract.
+//! Upcasts are permitted on insertion, never on a mutable container alias.
+use super::{BATCH, E, Expr, Kind, Lower, Op, PackItem, Slot, Type, Value, kind};
+use crate::lexer::{Pos, Result};
+use std::collections::HashMap;
+use std::sync::{OnceLock, RwLock};
+
+const NESTING_LIMIT: u8 = 64;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(in crate::machine) struct ArrayId(u32);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) struct ArrayDesc {
+    pub(super) element: Kind,
+    pub(super) len: Option<usize>,
+    pub(super) depth: u8,
+    pub(super) record_graph: bool,
+    pub(super) scoped: bool,
+}
+
+#[derive(Default)]
+struct Interner {
+    list: Vec<ArrayDesc>,
+    by_shape: HashMap<(Kind, Option<usize>), ArrayId>,
+}
+
+fn shapes() -> &'static RwLock<Interner> {
+    static SHAPES: OnceLock<RwLock<Interner>> = OnceLock::new();
+    SHAPES.get_or_init(Default::default)
+}
+
+pub(super) fn desc(id: ArrayId) -> ArrayDesc {
+    let table = shapes().read().unwrap_or_else(|e| e.into_inner());
+    table.list[id.0 as usize]
+}
+
+pub(super) fn intern(element: Kind, len: Option<usize>, pos: Pos) -> Result<ArrayId> {
+    if let Some(&id) = shapes()
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .by_shape
+        .get(&(element, len))
+    {
+        return Ok(id);
+    }
+    // Compute properties before acquiring the write lock: nested elements read the table.
+    let entry = ArrayDesc {
+        element,
+        len,
+        depth: element.type_depth() + 1,
+        record_graph: element.record_graph(),
+        scoped: element.scoped(),
+    };
+    let mut table = shapes().write().unwrap_or_else(|e| e.into_inner());
+    if let Some(&id) = table.by_shape.get(&(element, len)) {
+        return Ok(id);
+    }
+    let index = u32::try_from(table.list.len())
+        .map_err(|_| pos.error("JX backend: array layout table exceeded"))?;
+    let id = ArrayId(index);
+    table.list.push(entry);
+    table.by_shape.insert((element, len), id);
+    Ok(id)
+}
+
+pub(super) fn container(element: Kind, n: Option<usize>, pos: Pos) -> Result<Kind> {
+    if matches!(element, Kind::Float | Kind::Kernel | Kind::Unit) {
+        return Err(pos.error("unsupported JX backend array element layout"));
+    }
+    if element.type_depth() >= NESTING_LIMIT {
+        return Err(pos.error(format!(
+            "strict AOT type nesting limit exceeded (maximum {NESTING_LIMIT} levels)"
+        )));
+    }
+    Ok(match (element, n) {
+        (Kind::Int, None) => Kind::Array,
+        (Kind::Int, Some(n)) => Kind::Fixed(n),
+        (Kind::Text, Some(n)) => Kind::FixedText(n),
+        _ => Kind::Seq(intern(element, n, pos)?),
+    })
+}
+
+impl PackItem {
+    fn constant(item: &Expr) -> Option<Self> {
+        match &item.kind {
+            E::Literal(Value::Int(n)) => Some(Self::Int(*n)),
+            E::Literal(Value::Bool(b)) => Some(Self::Bool(*b)),
+            E::Literal(Value::Text(s)) => Some(Self::Text(s.clone())),
+            E::Unary("-", x) => {
+                let E::Literal(Value::Int(n)) = x.kind else {
+                    return None;
+                };
+                n.checked_neg().map(Self::Int)
+            }
+            _ => None,
+        }
+    }
+}
+
+impl Lower<'_> {
+    // A fixed outer array can contain a dynamic row without constraining
+    // its replacement. Only an explicit boundary can contextualize [1] as
+    // i32[]; otherwise the RHS must already be a dynamic row.
+    pub(super) fn constrained_target(&self, target: &Expr) -> bool {
+        match &target.kind {
+            E::Name(name) => match self.locals.get(name) {
+                Some(binding) => binding.is_some_and(|b| b.annotated),
+                None => self.capture(name).is_some_and(|g| g.annotated),
+            },
+            E::Property(..) => true,
+            E::Call(name, _) | E::MethodCall { method: name, .. } => {
+                (self.resolve)(name, target).is_some_and(|sig| !sig.inferred_result)
+            }
+            E::Index(base, _) => self.constrained_target(base),
+            E::Choose(_, a, b) => self.constrained_target(a) && self.constrained_target(b),
+            _ => false,
+        }
+    }
+    pub(super) fn declared_kind(&self, t: &Type, pos: Pos) -> Result<Kind> {
+        match t {
+            Type::Named(name) => Ok(Kind::Record(self.annotation(name, pos)?)),
+            Type::Array(elem, n) => container(self.declared_kind(elem, pos)?, Some(*n), pos),
+            Type::DynArray(elem) => container(self.declared_kind(elem, pos)?, None, pos),
+            _ => kind(t, pos),
+        }
+    }
+    pub(super) fn literal(
+        &mut self,
+        expected: Option<Kind>,
+        items: &[Expr],
+        pos: Pos,
+    ) -> Result<Slot> {
+        let mut element = None;
+        if let Some(array) = expected {
+            element = Some(
+                array
+                    .element()
+                    .ok_or_else(|| pos.error("JX backend: expected array type"))?,
+            );
+            if let Some(n) = array.fixed_len()
+                && n != items.len()
+            {
+                return Err(pos.error(format!("expected array of length {n}, got {}", items.len())));
+            }
+        }
+        let mark = self.pending;
+        let first_block = self.batch_blocks;
+        let mut held = Vec::new();
+        let mut packed = Vec::new();
+        let mut inline = Vec::new();
+        for item in items {
+            // Keep conversions and type errors on the ordinary expression path.
+            if self.module.is_some()
+                && let Some(c) = PackItem::constant(item)
+                && element.is_none_or(|k| k == c.kind())
+            {
+                element = Some(c.kind());
+                packed.push(c);
+                continue;
+            }
+            let first_id = self.f.slots.len();
+            let value = match element {
+                Some(k) => self.typed_expr(item, k)?,
+                None => self.expr(item)?,
+            };
+            element = Some(value.1);
+            if self.module.is_some() {
+                packed.push(PackItem::Slot(value));
+                // Only newly computed results put pressure on the frame.
+                // Existing bindings remain live until Pack reads them.
+                if value.0 >= first_id && value.1.stageable() {
+                    held.push(packed.len() - 1);
+                }
+                if held.len() == BATCH {
+                    let layout = intern(value.1, None, pos)?;
+                    let token = self.slot(
+                        Kind::Batch {
+                            block: self.batch_blocks,
+                            layout,
+                        },
+                        pos,
+                    )?;
+                    let mut values = Vec::with_capacity(BATCH);
+                    for (index, at) in held.drain(..).enumerate() {
+                        let PackItem::Slot(s) = packed[at] else {
+                            unreachable!()
+                        };
+                        values.push(s);
+                        packed[at] = PackItem::Staged(token, index as u8);
+                    }
+                    let stage = Op::Stage(token, values);
+                    if stage.effects().owns_batch() {
+                        // Stage registers an error-only release. Pack takes
+                        // ownership of every entry on the success path.
+                        self.pending += 1;
+                    }
+                    self.emit(pos, stage);
+                    self.batch_blocks += 1;
+                }
+            } else {
+                inline.push(value);
+            }
+        }
+        let element = element.ok_or_else(|| pos.error("strict AOT requires an element type for an empty array literal; supply an explicit array type"))?;
+        // Evaluate every child before constructing the parent. No evaluated
+        // child can possibly reach this fresh, as-yet unpublished identity.
+        let layout = match expected {
+            Some(ty) => ty,
+            None => container(element, Some(items.len()), pos)?,
+        };
+        let dst = self.slot(layout, pos)?;
+        if self.module.is_some() {
+            self.emit(pos, Op::Pack(dst, packed));
+            self.batch_blocks = first_block;
+        } else {
+            // Only the scalar JIT can prove these arrays cannot escape.
+            if !matches!(element, Kind::Int | Kind::Text) {
+                return Err(pos.error("unsupported JIT inline element"));
+            }
+            // The target assigns a contiguous range to this allocation site.
+            // Aliases carry its handle, never the virtual ids of the elements.
+            self.emit(pos, Op::Fixed(dst, inline));
+        }
+        self.leave(pos, mark, true);
+        Ok(dst)
+    }
+}

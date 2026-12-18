@@ -1,0 +1,10 @@
+// Identity is separate from value equality and ordering.
+class Rank(score: i32) {
+    equals(other: Rank): bool => score == other.score
+    compareTo(other: Rank): i32 => score < other.score ? -1 : (score > other.score ? 1 : 0)
+}
+const a = Rank(-2147483648)
+const b = Rank(-2147483648)
+const c = Rank(2147483647)
+print(a == b, a.equals(b), a.compareTo(b))
+print(a < c, a <= b, a > c, a >= b)

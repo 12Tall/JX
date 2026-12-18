@@ -30,6 +30,15 @@ fn compile_diagnostics_point_at_the_bad_operand_and_distinguish_missing_files() 
     );
     assert_eq!(line, report(p.jx(&args), b""));
     assert!(!p.0.join("app").exists());
+    p.write("main.jx", "print(missing)");
+    for backend in ["--backend=jx", "--aot=strict"] {
+        let line = report(p.jx(&[JSON, "build", "main.jx", backend, "-o", "app"]), b"");
+        assert!(
+            line.contains(r#""line":1,"column":7,"code":"JX2003""#),
+            "{line}"
+        );
+        assert!(!p.0.join("app").exists());
+    }
     p.write("main.jx", "print(1");
     for subcommand in ["run", "check", "build"] {
         let mut args = vec![JSON, subcommand, "main.jx"];
@@ -90,6 +99,30 @@ fn runtime_reports_match_across_jits_and_relocated_binaries_without_source() {
             p.write(file, src);
         }
     }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn standalone_argument_cast_keeps_the_call_site_after_cleanup_and_relocation() {
+    let p = Project::new("diagnostic-cast");
+    p.write("dep.jx", "fn accept(n:i32):i32 => n\nexport fn send(x:f64):i32 {\nerrdefer print('cleanup')\nreturn accept(x)\n}");
+    p.write(
+        "main.jx",
+        "import {send} from './dep'\nprint(send(2.0))\nprint(send(1.5))",
+    );
+    let expected = b"2\ncleanup\n";
+    let vm = report(p.jx(&[JSON, "run", "main.jx"]), expected);
+    success(p.jx(&[JSON, "build", "main.jx", "--backend=jx", "-o", "original"]));
+    fs::rename(p.0.join("original"), p.0.join("app")).unwrap();
+    for file in ["dep.jx", "main.jx"] {
+        fs::remove_file(p.0.join(file)).unwrap();
+    }
+    let line = report(p.app(), expected);
+    let detail = |s: &str| s.split_once(r#""source":"#).unwrap().1.to_owned();
+    assert_eq!(detail(&line), detail(&vm));
+    assert!(line.contains(r#"/dep.jx","line":4,"column":8,"#), "{line}");
+    assert!(line.contains("expected an in-range i32 integer"));
+    assert!(!line.contains("1.5"));
 }
 
 #[test]

@@ -5,7 +5,6 @@ thread_local! {
     static FAILING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static OUTER_UNWIND: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static CLEANUP_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    static CALL_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 fn fail(pos: &str, message: &str) -> ! {
@@ -17,25 +16,6 @@ fn output(pos: &str, line: std::fmt::Arguments<'_>) {
     use std::io::Write;
     if let Err(error) = writeln!(std::io::stdout().lock(), "{line}") {
         fail(pos, &error.to_string());
-    }
-}
-
-// A pending cleanup prevents a recursive return from using the trampoline.
-// Fail while there is still stack to unwind the registered actions.
-struct CallFrame(usize);
-impl CallFrame {
-    fn enter(pos: &str) -> Self {
-        let depth = CALL_DEPTH.get();
-        if depth >= 1024 {
-            fail(pos, "call depth exceeded");
-        }
-        CALL_DEPTH.set(depth + 1);
-        Self(depth)
-    }
-}
-impl Drop for CallFrame {
-    fn drop(&mut self) {
-        CALL_DEPTH.set(self.0);
     }
 }
 

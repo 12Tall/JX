@@ -443,8 +443,8 @@ pub enum Expression {
     Literal(Value),
     Name(String),
     Unary(&'static str, Box<Expr>),
-    // Only source infix arithmetic can invoke a class method. Keep compiler
-    // generated updates, borrow offsets and comparisons strictly built-in.
+    // Source infix arithmetic and ordering may invoke a method. Generated
+    // updates, borrow offsets and strict equality always stay built-in.
     Arithmetic(&'static str, Box<CallArgs>),
     Binary(&'static str, Box<Expr>, Box<Expr>),
     Choose(Box<Expr>, Box<Expr>, Box<Expr>),
@@ -490,6 +490,14 @@ pub(crate) fn operator_method(op: &str) -> Option<&'static str> {
         "%" => "operator %",
         _ => return None,
     })
+}
+
+// Ordering uses an ordinary method, not four new operator declarations.
+pub(crate) fn infix_method(op: &str) -> Option<&'static str> {
+    match op {
+        "<" | "<=" | ">" | ">=" => Some("compareTo"),
+        _ => operator_method(op),
+    }
 }
 
 pub struct ImportName {
@@ -2367,7 +2375,7 @@ impl<'a> Parser<'a> {
             }
             let (right, right_height) = self.expr_in_context(level + 1, context)?;
             height = Self::nest_expr(at, height.max(right_height))?;
-            lhs = if operator_method(op).is_some() {
+            lhs = if infix_method(op).is_some() {
                 Expression::Arithmetic(
                     op,
                     Box::new(CallArgs {

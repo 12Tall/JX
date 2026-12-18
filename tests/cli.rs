@@ -77,7 +77,7 @@ mod workers;
 const JX: &str = env!("CARGO_BIN_EXE_jx");
 
 fn jx(args: &[&str]) -> Output {
-    Command::new(JX).args(args).output().unwrap()
+    jx_in(Path::new("."), args)
 }
 
 fn success(output: Output) -> String {
@@ -139,7 +139,46 @@ impl Project {
         success(self.build());
         let output = self.app();
         fs::remove_file(self.0.join("app")).unwrap();
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        self.probe_strict(Some(&output));
         output
+    }
+
+    // Optional coverage census, separate from the mandatory backends() gate.
+    // Only compare programs that the reference actually runs. In particular,
+    // never run an ELF produced for a reference compiler rejection.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    fn probe_strict(&self, reference: Option<&Output>) {
+        if std::env::var_os("JX_STRICT_PROBE").as_deref() != Some(std::ffi::OsStr::new("1")) {
+            return;
+        }
+        let build = machine::compile(self);
+        let outcome = if build.status.success() {
+            assert!(success(build).is_empty());
+            let result = reference.map(|_| self.app());
+            fs::remove_file(self.0.join("app")).unwrap();
+            if let (Some(expected), Some(actual)) = (reference, result) {
+                assert_eq!(actual.status, expected.status, "{actual:?}");
+                assert_eq!(actual.stdout, expected.stdout);
+                assert_eq!(actual.stderr, expected.stderr);
+                "match"
+            } else {
+                "jx-only"
+            }
+        } else {
+            assert!(build.stdout.is_empty() && !build.stderr.is_empty());
+            assert!(!self.0.join("app").exists());
+            failure(build, "");
+            if reference.is_some() {
+                "rust-only"
+            } else {
+                "both-reject"
+            }
+        };
+        eprintln!(
+            "strict-probe {outcome} {}",
+            std::thread::current().name().unwrap_or("unnamed")
+        );
     }
 
     fn both(&self) -> Output {
@@ -151,9 +190,55 @@ impl Project {
         native
     }
 
+    // Opt specific strict-AOT contracts into the independent ELF rehearsal.
+    fn backends(&self) -> Output {
+        let reference = self.both();
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        {
+            success(machine::compile(self));
+            let output = self.app();
+            fs::remove_file(self.0.join("app")).unwrap();
+            assert_eq!(output.status, reference.status, "{output:?}");
+            assert_eq!(output.stdout, reference.stdout);
+            assert_eq!(output.stderr, reference.stderr);
+        }
+        reference
+    }
+
     fn rejects_build(&self, expected: &str) {
         failure(self.build(), expected);
         assert!(!self.0.join("app").exists());
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        self.probe_strict(None);
+    }
+}
+
+// Explicit runtime contracts for programs outside the Rust AOT subset.
+// Keep both original probes intact. Only these fixtures execute a separate
+// ELF after checking the expected rejection of the reference build.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn check_float_elf(dir: &Path, expected: &str) {
+    let vm = jx_in(dir, &["run", "main.jx"]);
+    assert_eq!(success(vm), expected);
+    let build = Command::new(JX)
+        .current_dir(dir)
+        .env_clear()
+        .env("PATH", "/nonexistent")
+        .args(["build", "main.jx", "--backend=jx", "-o", "float-app"])
+        .output()
+        .unwrap();
+    assert!(success(build).is_empty());
+    let app = dir.join("float-app");
+    assert_eq!(
+        success(Command::new(&app).env_clear().output().unwrap()),
+        expected
+    );
+    fs::remove_file(app).unwrap();
+    if std::env::var_os("JX_STRICT_PROBE").as_deref() == Some(std::ffi::OsStr::new("1")) {
+        eprintln!(
+            "strict-float match {}",
+            std::thread::current().name().unwrap()
+        );
     }
 }
 
@@ -1202,6 +1287,11 @@ fn array_aliases_mutation_and_length_side_effects_agree() {
     for output in [
         jx(&[path.to_str().unwrap()]),
         Command::new(&exe).output().unwrap(),
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        Command::new(standalone_fixture(&path))
+            .env_clear()
+            .output()
+            .unwrap(),
     ] {
         assert_eq!(
             success(output),
@@ -1267,7 +1357,15 @@ fn dynamic_arrays_and_method_chains_agree() {
         "1 2 [[8], []]\n1 9 [[8]]\n2 6 [[3, 4]]\n1 [[6], [7]]\n",
         "[] [] [] [99] []\n1 5 0\n",
     );
-    for output in [jx(&[input]), Command::new(&exe).output().unwrap()] {
+    for output in [
+        jx(&[input]),
+        Command::new(&exe).output().unwrap(),
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        Command::new(standalone_fixture(&path))
+            .env_clear()
+            .output()
+            .unwrap(),
+    ] {
         assert_eq!(success(output), expected);
     }
     fs::remove_dir_all(dir).unwrap();
@@ -1588,6 +1686,22 @@ fn dynamic_object_literals_share_nested_references_and_allow_new_properties() {
     fs::remove_dir_all(dir).unwrap();
 }
 
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn standalone_fixture(path: &Path) -> PathBuf {
+    let exe = path.with_extension("standalone");
+    let build = Command::new(JX)
+        .env_clear()
+        .env("PATH", "/nonexistent")
+        .arg("build")
+        .arg(path)
+        .args(["--backend=jx", "-o"])
+        .arg(&exe)
+        .output()
+        .unwrap();
+    assert!(success(build).is_empty());
+    exe
+}
+
 fn compare_struct_program(dir: &Path, source: &str) -> (Output, Output) {
     let path = dir.join("test.jx");
     let exe = dir.join("app");
@@ -1601,8 +1715,21 @@ fn compare_struct_program(dir: &Path, source: &str) -> (Output, Output) {
         "-o",
         exe.to_str().unwrap(),
     ]));
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    let standalone = standalone_fixture(&path);
     // The generated ELF needs neither JX nor the input file to run.
     fs::remove_file(&path).unwrap();
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    {
+        let actual = Command::new(&standalone).env_clear().output().unwrap();
+        fs::remove_file(standalone).unwrap();
+        assert_eq!(actual.status, vm.status, "{:?}", actual.stderr);
+        assert_eq!(actual.stderr, vm.stderr);
+        assert!(
+            actual.stdout == vm.stdout,
+            "standalone graph output mismatch"
+        );
+    }
     let native = Command::new(&exe).env_clear().output().unwrap();
     fs::remove_file(exe).unwrap();
     assert_eq!(native.status.code(), vm.status.code());
@@ -2002,11 +2129,69 @@ fn jx_struct_diagnostics_match_and_strict_aot_never_publishes_invalid_programs()
 }
 
 fn jx_in(dir: &Path, args: &[&str]) -> Output {
-    Command::new(JX)
+    let output = Command::new(JX)
         .current_dir(dir)
         .args(args)
         .output()
-        .unwrap()
+        .unwrap();
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    if let ["build", input, "--aot=strict", "-o", exe] = args
+        && std::env::var_os("JX_STRICT_PROBE").as_deref() == Some(std::ffi::OsStr::new("1"))
+        // An existing destination tests publication, not language acceptance.
+        && (output.status.success() || !dir.join(exe).exists())
+    {
+        probe_build(dir, input, &output);
+    }
+    output
+}
+
+// Wider than Project::native: include direct compiler calls and cases where
+// the test moves, deletes or inspects the ELF. Never execute this extra build.
+// This census overlaps the execution probe; the two counts are not additive.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn probe_build(dir: &Path, input: &str, reference: &Output) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let scratch = Project(workspace(&format!(
+        "strict-build-{}",
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    )));
+    let exe = scratch.0.join("app");
+    let build = Command::new(JX)
+        .current_dir(dir)
+        .env_clear()
+        .env("PATH", "/nonexistent")
+        .args(["build", input, "--backend=jx", "-o"])
+        .arg(&exe)
+        .output()
+        .unwrap();
+    let accepted = reference.status.success();
+    let compiled = build.status.success();
+    assert_eq!(exe.is_file(), compiled);
+    if accepted != compiled {
+        let rejected = if accepted { &build } else { reference };
+        let message = String::from_utf8_lossy(&rejected.stderr);
+        eprintln!(
+            "strict-build-detail {}",
+            message.lines().next().unwrap_or_default()
+        );
+    }
+    if compiled {
+        assert!(success(build).is_empty());
+    } else {
+        assert!(build.stdout.is_empty() && !build.stderr.is_empty());
+        failure(build, "");
+    }
+    let outcome = match (accepted, compiled) {
+        (true, true) => "both-accept",
+        (false, false) => "both-reject",
+        (true, false) => "rust-only",
+        (false, true) => "jx-only",
+    };
+    eprintln!(
+        "strict-build {outcome} {}",
+        std::thread::current().name().unwrap_or("unnamed")
+    );
 }
 
 #[test]
@@ -2315,7 +2500,7 @@ fn strict_aot_checks_all_modules_before_publishing() {
         ),
         (
             "export fn run(): f64 { return 5.0; }",
-            "strict AOT requires",
+            "strict AOT requires an i32, bool, string, array or struct signature",
         ),
         (
             "if (false) { fn nested(): i32 { return 1; } }",
@@ -2346,6 +2531,10 @@ fn strict_aot_checks_all_modules_before_publishing() {
                 failure(vm, expected);
             }
             failure(aot, expected);
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            if !existing && source == "export fn run(): f64 { return 5.0; }" {
+                check_float_elf(&dir, "5\n");
+            }
             if existing {
                 assert_eq!(fs::read(&app).unwrap(), b"existing output");
                 fs::remove_file(&app).unwrap();

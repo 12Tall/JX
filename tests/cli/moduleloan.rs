@@ -101,7 +101,7 @@ export fn update(v:Item):i32 {const p=first(v);const q=right(v);add(p,q);return 
 "#,
     );
     p.write("main.jx", "import {Pair as Box} from './types'\nimport {update} from './client'\nconst v=Box{x:12,y:30};print(update(v),v.x)");
-    assert_eq!(success(p.both()), "types\n42 42\n");
+    assert_eq!(success(p.backends()), "types\n42 42\n");
     p.write("other.jx", "export struct Pair{x:i32,y:i32}");
     reject(
         &p,
@@ -127,7 +127,7 @@ const v=A{x:0};const w=B{x:0};print(step(v,w),w.x);print(step(v,v))
 "#,
     );
     success(p.jx(&["check", "main.jx"]));
-    let out = p.both();
+    let out = p.backends();
     assert_eq!(out.stdout, b"1 1\n");
     failure(out, "borrow conflict");
     reject(

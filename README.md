@@ -11,7 +11,9 @@ JX 是一门独立的编程语言，面向系统工具、并发服务和计算�
 
 > **MVP · Linux x86-64**：当前源码只接受 `.jx` 源文件，可用交互式 REPL，并把静态子集编译为独立的 Linux 可执行文件。完整兼容 ECMAScript 或 Node.js 不是设计目标。
 
-**v0.1.11 源码预览**：标量 JIT 和独立 ELF 支持[整数位运算、移位与余数](examples/scalar_bits.jx)。叶函数可用寄存器保存常用值，减少循环访存。见[计划与实测](docs/v0.1.11-plan.md)。
+**开发中，尚未切换默认后端**：[递归与互尾调用](examples/recursion.jx)可在 JIT 和独立 ELF 运行。实验 ELF 还支持具名参数、解构、借用、清理、类与接口分派，以及[缓冲区所有权转移](examples/ownership.jx)和[单槽投递](examples/handoff.jx)。[后台任务](examples/workers.jx)已能使用真实线程执行扫描和封闭标量函数，支持[依赖等待](examples/waits.jx)与[区间读写](examples/mixed_ranges.jx)。可运行[配送路线](examples/bench/routes.jx)、[组件车队](examples/bench/fleet.jx)与[递归树](examples/bench/tree.jx)。见[支持范围](docs/manual.md#标量-jit-和本机-elf实验)和[就绪门槛](docs/v0.2.0-plan.md)。
+
+**v0.1.11**：标量 JIT 和独立 ELF 支持[整数位运算、移位与余数](examples/scalar_bits.jx)。叶函数可用寄存器保存常用值，减少循环访存。见[计划与实测](docs/v0.1.11-plan.md)。
 
 `jx --diagnostic=json run main.jx` 提供错误码、源码位置、原因、建议和复现步骤。`jx --diagnostic=json build main.jx -o app` 还会让生成的程序使用同一格式。见[排错与复现](docs/manual.md#编译与运行排错复现)。
 
@@ -379,6 +381,10 @@ print(Counter().set(21).double().get()) // 42
 
 类可以重载二元 `+ - * / %`。只查左操作数的类，优先级不变，`==`、`!=` 仍做严格比较。见[向量示例](examples/operators.jx)。
 
+开发版中，`< <= > >=` 调用左侧类实例的 `compareTo(rhs)`，按返回的 `i32` 符号判断。`equals` 需显式调用，`==` 仍比较身份。见[排序示例](examples/ordering.jx)。
+
+比较嵌套内容时，用 `import { deepEqual } from "std.compare"` 导入 `deepEqual(a, b)`。数组按顺序比较，结构体和类要求实际类型相同。两个位置可以共享同一对象，也可以各自持有内容相同的副本。每次调用最多检查 65,536 对值。见[深比较示例](examples/deep-equal.jx)。
+
 ```jx
 class Vec(x: i32, y: i32) {
     operator +(rhs: Vec): Vec => Vec(x + rhs.x, y + rhs.y)
@@ -464,7 +470,10 @@ print(`坐标：${x}, ${height}`); // 坐标：7, 7
 - **文件与 REPL**：使用自研栈式字节码 VM。不再加载 `.js`。`.jx`、REPL 和 `-e` 的十进制整数字面量限于 `i32`，整数运算检查溢出。支持 `i32` / `int32`、`f64` / `float64`、`bool`、`string` 的运行时边界检查。
 - **调用**：VM 在没有待执行清理时复用返回类型相同的尾调用帧，普通调用深度上限为 1024。示例见 [相互尾递归](examples/tail.jx)。
 - **严格 AOT**：`build` 共用 JX 前端，生成有类型的 Rust 代码并调用 `rustc` 链接 musl ELF。支持 `i32`、`bool`、字符串（`Rc<str>` 拼接、内容比较与 Unicode 标量方法）、定长数组 `[T; N]`、动态数组 `T[]`、局部类型推断、函数参数和返回值的调用点推断、静态递归与相互递归、`if` / `switch` 分支和 `while` / `do…while` / `for` 循环。可将多个 `.jx` 模块和结构体编译进同一程序，函数可访问定义模块的顶层绑定。与 VM 一样，条件必须是 `bool`。不支持 `undefined`、浮点、内置除法或隐式类型拼接。不能编译时直接报错，不回退到 VM。
-- **输出保护**：`-o` 必填，不覆盖已有文件。重复构建时请指定一个新路径。默认后端编译时需要 `rustc`。实验选项 `--backend=jx` 只接受标量子集，直接生成不含 libc 的 ELF。两种产物运行都不需要 `rustc`、JX 或源文件。
+- **开发版目标选择** 运行 `jx build examples/scalar.jx --backend=jx --target=x86_64-linux -o scalar` 可显式选择 Linux x86-64。省略 `--target` 时目标相同。换用 `--target=aarch64-linux` 可从本机生成实验性 Linux AArch64 标量程序。见[使用示例](docs/manual.md#交叉生成-linux-aarch64-elf实验)。另可用 `--target=aarch64-none-virt` 构建[裸机样例](examples/virt.jx)，按[全系统模拟步骤](docs/manual.md#qemu-virt-裸机启动实验)从复位入口运行。
+- **Windows x64 实验目标** 在 Linux x86-64 上运行 `jx build examples/answer.jx --backend=jx --target=x86_64-windows -o answer.exe` 可生成 [PE32+ 控制台程序](docs/manual.md#交叉生成-windows-x64-pe实验)。已通过 Wine 测试，原生 Windows 待验收。
+- **输出保护** `-o` 必填，不覆盖已有文件。重复构建时请指定一个新路径。默认后端编译时需要 `rustc`。实验选项 `--backend=jx` 只接受目标已支持的语言子集，直接生成 ELF 或 PE。两种后端的产物运行都不需要 `rustc`、JX 或源文件。
+- **运行时依赖**见[宿主和生成程序的依赖清单](docs/native-backend-plan.md#linux-x86-64-依赖核对开发版)。可在 Linux x86-64 上用 `tools/runtime_probe.py` 核对内存、文件、时钟和线程调用。
 
 运行 `cargo test --locked --offline` 可验证 CLI、异常输入、尾调用和 VM / 原生输出一致性。当前版本用于本机可信输入，没有不可信代码隔离能力。
 
@@ -554,17 +563,17 @@ JSON 记录 `cc`、`cc_path`、`c_flags` 和每项的 `c_file`。`samples_ms` �
 
 默认分支通过后保留 14 天候选包。新推送的 `vX.Y.Z` 标签须匹配 `Cargo.toml`，优先[复用同一提交已验收的发布包](docs/ci-reuse-plan.md)。无候选时完整验证；来源或摘要冲突则停止。
 
-发布时直接提供 Linux x86-64 musl 程序、附带 `MANUAL.md` 的 `.tar.gz` 和校验这两件文件的 `SHA256SUMS`。
+Release 页面提供 Linux x86-64 musl 程序、`.tar.gz` 和 `SHA256SUMS`。 [语法说明与操作手册](docs/manual.md)独立维护，压缩包内保留离线版 `MANUAL.md`，不再把手册或使用步骤放进发布正文。
 
 [独立 Benchmark 工作流](.github/workflows/benchmark.yml)在发布成功后下载并核对该版本程序，使用同一提交的用例。单核常规基准每项 12 轮，区间专项每组 3 轮，结果分别附到该版的 `benchmark.json`、`partitions.json`。
 
 报告记录程序 SHA256、CPU、工具链与原始样本。基准失败或超时不影响发布，可单独重试。不会改写发布正文、校验表或已有附件。
 
-发布说明按标签提交的[公开验收清单](docs/roadmap.toml)和本次 [CLI 测试](tests/cli.rs)生成。每个键对应一个测试名，通过才计入进度。第一个未完成阶段的剩余项自动列为下一阶段计划。新目标只需加入清单，无需手改历史 Release。
+发布说明按标签提交的[公开验收清单](docs/roadmap.toml)和本次 [CLI 测试](tests/cli.rs)生成。每个键对应一个测试名，通过才计入进度。正文按阶段汇总通过数，不逐条展开已通过的用例。第一个未完成阶段的剩余项自动列为下一阶段计划。新目标只需加入清单，无需手改历史 Release。
 
 ## 后续设计方向
 
-以下为完整目标，不是 MVP 已实现的功能清单。热点 JIT、混合 AOT、挂起帧跨线程迁移与完整标准库仍待实现。
+以下为完整目标，不是 MVP 已实现的功能清单。完整语言的热点 JIT、混合 AOT、挂起帧跨线程迁移与完整标准库仍待实现。
 
 | 领域 | 目标 |
 | --- | --- |
@@ -578,11 +587,11 @@ JSON 记录 `cc`、`cc_path`、`c_flags` 和每项的 `c_file`。`samples_ms` �
 
 ## 平台与实现路线
 
-当前用 Rust 和 musl 在 Linux x86-64 上构建 JX 宿主。[原生后端计划](docs/native-backend-plan.md)从可独立编译的标量函数起步，逐步扩大 JIT 和 AOT 共享后端的覆盖范围。
+当前用 Rust 和 musl 在 Linux x86-64 上构建 JX 宿主。语法前端先只支持本机，其他宿主的适配延后。[原生后端计划](docs/native-backend-plan.md)从可独立编译的标量函数起步，逐步扩大 JIT 和 AOT 共享后端的覆盖范围。
 
 [v0.1.10 计划与验收](docs/v0.1.10-plan.md)列出原生后端、热点计数和内存边界。挂起帧迁移与非阻塞 I/O 仅在测试构建中验证，不是命令行功能。
 
-随后逐步让 JX 宿主脱离 libc，用 JX 编译自身，并支持面向 Windows 等平台及其他 CPU 架构的交叉编译。
+[跨平台交叉编译与裸机运行计划](docs/target-platforms.md)以同一份 JX 源码为起点，为不同 CPU、操作系统和板卡分别生成原生产物。先统一调用布局，再验证第二种 CPU、无操作系统启动和实板运行。交叉编译、宿主脱离 libc 和编译器自举分别验收。前端仍只在 Linux x86-64 验收。开发版已在 QEMU 中验证 Linux AArch64 标量程序以及无来宾操作系统的 virt 固件。实体板仍待验证。
 
 ## 吉祥物
 

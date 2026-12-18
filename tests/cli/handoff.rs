@@ -4,7 +4,7 @@ const IMPORT: &str = "import {buffer,borrowRead,borrowWrite,read,write,release,c
 
 fn checked(p: &Project, body: &str) -> Output {
     p.write("main.jx", &format!("{IMPORT}{body}"));
-    let out = p.both();
+    let out = p.backends();
     let extra = p.jx(&["run", "main.jx", "--check-safety"]);
     assert_eq!(out.status, extra.status, "{body}");
     assert_eq!(out.stdout, extra.stdout, "{body}");
@@ -18,11 +18,11 @@ fn example_retries_a_full_slot_after_cancellation() {
     p.write("main.jx", include_str!("../../examples/handoff.jx"));
     let expected =
         "queued transferred full open\ntrue cancelled false\nfalse queued\nreceived false 42\n";
-    assert_eq!(success(p.both()), expected);
+    assert_eq!(success(p.backends()), expected);
     success(p.jx(&["check", "main.jx", "--explain"]));
     assert!(!success(p.jx(&["fmt", "main.jx", "--types"])).contains("unavailable"));
     success(p.jx(&["fmt", "main.jx", "--write"]));
-    assert_eq!(success(p.both()), expected);
+    assert_eq!(success(p.backends()), expected);
 }
 
 #[test]
@@ -193,7 +193,7 @@ submit(get(live),fail(b,1%0));
 fn task_only_imports_and_cross_module_aliases_work_in_native_code() {
     let p = Project::new("handoff-modules");
     p.write("main.jx","import {slot,pending,shutdown} from 'std.task';const q=slot();print(q,pending(q),shutdown(q));");
-    assert_eq!(success(p.both()), "<task slot> false true\n");
+    assert_eq!(success(p.backends()), "<task slot> false true\n");
     p.write(
         "producer.jx",
         r#"

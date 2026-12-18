@@ -384,11 +384,13 @@ impl Body<'_, '_> {
                 let (a, b) = e.kind.operands();
                 let left = self.value(s, a)?;
                 let right = self.value(s, b)?;
-                let name = crate::syntax::operator_method(op).unwrap();
+                let name = crate::syntax::infix_method(op).unwrap();
                 if self.program.routes.operators.contains(name)
                     && matches!(left, None | Some(Known::Ref(_)))
                 {
-                    return self.call(s, e, name, args, vec![left, right]);
+                    let result = self.call(s, e, name, args, vec![left, right])?;
+                    // Ordering observes the sign, never the method's raw value.
+                    return Ok(if name == "compareTo" { None } else { result });
                 }
             }
             Binary(op, a, b) => {

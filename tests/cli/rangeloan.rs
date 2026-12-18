@@ -118,7 +118,7 @@ print(f(a,b,2,1),f(a,a,2,2));print(f(a,a,2,1))
             ),
         );
         success(p.jx(&["check", "main.jx"]));
-        let out = p.both();
+        let out = p.backends();
         assert_eq!(out.stdout, b"2 3\n");
         failure(out, "borrow conflict");
     }
@@ -134,7 +134,7 @@ fn gap(a:i32[],b:i32[],i:i32):i32 {
 const a:i32[]=[7,8,9];print(gap(a,a,1),gap(a,a,3))
 "#,
     );
-    assert_eq!(success(p.both()), "7 7\n");
+    assert_eq!(success(p.backends()), "7 7\n");
 }
 
 #[test]
@@ -170,13 +170,13 @@ fn admission_and_relative_bounds_fail_at_separate_lazy_locations() {
             "main.jx",
             &format!("{{const a:i32[]=[1,2,3];const p=&a[{bounds}];print(42);}}"),
         );
-        let out = p.both();
+        let out = p.backends();
         assert!(out.stdout.is_empty());
         failure(out, "borrow range out of bounds");
     }
     for access in ["print(raw p[-1]);", "raw p[1]=8;", "raw p[2147483647]++;"] {
         p.write("main.jx",&format!("{{const a:i32[]=[1,2,3];const p=&a[1..2];print(false ? raw p[1] : raw p[0]);{access}}}"));
-        let out = p.both();
+        let out = p.backends();
         assert_eq!(out.stdout, b"2\n");
         failure(out, "borrow range index out of bounds");
     }
@@ -184,7 +184,7 @@ fn admission_and_relative_bounds_fail_at_separate_lazy_locations() {
         "main.jx",
         "{const a:i32[]=[];const p=&a[0..0];print(p.length);print(raw p[0]);}",
     );
-    let out = p.both();
+    let out = p.backends();
     assert_eq!(out.stdout, b"0\n");
     failure(out, "borrow range index out of bounds");
     for code in [

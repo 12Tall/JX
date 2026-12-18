@@ -44,10 +44,8 @@ def progress(roadmap, passed):
         if not isinstance(goals, dict) or not goals or seen.intersection(goals):
             raise ValueError(f"empty stage or duplicate acceptance test: {stage}")
         seen.update(goals)
-        done = [title for test, title in goals.items() if test in passed]
         todo = [title for test, title in goals.items() if test not in passed]
-        lines.append(f"- **{stage}**：{len(done)}/{len(goals)}")
-        lines.extend(f"  - {title}" for title in done)
+        lines.append(f"- **{stage}**：{len(goals) - len(todo)}/{len(goals)}")
         if todo and not upcoming:
             upcoming = [f"**{stage}**（候选计划，无排期承诺）", "", *(f"- {title}" for title in todo)]
     if not seen.intersection(passed):
@@ -57,14 +55,17 @@ def progress(roadmap, passed):
     return "\n".join(lines) + "\n"
 
 
+def release_notes(tag, roadmap, passed):
+    return f"**JX {tag} · Linux x86-64 musl**\n\n{progress(roadmap, passed)}"
+
+
 def package(out, tag, binary, notes):
-    # The working-tree manual follows the source, not the previous stable tag.
+    # Version the offline manual for the archive only, never the Release body.
     text = (ROOT / "docs/manual.md").read_text(encoding="utf-8")
     if not text.startswith("# JX "):
         raise ValueError("expected a JX manual heading")
     text = f"# JX {tag} {text.removeprefix('# JX ')}"
     manual = text.encode("utf-8")
-    notes = f"{notes.rstrip()}\n\n{text}"
     # A fresh directory prevents stale assets from entering a later release.
     out.mkdir()
     name = f"jx-{tag}-linux-x86_64-musl"
@@ -99,19 +100,12 @@ def main():
     tag = release_tag(version, args.tag)
     passed = passed_tests(args.cli_results.read_text())
     roadmap = tomllib.loads((ROOT / "docs/roadmap.toml").read_text())
-    status = progress(roadmap, passed)
+    notes = release_notes(tag, roadmap, passed)
     elf = subprocess.check_output(["readelf", "-ld", JX], text=True)
     if "INTERP" in elf or "NEEDED" in elf:
         raise ValueError("expected a static musl executable")
     if subprocess.check_output([JX, "--version"], text=True).strip() != f"jx {version}":
         raise ValueError("executable does not match Cargo.toml")
-    notes = (
-        f"**JX {tag} · Linux x86-64 musl**\n\n"
-        f"下载 `jx-{tag}-linux-x86_64-musl.tar.gz`，校验 SHA256 后解压，执行 `./jx --version`。"
-        "运行脚本、标量 JIT 和 `jx build --backend=jx` 无需 Rust；默认构建仍需 rustc 和 musl 目标标准库。"
-        "压缩包内附 `MANUAL.md`。\n\n"
-        f"{status}\n"
-    )
     package(args.out, tag, JX, notes)
 
 

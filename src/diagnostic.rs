@@ -19,7 +19,7 @@ pub fn quote(s: &str) -> String {
 }
 
 // Match whole messages, not substrings of user-supplied identifiers or paths.
-fn classify(message: &str) -> (&'static str, Option<&'static str>) {
+pub(crate) fn classify(message: &str) -> (&'static str, Option<&'static str>) {
     let (code, hint) = match message {
         "i32 overflow" => (
             "JX1001",
@@ -37,10 +37,14 @@ fn classify(message: &str) -> (&'static str, Option<&'static str>) {
             "JX2002",
             "Use the VM or rewrite this operation for the scalar backend.",
         ),
-        s if s.starts_with("unknown variable '") => (
-            "JX2003",
-            "Check the spelling, scope and imports of this name.",
-        ),
+        s if s.starts_with("unknown variable '")
+            || s.starts_with("unknown or uninitialized local '") =>
+        {
+            (
+                "JX2003",
+                "Check the spelling, scope and imports of this name.",
+            )
+        }
         "expected ')' to close argument list" => {
             ("JX2004", "Close the call with ')' after the last argument.")
         }
@@ -78,6 +82,10 @@ fn classify(message: &str) -> (&'static str, Option<&'static str>) {
         s if s.starts_with("right operand of operator ") => (
             "JX2010",
             "Check the right operand against the operator parameter on the left operand's class.",
+        ),
+        "compareTo must return i32" | "unknown method 'compareTo'" => (
+            "JX2011",
+            "Define compareTo(rhs) on the left operand and return a negative, zero or positive i32.",
         ),
         s if s.starts_with("expected '") => (
             "JX2004",

@@ -4,7 +4,7 @@ use super::*;
 fn explicit_conflict_resolution_and_automatic_forwarding_work_together() {
     let p = Project::new("composition-car");
     p.write("main.jx", include_str!("../../examples/composition.jx"));
-    assert_eq!(success(p.both()), "启动 200 kW 启动 150 kW\n开始导航\n");
+    assert_eq!(success(p.backends()), "启动 200 kW 启动 150 kW\n开始导航\n");
 }
 
 #[test]
@@ -50,7 +50,7 @@ class Other(...Bin(1))
 print(Other().get(),log)
 "#,
     );
-    assert_eq!(success(p.both()), "1234 36 Box {label: 1}\n15 12345\n");
+    assert_eq!(success(p.backends()), "1234 36 Box {label: 1}\n15 12345\n");
 }
 
 #[test]
@@ -103,7 +103,7 @@ o.bump()
 print(o.count(2),o.pair([1,2]),inner.n,inner==o.set(8),inner==o)
 "#,
     );
-    assert_eq!(success(p.both()), "332 123\n278 11 7 true false\n");
+    assert_eq!(success(p.backends()), "332 123\n278 11 7 true false\n");
 }
 
 #[test]
@@ -159,7 +159,7 @@ let boxes:B[]=[B(),C(4)]
 for b in boxes { print(b.value(),b.inner(),b) }
 "#,
     );
-    assert_eq!(success(p.both()), "14 14 Box {}\n15 14 C {tag: 4}\n");
+    assert_eq!(success(p.backends()), "14 14 Box {}\n15 14 C {tag: 4}\n");
 }
 
 #[test]
@@ -168,7 +168,7 @@ fn ordinary_composition_stays_public_and_auto_components_are_not_bases() {
     let header =
         "class Engine(power:i32=1) {run()=>power}\nclass Car(name:string,...Engine as motor)\n";
     p.write("main.jx",&format!("{header}class Public(engine:Engine)\nconst x=Public(Engine(4))\nprint(x.engine.power,Car(\"x\"),Car(\"y\").run())"));
-    assert_eq!(success(p.both()), "4 Car {name: x} 1\n");
+    assert_eq!(success(p.backends()), "4 Car {name: x} 1\n");
     for (line, msg) in [
         ("print(Car('x').motor.power)", "property 'motor' not found"),
         ("print(Car('x').Engine)", "property 'Engine' not found"),
@@ -260,7 +260,7 @@ fn component_alias_identity_and_hidden_edges_are_checked() {
         "main.jx",
         "import {E as A} from './a'\nimport {E as B} from './b'\nclass C(...A,...B)\nprint(C())",
     );
-    assert_eq!(success(p.both()), "C {}\n");
+    assert_eq!(success(p.backends()), "C {}\n");
     p.write(
         "main.jx",
         r#"
@@ -270,7 +270,7 @@ const x=Outer()
 print(x.add(x))
 "#,
     );
-    failure(p.both(), "cycle");
+    failure(p.backends(), "cycle");
 }
 
 #[test]
@@ -287,7 +287,7 @@ fn next(n:i32):i32 => tasks[n%2].go(n)
 print(next(100000))
 "#,
     );
-    assert_eq!(success(p.both()), "42\n");
+    assert_eq!(success(p.backends()), "42\n");
 }
 
 #[test]
@@ -306,7 +306,7 @@ let items:I[]=[C()]
 print(C().f(Use()),items[0].f(Use()))
 "#,
     );
-    assert_eq!(success(p.both()), "1 1\n");
+    assert_eq!(success(p.backends()), "1 1\n");
 }
 
 #[test]
@@ -323,7 +323,7 @@ D().start()
 C().other()
 "#,
     );
-    assert_eq!(success(p.both()), "1\n2\n");
+    assert_eq!(success(p.backends()), "1\n2\n");
     p.write(
         "main.jx",
         "class E { start(){} } class C(...E) { start()=>E.start() } print(C().start())",
@@ -376,7 +376,7 @@ const obj=Base()
 print(obj.a(),obj.b(),obj.first(),obj.second(),obj,Last().third())
 "#,
     );
-    assert_eq!(success(p.both()), "1 2 1 2 Base {} 3\n");
+    assert_eq!(success(p.backends()), "1 2 1 2 Base {} 3\n");
 }
 
 #[test]

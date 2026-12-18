@@ -5,7 +5,7 @@ const IMPORT: &str = "import {slot,submit,pending,status,startScan,startMap,join
 fn checked(name: &str, source: &str) -> Output {
     let p = Project::new(name);
     p.write("main.jx", &format!("{IMPORT}{source}"));
-    let out = p.both();
+    let out = p.backends();
     let extra = p.jx(&["run", "main.jx", "--check-safety"]);
     assert_eq!(out.status, extra.status, "{source}");
     assert_eq!(out.stdout, extra.stdout, "{source}");
@@ -18,11 +18,11 @@ fn example_polls_and_retries_without_consuming_result() {
     let p = Project::new("deadline-example");
     p.write("main.jx", include_str!("../../examples/deadline.jx"));
     let expected = "true completed 7\n";
-    assert_eq!(success(p.both()), expected);
+    assert_eq!(success(p.backends()), expected);
     success(p.jx(&["check", "main.jx", "--explain"]));
     assert!(!success(p.jx(&["fmt", "main.jx", "--types"])).contains("unavailable"));
     success(p.jx(&["fmt", "main.jx", "--write"]));
-    assert_eq!(success(p.both()), expected);
+    assert_eq!(success(p.backends()), expected);
 }
 
 #[test]
@@ -184,7 +184,7 @@ fn delay(){print(2);return 60000}
 fn get(q){print(1);return startScan(q)}
 parallel {print(shorten(60000),setDeadline(90000));const q=slot();submit(q,buffer(0));print(observe(get(q),delay()))}
 "#));
-    assert_eq!(success(p.both()), "true false\n1\n2\ncompleted\n");
+    assert_eq!(success(p.backends()), "true false\n1\n2\ncompleted\n");
 }
 
 #[test]

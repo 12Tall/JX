@@ -5,7 +5,7 @@ const HELPERS: &str = "fn make(q){submit(q,buffer(8));return planScan(q)}\nconst
 fn checked(name: &str, body: &str) -> Output {
     let p = Project::new(name);
     p.write("main.jx", &format!("{IMPORT}{body}"));
-    let out = p.both();
+    let out = p.backends();
     let safe = p.jx(&["run", "main.jx", "--check-safety"]);
     assert_eq!(out.status, safe.status, "{body}");
     assert_eq!(out.stdout, safe.stdout, "{body}");
@@ -18,10 +18,10 @@ fn two_stage_example_retries_borrowed_submission_and_transfers_the_result() {
     let p = Project::new("audit-example");
     p.write("main.jx", include_str!("../../examples/audit.jx"));
     let output = "borrowed open\nstarted transferred completed\ntransferred 14 14 24\n";
-    assert_eq!(success(p.both()), output);
+    assert_eq!(success(p.backends()), output);
     success(p.jx(&["check", "main.jx", "--explain"]));
     success(p.jx(&["fmt", "main.jx", "--write"]));
-    assert_eq!(success(p.both()), output);
+    assert_eq!(success(p.backends()), output);
 }
 
 #[test]
@@ -29,7 +29,7 @@ fn read_scan_example_preserves_shared_input_and_separate_results() {
     let p = Project::new("read-scan-example");
     p.write("main.jx", include_str!("../../examples/read_scan.jx"));
     let expected = "completed false\n99 3 10\n";
-    assert_eq!(success(p.both()), expected);
+    assert_eq!(success(p.backends()), expected);
     assert_eq!(
         success(p.jx(&["run", "main.jx", "--check-safety"])),
         expected
@@ -103,7 +103,7 @@ fn write_map_example_uses_adjacent_partitions_and_keeps_the_buffer() {
     let p = Project::new("write-map-example");
     p.write("main.jx", include_str!("../../examples/write_map.jx"));
     let expected = "completed completed\n2 6 -4 -6\n";
-    assert_eq!(success(p.both()), expected);
+    assert_eq!(success(p.backends()), expected);
     assert_eq!(
         success(p.jx(&["run", "main.jx", "--check-safety"])),
         expected
@@ -237,7 +237,7 @@ parallel all {
     );
     let p = Project::new("mixed-range-example");
     p.write("main.jx", include_str!("../../examples/mixed_ranges.jx"));
-    assert_eq!(success(p.both()), "15 11\n6 4\n");
+    assert_eq!(success(p.backends()), "15 11\n6 4\n");
 }
 
 #[test]
@@ -554,6 +554,32 @@ const a=work(q);print(joined(a),join(a),close(resultBuffer(a)))
         ),
     );
     assert_eq!(success(out), "completed\ntrue completed true\n");
+}
+
+#[test]
+fn large_fanout_preserves_range_ownership_until_last_confirmation() {
+    let out = checked(
+        "large-fanout",
+        r#"
+import {planRangeScan,planWriteMap} from 'std.task'
+fn inc(x:i32):i32=>x+1
+const b=buffer(524289);const q=slot()
+parallel all {
+ const gate=planRangeScan(b,524288,524289)
+ const a=planWriteMap(b,0,65536,inc);const c=planWriteMap(b,65536,131072,inc)
+ const d=planWriteMap(b,131072,196608,inc);const e=planWriteMap(b,196608,262144,inc)
+ const f=planWriteMap(b,262144,327680,inc);const g=planWriteMap(b,327680,393216,inc)
+ const h=planWriteMap(b,393216,458752,inc);const i=planWriteMap(b,458752,524288,inc)
+ after(a,gate);after(c,gate);after(d,gate);after(e,gate)
+ after(f,gate);after(g,gate);after(h,gate);after(i,gate)
+ print(runPlan(),joinFor(i,60000),join(i),status(submit(q,b)))
+}
+const r=borrowRead(b);let total=0
+for i in 0..8 {total+=read(r,i*65536)+read(r,i*65536+65535)}
+print(total,read(r,524288))
+"#,
+    );
+    assert_eq!(success(out), "true completed completed borrowed\n16 0\n");
 }
 
 #[test]

@@ -34,7 +34,7 @@ print(Empty() == Empty())
 "#,
     );
     assert_eq!(
-        success(p.both()),
+        success(p.backends()),
         "1:李:false:1 2:王:true:0 90:钱:true:0 2\n李 1 true false false\nLater {x: 2, y: 4} Later {x: 2, y: 2} Later {x: 1, y: 5}\nfalse\n"
     );
 }
@@ -162,14 +162,14 @@ fn named_defaults_cannot_read_later_supplied_fields_or_shadowed_callees() {
         "main.jx",
         "class P(x:i32 = y, y:i32 = 1)\nprint(P(y:2, x:7))\nprint(P(y:9))",
     );
-    let out = p.both();
+    let out = p.backends();
     assert_eq!(out.stdout, b"P {x: 7, y: 2}\n");
     failure(out, "cannot access 'y' before initialization");
     p.write(
         "main.jx",
         "class P(x:i32)\nfn f(a:P = P(x:2), P:i32 = 1): P => a\nprint(f(P:8))",
     );
-    failure(p.both(), "cannot access 'P' before initialization");
+    failure(p.backends(), "cannot access 'P' before initialization");
 }
 
 #[test]

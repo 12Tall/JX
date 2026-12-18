@@ -5,7 +5,7 @@ const INVALID: &str = "startMap requires a named, closed fn(i32): i32";
 fn checked(name: &str, source: &str) -> Output {
     let p = Project::new(name);
     p.write("main.jx", &format!("{HEADER}{source}"));
-    let out = p.both();
+    let out = p.backends();
     let extra = p.jx(&["run", "main.jx", "--check-safety"]);
     assert_eq!(out.status, extra.status, "{source}");
     assert_eq!(out.stdout, extra.stdout, "{source}");
@@ -31,7 +31,7 @@ fn example_combines_constants_early_returns_and_a_forward_call() {
     success(p.jx(&["check", "main.jx", "--explain"]));
     assert!(!success(p.jx(&["fmt", "main.jx", "--types"])).contains("unavailable"));
     success(p.jx(&["fmt", "main.jx", "--write"]));
-    assert_eq!(success(p.both()), "0 17 100\n");
+    assert_eq!(success(p.backends()), "0 17 100\n");
 }
 
 #[test]
@@ -111,7 +111,7 @@ fn hidden(x:i32):i32=>x-50
 fn f(x:i32):i32{const y=right(x);return left(y)}
 const q=slot();submit(q,buffer(1));parallel {const b=resultBuffer(startMap(q,f));print(read(borrowRead(b),0),f(0),hidden(0))}
 "#));
-    assert_eq!(success(p.both()), "a\nb\n49 49 -50\n");
+    assert_eq!(success(p.backends()), "a\nb\n49 49 -50\n");
     assert_eq!(
         success(p.jx(&["run", "main.jx", "--check-safety"])),
         "a\nb\n49 49 -50\n"
@@ -193,7 +193,7 @@ fn depth_bound_is_independent_of_source_order_and_module_boundaries() {
     chain += "fn f7(x:i32):i32=>x+9\n";
     p.write("ops.jx", &format!("export {chain}"));
     p.write("main.jx",&format!("{HEADER}import {{f0}} from './ops'\nconst q=slot();submit(q,buffer(1));parallel {{print(read(borrowRead(resultBuffer(startMap(q,f0))),0))}}"));
-    assert_eq!(success(p.both()), "9\n");
+    assert_eq!(success(p.backends()), "9\n");
     reject(&p, "import {f0} from './ops'\nfn f(x:i32):i32=>f0(x)");
     reject(&p, &format!("fn f(x:i32):i32=>f0(x)\n{chain}"));
     reject(

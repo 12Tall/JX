@@ -1,0 +1,59 @@
+name: Windows x64 target
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  cross:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - name: Install the C ABI test compiler
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-mingw-w64-x86-64-posix
+      - name: Cross-compile and compare the reference cases with the VM
+        run: |
+          cargo build --release --locked --offline
+          python3 -B tools/windows_probe.py build --jx target/release/jx \
+            --cc x86_64-w64-mingw32-gcc-posix --bundle target/windows
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: windows-x64-programs
+          path: target/windows/
+          if-no-files-found: error
+
+  native:
+    needs: cross
+    runs-on: windows-2025
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          name: windows-x64-programs
+          path: target/windows
+      - name: Verify Windows loader, output, errors and Win64 clients
+        run: python -B tools/windows_probe.py run --require-abi --bundle target/windows --out target/windows-native.json
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: windows-x64-evidence
+          path: |
+            target/windows-native.json
+            target/windows/manifest.json
+          if-no-files-found: error
+      - name: Summarize the evidence for pm-skill
+        run: python -B tools/platform_report.py --target windows-x64 --probe target/windows-native.json --out target/pm-platform-report.json
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: windows-x64-report
+          path: target/pm-platform-report.json
+          if-no-files-found: error

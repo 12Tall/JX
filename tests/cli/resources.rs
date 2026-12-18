@@ -4,7 +4,7 @@ const IMPORT: &str = "import {buffer,borrowRead,borrowWrite,read,write,release,c
 
 fn checked(p: &Project, body: &str) -> Output {
     p.write("main.jx", &format!("{IMPORT}{body}"));
-    let out = p.both();
+    let out = p.backends();
     let extra = p.jx(&["run", "main.jx", "--check-safety"]);
     assert_eq!(out.status, extra.status, "{body}");
     assert_eq!(out.stdout, extra.stdout, "{body}");
@@ -17,12 +17,12 @@ fn example_and_opaque_types_survive_formatting() {
     let p = Project::new("resource-example");
     p.write("main.jx", include_str!("../../examples/resources.jx"));
     let expected = "false open\nfalse closing\n42\nclosed\n";
-    assert_eq!(success(p.both()), expected);
+    assert_eq!(success(p.backends()), expected);
     success(p.jx(&["check", "main.jx", "--explain"]));
     let hints = success(p.jx(&["fmt", "main.jx", "--types"]));
     assert!(!hints.contains("unavailable") && !hints.contains(": buffer"));
     success(p.jx(&["fmt", "main.jx", "--write"]));
-    assert_eq!(success(p.both()), expected);
+    assert_eq!(success(p.backends()), expected);
 }
 
 #[test]
@@ -204,6 +204,39 @@ print(tail(buffer(1)),ordinary(buffer(1)),loopTail(buffer(1),20000));
     assert_eq!(
         success(out),
         "0 true\nfalse true\n<lease> true\n1 true\n<lease> false\ntrue\ntrue false true\n"
+    );
+}
+
+#[test]
+fn transferred_temporaries_and_replaced_globals_release_the_last_reference() {
+    let p = Project::new("resource-take");
+    let out = checked(
+        &p,
+        r#"
+import {slot,submit,status} from 'std.task'
+fn probe(b):bool=>tryClose(b)
+fn f(b,x):bool{return probe(b)}
+const a=buffer(1)
+print(f(a,borrowRead(a)),tryClose(a))
+const b=buffer(1)
+print(f(b,[borrowRead(b)]),tryClose(b))
+const c=buffer(1)
+print(`${borrowRead(c)} ${tryClose(c)}`)
+const d=buffer(1)
+let l=borrowRead(d)
+fn replace(){l=borrowRead(buffer(1));return tryClose(d)}
+print(replace(),tryClose(d))
+let q=slot()
+const ticket=submit(q,buffer(1))
+fn reset(){q=slot();return status(ticket)}
+print(reset(),status(ticket))
+const e=buffer(1);const held=borrowRead(e)
+print(f(e,held),release(held),tryClose(e))
+"#,
+    );
+    assert_eq!(
+        success(out),
+        "true true\ntrue true\n<lease> true\ntrue true\ndiscarded discarded\nfalse true true\n"
     );
 }
 

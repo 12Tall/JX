@@ -2,7 +2,7 @@
 //! scalar formula can execute between the reads and a single final store.
 //! Thus no callee can observe a delayed write, retain a pointer, or rebind
 //! its owner. The ordinary loan pass sees the resulting reads and writes.
-mod kernel;
+pub(crate) mod kernel;
 pub(crate) use kernel::Kernel;
 mod rewrite;
 #[cfg(test)]

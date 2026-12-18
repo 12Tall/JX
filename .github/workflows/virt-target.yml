@@ -1,0 +1,35 @@
+name: AArch64 virt bare-metal target
+
+# Dispatched per branch by pm-skill (platform.target-request); no concurrency group, so a
+# second dispatch never cancels a run that is being waited on.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  qemu-system:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - name: Install QEMU system emulation
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends qemu-system-arm
+      - name: Build the CLI
+        run: cargo build --release --locked --offline
+      - name: Boot JX firmware on QEMU virt and reset the same machine
+        run: python3 -B tools/virt_probe.py --jx target/release/jx --qemu qemu-system-aarch64 --out target/virt-report.json
+      - name: Summarize the evidence for pm-skill
+        run: python3 -B tools/platform_report.py --target aarch64-virt --probe target/virt-report.json --out target/pm-platform-report.json
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: aarch64-virt-report
+          path: |
+            target/pm-platform-report.json
+            target/virt-report.json
+          if-no-files-found: error

@@ -36,7 +36,11 @@ pub(super) fn resolve(
         .values()
         .any(|methods| !methods.is_empty())
         || !defs.interfaces.is_empty();
-    if !has_methods
+    // Even a single initializer can read a later binding or itself. The ELF
+    // needs a checked cell for those reads, with or without any functions.
+    let captures = defs.machine && !defs.globals.is_empty();
+    if !captures
+        && !has_methods
         && defs.parents.is_empty()
         && !defs
             .functions
@@ -49,7 +53,7 @@ pub(super) fn resolve(
         .class_methods
         .values()
         .flat_map(|m| m.keys())
-        .filter(|name| name.starts_with("operator "))
+        .filter(|name| name.starts_with("operator ") || name.as_str() == "compareTo")
         .cloned()
         .collect();
     let mut solver = Solver {
@@ -93,6 +97,7 @@ pub(super) fn resolve(
                 solver: &mut solver,
                 symbols: &linked.symbols,
                 owner,
+                initialized: HashSet::new(),
                 pending: None,
                 result: Type::Dynamic,
             };
@@ -139,10 +144,10 @@ pub(super) fn resolve(
     }
     solver.check_override_results(modules, decls)?;
     solver.defs.validate_dispatches(modules)?;
-    // Probes only provided hints for calls. Recompute inferred globals with
-    // the usual dependency graph and full initializer checks.
+    // Rust recomputes inferred globals via its dependency graph. ELF also
+    // needs the solver's nominal join for non-captured conditional bindings.
     for g in &mut solver.defs.globals {
-        if !g.annotated {
+        if !solver.defs.machine && !g.annotated {
             g.ty = None;
         }
     }
@@ -432,6 +437,9 @@ struct Probe<'a, 'b> {
     solver: &'a mut Solver<'b>,
     symbols: &'a Symbols<'a>,
     owner: Owner,
+    // A known type from a prior inference pass is not a runtime value.
+    // Track completed module initializers afresh on every pass.
+    initialized: HashSet<usize>,
     pending: Option<Error>,
     result: Type,
 }
@@ -521,9 +529,13 @@ impl Probe<'_, '_> {
     fn define<'a>(&mut self, name: &'a str, ty: Type, vars: &mut SlotScope<'a>, global: bool) {
         if !global {
             vars.define(name, ty, true);
-        } else if ty != Type::Dynamic
-            && let Symbol::Global(id) = self.symbols[name].symbol
-        {
+        } else if let Symbol::Global(id) = self.symbols[name].symbol {
+            if self.solver.defs.machine {
+                self.initialized.insert(id);
+            }
+            if ty == Type::Dynamic {
+                return;
+            }
             let g = &mut self.solver.defs.globals[id];
             if g.ty.is_none()
                 || ((!g.annotated || g.class_bound.is_some()) && g.ty.as_ref() != Some(&ty))
@@ -573,11 +585,15 @@ impl Probe<'_, '_> {
                     let annotation = if p.ty == Type::Dynamic {
                         None
                     } else {
-                        Some(self.solver.defs.annotation_type(resolve_type(
-                            self.symbols,
-                            &p.ty,
-                            p.pos,
-                        )?))
+                        Some(
+                            self.solver
+                                .defs
+                                .annotation_type(self.solver.defs.scalar_annotation(
+                                    self.symbols,
+                                    &p.ty,
+                                    p.pos,
+                                )?),
+                        )
                     };
                     let ty = self.expr_hint(value, vars, annotation.as_ref(), false)?;
                     let ty = match annotation {
@@ -626,7 +642,15 @@ impl Probe<'_, '_> {
                 Evaluate(e) | Defer { call: e, .. } => {
                     self.expr_used(e, vars, true)?;
                 }
-                Assign(_, e) => {
+                Assign(name, e) => {
+                    if self.solver.defs.machine
+                        && matches!(self.owner, Owner::Function(_))
+                        && vars.resolve(name, stmt.pos)?.is_none()
+                        && let Some(Symbol::Global(id)) =
+                            self.symbols.get(name.as_str()).map(|b| b.symbol)
+                    {
+                        self.solver.defs.globals[id].captured = true;
+                    }
                     self.expr(e, vars)?;
                 }
                 AssignIndex {
@@ -755,6 +779,7 @@ impl Probe<'_, '_> {
             Literal(Value::Kernel(_)) => Type::Kernel,
             Literal(Value::Bool(_)) => Type::Bool,
             Literal(Value::Text(_)) => Type::String,
+            Literal(Value::Number(_)) if self.solver.defs.machine => Type::Number,
             Literal(Value::Number(_)) => {
                 return Err(pos.error("strict AOT supports only i32 numeric literals"));
             }
@@ -765,6 +790,12 @@ impl Probe<'_, '_> {
                 } else if let Some(Symbol::Global(id)) =
                     self.symbols.get(name.as_str()).map(|b| b.symbol)
                 {
+                    // Functions and imports have no local initializer here.
+                    // Self and forward reads need the same checked cell, even
+                    // when the expression might skip the read at runtime.
+                    if self.solver.defs.machine && !self.initialized.contains(&id) {
+                        self.solver.defs.globals[id].captured = true;
+                    }
                     if let Some(ty) = &self.solver.defs.globals[id].ty {
                         ty.clone()
                     } else {
@@ -778,14 +809,25 @@ impl Probe<'_, '_> {
                 }
             }
             Unary(op, arg) => {
-                self.expr(arg, vars)?;
-                if *op == "!" { Type::Bool } else { Type::I32 }
+                let ty = self.expr(arg, vars)?;
+                if *op == "!" {
+                    Type::Bool
+                } else if *op == "-" && ty == Type::Number {
+                    Type::Number
+                } else {
+                    Type::I32
+                }
             }
             Binary(op, lhs, rhs) => {
                 let a = self.expr(lhs, vars)?;
                 let b = self.expr(rhs, vars)?;
                 match *op {
                     "==" | "!=" | "<" | ">" | "<=" | ">=" => Type::Bool,
+                    _ if self.solver.defs.machine
+                        && (*op == "/" || a == Type::Number || b == Type::Number) =>
+                    {
+                        Type::Number
+                    }
                     "+" => known(a, b),
                     _ => Type::I32,
                 }
@@ -866,13 +908,15 @@ impl Probe<'_, '_> {
                 }
                 field
             }
-            Arithmetic(op, args) => self.method_call(
-                crate::syntax::operator_method(op).unwrap(),
-                args,
-                e,
-                vars,
-                false,
-            )?,
+            Arithmetic(op, args) => {
+                let name = crate::syntax::infix_method(op).unwrap();
+                let result = self.method_call(name, args, e, vars, false)?;
+                if name == "compareTo" {
+                    Type::Bool
+                } else {
+                    result
+                }
+            }
             MethodCall { method, args } => self.method_call(method, args, e, vars, discard)?,
             Call(name, args) => {
                 if let Some(kind) = loan::Kind::from_name(name) {
@@ -945,11 +989,17 @@ impl Probe<'_, '_> {
             }
             self.solver.defs.sites.remove(&site);
             self.solver.defs.dispatch_sites.remove(&site);
-            return Ok(if *op == "+" {
-                known(ty, rhs)
-            } else {
-                Type::I32
-            });
+            return Ok(
+                if self.solver.defs.machine
+                    && (*op == "/" || ty == Type::Number || rhs == Type::Number)
+                {
+                    Type::Number
+                } else if *op == "+" {
+                    known(ty, rhs)
+                } else {
+                    Type::I32
+                },
+            );
         }
         if let Some(bound) = poly::bound_id(&ty) {
             self.solver.defs.sites.remove(&site);

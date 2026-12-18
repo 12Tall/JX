@@ -131,7 +131,7 @@ impl Routes {
                 && let Some(&class) = bindings.names.get(owner)
                 && class >= first
             {
-                if method.starts_with("operator ") {
+                if method.starts_with("operator ") || method == "compareTo" {
                     self.operators.insert(method.into());
                 }
                 self.classes[class]

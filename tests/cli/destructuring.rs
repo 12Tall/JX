@@ -223,13 +223,7 @@ fn strict_aot_preserves_assignment_types_and_read_errors() {
         ),
     ] {
         project.write("main.jx", source);
-        let vm = project.jx(&["run", "main.jx"]);
-        success(project.build(), "");
-        let aot = project.app();
-        assert_eq!(aot.stderr, vm.stderr);
-        failure(vm, expected);
-        failure(aot, expected);
-        fs::remove_file(project.0.join("app")).unwrap();
+        failure(project.backends(), expected);
     }
 }
 

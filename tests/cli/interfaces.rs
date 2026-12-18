@@ -4,7 +4,7 @@ use super::*;
 fn interface_calls_mix_direct_receivers_and_runtime_arrays() {
     let p = Project::new("interfaces-speakers");
     p.write("main.jx", include_str!("../../examples/interfaces.jx"));
-    assert_eq!(success(p.both()), "旺财 汪汪\n汪汪\n喵喵\n");
+    assert_eq!(success(p.backends()), "旺财 汪汪\n汪汪\n喵喵\n");
 }
 
 #[test]
@@ -28,7 +28,7 @@ print(a.change(x:5),b.text(),a.read(),b.read(),same(a,b))
 print(same(obj,Both(9)))
 "#,
     );
-    assert_eq!(success(p.both()), "9 n=9 9 9 true\nfalse\n");
+    assert_eq!(success(p.backends()), "9 n=9 9 9 true\nfalse\n");
 }
 
 #[test]
@@ -55,7 +55,7 @@ print(pair[0].hit(1),pair[1].hit(1),pair)
 "#,
     );
     assert_eq!(
-        success(p.both()),
+        success(p.backends()),
         "2\n4\ntrue 7 4 7 true\n6 5 [B {n: 6}, A {n: 5}]\n"
     );
 }
@@ -82,7 +82,7 @@ x=Two()
 print(x.get(),choose(false).get(),chooseAgain(true).get())
 "#,
     );
-    assert_eq!(success(p.both()), "2 1 true false\n1\n2 2 1\n");
+    assert_eq!(success(p.backends()), "2 1 true false\n1\n2 2 1\n");
 }
 
 #[test]
@@ -106,7 +106,7 @@ print(all[0].get(),read[1].get(),extra[0].again(),child.n)
 print(all[0]==read[1],all[1]==extra[0],read[1]==child)
 "#,
     );
-    assert_eq!(success(p.both()), "7 7 14 5\ntrue false true\n");
+    assert_eq!(success(p.backends()), "7 7 14 5\ntrue false true\n");
 }
 
 #[test]
@@ -124,7 +124,7 @@ for item in items {print(item.twice(7))}
 print(Generic().twice("x"))
 "#,
     );
-    assert_eq!(success(p.both()), "14\n15\nxx\n");
+    assert_eq!(success(p.backends()), "14\n15\nxx\n");
 }
 
 #[test]
@@ -143,7 +143,7 @@ fn replace():i32 { ops[1]=A(); return mark(2) }
 print(ops[mark(1)].mix(b:replace(),a:mark(3)),trace,ops[1].mix(1,2))
 "#,
     );
-    assert_eq!(success(p.both()), "23 123 12\n");
+    assert_eq!(success(p.backends()), "23 123 12\n");
 }
 
 #[test]
@@ -177,7 +177,7 @@ let ops:C[]=[make(),Twice(),make()]
 for op in ops {print(run(op,6))}
 "#,
     );
-    assert_eq!(success(p.both()), "7\n12\n8\n");
+    assert_eq!(success(p.backends()), "7\n12\n8\n");
 }
 
 #[test]
@@ -194,7 +194,7 @@ fn turn(n:i32):i32 => hops[n%2].jump(n)
 print(turn(100000))
 "#,
     );
-    assert_eq!(success(p.both()), "11\n");
+    assert_eq!(success(p.backends()), "11\n");
 }
 
 #[test]
@@ -303,7 +303,7 @@ const b=Branch()
 b.children.push(b)
 "#,
     );
-    failure(p.both(), "cycl");
+    failure(p.backends(), "cycl");
 }
 
 #[test]
@@ -323,7 +323,7 @@ xs.push(false ? A() : B())
 for x in xs { print(x.get()) }
 "#,
     );
-    assert_eq!(success(p.both()), "2\n1\n2\n");
+    assert_eq!(success(p.backends()), "2\n1\n2\n");
 }
 
 #[test]
@@ -388,7 +388,7 @@ const second = B()
 print(first.get(), outer().get())
 "#,
     );
-    assert_eq!(success(p.both()), "1 2\n");
+    assert_eq!(success(p.backends()), "1 2\n");
 }
 
 #[test]

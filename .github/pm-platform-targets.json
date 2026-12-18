@@ -1,0 +1,26 @@
+{
+  "version": 1,
+  "targets": {
+    "windows-x64": {
+      "os": "windows",
+      "arch": "x64",
+      "workflow": "windows-target.yml",
+      "artifact": "windows-x64-report",
+      "report": "pm-platform-report.json"
+    },
+    "linux-aarch64": {
+      "os": "linux",
+      "arch": "aarch64",
+      "workflow": "aarch64-target.yml",
+      "artifact": "linux-aarch64-report",
+      "report": "pm-platform-report.json"
+    },
+    "aarch64-virt": {
+      "os": "none",
+      "arch": "aarch64",
+      "workflow": "virt-target.yml",
+      "artifact": "aarch64-virt-report",
+      "report": "pm-platform-report.json"
+    }
+  }
+}

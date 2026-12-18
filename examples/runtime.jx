@@ -1,0 +1,23 @@
+// Grow an array, then release three large jobs together to exercise lane sizing.
+import { buffer, borrowRead, read, release, close } from "std.resource"
+import { planWriteMap, setDeadline, join } from "std.task"
+
+fn add(x: i32): i32 => x + 7
+
+const a: i32[] = []
+for i in 0..1025 { a.push(i) }
+const n = 65536
+const b = buffer(3 * n)
+defer close(b)
+parallel all {
+    setDeadline(60000)
+    const x = planWriteMap(b, 0, n, add)
+    const y = planWriteMap(b, n, 2 * n, add)
+    const z = planWriteMap(b, 2 * n, 3 * n, add)
+    join(x)
+    join(y)
+    join(z)
+}
+const r = borrowRead(b)
+defer release(r)
+print(a[1024], read(r, 0), read(r, n), read(r, 3 * n - 1))

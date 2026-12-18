@@ -6,7 +6,7 @@ const BAD: &str = "fn bad(q){ const b=buffer(2); write(borrowWrite(b),0,21474836
 fn checked(name: &str, body: &str) -> Output {
     let p = Project::new(name);
     p.write("main.jx", &format!("{IMPORT}{body}"));
-    let out = p.both();
+    let out = p.backends();
     let extra = p.jx(&["run", "main.jx", "--check-safety"]);
     assert_eq!(out.status, extra.status, "{body}");
     assert_eq!(out.stdout, extra.stdout, "{body}");
@@ -19,11 +19,11 @@ fn example_returns_only_joined_children() {
     let p = Project::new("worker-example");
     p.write("main.jx", include_str!("../../examples/workers.jx"));
     let expected = "started false false\ntrue completed 2 5 4\ntrue completed 7 10 9\n";
-    assert_eq!(success(p.both()), expected);
+    assert_eq!(success(p.backends()), expected);
     success(p.jx(&["check", "main.jx", "--explain"]));
     assert!(!success(p.jx(&["fmt", "main.jx", "--types"])).contains("unavailable"));
     success(p.jx(&["fmt", "main.jx", "--write"]));
-    assert_eq!(success(p.both()), expected);
+    assert_eq!(success(p.backends()), expected);
 }
 
 #[test]
@@ -194,7 +194,7 @@ fn module_helpers_and_deferred_calls_use_dynamic_parent_group() {
     let p = Project::new("worker-import");
     p.write("ops.jx","import {startScan as go,joined} from 'std.task'\nexport fn launch(n:i32,q){if n==0{return go(q)}return launch(n-1,q)}\nexport fn show(w){print(joined(w));return 0}");
     p.write("main.jx",&format!("{IMPORT}import {{launch,show}} from './ops'\nconst q=slot();fn run(){{parallel all {{submit(q,buffer(1));const w=launch(20000,q);defer show(w);submit(q,buffer(2));defer startScan(q);return w}}}} const w=run();print(joined(w),join(w),pending(q))"));
-    assert_eq!(success(p.both()), "false\ntrue completed false\n");
+    assert_eq!(success(p.backends()), "false\ntrue completed false\n");
 }
 
 #[test]

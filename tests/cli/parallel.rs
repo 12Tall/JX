@@ -4,7 +4,7 @@ const IMPORT: &str = "import {slot,submit,startScan,startMap,requestStop,joined,
 fn checked(name: &str, source: &str) -> Output {
     let p = Project::new(name);
     p.write("main.jx", &format!("{IMPORT}{source}"));
-    let out = p.both();
+    let out = p.backends();
     let extra = p.jx(&["run", "main.jx", "--check-safety"]);
     assert_eq!(out.status, extra.status, "{source}");
     assert_eq!(out.stdout, extra.stdout, "{source}");
@@ -17,11 +17,11 @@ fn example_maps_two_functions_and_joins_before_return() {
     let p = Project::new("parallel-example");
     p.write("main.jx", include_str!("../../examples/parallel.jx"));
     let expected = "true 4 0 7\ntrue -11 1 22\n";
-    assert_eq!(success(p.both()), expected);
+    assert_eq!(success(p.backends()), expected);
     success(p.jx(&["check", "main.jx", "--explain"]));
     assert!(!success(p.jx(&["fmt", "main.jx", "--types"])).contains("unavailable"));
     success(p.jx(&["fmt", "main.jx", "--write"]));
-    assert_eq!(success(p.both()), expected);
+    assert_eq!(success(p.backends()), expected);
 }
 
 #[test]
@@ -61,7 +61,7 @@ fn adjust(x:i32):i32 => x+42
 fn startMap(x:i32):i32 => x+11
 const q=slot();submit(q,buffer(1));parallel {const w=go(q,f);print(read(borrowRead(resultBuffer(w)),0),startMap(1),adjust(1))}
 "#);
-    assert_eq!(success(p.both()), "init\n-1 12 43\n");
+    assert_eq!(success(p.backends()), "init\n-1 12 43\n");
 }
 
 #[test]

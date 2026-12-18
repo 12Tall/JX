@@ -1424,9 +1424,8 @@ mod tests {
             panic!()
         };
         name(rhs, "x"); // header TDZ
-        let Expression::Binary("<", left, right) = &test.kind else {
-            panic!()
-        };
+        assert!(matches!(test.kind, Expression::Arithmetic("<", _)));
+        let (left, right) = test.kind.operands();
         name(left, "x");
         field(right, "y");
         assert!(matches!(&step.kind, Statement::Assign(n, _) if n == "x"));

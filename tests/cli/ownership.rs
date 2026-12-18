@@ -4,7 +4,7 @@ const IMPORT: &str = "import {buffer,borrowRead,borrowWrite,read,write,release,c
 
 fn checked(p: &Project, body: &str) -> Output {
     p.write("main.jx", &format!("{IMPORT}{body}"));
-    let out = p.both();
+    let out = p.backends();
     let extra = p.jx(&["run", "main.jx", "--check-safety"]);
     assert_eq!(out.status, extra.status, "{body}");
     assert_eq!(out.stdout, extra.stdout, "{body}");
@@ -17,11 +17,11 @@ fn publication_example_keeps_old_cleanup_away_from_new_owner() {
     let p = Project::new("own-example");
     p.write("main.jx", include_str!("../../examples/ownership.jx"));
     let expected = "true open\ntransferred false open\n42\n";
-    assert_eq!(success(p.both()), expected);
+    assert_eq!(success(p.backends()), expected);
     success(p.jx(&["check", "main.jx", "--explain"]));
     assert!(!success(p.jx(&["fmt", "main.jx", "--types"])).contains("unavailable"));
     success(p.jx(&["fmt", "main.jx", "--write"]));
-    assert_eq!(success(p.both()), expected);
+    assert_eq!(success(p.backends()), expected);
 }
 
 #[test]
