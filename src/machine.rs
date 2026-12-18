@@ -20,11 +20,11 @@ use std::path::Path;
 use std::rc::{Rc, Weak};
 
 // One initializer plus the VM's maximum of 1024 non-tail frames. JIT keeps a
-// fixed 1024-byte frame stride; standalone ELF sizes its stride per program up
-// to MAX_STRIDE. Pages are demand-zero.
+// fixed 1024-byte frame stride. Standalone x64 frames advance by their own
+// aligned size inside a program-sized demand-zero arena.
 const STRIDE: i32 = 256 * 4;
-const MAX_STRIDE: i32 = 65_536;
 const ARENA_BYTES: usize = (MAX_DEPTH + 1) * STRIDE as usize;
+const STANDALONE_FRAME_LIMIT: u32 = i32::MAX as u32 - 15;
 const CLEANUP_LIMIT: usize = 16;
 const ARRAY_RECORD: usize = 16;
 pub(crate) const MAX_DEPTH: usize = 1024;
@@ -48,6 +48,7 @@ const HOT_CODE_BYTES: usize = 1024 * 1024;
 #[derive(Default)]
 pub struct Jit {
     threshold: usize,
+    next_definition: Cell<usize>,
     frames: RefCell<Weak<memory::Arena>>,
     live_entries: Cell<usize>,
     resident: Cell<usize>,
@@ -59,7 +60,7 @@ pub struct Jit {
 }
 
 // SysV returns this pair in RAX:RDX. The second word is interpreted only
-// for a successful f64 return. No NaN payload is reserved as an error tag.
+// for a successful f64 or i64 return. No NaN payload is reserved as an error tag.
 #[repr(C)]
 struct MachineResult {
     word: u64,
@@ -70,14 +71,15 @@ struct Native {
     page: Page,
     size: usize,
     arena: Option<Rc<memory::Arena>>,
-    errors: Vec<(Pos, std::borrow::Cow<'static, str>)>,
+    errors: Vec<(usize, Pos, std::borrow::Cow<'static, str>)>,
 }
 
 pub struct Entry {
     // Per definition, not per spelling. Cache a failed attempt as well, so a
     // rejected mapping or a full cache never triggers a retry on each call.
     native: OnceCell<Option<Native>>,
-    pending: Cell<Option<Box<ir::Candidate>>>,
+    pending: Cell<Option<Rc<ir::Definition>>>,
+    export: Option<Rc<ir::Definition>>,
     remaining: Cell<usize>,
     args: Vec<ir::Kind>,
     result: ir::Kind,
@@ -92,11 +94,21 @@ impl Jit {
         }
     }
 
-    fn install(&self, function: &ir::Candidate) -> Option<Native> {
+    fn install(&self, definition: &ir::Definition) -> Option<Native> {
         if self.live_entries.get() >= MAX_COMPILED {
             return None;
         }
+        let function = &definition.candidate;
         let code = x64::Code::jit(function).ok()?;
+        if code.errors.len() != code.error_functions.len() {
+            return None;
+        }
+        let errors = code
+            .error_functions
+            .into_iter()
+            .zip(code.errors)
+            .map(|(id, (pos, message))| Some((*definition.modules.get(&id)?, pos, message)))
+            .collect::<Option<Vec<_>>>()?;
         let size = code.bytes.len().checked_next_multiple_of(PAGE_SIZE)?;
         let total = self.resident.get().checked_add(size)?;
         if self.threshold != 0 && total > HOT_CODE_BYTES {
@@ -123,28 +135,64 @@ impl Jit {
             page,
             size,
             arena,
-            errors: code.errors,
+            errors,
         })
     }
 
-    pub fn prepare(self: &Rc<Self>, body: &[Stmt]) -> HashMap<String, Box<Entry>> {
-        ir::candidates(body, x64::JIT_ENTRY)
+    #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+    fn prepare(
+        self: &Rc<Self>,
+        body: &[Stmt],
+        shadows: impl Fn(&str) -> bool,
+    ) -> HashMap<String, Box<Entry>> {
+        self.prepare_module(body, 0, shadows, std::iter::empty(), |_| false)
+    }
+
+    pub fn prepare_module<'a>(
+        self: &Rc<Self>,
+        body: &[Stmt],
+        module: usize,
+        shadows: impl Fn(&str) -> bool,
+        imports: impl Iterator<Item = (&'a str, &'a Entry)>,
+        exported: impl Fn(&str) -> bool,
+    ) -> HashMap<String, Box<Entry>> {
+        // Reserve a distinct ID range for each compilation, including REPL
+        // submissions and modules whose VM indices may later be recycled.
+        let first = self.next_definition.get();
+        let Some(end) = first.checked_add(body.len()) else {
+            return HashMap::new();
+        };
+        self.next_definition.set(end);
+        let imports = imports
+            .filter_map(|(alias, entry)| Some((alias, entry.export.as_deref()?)))
+            .collect();
+        ir::jit_definitions(body, x64::JIT_ENTRY, module, first, shadows, imports)
             .into_iter()
-            .filter_map(|(name, function)| self.prepare_entry(function).map(|entry| (name, entry)))
+            .filter_map(|(name, definition)| {
+                let entry = self.prepare_entry(definition, exported(&name))?;
+                Some((name, entry))
+            })
             .collect()
     }
 
-    fn prepare_entry(self: &Rc<Self>, mut function: ir::Candidate) -> Option<Box<Entry>> {
-        let args = std::mem::take(&mut function.args);
-        let result = function.result;
+    fn prepare_entry(
+        self: &Rc<Self>,
+        definition: ir::Definition,
+        exported: bool,
+    ) -> Option<Box<Entry>> {
+        let definition = Rc::new(definition);
+        let args = definition.candidate.args.clone();
+        let result = definition.candidate.result;
+        let export = exported.then(|| Rc::clone(&definition));
         let (native, pending) = if self.threshold == 0 {
-            (OnceCell::from(Some(self.install(&function)?)), None)
+            (OnceCell::from(Some(self.install(&definition)?)), None)
         } else {
-            (OnceCell::new(), Some(Box::new(function)))
+            (OnceCell::new(), Some(definition))
         };
         Some(Box::new(Entry {
             native,
             pending: Cell::new(pending),
+            export,
             remaining: Cell::new(self.threshold.saturating_sub(1)),
             args,
             result,
@@ -195,7 +243,11 @@ impl Entry {
 
     // Only unconverted entry failures may fall back. A compiled overflow is a
     // language error at its original source position, never a request to replay.
-    pub fn call(&self, values: &[Value], depth: usize) -> Option<crate::lexer::Result<Value>> {
+    pub fn call(
+        &self,
+        values: &[Value],
+        depth: usize,
+    ) -> Option<Result<Value, (usize, crate::lexer::Error)>> {
         if values.len() != self.args.len() || depth > MAX_DEPTH {
             return None;
         }
@@ -203,6 +255,8 @@ impl Entry {
         for ((dest, ty), v) in args.iter_mut().zip(&self.args).zip(values) {
             *dest = match (ty, v) {
                 (ir::Kind::Int, Value::Int(n)) => *n as u32 as u64,
+                (ir::Kind::Long, Value::Long(n)) => *n as u64,
+                (ir::Kind::Long, Value::Int(n)) => i64::from(*n) as u64,
                 (ir::Kind::Bool, Value::Bool(b)) => u64::from(*b),
                 (ir::Kind::Float, Value::Number(n)) => n.to_bits(),
                 _ => return None,
@@ -218,10 +272,12 @@ impl Entry {
             .run(args, base + (MAX_DEPTH + 1 - depth) * STRIDE as usize, base);
         let error = (raw.word >> 32) as usize;
         Some(if error != 0 {
-            let (pos, message) = &native.errors[error - 1];
-            Err(pos.error(message.as_ref()))
+            let (module, pos, message) = &native.errors[error - 1];
+            Err((*module, pos.error(message.as_ref())))
         } else if self.result == ir::Kind::Bool {
             Ok(Value::Bool(raw.word != 0))
+        } else if self.result == ir::Kind::Long {
+            Ok(Value::Long(raw.bits as i64))
         } else if self.result == ir::Kind::Float {
             Ok(Value::Number(f64::from_bits(raw.bits)))
         } else {
@@ -404,10 +460,10 @@ mod memory_tests {
         let jit = Rc::new(Jit::new(1));
         let first = crate::syntax::parse("fn f():i32 => g()\nfn g():i32 => 41").unwrap();
         let second = crate::syntax::parse("fn f():i32 => g()\nfn g():i32 => 42").unwrap();
-        let old = jit.prepare(&first.body);
+        let old = jit.prepare(&first.body, |_| false);
         assert_eq!(old["f"].call(&[], 1).unwrap().unwrap(), Value::Int(41));
         for _ in 0..MAX_COMPILED {
-            let new = jit.prepare(&second.body);
+            let new = jit.prepare(&second.body, |_| false);
             assert_eq!(new["f"].call(&[], 1).unwrap().unwrap(), Value::Int(42));
             assert_eq!(jit.resident.get(), 2 * PAGE_SIZE);
         }

@@ -1,7 +1,7 @@
 //! Structural comparison is opt-in. Scalar leaves use the existing equality
 //! instructions. Container comparisons need the real record tag and a pair
 //! of array element types, including for differently typed empty arrays.
-use super::{Code, Kind, Pos, Program, Slot};
+use super::{Code, Kind, Pos, Program, Slot, object};
 use crate::stdlib::compare::{LIMIT, LIMIT_ERROR};
 
 const _: () = assert!(LIMIT.is_power_of_two());
@@ -24,6 +24,10 @@ fn descriptor(mut kind: Kind) -> Result<u32, String> {
         Kind::Endpoint => 6,
         Kind::Ticket => 7,
         Kind::Work => 8,
+        Kind::Long => 9,
+        Kind::Float => 10,
+        Kind::Object => 11,
+        Kind::Variant => 12,
         _ => return Err("unsupported JX backend comparison layout".into()),
     };
     Ok(depth * 256 + leaf)
@@ -44,18 +48,30 @@ impl Code {
                 self.load(0, a);
                 self.load(1, b);
                 if a.1 == Int {
-                    self.widen(0);
+                    self.widen(0, Int);
                 } else if b.1 == Int {
-                    self.widen(1);
+                    self.widen(1, Int);
                 }
                 self.float_binary("==")?;
             }
-            (Record(_), Record(_)) => self.compare_graph(a, b, pos)?,
+            (Record(_), Record(_)) | (Object, Object) | (Variant, _) | (_, Variant) => {
+                self.compare_graph(a, b, pos)?
+            }
             (x, y) if x.array() && y.array() => self.compare_graph(a, b, pos)?,
+            (Int, Long) | (Long, Int) => {
+                self.load(0, a);
+                self.load(1, b);
+                if a.1 == Int {
+                    self.emit(&[0x48, 0x63, 0xc0]); // movsxd rax,eax
+                } else {
+                    self.emit(&[0x48, 0x63, 0xc9]); // movsxd rcx,ecx
+                }
+                self.integer_binary("==", pos, Long)?;
+            }
             (x, y) if x == y => {
                 self.load(0, a);
                 self.load(1, b);
-                self.arithmetic("==", pos)?;
+                self.integer_binary("==", pos, x)?;
             }
             _ => self.emit(&[0x31, 0xc0]),
         }
@@ -95,6 +111,14 @@ impl Code {
         self.pool.references.push(pool);
         let table = self.offset(&[0x4c, 0x8d, 0x0d]); // lea r9,[rip+table]
         self.emit(super::Runtime::helper(runtime.compare, "comparison")?);
+        // The word immediately before the record table is the exclusive
+        // upper bound of the box tags. Subtract it from a tag to index the
+        // preceding array of u16 descriptors with a negative displacement.
+        for i in 0..self.box_kinds.len() {
+            let kind = descriptor(self.box_kinds[i])?;
+            self.emit(&(kind as u16).to_le_bytes());
+        }
+        self.emit(&(object::BOX_BASE + self.box_kinds.len() as u32).to_le_bytes());
         self.here(table)?;
         // Only constructed records have a runtime tag. Each table entry
         // points at [field count, paired field descriptors...] by byte offset.

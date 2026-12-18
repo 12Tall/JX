@@ -86,6 +86,89 @@ print(x.get(),choose(false).get(),chooseAgain(true).get())
 }
 
 #[test]
+fn strict_context_conditionals_dispatch_through_parameters_assignments_and_fields() {
+    let p = Project::new("interfaces-context");
+    let program = r#"
+class Wrap(value:R)
+struct Box { value:R }
+fn use(r:R):i32 => r.get()
+fn run(flag:bool):i32 {
+    let r:R=A()
+    r=flag ? A() : B()
+    const wrap=Wrap(flag ? A() : B())
+    const box=Box {value:flag ? A() : B()}
+    print(use(flag ? A() : B()),use(r:flag ? A() : B()),r.get(),wrap.value.get(),box.value.get())
+    wrap.value=flag ? B() : A()
+    box.value=flag ? B() : A()
+    print(wrap.value.get(),box.value.get())
+    return r.get()
+}
+print(run(true),run(false))
+"#;
+    for header in [
+        "interface R { get():i32 }\nclass A:R { get()=>1 }\nclass B:R { get()=>2 }",
+        "class R { get()=>0 }\nclass A:R { get()=>1 }\nclass B:R { get()=>2 }",
+    ] {
+        p.write("main.jx", &format!("{header}\n{program}"));
+        assert_eq!(
+            success(p.backends()),
+            "1 1 1 1 1\n2 2\n2 2 2 2 2\n1 1\n1 2\n"
+        );
+    }
+}
+
+#[test]
+fn strict_context_nested_conditional_returns_keep_identity_and_skip_unused_arms() {
+    let p = Project::new("interfaces-context-return");
+    p.write(
+        "main.jx",
+        r#"
+class Base(n:i32) { get()=>n }
+class Child:Base { get()=>n+1 }
+const a=Base(10)
+const b=Child(20)
+let trace=0
+fn left():Base { trace=trace*10+1; return a }
+fn right():Child { trace=trace*10+2; return b }
+fn choose(first:bool,second:bool):Base {
+    defer print("done")
+    return first ? left() : second ? right() : left()
+}
+fn use(r:Base):i32=>r.get()
+print(use(true ? a : b),use(false ? a : b))
+const x=choose(true,true)
+const y=choose(false,true)
+const z=choose(false,false)
+y.n+=10
+print(trace,x==a,y==b,z==a,x.get(),y.get(),b.n)
+"#,
+    );
+    assert_eq!(
+        success(p.backends()),
+        "10 21\ndone\ndone\ndone\n121 true true true 10 31 30\n"
+    );
+}
+
+#[test]
+fn strict_context_conditionals_reject_unrelated_lookalikes() {
+    let p = Project::new("interfaces-context-reject");
+    let error = "expected matching struct type";
+    for contract in ["interface R { get():i32 }", "class R { get()=>0 }"] {
+        let source = format!(
+            "{contract}\nclass A:R {{ get()=>1 }}\nclass B {{ get()=>2 }}\n\
+             fn use(r:R):i32=>r.get()\nprint(use(false ? A() : B()))"
+        );
+        failure(p.run(&source), error);
+        p.rejects_build(error);
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        {
+            failure(machine::compile(&p), error);
+            assert!(!p.0.join("app").exists());
+        }
+    }
+}
+
+#[test]
 fn parent_interface_and_super_share_state_without_slicing() {
     let p = Project::new("interfaces-super");
     p.write(

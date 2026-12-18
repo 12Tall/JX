@@ -85,6 +85,30 @@ class StrictCensusTests(unittest.TestCase):
                 with self.subTest(record=record), self.assertRaises(ValueError):
                     strict_census.check(log(changed))
 
+    def test_objects_need_separate_vm_matches_even_in_float_cases(self):
+        records = []
+        cases = {"machine::objects::compound_write_captures_the_original_receiver_and_value_once"}
+        for category, group in [("float", strict_census.FLOAT_CASES), ("object", strict_census.OBJECT_CASES)]:
+            cases.update(group)
+            for case, probes in group.items():
+                records.append(f"strict-{category} match {case}")
+                records.extend(f"{probe} jx-only {case}" for probe in probes)
+
+        def log(extra):
+            passed = "\n".join(f"test {case} ... ok" for case in sorted(cases))
+            count = len(cases) + 1
+            return cli_log(RECORDS + tuple(extra)).replace(
+                "running 1 test", f"running {count} tests\n{passed}").replace("1 passed", f"{count} passed")
+
+        _, counts = strict_census.check(log(records))
+        self.assertEqual(counts["strict-object"]["match"], 5)
+        self.assertEqual(counts["strict-build"]["jx-only"], 8)
+        self.assertEqual(counts["strict-probe"]["jx-only"], 5)
+        for i, record in enumerate(records):
+            for changed in (records + [record], records[:i] + records[i+1:]):
+                with self.subTest(record=record), self.assertRaises(ValueError):
+                    strict_census.check(log(changed))
+
     def test_each_probe_must_name_a_passed_test(self):
         for extra in ("strict-probe match unrelated", "strict-build both-accept unrelated"):
             with self.subTest(extra=extra), self.assertRaises(ValueError):

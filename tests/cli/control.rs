@@ -101,6 +101,8 @@ fn dynamic_objects_and_structs_share_identity_across_switch_and_destructuring() 
     "#;
     assert_eq!(success(p.run(source)), "1\n2\ntrue undefined\n");
     p.rejects_build("strict AOT does not support dynamic object literals");
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    super::check_elf_only(&p.0, "main.jx", "1\n2\ntrue undefined\n", "object");
 }
 
 #[test]

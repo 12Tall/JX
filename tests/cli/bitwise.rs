@@ -95,9 +95,9 @@ fn shifts_check_counts_only_when_executed_and_preserve_evaluation_order() {
 }
 
 #[test]
-fn bitwise_accepts_only_i32_and_equality_binds_tighter() {
+fn bitwise_accepts_only_integers_and_equality_binds_tighter() {
     let p = Project::new("bits-types");
-    let message = "bitwise operators require i32 operands";
+    let message = "bitwise operators require integer operands";
     for expr in [
         "~true",
         "false ^ true",
@@ -153,7 +153,7 @@ fn invalid_radix_and_separator_syntax_never_executes_or_publishes_output() {
         "0x1_0000_0000",
         "0o40_000_000_000",
         "0b1_00000000_00000000_00000000_00000000",
-        "2_147_483_648",
+        "9_223_372_036_854_775_808",
     ] {
         let out = p.run(&format!("print('not executed');\nprint({literal});"));
         assert!(out.stdout.is_empty(), "{literal}");

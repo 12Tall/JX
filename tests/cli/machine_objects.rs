@@ -1,0 +1,642 @@
+//! Dynamic object contracts for the VM and independent Linux x64 ELF.
+use super::*;
+
+fn compare(name: &str, source: &str, stdout: &str, error: Option<&str>) {
+    let p = Project::new(name);
+    p.write("main.jx", source);
+    let vm = isolated(&p, &["run", "main.jx"]);
+    assert_eq!(vm.stdout, stdout.as_bytes(), "{vm:?}");
+    if let Some(diagnostic) = error {
+        assert_eq!(vm.status.code(), Some(1));
+        assert_eq!(vm.stderr, format!("main.jx:{diagnostic}\n").as_bytes());
+    } else {
+        assert!(vm.status.success() && vm.stderr.is_empty(), "{vm:?}");
+    }
+    success(compile(&p));
+    fs::remove_file(p.0.join("main.jx")).unwrap();
+    let app = p.app();
+    assert_eq!(app.status, vm.status, "{app:?}");
+    assert_eq!(app.stdout, vm.stdout, "{app:?}");
+    assert_eq!(app.stderr, vm.stderr, "{app:?}");
+}
+
+#[test]
+fn compound_write_captures_the_original_receiver_and_value_once() {
+    compare(
+        "jx-object-target",
+        r#"
+        const saved = { value: 4 };
+        const obj = { fn: [saved], length: 1, };
+        let calls = 0;
+        function target() { calls += 1; return obj; }
+        function index() { calls += 10; return 0; }
+        function rhs() {
+            saved.value = 50;
+            obj.fn[0] = { value: 100 };
+            calls += 100;
+            return 2;
+        }
+        target().fn[index()].value += rhs();
+        obj.length *= 3;
+        obj.added = { old: saved, empty: {} };
+        console.log(calls, saved.value, obj.length, obj.missing, obj.missing == undefined);
+        console.log(obj, obj.added.old == saved, obj.added.old == { value: 6 });
+    "#,
+        concat!(
+            "111 6 3 undefined true\n",
+            "{fn: [{value: 100}], length: 3, added: {old: {value: 6}, empty: {}}} true false\n",
+        ),
+        None,
+    );
+}
+
+#[test]
+fn destructuring_reads_missing_keys_without_inserting_them() {
+    compare(
+        "jx-object-destructure",
+        r#"
+        const x=1
+        const obj={x,y:"hi"}
+        const {x:old,y:label,missing}=obj
+        obj.x=7
+        let a=old
+        let b=missing;
+        ({x:a, y:b}=obj)
+        print(old,label,missing,a,b,obj)
+    "#,
+        "1 hi undefined 7 hi {x: 7, y: hi}\n",
+        None,
+    );
+}
+
+#[test]
+fn shared_objects_keep_key_order_and_replacing_fields_preserves_snapshots() {
+    compare(
+        "jx-object-share",
+        r#"
+        const item={v:2}
+        const holder={first:item,second:item}
+        const {first:alias,missing}=holder
+        const snap=String(holder)
+        alias.v="老"
+        alias.v+="师"
+        alias.ok=true
+        alias.answer=42
+        alias.ok=false
+        item.extra=undefined
+        print(snap, holder)
+        print(alias==item,holder.second==alias,missing,holder.none==undefined,item.extra==missing)
+        print(alias.v=="老师",alias.v!="老",alias.answer==42,alias.answer!=43)
+        holder.first={v:9}
+        print(holder, alias.v)
+    "#,
+        concat!(
+            "{first: {v: 2}, second: {v: 2}} ",
+            "{first: {v: 老师, ok: false, answer: 42, extra: undefined}, ",
+            "second: {v: 老师, ok: false, answer: 42, extra: undefined}}\n",
+            "true true undefined true true\ntrue true true true\n",
+            "{first: {v: 9}, second: {v: 老师, ok: false, answer: 42, extra: undefined}} 老师\n",
+        ),
+        None,
+    );
+}
+
+#[test]
+fn property_equality_uses_numeric_values_and_string_contents() {
+    compare(
+        "jx-object-equality",
+        r#"
+        const o={x:1,s:"hello",b:true}
+        print(o.x==1,1==o.x,o.x=="1",o.x==o.b,o.x==1.0)
+        print(o.s=="hello","hello"==o.s,o.s=="hell"+"o",o.s==o.x)
+        print(o.x!=undefined,o.missing==undefined,undefined==o.missing,o.missing!=o.s)
+        o.x=2.5
+        print(o.x==2.5,o.x==2,o)
+        const p={i:-1,l:i64(-1),f:-1.0,n:0/0,w:4294967295,z:-0.0}
+        print(p.i==p.l,p.l==p.i,p.i==p.f,p.f==p.i,p.i==p.w,p.w==p.i)
+        print(p.n==p.n,p.n!=p.n,p.z==0,p.z==0.0)
+    "#,
+        concat!(
+            "true true false false true\ntrue true true false\n",
+            "true true true true\ntrue false {x: 2.5, s: hello, b: true}\n",
+            "true true true true false false\nfalse true true true\n",
+        ),
+        None,
+    );
+}
+
+#[test]
+fn deep_equal_matches_nested_keys_by_name_and_distinguishes_absent_fields() {
+    compare(
+        "jx-object-deep-keys",
+        r#"
+        import {deepEqual} from "std.compare"
+        const leaf={x:1,y:"hi"}
+        const a={k:leaf,rows:[leaf],ok:true}
+        const b={ok:true,rows:[{y:"h"+"i",x:1}],k:{y:"hi",x:1}}
+        print(deepEqual(a,b),deepEqual(b,a),deepEqual(a.rows,b.rows))
+        leaf.x=2
+        print(deepEqual(a,b),deepEqual(a.rows,b.rows))
+        const one={x:undefined}
+        const two={y:undefined}
+        print(deepEqual(one,{}),deepEqual(one,two),deepEqual(one,{x:undefined}),deepEqual(one.x,undefined))
+    "#,
+        "true true true\nfalse false\nfalse false true true\n",
+        None,
+    );
+}
+
+#[test]
+fn deep_equal_compares_boxed_numbers_and_visits_nan_even_in_shared_arrays() {
+    compare(
+        "jx-object-deep-numbers",
+        r#"
+        import {deepEqual} from "std.compare"
+        const p={n:-1}
+        print(deepEqual(p.n,-1),deepEqual(i64(-1),p.n),deepEqual(p.n,-1.0),deepEqual(p.n,true))
+        const nums:f64[]=[-0.0,1/0,2.5]
+        const clone:f64[]=[0.0,1/0,2.5]
+        const aa={nums}
+        const bb={nums:clone}
+        print(deepEqual(aa,bb),deepEqual(aa.nums,clone))
+        nums[2]=0/0
+        clone[2]=0/0
+        print(deepEqual(aa,bb),deepEqual(aa,aa),deepEqual(aa.nums,clone))
+    "#,
+        "true true true false\ntrue true\nfalse false false\n",
+        None,
+    );
+}
+
+#[test]
+fn deep_equal_charges_one_visit_per_value_including_the_array_and_object() {
+    // The implementation's box for the array is not a source-level value.
+    compare(
+        "jx-object-deep-limit",
+        r#"import {deepEqual} from "std.compare"
+const values:i32[]=[]
+for i in 0..65534 {values.push(i)}
+const a={values}
+const b={values}
+print(deepEqual(a,b))
+values.push(7)
+errdefer print("cleanup")
+print(deepEqual(a,b))"#,
+        "true\ncleanup\n",
+        Some("9:7: deep comparison limit exceeded"),
+    );
+}
+
+#[test]
+fn compound_updates_use_the_current_numeric_type() {
+    compare(
+        "jx-object-promote",
+        r#"
+        const a={x:1}
+        a.x+=0.25
+        print(a)
+        a.x+=1
+        print(a)
+    "#,
+        "{x: 1.25}\n{x: 2.25}\n",
+        None,
+    );
+}
+
+#[test]
+fn unary_operators_use_the_current_field_width() {
+    compare(
+        "jx-object-negate",
+        "const p={x:1}\np.x+=0.5\nprint(p.x,-p.x)",
+        "1.5 -1.5\n",
+        None,
+    );
+    compare(
+        "jx-object-complement",
+        "const p={x:1}\np.x=i64(4294967296)\nprint(~p.x)",
+        "-4294967297\n",
+        None,
+    );
+}
+
+#[test]
+fn annotations_and_explicit_conversions_follow_numeric_replacements() {
+    compare(
+        "jx-object-typed",
+        "const p={x:1}\np.x+=0.5\nconst n:f64=p.x\nprint(n)",
+        "1.5\n",
+        None,
+    );
+    compare(
+        "jx-object-conversions",
+        r#"
+        const p={x:1}
+        p.x+=0.5
+        print(f64(p.x))
+        p.x+=0.5
+        print(i32(p.x),i64(p.x))
+        p.x=i64(4294967296)
+        print(f64(p.x))
+        p.x=-1
+        print(i64(p.x))
+    "#,
+        "1.5\n2 2\n4294967296\n-1\n",
+        None,
+    );
+}
+
+#[test]
+fn invalid_numeric_conversions_unwind_once_at_the_call_site() {
+    for (update, value) in [("p.x+=0.5", "1.5"), ("p.x=i64(4294967296)", "4294967296")] {
+        compare(
+            "jx-object-conversion-error",
+            &format!(
+                r#"const p={{x:1}}
+defer print("outer",p)
+errdefer print("failed",p)
+{update}
+print(i32(p.x))"#
+            ),
+            &format!("failed {{x: {value}}}\nouter {{x: {value}}}\n"),
+            Some("5:7: expected an in-range i32 integer"),
+        );
+    }
+}
+
+#[test]
+fn length_and_index_follow_array_to_string_replacement() {
+    compare(
+        "jx-object-length",
+        "const p={x:[1,2,3]}\nprint(p.x.length)\np.x=\"ab\"\nprint(p.x.length)",
+        "3\n2\n",
+        None,
+    );
+    compare(
+        "jx-object-index",
+        "const p={x:[1,2,3]}\nprint(p.x[0])\np.x=\"ab\"\nprint(p.x[0])",
+        "1\na\n",
+        None,
+    );
+}
+
+#[test]
+fn two_objects_can_store_different_array_layouts_under_the_same_key() {
+    compare(
+        "jx-object-array-layout",
+        "const a={x:[3.5]}\nconst b={x:[1]}\nprint(a.x[0],b.x[0])",
+        "3.5 1\n",
+        None,
+    );
+}
+
+#[test]
+fn same_key_record_writes_use_the_actual_field_offset() {
+    compare(
+        "jx-object-record-write",
+        r#"
+        struct A { v:i32 }
+        struct B { w:bool, v:i32 }
+        const a={x:A{v:1}}
+        const b={x:B{w:true,v:4}}
+        a.x.v+=2
+        b.x.v+=3
+        print(a,b)
+    "#,
+        "{x: A {v: 3}} {x: B {w: true, v: 7}}\n",
+        None,
+    );
+}
+
+#[test]
+fn same_key_array_writes_respect_each_element_width() {
+    compare(
+        "jx-object-array-write",
+        r#"
+        const a={x:[1.5]}
+        const b={x:[1]}
+        a.x[0]+=0.25
+        b.x[0]+=1
+        print(a,b)
+    "#,
+        "{x: [1.75]} {x: [2]}\n",
+        None,
+    );
+}
+
+#[test]
+fn fixed_array_writes_through_objects_cannot_silently_widen_a_new_element() {
+    // The VM can replace a raw element with an i32. The independent ELF
+    // must report the incompatible write before a later read uses its width.
+    let p = Project::new("jx-object-inferred-array");
+    for (source, vm_error) in [
+        (
+            "const xs=[i64(1)]\nconst o={xs}\no.xs[0]=-1\nprint(xs[0]>>>1)",
+            false,
+        ),
+        (
+            "const o={xs:[i64(1)]}\nconst alias=o.xs\nalias[0]=-1\nprint(alias[0]>>>1)",
+            false,
+        ),
+        (
+            "const xs=[1.5]\nconst o={xs}\no.xs[0]=1\nprint(xs[0]+2147483647)",
+            true,
+        ),
+    ] {
+        let vm = p.run(source);
+        if vm_error {
+            assert!(vm.stdout.is_empty());
+            failure(vm, "main.jx:4:12: i32 overflow");
+        } else {
+            assert_eq!(success(vm), "2147483647\n");
+        }
+        success(compile(&p));
+        let out = p.app();
+        assert!(out.stdout.is_empty(), "{source}");
+        failure(
+            out,
+            "main.jx:3:1: JX backend: cannot change the element type of an inferred fixed array; add an explicit array type",
+        );
+        fs::remove_file(p.0.join("app")).unwrap();
+    }
+}
+
+#[test]
+fn fixed_array_properties_keep_explicit_constraints_across_aliases_and_calls() {
+    compare(
+        "jx-object-typed-array",
+        r#"
+const xs:[i64;1]=[1]
+const ys:[f64;1]=[1.5]
+const o={xs,ys}
+const alias=o.xs
+alias[0]=-1
+o.ys[0]=1
+print(xs[0]>>>1,ys[0]+2147483647)
+"#,
+        "9223372036854775807 2147483648\n",
+        None,
+    );
+    compare(
+        "jx-object-constrained-after-boxing",
+        "fn bind(a:[i64;1]):i32=>0\nconst xs=[i64(1)]\nconst o={xs}\nbind(xs)\no.xs[0]=-1\nprint(xs[0]>>>1)",
+        "9223372036854775807\n",
+        None,
+    );
+}
+
+#[test]
+fn fixed_array_properties_check_bounds_before_element_type() {
+    compare(
+        "jx-object-bounds-first",
+        "const o={xs:[1]}\no.xs[2]=\"hi\"\nprint(o)",
+        "",
+        Some("2:1: index out of bounds"),
+    );
+}
+
+#[test]
+fn fixed_array_properties_resolve_forward_calls_in_initializers_and_writes() {
+    for source in [
+        "const o={xs:values()}\nfn values()=>[1]\nprint(o.xs[0])",
+        "const o={}\no.xs=values()\nfn values()=>[1]\nprint(o.xs[0])",
+        "const o={}\nmake().xs=[1]\nfn make()=>o\nprint(o.xs[0])",
+    ] {
+        compare("jx-object-forward-array", source, "1\n", None);
+    }
+}
+
+#[test]
+fn push_and_pop_use_the_dynamic_row_under_the_shared_key() {
+    compare(
+        "jx-object-array-methods",
+        r#"
+        const row:f64[]=[1.5]
+        const a={x:row}
+        const b={x:[1]}
+        a.x.push(3.25)
+        print(a.x.pop(),a,b)
+    "#,
+        "3.25 {x: [1.5]} {x: [1]}\n",
+        None,
+    );
+}
+
+#[test]
+fn rhs_rebinding_and_type_changes_preserve_the_receiver_and_left_value() {
+    compare(
+        "jx-object-rhs",
+        r#"
+        let a={x:1}
+        const b=a
+        fn h():i32 {a={x:9};return 2}
+        a.x=h()
+        print(a,b)
+        const o={k:1}
+        fn f():i32 {o.k="s";return 2}
+        print(o.k+f(),o.k)
+    "#,
+        "{x: 9} {x: 2}\n3 s\n",
+        None,
+    );
+}
+
+#[test]
+fn index_evaluation_retains_the_original_receiver_without_replaying_calls() {
+    compare(
+        "jx-object-index-effects",
+        r#"
+        const p={x:[11,22,33]}
+        let calls=0
+        fn read() {calls+=1;return p}
+        fn index():i32 {calls+=10;p.x="中文";return 1}
+        print(read().x.length,calls)
+        print(read().x[index()],calls)
+        print(read().x.length,read().x[1],calls)
+    "#,
+        "3 1\n22 12\n2 文 14\n",
+        None,
+    );
+    compare(
+        "jx-object-index-error",
+        r#"const p={x:[11,22,33]}
+let calls=0
+fn read() {calls+=1;return p}
+fn index():i32 {calls+=10;p.x="中文";return 3}
+errdefer print("failed",p)
+print(read().x[index()])"#,
+        "failed {x: 中文}\n",
+        Some("6:23: index out of bounds"),
+    );
+}
+
+#[test]
+fn dynamic_index_errors_and_numeric_boundaries_preserve_evaluation_order() {
+    compare(
+        "jx-object-index-number",
+        r#"const p={x:[10,20,30],s:"甲乙丙",i:-0.0}
+print(p.x[p.i],p.s[p.i])
+p.i=2.0
+print(p.x[p.i],p.s[p.i])
+p.x[p.i]=99
+print(p.x)"#,
+        "10 甲\n30 丙\n[10, 20, 99]\n",
+        None,
+    );
+
+    let array = "array index must be an integer";
+    let string = "string index must be an integer";
+    let bounds = "index out of bounds";
+    for (receiver, index, message) in [
+        ("false", r#""x""#, "cannot index non-array"),
+        ("[1]", "false", array),
+        (r#""a""#, "false", string),
+        ("[1]", "1.25", array),
+        ("[1]", "0/0", array),
+        (r#""a""#, "0/0", string),
+        ("[1]", "2147483648.0", bounds),
+        ("[1]", "1e300", bounds),
+        (r#""a""#, "1e300", bounds),
+    ] {
+        compare(
+            "jx-object-index-invalid",
+            &format!("const p={{x:{receiver},i:{index}}}\nprint(p.x[p.i])"),
+            "",
+            Some(&format!("2:14: {message}")),
+        );
+    }
+
+    // A plain store validates the target after the RHS. A compound
+    // update must read the old value before it can evaluate the RHS.
+    for (op, stdout, column) in [("=", "hello\n", 1), ("+=", "", 8)] {
+        compare(
+            "jx-object-index-invalid-store",
+            &format!(
+                r#"const p={{x:[1],i:false}}
+fn rhs():i32 {{print("hello");return 1}}
+p.x[p.i]{op}rhs()"#
+            ),
+            stdout,
+            Some(&format!("3:{column}: {array}")),
+        );
+    }
+}
+
+#[test]
+fn boolean_properties_work_in_positive_and_negated_conditions() {
+    compare(
+        "jx-object-truth",
+        r#"
+        const a={ok:true,n:1}
+        if a.ok {print(a.n)}
+        a.ok=false
+        if !a.ok {print(a)}
+    "#,
+        "1\n{ok: false, n: 1}\n",
+        None,
+    );
+}
+
+#[test]
+fn missing_values_fail_where_used_and_leave_no_new_fields() {
+    compare(
+        "jx-object-missing-update",
+        r#"const a={}
+errdefer print("failed",a)
+a.x+=1"#,
+        "failed {}\n",
+        Some("3:4: expected a number"),
+    );
+    compare(
+        "jx-object-missing-receiver",
+        "const o={}\nerrdefer print(o)\nprint(o.absent.x)",
+        "{}\n",
+        Some("3:16: property 'x' not found"),
+    );
+}
+
+#[test]
+fn repeated_replacement_keeps_the_original_child_reachable() {
+    compare(
+        "jx-object-replace",
+        r#"
+        const o={v:{x:-1}}
+        const alias=o
+        const saved=o.v
+        for i in 0..4096 {
+            o.v={x:i}
+            alias.tag="A"+"B"
+        }
+        print(o,alias.v.x,saved)
+    "#,
+        "{v: {x: 4095}, tag: AB} 4095 {x: -1}\n",
+        None,
+    );
+}
+
+#[test]
+fn overflow_preserves_the_last_successful_value_for_defer() {
+    compare(
+        "jx-object-overflow",
+        r#"fn work(n:i32):i32 {
+ const o={v:0}
+ defer print(o)
+ o.v=2147483647
+ o.v+=n
+ return o.v
+}
+print(work(0))
+print(work(1))"#,
+        "{v: 2147483647}\n2147483647\n{v: 2147483647}\n",
+        Some("5:5: i32 overflow"),
+    );
+}
+
+#[test]
+fn cyclic_inserts_and_replacements_leave_prior_fields_intact_for_cleanup() {
+    for (name, source, stdout, line) in [
+        (
+            "jx-object-self",
+            r#"const obj={x:1}
+defer print("outer",obj)
+errdefer print("failed",obj)
+obj.self=obj
+print("unreachable")"#,
+            "failed {x: 1}\nouter {x: 1}\n",
+            4,
+        ),
+        (
+            "jx-object-indirect",
+            r#"const obj={x:1}
+const other={ref:obj}
+defer print("outer",obj)
+errdefer print("failed",other)
+obj.x=other"#,
+            "failed {ref: {x: 1}}\nouter {x: 1}\n",
+            5,
+        ),
+        (
+            "jx-object-through-array",
+            r#"const obj={}
+defer print("outer",obj)
+errdefer print("failed",obj)
+obj.child={objects:[obj]}"#,
+            "failed {}\nouter {}\n",
+            4,
+        ),
+    ] {
+        compare(
+            name,
+            source,
+            stdout,
+            Some(&format!(
+                "{line}:5: property assignment would create a cycle"
+            )),
+        );
+    }
+    compare(
+        "jx-object-array-cycle",
+        "const o={}\nconst row=[o]\ndefer print(row)\nrow[0]={r:row}",
+        "[{}]\n",
+        Some("4:1: array assignment would create a cycle"),
+    );
+}

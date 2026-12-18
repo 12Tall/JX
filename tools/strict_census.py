@@ -21,6 +21,13 @@ FLOAT_CASES = {
     "inference::strict_inference_rejects_unresolved_and_conflicting_signatures": ("strict-build", "strict-probe"),
     "strict_aot_checks_all_modules_before_publishing": ("strict-build",),
 }
+OBJECT_CASES = {
+    "concise::expression_bodies_keep_vm_dynamic_and_strict_build_checks": ("strict-build", "strict-probe"),
+    "control::dynamic_objects_and_structs_share_identity_across_switch_and_destructuring": ("strict-build", "strict-probe"),
+    "dynamic_object_literals_share_nested_references_and_allow_new_properties": ("strict-build",),
+    "inference::strict_inference_rejects_unresolved_and_conflicting_signatures": ("strict-build", "strict-probe"),
+    "module_diamond_shares_dynamic_objects_and_live_bindings": ("strict-build",),
+}
 # These small regressions must keep exercising both reference paths.
 # The large programs run only under the VM and independent ELF.
 REFERENCE_CASES = {
@@ -38,16 +45,16 @@ def check(log: str, *, required=()):
     counts = {probe: Counter() for probe in OUTCOMES}
     accepted = {probe: set() for probe in OUTCOMES}
     mismatches = []
-    floats = Counter()
+    extensions = Counter()
     for line in log.splitlines():
         probe, _, rest = line.partition(" ")
-        if probe not in OUTCOMES and probe != "strict-float":
+        if probe not in OUTCOMES and probe not in ("strict-float", "strict-object"):
             continue
         outcome, _, case = rest.partition(" ")
         if case not in passed:
             raise ValueError(f"probe has no corresponding passed test: {line}")
-        if probe == "strict-float" or outcome == "jx-only":
-            floats[probe, outcome, case] += 1
+        if probe in ("strict-float", "strict-object") or outcome == "jx-only":
+            extensions[probe, outcome, case] += 1
         elif outcome not in OUTCOMES[probe]:
             mismatches.append(line)
         else:
@@ -57,17 +64,23 @@ def check(log: str, *, required=()):
                 accepted[probe].add(case)
     if mismatches:
         raise ValueError("unexpected strict AOT outcomes:\n" + "\n".join(mismatches))
-    # Historical P0 logs predate the independent float printer.
-    if floats or "machine::data::float_print_preserves_shortest_decimals_and_deferred_values" in passed:
-        expected = Counter()
-        for case, probes in FLOAT_CASES.items():
-            expected["strict-float", "match", case] += 1
+    # Older complete logs predate the float printer or dynamic objects.
+    # A case can exercise both kinds, so count each program separately.
+    groups = {}
+    if extensions or "machine::data::float_print_preserves_shortest_decimals_and_deferred_values" in passed:
+        groups["strict-float"] = FLOAT_CASES
+    if "machine::objects::compound_write_captures_the_original_receiver_and_value_once" in passed:
+        groups["strict-object"] = OBJECT_CASES
+    expected = Counter()
+    for category, cases in groups.items():
+        for case, probes in cases.items():
+            expected[category, "match", case] += 1
             for probe in probes:
                 expected[probe, "jx-only", case] += 1
-        if floats != expected:
-            raise ValueError(f"unexpected float coverage: extra {floats - expected}, missing {expected - floats}")
-        for (probe, outcome, _), count in floats.items():
-            counts.setdefault(probe, Counter())[outcome] += count
+    if extensions != expected:
+        raise ValueError(f"unexpected extension coverage: extra {extensions - expected}, missing {expected - extensions}")
+    for (probe, outcome, _), count in extensions.items():
+        counts.setdefault(probe, Counter())[outcome] += count
     for probe, outcomes in OUTCOMES.items():
         for outcome in outcomes:
             if not counts[probe][outcome]:

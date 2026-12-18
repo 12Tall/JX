@@ -13,6 +13,7 @@ use std::{
 pub enum Type {
     Dynamic,
     I32,
+    I64,
     Number,
     Bool,
     String,
@@ -182,12 +183,42 @@ impl BinaryOp {
         };
         checked.map(Int).ok_or_else(|| pos.error("i32 overflow"))
     }
+
+    #[inline]
+    fn long_integers(self, x: i64, y: i64, pos: Pos) -> Result<Value> {
+        use Value::{Bool, Long};
+        let checked = match self {
+            Self::Add => x.checked_add(y),
+            Self::Sub => x.checked_sub(y),
+            Self::Mul => x.checked_mul(y),
+            Self::Div => return Err(pos.error("i64 and f64 require an explicit conversion")),
+            Self::Rem if y == 0 => return Err(pos.error("remainder by zero")),
+            Self::Rem => return Ok(Long(if x == i64::MIN && y == -1 { 0 } else { x % y })),
+            Self::Eq => return Ok(Bool(x == y)),
+            Self::Ne => return Ok(Bool(x != y)),
+            Self::Lt => return Ok(Bool(x < y)),
+            Self::Le => return Ok(Bool(x <= y)),
+            Self::Gt => return Ok(Bool(x > y)),
+            Self::Ge => return Ok(Bool(x >= y)),
+            Self::And => return Ok(Long(x & y)),
+            Self::Or => return Ok(Long(x | y)),
+            Self::Xor => return Ok(Long(x ^ y)),
+            _ if y as u64 >= i64::BITS as u64 => {
+                return Err(pos.error("shift count must be in 0..63"));
+            }
+            Self::Shl => return Ok(Long(x << y)),
+            Self::Shr => return Ok(Long(x >> y)),
+            Self::Ushr => return Ok(Long(((x as u64) >> y) as i64)),
+        };
+        checked.map(Long).ok_or_else(|| pos.error("i64 overflow"))
+    }
 }
 
 #[derive(Clone, Debug)]
 pub enum Value {
     Undefined,
     Int(i32),
+    Long(i64),
     Number(f64),
     Bool(bool),
     Text(Rc<str>),
@@ -368,6 +399,7 @@ impl PartialEq for Value {
         match (self, other) {
             (Self::Undefined, Self::Undefined) => true,
             (Self::Int(a), Self::Int(b)) => a == b,
+            (Self::Long(a), Self::Long(b)) => a == b,
             (Self::Number(a), Self::Number(b)) => a == b,
             (Self::Bool(a), Self::Bool(b)) => a == b,
             (Self::Text(a), Self::Text(b)) => a == b,
@@ -388,6 +420,7 @@ impl fmt::Display for Value {
         match self {
             Self::Undefined => f.write_str("undefined"),
             Self::Int(n) => write!(f, "{n}"),
+            Self::Long(n) => write!(f, "{n}"),
             Self::Number(n) if n.is_infinite() => {
                 f.write_str(if *n > 0.0 { "Infinity" } else { "-Infinity" })
             }
@@ -596,6 +629,7 @@ impl CastPlan {
         match (ty, value) {
             (Type::Dynamic, v)
             | (Type::I32, v @ Value::Int(_))
+            | (Type::I64, v @ Value::Long(_))
             | (Type::Bool, v @ Value::Bool(_))
             | (Type::Buffer, v @ Value::Buffer(_))
             | (Type::Lease, v @ Value::Lease(_))
@@ -605,6 +639,7 @@ impl CastPlan {
             | (Type::Kernel, v @ Value::Kernel(_))
             | (Type::String, v @ Value::Text(_)) => Ok(v),
             (Type::Number, v) => Ok(Value::Number(v.number(pos)?)),
+            (Type::I64, Value::Int(n)) => Ok(Value::Long(i64::from(n))),
             (Type::I32, Value::Number(n)) if n == f64::from(n as i32) => Ok(Value::Int(n as i32)),
             (Type::Array(elem_ty, len), Value::Array(arr)) => {
                 self.plan_array(&arr, elem_ty, ArrayKind::Fixed(*len), pos)?;
@@ -621,6 +656,7 @@ impl CastPlan {
             (Type::Named(name), _) => Err(pos.error(format!("unknown type '{name}'"))),
             (Type::Array(..) | Type::DynArray(_), _) => Err(pos.error("expected array")),
             (Type::I32, _) => Err(pos.error("expected an in-range i32 integer")),
+            (Type::I64, _) => Err(pos.error("expected an in-range i64 integer")),
             (Type::Bool, _) => Err(pos.error("expected bool")),
             (Type::String, _) => Err(pos.error("expected string")),
             (Type::Buffer, _) => Err(pos.error("expected buffer")),
@@ -791,6 +827,7 @@ impl Value {
         match (self, ty) {
             (_, Type::Dynamic)
             | (Self::Int(_), Type::I32)
+            | (Self::Long(_), Type::I64)
             | (Self::Number(_), Type::Number)
             | (Self::Bool(_), Type::Bool)
             | (Self::Buffer(_), Type::Buffer)
@@ -855,7 +892,35 @@ impl Value {
         match self {
             Self::Int(n) => Ok(f64::from(*n)),
             Self::Number(n) => Ok(*n),
+            Self::Long(_) => Err(pos.error("i64 and f64 require an explicit conversion")),
             _ => Err(pos.error("expected a number")),
+        }
+    }
+
+    pub fn convert_numeric(&self, ty: &Type, pos: Pos) -> Result<Self> {
+        match (ty, self) {
+            (Type::I32, Self::Int(n)) => Ok(Self::Int(*n)),
+            (Type::I32, Self::Long(n)) => i32::try_from(*n)
+                .map(Self::Int)
+                .map_err(|_| pos.error("expected an in-range i32 integer")),
+            (Type::I32, Self::Number(n)) if *n == f64::from(*n as i32) => Ok(Self::Int(*n as i32)),
+            (Type::I64, Self::Int(n)) => Ok(Self::Long(i64::from(*n))),
+            (Type::I64, Self::Long(n)) => Ok(Self::Long(*n)),
+            (Type::I64, Self::Number(n))
+                if n.is_finite()
+                    && n.fract() == 0.0
+                    && *n >= i64::MIN as f64
+                    && *n < 2.0_f64.powi(63) =>
+            {
+                Ok(Self::Long(*n as i64))
+            }
+            (Type::Number, Self::Int(n)) => Ok(Self::Number(f64::from(*n))),
+            (Type::Number, Self::Long(n)) => Ok(Self::Number(*n as f64)),
+            (Type::Number, Self::Number(n)) => Ok(Self::Number(*n)),
+            (Type::I32, _) => Err(pos.error("expected an in-range i32 integer")),
+            (Type::I64, _) => Err(pos.error("expected an in-range i64 integer")),
+            (Type::Number, _) => Err(pos.error("expected a number")),
+            _ => unreachable!("numeric conversion target"),
         }
     }
 
@@ -1186,11 +1251,16 @@ impl Value {
         match (op, self) {
             ("!", v) => Ok(Self::Bool(!v.boolean(pos)?)),
             ("~", Self::Int(n)) => Ok(Self::Int(!n)),
-            ("~", _) => Err(pos.error("bitwise operators require i32 operands")),
+            ("~", Self::Long(n)) => Ok(Self::Long(!n)),
+            ("~", _) => Err(pos.error("bitwise operators require integer operands")),
             ("-", Self::Int(n)) => n
                 .checked_neg()
                 .map(Self::Int)
                 .ok_or_else(|| pos.error("i32 overflow")),
+            ("-", Self::Long(n)) => n
+                .checked_neg()
+                .map(Self::Long)
+                .ok_or_else(|| pos.error("i64 overflow")),
             ("-", v) => Ok(Self::Number(-v.number(pos)?)),
             _ => Err(pos.error("unsupported unary operation")),
         }
@@ -1198,6 +1268,7 @@ impl Value {
 
     pub fn strict_eq(&self, rhs: &Self) -> bool {
         match (self, rhs) {
+            (Self::Int(i), Self::Long(n)) | (Self::Long(n), Self::Int(i)) => i64::from(*i) == *n,
             (Self::Int(i), Self::Number(n)) | (Self::Number(n), Self::Int(i)) => {
                 f64::from(*i) == *n
             }
@@ -1207,15 +1278,21 @@ impl Value {
 
     #[inline]
     pub fn binary(&self, op: BinaryOp, rhs: &Self, pos: Pos) -> Result<Self> {
-        if let (Self::Int(x), Self::Int(y)) = (self, rhs) {
-            return op.integers(*x, *y, pos);
+        match (self, rhs) {
+            (Self::Int(x), Self::Int(y)) => op.integers(*x, *y, pos),
+            (Self::Long(x), Self::Long(y)) => op.long_integers(*x, *y, pos),
+            (Self::Int(x), Self::Long(y)) => op.long_integers(i64::from(*x), *y, pos),
+            (Self::Long(x), Self::Int(y)) => op.long_integers(*x, i64::from(*y), pos),
+            _ => self.dynamic_binary(op, rhs, pos),
         }
-        self.dynamic_binary(op, rhs, pos)
     }
 
     fn dynamic_binary(&self, op: BinaryOp, rhs: &Self, pos: Pos) -> Result<Self> {
         use BinaryOp::*;
         use Value::*;
+        if matches!((self, rhs), (Long(_), Number(_)) | (Number(_), Long(_))) {
+            return Err(pos.error("i64 and f64 require an explicit conversion"));
+        }
         if matches!(op, Eq | Ne) {
             return Ok(Bool(self.strict_eq(rhs) == (op == Eq)));
         }
@@ -1233,7 +1310,7 @@ impl Value {
             return Ok(Text(format!("{a}{b}").into()));
         }
         if matches!(op, And | Or | Xor | Shl | Shr | Ushr) {
-            return Err(pos.error("bitwise operators require i32 operands"));
+            return Err(pos.error("bitwise operators require integer operands"));
         }
         let (x, y) = (self.number(pos)?, rhs.number(pos)?);
         Ok(match op {

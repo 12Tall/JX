@@ -1,5 +1,6 @@
 use crate::diagnostic::{detail, quote, source};
 use crate::module::{ModuleError, Origin};
+use crate::{Backend, BuildOptions};
 use std::fmt;
 
 pub enum CliError {
@@ -52,14 +53,13 @@ fn header(mode: &str, phase: &str, args: &[String], artifact: bool) -> String {
     )
 }
 
-pub fn artifact_header(path: &str, machine: bool, target: Option<&str>, check: bool) -> String {
+pub fn artifact_header(path: &str, backend: Backend, target: Option<&str>, check: bool) -> String {
     let mut args = vec![
         "build".into(),
         path.into(),
-        if machine {
-            "--backend=jx"
-        } else {
-            "--aot=strict"
+        match backend {
+            Backend::Jx => "--backend=jx",
+            Backend::Rust => "--aot=strict",
         }
         .into(),
     ];
@@ -70,31 +70,13 @@ pub fn artifact_header(path: &str, machine: bool, target: Option<&str>, check: b
         args.push("--check-safety".into());
     }
     args.extend(["-o".into(), "./jx-repro".into()]);
-    header(
-        if machine { "jx-aot" } else { "rust-aot" },
-        "runtime",
-        &args,
-        true,
-    )
+    header(backend.mode(), "runtime", &args, true)
 }
 
 impl CliError {
     pub fn json(&self, args: &[String]) -> String {
         let mode = match args.first().map(String::as_str) {
-            Some("build") => {
-                let mut opts = args.iter().skip(2);
-                let mut mode = "rust-aot";
-                while let Some(opt) = opts.next() {
-                    match opt.as_str() {
-                        "-o" => {
-                            opts.next();
-                        }
-                        "--backend=jx" => mode = "jx-aot",
-                        _ => (),
-                    }
-                }
-                mode
-            }
+            Some("build") => BuildOptions::parse(&args[1..]).backend.mode(),
             Some("check") => "check",
             Some("run") => match args.get(2).map(String::as_str) {
                 Some("--jit") => "jit",

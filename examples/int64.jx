@@ -1,0 +1,14 @@
+import { min, max } from "std.math"
+
+struct Counter { value: i64 }
+
+fn add(a: i64, b: i64): i64 => a + b
+
+const start = 2147483648
+const counter = Counter { value: start }
+const values: i64[] = [1, 2, 3]
+
+print(counter.value)
+print(add(counter.value, values[2]))
+print(min(counter.value, 7), max(7, counter.value))
+print(i32(i64(42)), f64(9007199254740993))

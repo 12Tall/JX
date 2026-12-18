@@ -18,7 +18,9 @@ print(add("J", "X"), add(1, 2), fromInt(zero()), id([3, 4])[1])
     assert_eq!(fs::read_to_string(p.0.join("main.jx")).unwrap(), source);
     let dynamic = "fn add(x, y) => x+y\nprint(add(1,2),add(1.5,2),add('a','b'),add(2,3))";
     assert_eq!(success(p.run(dynamic)), "3 3.5 ab 5\n");
-    p.rejects_build("strict AOT supports only i32 numeric literals");
+    p.rejects_build(
+        "strict AOT requires an explicit numeric conversion for floating-point literals",
+    );
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     check_float_elf(&p.0, "3 3.5 ab 5\n");
 }
@@ -207,6 +209,10 @@ fn strict_inference_rejects_unresolved_and_conflicting_signatures() {
     ] {
         p.write("main.jx", source);
         p.rejects_build(reason);
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        if reason == "dynamic object" {
+            check_elf_only(&p.0, "main.jx", "{k: 1}\n", "object");
+        }
     }
     p.write("main.jx", "fn f(x) => x\nprint(f(1)/2)");
     p.rejects_build("unsupported strict AOT operator '/'");

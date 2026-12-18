@@ -10,6 +10,9 @@ use std::process::{Command, Output, Stdio};
 mod audit;
 #[path = "cli/bitwise.rs"]
 mod bitwise;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[path = "cli/build_backend.rs"]
+mod build_backend;
 #[path = "cli/classes.rs"]
 mod classes;
 #[path = "cli/cleanup.rs"]
@@ -38,6 +41,8 @@ mod handoff;
 mod inference;
 #[path = "cli/inheritance.rs"]
 mod inheritance;
+#[path = "cli/int64.rs"]
+mod int64;
 #[path = "cli/interfaces.rs"]
 mod interfaces;
 #[path = "cli/interloan.rs"]
@@ -218,17 +223,22 @@ impl Project {
 // ELF after checking the expected rejection of the reference build.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn check_float_elf(dir: &Path, expected: &str) {
-    let vm = jx_in(dir, &["run", "main.jx"]);
+    check_elf_only(dir, "main.jx", expected, "float");
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn check_elf_only(dir: &Path, input: &str, expected: &str, category: &str) {
+    let vm = jx_in(dir, &["run", input]);
     assert_eq!(success(vm), expected);
     let build = Command::new(JX)
         .current_dir(dir)
         .env_clear()
         .env("PATH", "/nonexistent")
-        .args(["build", "main.jx", "--backend=jx", "-o", "float-app"])
+        .args(["build", input, "--backend=jx", "-o", "independent-app"])
         .output()
         .unwrap();
     assert!(success(build).is_empty());
-    let app = dir.join("float-app");
+    let app = dir.join("independent-app");
     assert_eq!(
         success(Command::new(&app).env_clear().output().unwrap()),
         expected
@@ -236,7 +246,7 @@ fn check_float_elf(dir: &Path, expected: &str) {
     fs::remove_file(app).unwrap();
     if std::env::var_os("JX_STRICT_PROBE").as_deref() == Some(std::ffi::OsStr::new("1")) {
         eprintln!(
-            "strict-float match {}",
+            "strict-{category} match {}",
             std::thread::current().name().unwrap()
         );
     }
@@ -264,6 +274,8 @@ fn bash_completions_are_valid_and_offer_contextual_candidates() {
         "--version",
         "-V",
         "--aot=strict",
+        "--backend=jx",
+        "--backend=rust",
         "-o",
         "--check",
         "bash",
@@ -341,6 +353,10 @@ check --aot=strict build source.jx --a
 check --aot=strict build source.jx --aot=str
 check strict build source.jx --aot =
 check strict build source.jx --aot = str
+check --backend=jx build source.jx --backend=j
+check --backend=rust build source.jx --backend=ru
+check jx build source.jx --backend = j
+check rust build source.jx --backend = r
 check -o build source.jx -o
 check source.txt build source.jx -o source.t
 check 'some file.js' build source.jx -o some
@@ -621,7 +637,10 @@ fn checks_integer_overflow_and_retains_f64_arithmetic() {
         failure(project.run(source), "i32 overflow");
         failure(jx(&["-e", source]), "i32 overflow");
     }
-    failure(jx(&["-e", "print(9007199254740993);"]), "i32");
+    assert_eq!(
+        success(jx(&["-e", "print(9007199254740993);"])),
+        "9007199254740993\n"
+    );
     assert_eq!(
         success(
             project
@@ -795,24 +814,34 @@ fn native_and_vm_agree_on_control_flow() {
     let exe = dir.join("control");
     let input = path.to_str().unwrap();
     let build = ["build", input, "-o", exe.to_str().unwrap()];
-    for (invalid, expected) in [
-        ("if (1) {print(1);}", "expected Bool"),
-        ("while (2) {break;}", "expected Bool"),
+    // Rust diagnoses the unreachable undefined and uses Rust type names.
+    let rust = [
+        "build",
+        input,
+        "--backend=rust",
+        "-o",
+        exe.to_str().unwrap(),
+    ];
+    for (invalid, expected, command) in [
+        ("if (1) {print(1);}", "expected Bool", &rust[..]),
+        ("while (2) {break;}", "expected Bool", &rust),
         (
             "function f(): i32 {return missing();}",
             "unknown function 'missing'",
+            &build,
         ),
-        ("if (false) {print(undefined);}", "undefined"),
+        ("if (false) {print(undefined);}", "undefined", &rust),
         (
             "function f(n: i32): i32 { if (n > 0) return false; return 0; }",
             "expected I32",
+            &rust,
         ),
-        ("{const n = 1; n += 1;}", "cannot assign to const"),
-        ("let x = 1; {let x = x;}", "before initialization"),
-        ("{let x = 1;} print(x);", "unknown"),
+        ("{const n = 1; n += 1;}", "cannot assign to const", &build),
+        ("let x = 1; {let x = x;}", "before initialization", &build),
+        ("{let x = 1;} print(x);", "unknown", &build),
     ] {
         fs::write(&path, invalid).unwrap();
-        failure(jx(&build), expected);
+        failure(jx(command), expected);
         assert!(!exe.exists());
     }
     let source = r#"
@@ -966,26 +995,37 @@ fn native_and_vm_agree_on_recursive_calls() {
     let exe = dir.join("recursive");
     let input = path.to_str().unwrap();
     let build = ["build", input, "-o", exe.to_str().unwrap()];
-    for (invalid, expected) in [
+    let rust = [
+        "build",
+        input,
+        "--backend=rust",
+        "-o",
+        exe.to_str().unwrap(),
+    ];
+    for (invalid, expected, command) in [
         (
             "function f(n: i32): i32 { return f(n, 1); }",
             "'f' expects 1 argument, got 2",
+            &rust[..],
         ),
         (
             "function f(n: i32): i32 { return f(false); }",
             "strict AOT expected I32, got Bool",
+            &rust,
         ),
         (
             "function f(): i32 { return missing(); }",
             "unknown function 'missing'",
+            &build,
         ),
         (
             "function f(): i32 { const g = 1; return g(); }",
             "'g' is not callable",
+            &build,
         ),
     ] {
         fs::write(&path, invalid).unwrap();
-        failure(jx(&build), expected);
+        failure(jx(command), expected);
         assert!(!exe.exists());
     }
     let source = r#"
@@ -1161,20 +1201,22 @@ fn strict_build_rejects_dynamic_code_without_publishing_an_output() {
     let dir = workspace("reject");
     let path = dir.join("test.jx");
     let out = dir.join("app");
-    for (source, expected) in [
-        ("function id(x) { return x; }", "signature"),
-        ("const n: i32 = true;", "expected"),
+    let input = path.to_str().unwrap();
+    let output = out.to_str().unwrap();
+    let build = ["build", input, "-o", output];
+    let rust = ["build", input, "--backend=rust", "-o", output];
+    for (source, expected, command) in [
+        ("function id(x) { return x; }", "signature", &build[..]),
+        ("const n: i32 = true;", "expected", &build),
         (
             "function id(n: i32): i32 { return n; } id(false);",
             "expected",
+            &build,
         ),
-        ("print(2.5);", "i32 numeric literals"),
+        ("print(2.5);", "explicit numeric conversion", &rust),
     ] {
         fs::write(&path, source).unwrap();
-        failure(
-            jx(&["build", path.to_str().unwrap(), "-o", out.to_str().unwrap()]),
-            expected,
-        );
+        failure(jx(command), expected);
         assert!(!out.exists());
     }
     failure(
@@ -1649,6 +1691,8 @@ fn dynamic_object_literals_share_nested_references_and_allow_new_properties() {
         jx(&["build", input, "--aot=strict", "-o", exe.to_str().unwrap()]),
         "strict AOT does not support dynamic object literals",
     );
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    check_elf_only(&dir, "test.jx", "1 undefined\n", "object");
     assert!(!exe.exists());
     for (source, expected) in [
         ("const o = { x: 1, x: 2 };", "duplicate field 'x'"),
@@ -2389,6 +2433,13 @@ fn module_diamond_shares_dynamic_objects_and_live_bindings() {
         success(jx_in(&dir, &["run", "main.jx"])),
         "store\nleft\nright\ntrue true false true {value: 3, extra: true}\n"
     );
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    check_elf_only(
+        &dir,
+        "main.jx",
+        "store\nleft\nright\ntrue true false true {value: 3, extra: true}\n",
+        "object",
+    );
     failure(
         jx_in(&dir, &["build", "main.jx", "--aot=strict", "-o", "app"]),
         "strict AOT",
@@ -2500,7 +2551,7 @@ fn strict_aot_checks_all_modules_before_publishing() {
         ),
         (
             "export fn run(): f64 { return 5.0; }",
-            "strict AOT requires an i32, bool, string, array or struct signature",
+            "strict AOT requires an i32, i64, bool, string, array or struct signature",
         ),
         (
             "if (false) { fn nested(): i32 { return 1; } }",
@@ -3308,12 +3359,23 @@ fn arrays_indexing_and_bounds_checking() {
     let input = path.to_str().unwrap();
     let build = ["build", input, "-o", exe.to_str().unwrap()];
 
-    for (invalid, expected) in [
-        ("let a = [1, false];", "strict AOT expected I32, got Bool"),
-        ("let a = 1; print(a[0]);", "cannot index non-array"),
+    let rust = [
+        "build",
+        input,
+        "--backend=rust",
+        "-o",
+        exe.to_str().unwrap(),
+    ];
+    for (invalid, expected, command) in [
+        (
+            "let a = [1, false];",
+            "strict AOT expected I32, got Bool",
+            &rust[..],
+        ),
+        ("let a = 1; print(a[0]);", "cannot index non-array", &build),
     ] {
         fs::write(&path, invalid).unwrap();
-        failure(jx(&build), expected);
+        failure(jx(command), expected);
         assert!(!exe.exists());
     }
 

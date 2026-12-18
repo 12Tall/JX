@@ -15,6 +15,7 @@ fn layout<'a>(prepared: &'a Prepared<'_>, id: StructId, pos: Pos) -> Result<&'a 
 fn field_kind(def: &StructDef, i: usize, pos: Pos) -> Result<Kind> {
     match def.field_types().get(i) {
         Some(Type::I32) => Ok(Kind::Int),
+        Some(Type::I64) => Ok(Kind::Long),
         Some(Type::Bool) => Ok(Kind::Bool),
         Some(Type::String) => Ok(Kind::Text),
         Some(ty @ (Type::DynArray(_) | Type::Array(..) | Type::Struct(_))) => super::kind(ty, pos),
@@ -46,9 +47,7 @@ impl<'a> Lower<'a> {
         let name = match kind {
             RecordKind::Named(name) => name,
             RecordKind::Struct(def) => &def.name,
-            RecordKind::Object => {
-                return Err(pos.error("unsupported JX backend dynamic object literal"));
-            }
+            RecordKind::Object => return self.object(fields, pos),
         };
         let def = self.named_record(name, pos)?;
         check_fields(def, name, fields, pos)?;
@@ -56,11 +55,12 @@ impl<'a> Lower<'a> {
         for f in fields {
             let i = def.slot(&f.name).unwrap();
             let expected = field_kind(def, i, f.pos)?;
-            let value = if expected.array() {
-                self.typed_expr(&f.value, expected)?
-            } else {
-                self.expr(&f.value)?
-            };
+            let value =
+                if expected.array() || expected == Kind::Long || expected.record_choice(&f.value) {
+                    self.typed_expr(&f.value, expected)?
+                } else {
+                    self.expr(&f.value)?
+                };
             let value = self.convert(value, expected, f.pos)?;
             if ordered[i].replace(value).is_some() {
                 return Err(f.pos.error(format!("duplicate field '{}'", f.name)));
@@ -84,6 +84,12 @@ impl<'a> Lower<'a> {
         Ok((i, field_kind(def, i, pos)?))
     }
     pub(super) fn property(&mut self, base: Slot, name: &str, pos: Pos) -> Result<Slot> {
+        if base.1 == Kind::Object {
+            return self.get(base, name, pos);
+        }
+        if base.1 == Kind::Variant {
+            return self.dynamic_property(base, name, pos);
+        }
         if name == "length" && !matches!(base.1, Kind::Record(_)) {
             return self.length(base, pos);
         }
@@ -101,22 +107,32 @@ impl<'a> Lower<'a> {
         update: Option<(&'static str, Pos)>,
     ) -> Result<()> {
         let base = self.expr(target)?;
+        if base.1 == Kind::Object {
+            return self.set_object(base, name, access, rhs, update);
+        }
+        if base.1 == Kind::Variant {
+            return self.set_dynamic_field(base, name, access, rhs, update);
+        }
+        if name == "length" && (base.1.array() || base.1 == Kind::Text) {
+            return Err(access.error("cannot assign to read-only property 'length'"));
+        }
         let (i, ty) = self.field(base, name, access)?;
         let value = if let Some((op, at)) = update {
             if !(ty == Kind::Text && op == "+"
-                || ty == Kind::Int && super::binary_kind(op) == Some(Kind::Int))
+                || matches!(ty, Kind::Int | Kind::Long)
+                    && super::binary_kind(op) == Some(Kind::Int))
             {
                 return Err(at.error("unsupported JX backend field update"));
             }
             let old = self.slot(ty, access)?;
             self.emit(access, Op::Field(old, base, i));
-            let value = self.typed_expr(rhs, ty)?;
+            let value = self.store_expr(rhs, ty)?;
             let dst = self.slot(ty, at)?;
             self.emit(at, Op::Binary(dst, op, old, value));
             dst
         } else {
-            let value = if ty.array() {
-                self.typed_expr(rhs, ty)?
+            let value = if ty.array() || ty.record_choice(rhs) {
+                self.store_expr(rhs, ty)?
             } else {
                 self.expr(rhs)?
             };
@@ -258,7 +274,13 @@ pub(super) fn route(
 
 // Check offsets against the linked declaration, not against a shape guessed
 // independently at each use. No untyped field access reaches the encoder.
-pub(super) fn verify(prepared: &Prepared<'_>, pos: Pos, op: &Op) -> Result<()> {
+pub(super) fn verify(
+    prepared: &Prepared<'_>,
+    pos: Pos,
+    op: &mut Op,
+    offsets: &mut std::collections::HashMap<StructId, Vec<usize>>,
+) -> Result<()> {
+    let assignment = matches!(op, Op::SetField(..));
     let def = |base: Slot| match base.1 {
         Kind::Record(id) => layout(prepared, id, pos),
         _ => Err(pos.error("invalid IR record handle")),
@@ -270,7 +292,13 @@ pub(super) fn verify(prepared: &Prepared<'_>, pos: Pos, op: &Op) -> Result<()> {
         Op::TailView(..) | Op::View(..) => return Err(pos.error("invalid IR nominal conversion")),
         Op::Record(base, values) => {
             let record = def(*base)?;
-            if values.len() != record.field_types().len() || values.len() > super::MAX_SLOTS {
+            if values.len() != record.field_types().len()
+                || values
+                    .iter()
+                    .map(|v| 1 + usize::from(v.1.wide()))
+                    .sum::<usize>()
+                    > super::MAX_SLOTS
+            {
                 return Err(pos.error("JX backend record exceeds layout limits"));
             }
             for (i, v) in values.iter().enumerate() {
@@ -279,12 +307,28 @@ pub(super) fn verify(prepared: &Prepared<'_>, pos: Pos, op: &Op) -> Result<()> {
         }
         Op::Field(v, base, i) | Op::SetField(base, i, v) => {
             let ty = field_kind(def(*base)?, *i, pos)?;
-            if matches!(op, Op::SetField(..))
+            if assignment
                 && def(*base)?.field_names()[*i].starts_with(crate::value::COMPONENT_PREFIX)
             {
                 return Err(pos.error("cannot rebind a component"));
             }
             v.expect(ty, pos)?;
+            // The declared prefix is identical through every upcast, including
+            // base types that aren't directly constructed by this program.
+            let record = def(*base)?;
+            let words = offsets.entry(record.id).or_insert_with(|| {
+                let mut word = 0;
+                record
+                    .field_types()
+                    .iter()
+                    .map(|t| {
+                        let start = word;
+                        word += if *t == Type::I64 { 2 } else { 1 };
+                        start
+                    })
+                    .collect()
+            });
+            *i = words[*i];
         }
         _ => (),
     }

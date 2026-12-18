@@ -119,6 +119,27 @@ fn cross_build_has_relocatable_pe_imports_and_separate_permissions() {
 }
 
 #[test]
+fn variable_frames_cross_the_old_64_kib_pe_limit() {
+    let p = Project::new("jx-win-variable-frame");
+    let params = (0..16385)
+        .map(|i| format!("a{i}:i32"))
+        .collect::<Vec<_>>()
+        .join(",");
+    let mut values = vec!["0"; 16385];
+    values[16384] = "42";
+    p.write(
+        "main.jx",
+        &format!(
+            "fn wide({params}):i32 => a16384\nprint(wide({}))",
+            values.join(",")
+        ),
+    );
+    success(build(&p, "app.exe"));
+    let image = fs::read(p.0.join("app.exe")).unwrap();
+    assert_eq!(&image[..2], b"MZ");
+}
+
+#[test]
 fn unsupported_services_fail_before_pe_publication() {
     let p = Project::new("jx-win-errors");
     p.write("existing.exe", "keep");

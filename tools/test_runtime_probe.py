@@ -23,6 +23,13 @@ JIT = EXEC + OPEN + 'read(3, "print(42)", 9) = 9\n' + MAP + PROTECT + UNMAP + OU
 
 
 class RuntimeProbeTests(unittest.TestCase):
+    def test_default_run_has_the_same_syscall_contract_as_explicit_jx(self):
+        self.assertEqual(check_trace("default-run", [PROGRAM, THREAD]),
+                         check_trace("jx-run", [PROGRAM, THREAD]))
+        for unexpected in (OPEN, EXEC):
+            with self.subTest(call=unexpected), self.assertRaises(ValueError):
+                check_trace("default-run", [PROGRAM, unexpected + THREAD])
+
     def test_collects_threads_and_accepts_a_lost_wait_race(self):
         counts = check_trace("jx-run", [PROGRAM, THREAD])
         self.assertEqual(counts["clone"], 1)
@@ -51,12 +58,13 @@ class RuntimeProbeTests(unittest.TestCase):
         cleanup = 'unlink(".tmp") = 0\n'
         build = (EXEC + OPEN + 'read(3, "x", 1) = 1\nwrite(4, "ELF", 3) = 3\n'
                  + sync + publish + cleanup + "exit_group(0) = ?\n")
-        self.assertEqual(check_trace("jx-build", [build])["linkat"], 1)
-        for call in (OPEN, sync, publish, cleanup):
-            with self.subTest(call=call), self.assertRaises(ValueError):
-                check_trace("jx-build", [build.replace(call, "")])
-        with self.assertRaises(ValueError):
-            check_trace("jx-build", [build, EXEC])
+        for phase in ("jx-build", "default-build"):
+            self.assertEqual(check_trace(phase, [build])["linkat"], 1)
+            for call in (OPEN, sync, publish, cleanup):
+                with self.subTest(phase=phase, call=call), self.assertRaises(ValueError):
+                    check_trace(phase, [build.replace(call, "")])
+            with self.assertRaises(ValueError):
+                check_trace(phase, [build, EXEC])
 
     def test_host_and_rust_workers_can_consult_cpu_limits_without_clock_syscall(self):
         child = "clone(flags=CLONE_VM|CLONE_THREAD) = 123\n"

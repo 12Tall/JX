@@ -74,7 +74,7 @@ jobs:
           cargo fmt --all --check
           cargo clippy --locked --offline --all-targets -- -D warnings
           cargo test --locked --offline
-          python3 -B -m unittest discover -s tools -p 'test_re*.py'
+          python3 -B -m unittest discover -s tools -p 'test_*.py'
       - name: Build and test the release CLI
         run: |
           set -o pipefail
@@ -89,7 +89,17 @@ jobs:
           (cd dist && sha256sum --check SHA256SUMS)
           tar -xzf dist/jx-*.tar.gz -C "$RUNNER_TEMP"
           cmp "$RUNNER_TEMP/jx" "target/$TARGET/release/jx"
-          test "$(env -i "$RUNNER_TEMP/jx" examples/answer.jx)" = 'JX 42'
+          printf 'JX 42\n' > "$RUNNER_TEMP/expected"
+          check_answer() {
+            env -i "$@" > "$RUNNER_TEMP/actual" 2> "$RUNNER_TEMP/stderr"
+            cmp "$RUNNER_TEMP/expected" "$RUNNER_TEMP/actual"
+            test ! -s "$RUNNER_TEMP/stderr"
+          }
+          check_answer "$RUNNER_TEMP/jx" examples/answer.jx
+          env -i PATH=/nonexistent "$RUNNER_TEMP/jx" build examples/answer.jx -o "$RUNNER_TEMP/answer"
+          env -i PATH=/nonexistent "$RUNNER_TEMP/jx" build examples/answer.jx --backend=jx -o "$RUNNER_TEMP/explicit"
+          cmp "$RUNNER_TEMP/answer" "$RUNNER_TEMP/explicit"
+          check_answer "$RUNNER_TEMP/answer"
           cat dist/notes.md >> "$GITHUB_STEP_SUMMARY"
       - name: Seal the verified default-branch release candidate
         if: github.event_name == 'push' && github.ref_type == 'branch' && github.ref_name == github.event.repository.default_branch

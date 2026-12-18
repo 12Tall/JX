@@ -112,7 +112,7 @@ impl Code {
         self.emit(&[
             0x48,
             0x89,
-            0xc1, // mov rcx,rax; preserve RDX for f64
+            0xc1, // mov rcx,rax; preserve RDX for f64 and i64
             0x48,
             0xc1,
             0xe9,
@@ -148,24 +148,28 @@ impl Code {
         if !self.arena {
             return Err("cleanup call without arena".into());
         }
-        // The last arena ends immediately before the array descriptors.
+        // R8 points at this arena's depth cell. The next arena starts after
+        // that cell and ends at its own cell immediately before descriptors.
         self.data_address(0, self.array_base as u32);
-        self.emit(&[0x49, 0x39, 0xc0]); // cmp r8,rax
+        self.emit(&[0x49, 0x8d, 0x90]); // lea rdx,[r8+arena_span]
+        self.emit(&(self.arena_span as u32).to_le_bytes());
+        self.emit(&[0x48, 0x39, 0xc2]); // cmp rdx,rax
         let skip = if failing {
-            Some(self.offset(&[0x0f, 0x83])) // secondary depth error: keep unwinding
+            Some(self.offset(&[0x0f, 0x87])) // secondary depth error: keep unwinding
         } else {
-            self.guard(0x72, handler.pos, "cleanup depth exceeded");
+            self.guard(0x76, handler.pos, "cleanup depth exceeded");
             None
         };
+        self.emit(&[0x41, 0x50, 0x52]); // push r8; push next limit
         self.retain_args(&handler.args);
         self.load_args(&handler.args)?;
-        self.emit(&[0x41, 0x50]); // push r8
-        self.emit(&[0x4d, 0x8d, 0x88]); // lea r9,[r8+stride] (skip initializer)
-        self.emit(&self.stride.to_le_bytes());
-        self.emit(&[0x49, 0x81, 0xc0]); // add r8,arena_bytes
-        self.emit(&(self.arena_bytes as u32).to_le_bytes());
+        self.emit(&[0x41, 0x58]); // pop r8 (next arena limit)
+        self.emit(&[0x4d, 0x8d, 0x88]); // lea r9,[r8-arena_bytes]
+        self.emit(&(-(self.arena_bytes as i32)).to_le_bytes());
+        self.enter_call();
         let at = self.offset(&[0xe8]);
         self.calls.push((at, target));
+        self.leave_call();
         self.emit(&[0x41, 0x58]); // pop r8
         if self.text.returns.contains(&target) {
             // A discarded success owns a handle; a fault has a zero low word.

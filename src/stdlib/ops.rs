@@ -6,6 +6,16 @@ pub fn max(a: i32, b: i32) -> i32 {
     a.max(b)
 }
 
+#[allow(dead_code)]
+pub fn min_i64(a: i64, b: i64) -> i64 {
+    a.min(b)
+}
+
+#[allow(dead_code)]
+pub fn max_i64(a: i64, b: i64) -> i64 {
+    a.max(b)
+}
+
 pub fn is_even(x: i32) -> bool {
     x % 2 == 0
 }

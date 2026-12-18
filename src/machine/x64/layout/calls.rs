@@ -40,7 +40,7 @@ impl Frame {
         if f.result.is_none()
             || f.slots
                 .iter()
-                .any(|k| !matches!(k, Kind::Int | Kind::Bool | Kind::Float))
+                .any(|k| !matches!(k, Kind::Int | Kind::Bool) && !k.wide())
         {
             return;
         }

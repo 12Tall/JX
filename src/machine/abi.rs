@@ -30,7 +30,7 @@ impl Convention {
     // Frame homes grow down from an aligned base. Their end offsets are
     // positive distances from that base, not offsets in the transfer area.
     pub fn frame_end(self, used: u32, kind: Kind) -> Option<u32> {
-        let (width, alignment) = if kind == Kind::Float {
+        let (width, alignment) = if kind.wide() {
             (8, self.float_alignment)
         } else {
             (4, 4)
@@ -51,9 +51,9 @@ impl Convention {
         {
             return None;
         }
-        // One value per carrier. A target needing a split f64 must supply
+        // One value per carrier. A target needing a split f64 or i64 must supply
         // another convention, never truncate it to fit a narrow carrier.
-        if self.transfer_width < 8 && args.contains(&Kind::Float) {
+        if self.transfer_width < 8 && args.iter().any(|k| k.wide()) {
             return None;
         }
         let masks = if required == args.len() {
@@ -114,17 +114,23 @@ mod tests {
 
     #[test]
     fn parameter_bytes_use_target_homes_not_the_jit_suffix() {
-        for (kind, count) in [(Int, 16384), (Float, 8192)] {
+        for (kind, count, default_bytes) in [(Int, 16384, 67584), (Float, 8192, 66560)] {
             let mut f = Function {
                 params: count,
                 slots: vec![kind; count],
                 ..Function::default()
             };
             assert_eq!(f.verify_for(INTERNAL).unwrap().parameter_bytes, 65536);
-            assert!(INTERNAL.layout(&f.slots, count - 1).is_none());
+            assert_eq!(
+                INTERNAL
+                    .layout(&f.slots, count - 1)
+                    .unwrap()
+                    .parameter_bytes,
+                default_bytes
+            );
             f.slots.push(Int);
             f.params += 1;
-            assert_eq!(f.verify_for(INTERNAL), Err("invalid IR parameter layout"));
+            assert_eq!(f.verify_for(INTERNAL).unwrap().parameter_bytes, 65540);
         }
         let args = [Int, Float, Int];
         let aligned = Convention {

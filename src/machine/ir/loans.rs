@@ -37,7 +37,9 @@ impl Lower<'_> {
         let last = *values.last().unwrap();
         match kind {
             Loan::Scalar => {
-                if first.1.array() || matches!(first.1, Kind::Record(_)) {
+                if first.1.array()
+                    || matches!(first.1, Kind::Record(_) | Kind::Object | Kind::Variant)
+                {
                     return Err(pos.error(loan::SCALAR_ERROR));
                 }
             }

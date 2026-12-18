@@ -58,14 +58,25 @@ impl Lower<'_> {
         };
         let mut actuals = Vec::new();
         for (arg, index) in args.values.iter().zip(order) {
-            let mut value = if sig.args[index].array() {
+            // Explicit undefined is a supplied value, never an omission.
+            if sig.annotated[index]
+                && sig.args[index] != Kind::Variant
+                && matches!(arg.kind, E::Literal(crate::value::Value::Undefined))
+            {
+                return Err(arg
+                    .pos
+                    .error("strict AOT does not support undefined for a typed parameter"));
+            }
+            let project = index == 0 && sig.instance.is_some() && sig.names[0] == "#this";
+            let mut value = if sig.args[index].array()
+                || !project && sig.args[index].record_choice(arg)
+                || sig.annotated[index] && sig.args[index] == Kind::Long
+            {
                 self.typed_expr(arg, sig.args[index])?
             } else {
                 self.expr(arg)?
             };
-            if index == 0
-                && sig.instance.is_some()
-                && sig.names[0] == "#this"
+            if project
                 && sig.args[0] != value.1
                 && let Kind::Record(id) = value.1
                 && let Some((prepared, module)) = self.module
@@ -94,7 +105,9 @@ impl Lower<'_> {
                 // Local storage, by contrast, dies before a tail successor.
                 return Err(at.error("unsupported JX backend tail transfer of a local fixed array"));
             }
-            let converted = if matches!(expected, Kind::Record(_)) {
+            let converted = if matches!(expected, Kind::Record(_) | Kind::Variant)
+                || (value.1 == Kind::Variant && sig.annotated[i] && mode != Mode::Deferred)
+            {
                 self.convert(value, expected, at)?
             } else if value.1 == expected || !sig.annotated[i] || mode == Mode::Deferred {
                 // Deferred casts belong to execution, not registration. Reject
@@ -136,6 +149,7 @@ impl Lower<'_> {
             let slot = self.slot(ty, pos)?;
             let op = match ty {
                 Kind::Int | Kind::Bool => Op::Imm(slot, 0),
+                Kind::Long => Op::Long(slot, 0),
                 Kind::Float => Op::Float(slot, 0.0),
                 Kind::Text => Op::Text(slot, "".into()),
                 k if self.module.is_some() && k.managed() => Op::Omitted(slot),
@@ -197,7 +211,7 @@ impl Lower<'_> {
             return Ok(());
         }
         let mark = self.pending;
-        let value = if annotated && slot.1.array() {
+        let value = if annotated && (slot.1.array() || slot.1 == Kind::Long) {
             self.typed_expr(e, slot.1)?
         } else {
             self.expr(e)?
@@ -268,6 +282,9 @@ impl Lower<'_> {
                     self.bind(skip);
                 }
             }
+            if annotated {
+                self.constrain_array(slot, p.pos);
+            }
             if let Some(pattern) = &p.pattern {
                 self.pattern(pattern, slot, true, false)?;
                 continue;
@@ -277,7 +294,8 @@ impl Lower<'_> {
                 Some(super::Binding {
                     slot,
                     mutable: true,
-                    annotated,
+                    constrained: annotated,
+                    module_scope: false,
                 }),
             );
         }

@@ -2,6 +2,9 @@
 //! can find a toolchain, JX runtime or interpreter through PATH.
 use super::*;
 
+#[path = "machine_float_arrays.rs"]
+mod float_arrays;
+
 fn compare(p: &Project, expected: &[u8]) {
     let reference = p.both();
     assert!(reference.status.success(), "{reference:?}");
@@ -952,37 +955,168 @@ fn wide_declarations_are_checked_without_aliasing_the_next_entry() {
     );
     assert_eq!(success(p.backends()), "102 332\n");
 
-    // One more i32 than can fit in a 64 KiB parameter frame.
+    // Standalone x64 frames are no longer capped at 64 KiB.
     let args = (0..16385)
         .map(|i| format!("a{i}:i32"))
         .collect::<Vec<_>>()
         .join(",");
-    let values = vec!["0"; 16385].join(",");
-    for (body, call, expected) in [
-        ("false", "print(ok())".to_owned(), "expected i32"),
-        (
-            "a16384",
-            format!("print(wide({values}))"),
-            "parameter list exceeds frame limits",
+    let mut values = vec!["0"; 16385];
+    values[16384] = "42";
+    let values = values.join(",");
+    p.write(
+        "main.jx",
+        &format!(
+            "fn last(x:i32):i32 => x\nfn wide({args}):i32 => last(a16384)\nprint(wide({values}))"
         ),
-        (
-            "a16384",
-            format!("defer wide({values})"),
-            "parameter list exceeds frame limits",
+    );
+    assert_eq!(success(p.jx(&["main.jx"])), "42\n");
+    success(compile(&p));
+    assert_eq!(success(p.app()), "42\n");
+    fs::remove_file(p.0.join("app")).unwrap();
+
+    p.write(
+        "main.jx",
+        &format!(
+            "fn note(x:i32):i32 {{print(x);return 0}}\n\
+             fn wide({args}):i32 {{errdefer note(a16384);return 1%0}}\n\
+             print(wide({values}))"
         ),
-    ] {
-        p.write(
-            "main.jx",
-            &format!("fn wide({args}):i32 => {body}\nfn ok():i32=>42\n{call}"),
-        );
-        failure(compile(&p), expected);
-        assert!(!p.0.join("app").exists());
-    }
+    );
+    let vm = p.jx(&["run", "main.jx"]);
+    assert!(vm.stdout == b"42\n" && !vm.status.success(), "{vm:?}");
+    success(compile(&p));
+    let app = p.app();
+    assert_eq!(app.status, vm.status);
+    assert_eq!(app.stdout, vm.stdout);
+    assert_eq!(app.stderr, vm.stderr);
+
+    fs::remove_file(p.0.join("app")).unwrap();
+    p.write(
+        "main.jx",
+        &format!("fn wide({args}):i32 => false\nfn ok():i32=>42\nprint(ok())"),
+    );
+    failure(compile(&p), "expected i32");
+    assert!(!p.0.join("app").exists());
     p.write(
         "main.jx",
         &format!("fn wide({args}):i32 => ok()\nfn ok():i32=>42\nprint(ok())"),
     );
     assert_eq!(success(p.jx(&["main.jx"])), "42\n");
+    success(compile(&p));
+    assert_eq!(success(p.app()), "42\n");
+}
+
+#[test]
+fn standalone_rejects_frames_beyond_32_bit_data_space_before_publication() {
+    let p = Project::new("jx-frame-data-space");
+    let params = (0..31000)
+        .map(|i| format!("a{i}:f64=0.0"))
+        .collect::<Vec<_>>()
+        .join(",");
+    p.write(
+        "main.jx",
+        &format!("fn wide({params}):f64 => a30999\ndefer wide()"),
+    );
+    for (name, target) in [
+        ("linux", "--target=x86_64-linux"),
+        ("windows.exe", "--target=x86_64-windows"),
+    ] {
+        let out = isolated(
+            &p,
+            &["build", "main.jx", "--backend=jx", target, "-o", name],
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !out.status.success()
+                && stderr.contains("main.jx:")
+                && stderr.contains("arena exceeds 32-bit data space"),
+            "{out:?}"
+        );
+        assert!(!p.0.join(name).exists());
+    }
+}
+
+#[test]
+fn variable_frames_match_vm_at_the_exact_mixed_depth_limit() {
+    let p = Project::new("jx-variable-frame-depth");
+    let params = (0..16384)
+        .map(|i| format!("a{i}:i32"))
+        .collect::<Vec<_>>()
+        .join(",");
+    let mut values = vec!["0"; 16384];
+    values[16383] = "42";
+    let values = values.join(",");
+    p.write(
+        "main.jx",
+        &format!(
+            "fn big(n:i32,{params}):i32 => n==0 ? a16383-a16383 : 1+small(n-1)\n\
+             fn small(n:i32):i32 => n==0 ? 0 : 1+big(n-1,{values})\n\
+             print(big(1023,{values}))\n\
+             print(big(1024,{values}))"
+        ),
+    );
+    let vm = p.jx(&["run", "main.jx"]);
+    assert_eq!(vm.stdout, b"1023\n");
+    failure(vm.clone(), "call depth exceeded");
+    success(compile(&p));
+    let app = p.app();
+    assert_eq!(app.status, vm.status);
+    assert_eq!(app.stdout, vm.stdout);
+    assert_eq!(app.stderr, vm.stderr);
+}
+
+#[test]
+fn deferred_calls_count_the_entry_frame_at_the_depth_boundary() {
+    for (scope, function_defer) in [("module", false), ("function", true)] {
+        for depth in [1022, 1023, 1024] {
+            let p = Project::new(&format!("jx-defer-entry-depth-{scope}-{depth}"));
+            let registration = if function_defer {
+                "fn run():i32 {defer g();print(7);return 0}\nrun()"
+            } else {
+                "defer g()\nprint(7)"
+            };
+            p.write(
+                "main.jx",
+                &format!(
+                    "fn f(n:i32):i32 => n == 0 ? 0 : 1 + f(n-1)\n\
+                     fn g():i32 {{print(f({depth}));return 0}}\n\
+                     {registration}"
+                ),
+            );
+            let vm = p.jx(&["run", "main.jx"]);
+            if depth == 1022 {
+                assert_eq!(success(vm.clone()), "7\n1022\n");
+            } else {
+                assert_eq!(vm.stdout, b"7\n");
+                failure(vm.clone(), "call depth exceeded");
+            }
+            success(compile(&p));
+            let app = p.app();
+            assert_eq!(app.status, vm.status);
+            assert_eq!(app.stdout, vm.stdout);
+            assert_eq!(app.stderr, vm.stderr);
+        }
+    }
+}
+
+#[test]
+fn standalone_accepts_8192_independent_float_literal_arguments() {
+    let p = Project::new("jx-wide-float-arguments");
+    let params = (0..8192)
+        .map(|i| format!("a{i}:f64"))
+        .collect::<Vec<_>>()
+        .join(",");
+    let mut values = vec!["0.0"; 8192];
+    values[8191] = "42.0";
+    p.write(
+        "main.jx",
+        &format!(
+            "fn wide({params}):f64 => a8191\nprint(wide({}))",
+            values.join(",")
+        ),
+    );
+    let vm = p.jx(&["run", "main.jx"]);
+    assert_eq!(success(vm), "42\n");
     success(compile(&p));
     assert_eq!(success(p.app()), "42\n");
 }

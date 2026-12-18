@@ -4,6 +4,7 @@
 use super::abi::{CallLayout, Convention};
 use crate::lexer::{Pos, Result};
 use crate::module::{ModuleError, ModuleGraph, ModuleResult};
+use crate::native::LiteralContext;
 use crate::stdlib::Builtin;
 use crate::syntax::{Expr, Expression as E, Param, Statement as S, Stmt};
 use crate::value::{Type, Value};
@@ -13,7 +14,11 @@ mod arguments;
 mod arrays;
 mod bindings;
 pub(super) mod cfg;
+mod dynamic_numbers;
+mod dynamic_reads;
+mod dynamic_writes;
 mod effects;
+mod objects;
 pub(super) use effects::Write;
 pub(super) mod liveness;
 mod loans;
@@ -22,7 +27,7 @@ use arguments::Mode;
 
 // Maximum number of physical words. Standalone IR ids are virtual and
 // checked against the byte budget only after storage assignment.
-pub(super) const MAX_SLOTS: usize = super::MAX_STRIDE as usize / 4;
+pub(super) const MAX_SLOTS: usize = super::STANDALONE_FRAME_LIMIT as usize / 4;
 // An index within a staged batch fits exactly in a byte.
 pub(super) const BATCH: usize = u8::MAX as usize + 1;
 // Bound candidate analysis and definite-assignment bitsets independently of
@@ -33,6 +38,7 @@ const MAX_FUNCTIONS: usize = 65_536;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) enum Kind {
     Int,
+    Long,
     Float,
     Bool,
     Buffer,
@@ -48,10 +54,22 @@ pub(super) enum Kind {
     Fixed(usize), // frame-local in scalar JIT, owned by standalone ELF
     FixedText(usize),
     Record(crate::value::StructId),
+    Object,               // shared mutable dictionary
+    Variant,              // immutable boxed payload; zero denotes undefined
     Seq(arrays::ArrayId), // arbitrary fixed/dynamic nested container layout
 }
 
 impl Kind {
+    pub(super) fn wide(self) -> bool {
+        matches!(self, Self::Long | Self::Float)
+    }
+
+    // Join a conditional at the requested nominal type before either
+    // concrete arm can fix the layout of its sibling.
+    fn record_choice(self, e: &Expr) -> bool {
+        matches!(self, Self::Record(_)) && matches!(e.kind, E::Choose(..))
+    }
+
     pub(super) fn batch_element(self) -> Option<Self> {
         let Self::Batch { layout, .. } = self else {
             return None;
@@ -67,18 +85,27 @@ impl Kind {
         }
         matches!(
             self,
-            Self::Int | Self::Bool | Self::Float | Self::Text | Self::Record(_)
+            Self::Int
+                | Self::Long
+                | Self::Bool
+                | Self::Float
+                | Self::Text
+                | Self::Record(_)
+                | Self::Object
+                | Self::Variant
         )
     }
 
     fn stageable(self) -> bool {
-        self != Self::Float && self.reusable()
+        !self.wide() && self.reusable()
     }
 
     pub(super) fn managed(self) -> bool {
         matches!(
             self,
             Self::Text
+                | Self::Object
+                | Self::Variant
                 | Self::Record(_)
                 | Self::Buffer
                 | Self::Lease
@@ -104,15 +131,17 @@ impl Kind {
     fn dynamic(self) -> bool {
         self.array() && self.fixed_len().is_none()
     }
-    fn has_nested_dynamic(mut self) -> bool {
-        while let Some(inner) = self.element() {
-            if self.fixed_len().is_some() {
-                self = inner;
-            } else {
-                return true;
-            }
+    // An inferred fixed shape does not impose a scalar constraint on a
+    // replacement row. Stop at dynamic arrays, which have their own contract.
+    fn fixed_leaf(mut self) -> Self {
+        while self.fixed_len().is_some() {
+            self = self.element().unwrap();
         }
-        false
+        self
+    }
+    pub(super) fn fixed_numeric_array(self) -> bool {
+        self.fixed_len().is_some()
+            && matches!(self.fixed_leaf(), Self::Int | Self::Long | Self::Float)
     }
     // These values have observable last-reference semantics. Ordinary heap
     // temporaries may live until frame exit; a permit cannot.
@@ -135,7 +164,7 @@ impl Kind {
     }
     pub(super) fn record_graph(self) -> bool {
         match self {
-            Self::Record(_) => true,
+            Self::Record(_) | Self::Object | Self::Variant => true,
             Self::Seq(id) => arrays::desc(id).record_graph,
             _ => false,
         }
@@ -146,6 +175,7 @@ impl Kind {
             || matches!(
                 self,
                 Self::Int
+                    | Self::Long
                     | Self::Float
                     | Self::Text
                     | Self::Bool
@@ -187,9 +217,18 @@ fn binary_kind(op: &str) -> Option<Kind> {
     }
 }
 
+fn long_kind(op: &str) -> Option<Kind> {
+    match op {
+        "min" | "max" => Some(Kind::Long),
+        "#range_index" => None,
+        _ => binary_kind(op).map(|k| if k == Kind::Int { Kind::Long } else { k }),
+    }
+}
+
 fn kind(t: &Type, pos: Pos) -> Result<Kind> {
     match t {
         Type::I32 => Ok(Kind::Int),
+        Type::I64 => Ok(Kind::Long),
         Type::Number => Ok(Kind::Float),
         Type::Bool => Ok(Kind::Bool),
         Type::String => Ok(Kind::Text),
@@ -200,6 +239,8 @@ fn kind(t: &Type, pos: Pos) -> Result<Kind> {
         Type::Work => Ok(Kind::Work),
         Type::Kernel => Ok(Kind::Kernel),
         Type::Struct(id) => Ok(Kind::Record(*id)),
+        Type::Named(name) if name == "#object" => Ok(Kind::Object),
+        Type::Named(name) if name == "#variant" => Ok(Kind::Variant),
         Type::DynArray(elem) => arrays::container(kind(elem, pos)?, None, pos),
         Type::Array(elem, n) => arrays::container(kind(elem, pos)?, Some(*n), pos),
         _ => Err(pos.error("JX backend requires i32, f64, bool, string or i32[]")),
@@ -221,6 +262,7 @@ impl Slot {
             }
             let name = |k: Kind| match k {
                 Kind::Int => "i32",
+                Kind::Long => "i64",
                 Kind::Float => "f64",
                 Kind::Bool => "bool",
                 Kind::Text => "string",
@@ -236,10 +278,16 @@ impl Slot {
                 Kind::Fixed(_) => "fixed i32 array",
                 Kind::FixedText(_) => "fixed string array",
                 Kind::Record(_) => "matching struct type",
+                Kind::Object => "object",
+                Kind::Variant => "dynamic property",
                 Kind::Seq(_) => match (k.element().unwrap(), k.fixed_len().is_some()) {
                     (Kind::Text, false) => "string[]",
                     (Kind::Bool, false) => "bool[]",
                     (Kind::Bool, true) => "fixed bool array",
+                    (Kind::Float, false) => "f64[]",
+                    (Kind::Float, true) => "fixed f64 array",
+                    (Kind::Long, false) => "i64[]",
+                    (Kind::Long, true) => "fixed i64 array",
                     (Kind::Array, false) => "i32[][]",
                     (Kind::Array, true) => "fixed array of i32[]",
                     (Kind::Fixed(_), false) => "dynamic array of fixed i32 rows",
@@ -319,8 +367,8 @@ pub(super) fn worker_builtin(b: Builtin) -> bool {
     )
 }
 
-// ELF arrays store four-byte elements. Literal values have no lifetime in
-// the frame. Computed values still need a home until all children succeed.
+// Literal values have no lifetime in the frame. Computed values still
+// need a home until all children succeed.
 pub(super) enum PackItem {
     Int(i32),
     Bool(bool),
@@ -348,7 +396,9 @@ pub(super) enum Op {
     Kernel(Slot, crate::safety::functions::Kernel),
     Omitted(Slot), // zero root for an omitted managed argument, not an expression
     Imm(Slot, i32),
+    Long(Slot, i64),
     Float(Slot, f64),
+    Cast(Slot, Slot), // numeric conversion to or from i64
     Widen(Slot, Slot),
     Narrow(Slot, Slot),
     Negate(Slot, Slot),
@@ -360,8 +410,15 @@ pub(super) enum Op {
     Global(Slot, usize, Rc<str>),
     SetGlobal(usize, Slot, Option<Rc<str>>), // no name on first initialization
     Record(Slot, Vec<Slot>),
+    Object(Slot),
+    Get(Slot, Slot, Rc<str>),
+    Set(Slot, Rc<str>, Slot),
+    BoxValue(Slot, Slot),
+    Unbox(Slot, Slot),
+    Is(Slot, Slot, Kind),
     View(Slot, Slot),
     Route(Vec<(crate::value::StructId, usize)>),
+    // Logical field index until record verification resolves it to a word offset.
     Field(Slot, Slot, usize),
     SetField(Slot, usize, Slot),
     Stage(Slot, Vec<Slot>),
@@ -370,6 +427,8 @@ pub(super) enum Op {
     Push(Slot, Slot, Slot),
     Pop(Slot, Slot),
     Index(Slot, Slot, Slot),
+    ConstrainArray(Slot),         // source annotation on a shared fixed array
+    CheckStore(Slot, Slot, Slot), // bounds and boxed element before conversion
     Store(Slot, Slot, Slot),
     Copy(Slot, Slot),
     Binary(Slot, &'static str, Slot, Slot),
@@ -570,23 +629,49 @@ impl Function {
                     return Err("invalid IR omitted root");
                 }
             }
-            Op::Imm(Slot(_, Kind::Unit), 0)
+            Op::Object(Slot(_, Kind::Object)) => (),
+            Op::Get(Slot(_, Kind::Variant), Slot(_, Kind::Object), _) => (),
+            Op::Set(Slot(_, Kind::Object), _, Slot(_, Kind::Variant)) => (),
+            Op::BoxValue(Slot(_, Kind::Variant), s) | Op::Unbox(s, Slot(_, Kind::Variant))
+                if s.1 != Kind::Variant && s.1.reusable() => {}
+            Op::Is(Slot(_, Kind::Bool), Slot(_, Kind::Variant), ty)
+                if *ty != Kind::Variant && ty.reusable() => {}
+            Op::Object(..)
+            | Op::Get(..)
+            | Op::Set(..)
+            | Op::BoxValue(..)
+            | Op::Unbox(..)
+            | Op::Is(..) => {
+                return Err("invalid IR dynamic object operation");
+            }
+            Op::Imm(Slot(_, Kind::Unit | Kind::Variant), 0)
             | Op::Imm(Slot(_, Kind::Bool | Kind::Int), _)
             | Op::Text(Slot(_, Kind::Text), _)
+            | Op::Long(Slot(_, Kind::Long), _)
             | Op::Float(Slot(_, Kind::Float), _) => (),
-            Op::Imm(..) | Op::Float(..) | Op::Text(..) => return Err("invalid IR literal"),
+            Op::Imm(..) | Op::Long(..) | Op::Float(..) | Op::Text(..) => {
+                return Err("invalid IR literal");
+            }
+            Op::Cast(dst, src) => {
+                if !matches!(
+                    (src.1, dst.1),
+                    (Kind::Long, Kind::Int | Kind::Float) | (Kind::Int | Kind::Float, Kind::Long)
+                ) {
+                    return Err("invalid IR i64 conversion");
+                }
+            }
             Op::Narrow(dst, src) => {
                 if src.1 != Kind::Float || dst.1 != Kind::Int {
                     return Err("invalid IR narrowing");
                 }
             }
-            Op::Widen(dst, src) | Op::Negate(dst, src) => {
-                let input = if matches!(op, Op::Widen(..)) {
-                    Kind::Int
-                } else {
-                    Kind::Float
-                };
-                if src.1 != input || dst.1 != Kind::Float {
+            Op::Negate(dst, src) => {
+                if src.1 != dst.1 || !src.1.wide() {
+                    return Err("invalid IR negation");
+                }
+            }
+            Op::Widen(dst, src) => {
+                if src.1 != Kind::Int || dst.1 != Kind::Float {
                     return Err("invalid IR float conversion");
                 }
             }
@@ -630,7 +715,10 @@ impl Function {
             }
             Op::Fixed(dst, values) => {
                 let element = dst.1.element().ok_or("invalid IR inline kind")?;
-                if !matches!(dst.1, Kind::Fixed(n) | Kind::FixedText(n) if n == values.len()) {
+                if dst.1.fixed_len().is_some_and(|n| n != values.len())
+                    || !(element == Kind::Float
+                        || matches!(dst.1, Kind::Fixed(_) | Kind::FixedText(_)))
+                {
                     return Err("invalid IR inline storage");
                 }
                 for value in values {
@@ -654,11 +742,16 @@ impl Function {
                 }
             }
             Op::Pack(dst, values) => {
-                // Capacity rounds up to a power of two in elements.
-                // The resulting byte count must fit u32.
+                // Capacity rounds up to a power of two in elements. Wide
+                // elements must also fit the signed inline byte budget.
+                let limit = if dst.1.element().is_some_and(Kind::wide) {
+                    1 << 27
+                } else {
+                    1 << 29
+                };
                 if !dst.1.array()
                     || dst.1.fixed_len().is_some_and(|n| n != values.len())
-                    || values.len() > (1 << 29)
+                    || values.len() > limit
                 {
                     return Err("invalid IR packed length");
                 }
@@ -674,6 +767,16 @@ impl Function {
             Op::Index(dst, base, index) => {
                 if base.1.element() != Some(dst.1) || index.1 != Kind::Int {
                     return Err("invalid IR array access");
+                }
+            }
+            Op::ConstrainArray(base) => {
+                if !base.1.fixed_numeric_array() {
+                    return Err("invalid IR fixed array constraint");
+                }
+            }
+            Op::CheckStore(base, index, value) => {
+                if !base.1.array() || index.1 != Kind::Int || value.1 != Kind::Variant {
+                    return Err("invalid IR dynamic array write");
                 }
             }
             Op::Store(base, index, value) => {
@@ -701,6 +804,8 @@ impl Function {
                     Some(Kind::Text)
                 } else if a.1 == Kind::Float {
                     float_kind(op)
+                } else if a.1 == Kind::Long {
+                    long_kind(op)
                 } else {
                     binary_kind(op)
                 }
@@ -708,7 +813,7 @@ impl Function {
                 let identity = matches!((a.1, b.1), (Kind::Record(_), Kind::Record(_)))
                     && matches!(*op, "==" | "!=");
                 if (a.1 != b.1 && !identity)
-                    || (!matches!(a.1, Kind::Int | Kind::Float)
+                    || (!matches!(a.1, Kind::Int | Kind::Long | Kind::Float)
                         && !matches!(*op, "==" | "!=")
                         && result != Kind::Text)
                     || dst.1 != result
@@ -1162,7 +1267,9 @@ fn signature<'a>(
 struct Binding {
     slot: Slot,
     mutable: bool,
-    annotated: bool,
+    // A declaration or a proven immutable alias of a constrained array.
+    constrained: bool,
+    module_scope: bool,
 }
 
 #[derive(Default)]
@@ -1242,6 +1349,52 @@ impl<'a> Lower<'a> {
         self.emit(pos, Op::Imm(dst, n));
         Ok(dst)
     }
+    fn long(&mut self, pos: Pos, n: i64) -> Result<Slot> {
+        let dst = self.slot(Kind::Long, pos)?;
+        self.emit(pos, Op::Long(dst, n));
+        Ok(dst)
+    }
+    fn cast_long(&mut self, value: Slot, ty: Kind, pos: Pos) -> Result<Slot> {
+        let dst = self.slot(ty, pos)?;
+        self.emit(pos, Op::Cast(dst, value));
+        Ok(dst)
+    }
+    fn numeric_cast(
+        &mut self,
+        name: &str,
+        args: &crate::syntax::CallArgs,
+        pos: Pos,
+    ) -> Result<Slot> {
+        if !args.named.is_empty() {
+            return Err(pos.error(format!("{name} does not accept named arguments")));
+        }
+        let [arg] = args.values.as_slice() else {
+            return Err(pos.error(format!("{name} expects one argument")));
+        };
+        let ty = match name {
+            "i32" => Kind::Int,
+            "i64" => Kind::Long,
+            "f64" => Kind::Float,
+            _ => unreachable!(),
+        };
+        let src = self.expr(arg)?;
+        if src.1 == Kind::Variant {
+            self.dynamic_cast(src, ty, true, pos)
+        } else if src.1 == ty {
+            self.snapshot(src, pos)
+        } else {
+            self.cast_number(src, ty, pos)
+        }
+    }
+    fn cast_number(&mut self, src: Slot, ty: Kind, pos: Pos) -> Result<Slot> {
+        match (src.1, ty) {
+            (Kind::Long, Kind::Int | Kind::Float) | (Kind::Float, Kind::Long) => {
+                self.cast_long(src, ty, pos)
+            }
+            (Kind::Int | Kind::Long | Kind::Float, _) => self.convert(src, ty, pos),
+            _ => Err(pos.error("numeric conversion expects a number")),
+        }
+    }
     fn widen(&mut self, src: Slot, pos: Pos) -> Result<Slot> {
         if src.1 == Kind::Float {
             return Ok(src);
@@ -1255,6 +1408,29 @@ impl<'a> Lower<'a> {
     // never silently round, promote or constrain a dynamic assignment.
     fn convert(&mut self, value: Slot, ty: Kind, pos: Pos) -> Result<Slot> {
         match (value.1, ty) {
+            (_, Kind::Variant) => self.box_value(value, pos),
+            (Kind::Variant, Kind::Int | Kind::Long | Kind::Float) => {
+                self.dynamic_cast(value, ty, false, pos)
+            }
+            (Kind::Variant, Kind::Bool) => {
+                let valid = self.is_kind(value, Kind::Bool, pos)?;
+                self.emit(pos, Op::Require(valid, "expected bool".into()));
+                self.unbox(value, Kind::Bool, pos)
+            }
+            (Kind::Variant, _) => {
+                let value = self.unbox(value, ty, pos)?;
+                self.constrain_array(value, pos);
+                Ok(value)
+            }
+            (from, to) if from == to && to.fixed_len().is_some() => {
+                self.constrain_array(value, pos);
+                Ok(value)
+            }
+            (Kind::Int, Kind::Long) => self.cast_long(value, ty, pos),
+            (Kind::Long, Kind::Int) => Err(pos.error("expected an in-range i32 integer")),
+            (Kind::Long, Kind::Float) | (Kind::Float, Kind::Long) => {
+                Err(pos.error("i64 and f64 require an explicit conversion"))
+            }
             (Kind::Float, Kind::Int) => {
                 let dst = self.slot(Kind::Int, pos)?;
                 self.emit(pos, Op::Narrow(dst, value));
@@ -1272,12 +1448,24 @@ impl<'a> Lower<'a> {
         }
     }
     fn result_value(&mut self, e: &Expr, sig: &Signature, pos: Pos) -> Result<Slot> {
-        let value = if let E::Array(items) = &e.kind {
-            self.literal(Some(sig.result), items, e.pos)?
+        let value = if sig.result.record_choice(e) {
+            // A pending defer keeps both arms in this frame until cleanup.
+            self.typed_expr(e, sig.result)?
+        } else if let E::Array(items) = &e.kind {
+            self.literal(Some(sig.result), items, e.pos, LiteralContext::Declared)?
         } else {
-            self.expr_with_tail(e, (self.pending == self.drops.len()).then_some(sig.result))?
+            self.expr_with_tail(
+                e,
+                (self.pending == self.drops.len()).then_some(sig.result),
+                sig.result == Kind::Long && !sig.inferred_result,
+            )?
         };
-        if sig.inferred_result && !matches!(sig.result, Kind::Record(_)) {
+        // A declared array return from the same declared contract already
+        // carries its constraint. Keep a direct call eligible for transfer.
+        let constrained_call = sig.result.fixed_numeric_array()
+            && matches!(&e.kind, E::Call(name, _) | E::MethodCall { method: name, .. }
+                if (self.resolve)(name, e).is_some_and(|f| !f.inferred_result && f.result == sig.result));
+        if constrained_call || sig.inferred_result && !matches!(sig.result, Kind::Record(_)) {
             value.expect(sig.result, e.pos)
         } else {
             self.convert(value, sig.result, pos)
@@ -1291,40 +1479,63 @@ impl<'a> Lower<'a> {
         }
     }
     fn typed_expr(&mut self, e: &Expr, ty: Kind) -> Result<Slot> {
+        self.expected_expr(e, ty, LiteralContext::Declared)
+    }
+    fn expected_expr(&mut self, e: &Expr, ty: Kind, literals: LiteralContext) -> Result<Slot> {
         // Join both branches at the declared contract. The first branch
         // need not be the common base, and [] has no layout of its own.
-        if self.module.is_some()
-            && (matches!(ty, Kind::Record(_)) || ty.array() && !ty.scoped())
+        if (ty.wide()
+            || ty.element() == Some(Kind::Float)
+            || self.module.is_some()
+                && (matches!(ty, Kind::Record(_)) || ty.array() && !ty.scoped()))
             && let E::Choose(cond, a, b) = &e.kind
         {
             let other = self.condition(cond)?;
             let mark = self.pending;
-            let yes = self.typed_expr(a, ty)?;
+            let yes = self.expected_expr(a, ty, literals)?;
             let dst = self.snapshot(yes, e.pos)?;
             self.leave(e.pos, mark, true);
             let end = self.emit(e.pos, Op::Jump(0));
             self.bind(other);
-            let no = self.typed_expr(b, ty)?;
+            let no = self.expected_expr(b, ty, literals)?;
             self.emit(e.pos, Op::Copy(dst, no));
             self.leave(e.pos, mark, true);
             self.bind(end);
             return Ok(dst);
         }
         if let E::Array(items) = &e.kind {
-            let v = self.literal(Some(ty), items, e.pos)?;
+            let v = self.literal(Some(ty), items, e.pos, literals)?;
             if v.1.scoped() {
                 self.scope_drop(v, e.pos, true);
             }
             return Ok(v);
         }
-        let value = self.expr(e)?;
-        if matches!(ty, Kind::Record(_)) {
+        let value =
+            self.contextual_expr(e, ty == Kind::Long && literals == LiteralContext::Declared)?;
+        if value.1 == Kind::Variant || matches!(ty, Kind::Record(_) | Kind::Long | Kind::Variant) {
             self.convert(value, ty, e.pos)
         } else if ty == Kind::Float {
             self.widen(value, e.pos)
         } else {
             value.expect(ty, e.pos)
         }
+    }
+    fn long_binary(&mut self, pos: Pos, op: &'static str, a: Slot, b: Slot) -> Result<Slot> {
+        if op == "/" {
+            return Err(pos.error("i64 and f64 require an explicit conversion"));
+        }
+        let kind =
+            long_kind(op).ok_or_else(|| pos.error("unsupported JX backend i64 operation"))?;
+        let left = self.convert(a, Kind::Long, pos)?;
+        let right = self.convert(b, Kind::Long, pos)?;
+        let dst = self.slot(kind, pos)?;
+        self.emit(pos, Op::Binary(dst, op, left, right));
+        Ok(dst)
+    }
+    // An element or field write evaluates the RHS first. Unlike a typed
+    // initializer it widens only the result, not intermediate literals.
+    fn store_expr(&mut self, e: &Expr, ty: Kind) -> Result<Slot> {
+        self.expected_expr(e, ty, LiteralContext::Write)
     }
     fn float_binary(&mut self, pos: Pos, op: &'static str, a: Slot, b: Slot) -> Result<Slot> {
         let kind =
@@ -1373,7 +1584,12 @@ impl<'a> Lower<'a> {
         Ok(dst)
     }
     fn expr(&mut self, e: &Expr) -> Result<Slot> {
-        let v = self.expr_with_tail(e, None)?;
+        self.contextual_expr(e, false)
+    }
+    // Preserve the original expression addresses used by specialization.
+    // The i64 context reaches operands, never a nested call's arguments.
+    fn contextual_expr(&mut self, e: &Expr, long_literals: bool) -> Result<Slot> {
+        let v = self.expr_with_tail(e, None, long_literals)?;
         if v.1.scoped() && !matches!(&e.kind, E::Name(name) if self.locals.contains_key(name)) {
             self.scope_drop(v, e.pos, true);
         }
@@ -1394,19 +1610,27 @@ impl<'a> Lower<'a> {
     // Keep child operands alive together, but release their temporary permits
     // before evaluating a sibling of this expression. The result itself is
     // owned by the caller (binding, return, capture, or another expression).
-    fn expr_with_tail(&mut self, e: &Expr, tail: Option<Kind>) -> Result<Slot> {
+    fn expr_with_tail(
+        &mut self,
+        e: &Expr,
+        tail: Option<Kind>,
+        long_literals: bool,
+    ) -> Result<Slot> {
         let mark = self.pending;
-        let value = self.expression(e, tail)?;
+        let value = self.expression(e, tail, long_literals)?;
         if value.1 == Kind::Unit {
             return Err(e.pos.error("statement method does not return a value"));
         }
         self.leave(e.pos, mark, true);
         Ok(value)
     }
-    fn expression(&mut self, e: &Expr, tail: Option<Kind>) -> Result<Slot> {
+    fn expression(&mut self, e: &Expr, tail: Option<Kind>, long_literals: bool) -> Result<Slot> {
         let p = e.pos;
         match &e.kind {
+            E::Literal(Value::Undefined) if self.module.is_some() => self.imm(p, Kind::Variant, 0),
+            E::Literal(Value::Int(i)) if long_literals => self.long(p, i64::from(*i)),
             E::Literal(Value::Int(i)) => self.imm(p, Kind::Int, *i),
+            E::Literal(Value::Long(i)) => self.long(p, *i),
             E::Literal(Value::Kernel(kernel)) if self.module.is_some() => {
                 let dst = self.slot(Kind::Kernel, p)?;
                 self.emit(p, Op::Kernel(dst, kernel.clone()));
@@ -1436,26 +1660,30 @@ impl<'a> Lower<'a> {
                 }
                 Ok(text)
             }
-            E::Array(items) => self.literal(None, items, p),
+            E::Array(items) => self.literal(None, items, p, LiteralContext::Declared),
             E::Record(kind, fields) => self.record(kind, fields, p),
             E::Property(base, name) => {
                 let src = self.expr(base)?;
                 self.property(src, name, p)
             }
             E::Index(base, index) => {
-                let array = self.expr(base)?;
-                let index = self.expr(index)?.expect(Kind::Int, index.pos)?;
-                let dst = if array.1 == Kind::Text {
+                let receiver = self.expr(base)?;
+                if receiver.1 == Kind::Variant {
+                    let index = self.expr(index)?;
+                    return self.dynamic_index(receiver, index, p);
+                }
+                let index = self.typed_expr(index, Kind::Int)?;
+                let dst = if receiver.1 == Kind::Text {
                     let dst = self.slot(Kind::Text, p)?;
-                    self.emit(p, Op::Slice(dst, array, index, None));
+                    self.emit(p, Op::Slice(dst, receiver, index, None));
                     dst
                 } else {
-                    let kind = array
+                    let kind = receiver
                         .1
                         .element()
                         .ok_or_else(|| base.pos.error("cannot index non-array"))?;
                     let dst = self.slot(kind, p)?;
-                    self.emit(p, Op::Index(dst, array, index));
+                    self.emit(p, Op::Index(dst, receiver, index));
                     dst
                 };
                 Ok(dst)
@@ -1486,6 +1714,9 @@ impl<'a> Lower<'a> {
                     && let [base] = args.values.as_slice()
                 {
                     let array = self.expr(base)?;
+                    if array.1 == Kind::Variant {
+                        return self.resize_dynamic(array, None, p);
+                    }
                     if !array.1.dynamic() {
                         return Err(p.error("JX backend: pop requires a dynamic array"));
                     }
@@ -1515,10 +1746,15 @@ impl<'a> Lower<'a> {
                     ),
                     ("push", [base, value]) => {
                         let array = self.expr(base)?;
+                        if array.1 == Kind::Variant {
+                            let v = self.expr(value)?;
+                            let boxed = self.box_value(v, p)?;
+                            return self.resize_dynamic(array, Some(boxed), p);
+                        }
                         if !array.1.dynamic() {
                             return Err(p.error("JX backend: push requires a dynamic array"));
                         }
-                        let value = self.typed_expr(value, array.1.element().unwrap())?;
+                        let value = self.store_expr(value, array.1.element().unwrap())?;
                         Op::Push(dst, array, value)
                     }
                     _ => return Err(p.error(format!("unsupported JX backend method '{method}'"))),
@@ -1530,38 +1766,18 @@ impl<'a> Lower<'a> {
                 let value = self.typed_expr(arg, Kind::Int)?;
                 self.snapshot(value, p)
             }
-            E::Unary(op @ ("!" | "~"), arg) => {
-                let (ty, binary, constant) = if *op == "!" {
-                    (Kind::Bool, "==", 0)
-                } else {
-                    (Kind::Int, "^", -1)
-                };
-                let a = self.expr(arg)?.expect(ty, arg.pos)?;
-                let other = self.imm(p, ty, constant)?;
-                let dst = self.slot(ty, p)?;
-                self.emit(p, Op::Binary(dst, binary, a, other));
-                Ok(dst)
+            E::Unary(op @ ("!" | "~" | "-"), arg) => {
+                let input = self.contextual_expr(arg, long_literals)?;
+                self.unary(op, input, arg.pos, p)
             }
             E::Name(n) => self.read_name(n, p),
-            E::Unary("-", x) => {
-                let a = self.expr(x)?;
-                if a.1 == Kind::Float {
-                    let dst = self.slot(Kind::Float, p)?;
-                    self.emit(p, Op::Negate(dst, a));
-                    return Ok(dst);
-                }
-                a.expect(Kind::Int, p)?;
-                let zero = self.imm(p, Kind::Int, 0)?;
-                let dst = self.slot(Kind::Int, p)?;
-                self.emit(p, Op::Binary(dst, "-", zero, a));
-                Ok(dst)
-            }
             E::Binary(op, ..) | E::Arithmetic(op, _) => {
                 let (a, b) = e.kind.operands();
                 // Only fold successful closed operations. An overflow or a bad
                 // shift must still fail at runtime, and only on the selected path.
-                if let (E::Literal(x @ Value::Int(_)), E::Literal(y @ Value::Int(_))) =
-                    (&a.kind, &b.kind)
+                if !long_literals
+                    && let (E::Literal(x @ Value::Int(_)), E::Literal(y @ Value::Int(_))) =
+                        (&a.kind, &b.kind)
                     && let Ok(v) = x.binary(crate::value::BinaryOp::decode(op), y, p)
                 {
                     match v {
@@ -1571,20 +1787,25 @@ impl<'a> Lower<'a> {
                         _ => unreachable!(),
                     }
                 }
-                let left = self.expr(a)?;
+                let left = self.contextual_expr(a, long_literals)?;
                 if matches!(left.1, Kind::Record(_))
                     && let E::Arithmetic(op, _) = e.kind
                     && let Some(method) = crate::syntax::infix_method(op)
                 {
                     return Err(p.error(format!("unknown method '{method}'")));
                 }
+                let right = self.contextual_expr(b, long_literals)?;
                 if matches!(*op, "==" | "!=") {
-                    let right = self.expr(b)?;
                     return self.equality(p, op, left, right);
                 }
-                let right = self.expr(b)?;
+                if left.1 == Kind::Variant || right.1 == Kind::Variant {
+                    return self.dynamic_binary(p, op, left, right);
+                }
                 if *op == "+" && left.1 == Kind::Text {
                     return self.concat(p, left, right);
+                }
+                if left.1 == Kind::Long || right.1 == Kind::Long {
+                    return self.long_binary(p, op, left, right);
                 }
                 if *op == "/" || left.1 == Kind::Float || right.1 == Kind::Float {
                     return self.float_binary(p, op, left, right);
@@ -1598,8 +1819,9 @@ impl<'a> Lower<'a> {
                 self.emit(p, Op::Binary(dst, op, left, right));
                 Ok(dst)
             }
+            E::Choose(..) if long_literals => self.typed_expr(e, Kind::Long),
             E::Choose(c, a, b) => {
-                let test = self.expr(c)?.expect(Kind::Bool, p)?;
+                let test = self.typed_expr(c, Kind::Bool)?;
                 let no = self.emit(p, Op::Unless(test, 0));
                 let mark = self.pending;
                 let yes = self.expr(a)?;
@@ -1619,6 +1841,13 @@ impl<'a> Lower<'a> {
                     return self.loan(p, loan, args);
                 }
                 let Some(sig) = (self.resolve)(n, e) else {
+                    if matches!(n.as_str(), "i32" | "i64" | "f64")
+                        && self
+                            .module
+                            .is_none_or(|(prepared, m)| prepared.has_builtin(m, n))
+                    {
+                        return self.numeric_cast(n, args, p);
+                    }
                     if let Some((prepared, module)) = self.module
                         && let Some(b) = prepared.builtin_target(module, n)
                     {
@@ -1626,10 +1855,21 @@ impl<'a> Lower<'a> {
                             return Err(p.error(format!("unsupported JX backend builtin '{n}'")));
                         }
                         let result = b.check(args.values.len(), !args.named.is_empty(), p)?;
-                        let mut values = Vec::new();
-                        for (arg, ty) in args.values.iter().zip(b.signature().0) {
-                            values.push(self.builtin_arg(arg, ty)?);
-                        }
+                        let values = if matches!(b, Builtin::Min | Builtin::Max) {
+                            let a = self.expr(&args.values[0])?;
+                            let b_arg = self.expr(&args.values[1])?;
+                            if a.1 == Kind::Long || b_arg.1 == Kind::Long {
+                                let op = if b == Builtin::Min { "min" } else { "max" };
+                                return self.long_binary(p, op, a, b_arg);
+                            }
+                            vec![a.expect(Kind::Int, p)?, b_arg.expect(Kind::Int, p)?]
+                        } else {
+                            let mut values = Vec::new();
+                            for (arg, ty) in args.values.iter().zip(b.signature().0) {
+                                values.push(self.builtin_arg(arg, ty)?);
+                            }
+                            values
+                        };
                         let dst = self.slot(kind(&result, p)?, p)?;
                         self.emit(p, Op::Builtin(dst, b, values));
                         return Ok(dst);
@@ -1638,7 +1878,7 @@ impl<'a> Lower<'a> {
                         || (n == "String"
                             && self
                                 .module
-                                .is_some_and(|(prepared, m)| prepared.has_string_builtin(m))))
+                                .is_some_and(|(prepared, m)| prepared.has_builtin(m, n))))
                         && args.named.is_empty()
                         && let [arg] = args.values.as_slice()
                     {
@@ -1651,14 +1891,20 @@ impl<'a> Lower<'a> {
             _ => Err(p.error("unsupported JX backend expression")),
         }
     }
-    fn array(&mut self, base: &Expr) -> Result<Slot> {
-        let value = self.expr(base)?;
-        if !value.1.array() {
-            return Err(base.pos.error("JX backend: expected an array"));
-        }
-        Ok(value)
-    }
     fn equality(&mut self, pos: Pos, op: &'static str, left: Slot, right: Slot) -> Result<Slot> {
+        if left.1 == Kind::Variant || right.1 == Kind::Variant {
+            let left = self.box_value(left, pos)?;
+            let right = self.box_value(right, pos)?;
+            let dst = self.slot(Kind::Bool, pos)?;
+            self.emit(pos, Op::Binary(dst, op, left, right));
+            return Ok(dst);
+        }
+        if matches!(
+            (left.1, right.1),
+            (Kind::Long, Kind::Int | Kind::Float) | (Kind::Int | Kind::Float, Kind::Long)
+        ) {
+            return self.long_binary(pos, op, left, right);
+        }
         if matches!(
             (left.1, right.1),
             (Kind::Float, Kind::Float | Kind::Int) | (Kind::Int, Kind::Float)
@@ -1692,7 +1938,7 @@ impl<'a> Lower<'a> {
         }
         match &e.kind {
             E::Choose(test, yes, no) => {
-                let cond = self.expr(test)?.expect(Kind::Bool, test.pos)?;
+                let cond = self.typed_expr(test, Kind::Bool)?;
                 let other = self.emit(e.pos, Op::Unless(cond, 0));
                 self.tail(pos, yes)?;
                 self.bind(other);
@@ -1782,7 +2028,7 @@ impl<'a> Lower<'a> {
     }
 
     fn condition(&mut self, test: &Expr) -> Result<usize> {
-        let flag = self.expr(test)?.expect(Kind::Bool, test.pos)?;
+        let flag = self.typed_expr(test, Kind::Bool)?;
         Ok(self.emit(test.pos, Op::Unless(flag, 0)))
     }
 
@@ -1813,7 +2059,8 @@ impl<'a> Lower<'a> {
             Some(Binding {
                 slot,
                 mutable: false,
-                annotated: false,
+                constrained: false,
+                module_scope: false,
             })
         };
         self.locals.insert("#item".into(), local(cursor));
@@ -1872,7 +2119,8 @@ impl<'a> Lower<'a> {
             Some(Binding {
                 slot,
                 mutable: false,
-                annotated: false,
+                constrained: false,
+                module_scope: false,
             })
         };
         if item.1.scoped() {
@@ -2043,12 +2291,12 @@ impl<'a> Lower<'a> {
                         let mark = self.pending;
                         let mut snapshots = Vec::new();
                         for (item, binding) in items.iter().zip(&pattern.bindings) {
-                            let v = if matches!(item.kind, E::Array(_))
+                            let v = if matches!(item.kind, E::Array(_) | E::Choose(..))
                                 && let Some(name) = &binding.assignment_target
                                 && let Some(ty) = self.assignment_layout(name, binding.pos)?
-                                && ty.array()
+                                && (ty.record_choice(item) || ty.array())
                             {
-                                self.typed_expr(item, ty)?
+                                self.store_expr(item, ty)?
                             } else {
                                 self.expr(item)?
                             };
@@ -2061,7 +2309,8 @@ impl<'a> Lower<'a> {
                                 Binding {
                                     slot,
                                     mutable: *mutable,
-                                    annotated: false,
+                                    constrained: false,
+                                    module_scope,
                                 },
                                 module_scope,
                                 b.pos,
@@ -2094,16 +2343,16 @@ impl<'a> Lower<'a> {
                         } else {
                             Some(self.declared_kind(&param.ty, p)?)
                         };
-                        self.literal(expected, items, expr.pos)?
+                        self.literal(expected, items, expr.pos, LiteralContext::Declared)?
                     } else {
-                        self.expr_with_tail(expr, None)?
+                        self.expr_with_tail(expr, None, param.ty == Type::I64)?
                     };
                     if matches!(param.ty, Type::Array(..) | Type::DynArray(_)) {
-                        slot.expect(self.declared_kind(&param.ty, p)?, p)?;
+                        slot = self.convert(slot, self.declared_kind(&param.ty, p)?, p)?;
                     } else if let Type::Named(name) = &param.ty {
                         let ty = Kind::Record(self.annotation(name, p)?);
                         let checked = self.convert(slot, ty, p)?;
-                        if *mutable {
+                        if *mutable || slot.1 == Kind::Variant {
                             slot = checked;
                         }
                     } else if param.ty != Type::Dynamic {
@@ -2117,12 +2366,17 @@ impl<'a> Lower<'a> {
                     {
                         slot = self.snapshot(slot, p)?;
                     }
+                    let constrained = param.ty != Type::Dynamic
+                        || !*mutable
+                            && slot.1.element().is_some_and(|k| k.fixed_leaf().wide())
+                            && self.constrained_target(expr);
                     self.define(
                         &param.name,
                         Binding {
                             slot,
                             mutable: *mutable,
-                            annotated: param.ty != Type::Dynamic,
+                            constrained,
+                            module_scope,
                         },
                         module_scope,
                         p,
@@ -2136,19 +2390,29 @@ impl<'a> Lower<'a> {
                     if !target.mutable {
                         return Err(p.error(format!("cannot assign to const '{name}'")));
                     }
-                    if self.module.is_none() && target.slot.1.fixed_len().is_some() {
-                        return Err(p.error("unsupported JX backend fixed array rebinding"));
+                    if self.module.is_none() && target.slot.1.array() {
+                        return Err(p.error("unsupported JX backend inline array rebinding"));
                     }
                     let mark = self.pending;
                     // An inferred dynamic array argument is not a declaration
                     // constraint on the next value assigned to that name.
-                    let value = if target.annotated && target.slot.1.array() {
-                        self.typed_expr(expr, target.slot.1)?
+                    let value = if target.constrained
+                        && (target.slot.1.array()
+                            || target.slot.1.record_choice(expr)
+                            || !target.module_scope && target.slot.1 == Kind::Long)
+                    {
+                        if target.module_scope {
+                            self.store_expr(expr, target.slot.1)?
+                        } else {
+                            self.typed_expr(expr, target.slot.1)?
+                        }
                     } else {
                         self.expr(expr)?
                     };
-                    let value = if target.annotated {
+                    let value = if target.constrained || target.slot.1 == Kind::Variant {
                         self.convert(value, target.slot.1, p)?
+                    } else if value.1 == Kind::Variant {
+                        self.unbox(value, target.slot.1, p)?
                     } else {
                         value.expect(target.slot.1, expr.pos)?
                     };
@@ -2169,26 +2433,45 @@ impl<'a> Lower<'a> {
                     update,
                 } => {
                     let mark = self.pending;
-                    let array = self.array(target)?;
-                    let index = self.expr(index)?.expect(Kind::Int, index.pos)?;
-                    let element = array.1.element().unwrap();
+                    let array = self.expr(target)?;
+                    if array.1 == Kind::Variant {
+                        let index = self.expr(index)?;
+                        self.set_dynamic_index(array, index, rhs, update.as_ref(), p)?;
+                        self.leave(p, mark, true);
+                        continue;
+                    }
+                    let index = self.typed_expr(index, Kind::Int)?;
+                    let element = array
+                        .1
+                        .element()
+                        .ok_or_else(|| target.pos.error("JX backend: expected an array"))?;
                     let value = if let Some(update) = update {
                         // Check and snapshot the old element before RHS effects.
                         // The final store must reload the descriptor and check again.
                         let old = self.slot(element, update.index_pos)?;
                         self.emit(update.index_pos, Op::Index(old, array, index));
-                        let right = self.expr(rhs)?.expect(element, rhs.pos)?;
-                        if binary_kind(update.op) != Some(Kind::Int)
-                            || (element != Kind::Int
-                                && !(element == Kind::Text && update.op == "+"))
-                        {
+                        let right = self.store_expr(rhs, element)?;
+                        let valid = match element {
+                            Kind::Float => float_kind(update.op) == Some(Kind::Float),
+                            Kind::Int | Kind::Long => binary_kind(update.op) == Some(Kind::Int),
+                            Kind::Text => update.op == "+",
+                            _ => false,
+                        };
+                        if !valid {
                             return Err(update.op_pos.error("unsupported JX backend array update"));
                         }
                         let dst = self.slot(element, update.op_pos)?;
                         self.emit(update.op_pos, Op::Binary(dst, update.op, old, right));
                         dst
                     } else if array.1.fixed_len().is_some()
-                        && element.has_nested_dynamic()
+                        && element.fixed_leaf().wide()
+                        && !self.constrained_target(target)
+                    {
+                        // A raw VM array accepts a different scalar or row.
+                        // Widening its elements changes later arithmetic.
+                        self.expr(rhs)?.expect(element, rhs.pos)?
+                    } else if array.1.fixed_len().is_some()
+                        && element.fixed_leaf().dynamic()
                         && !self.constrained_target(target)
                     {
                         let value = self.expr(rhs)?;
@@ -2197,7 +2480,7 @@ impl<'a> Lower<'a> {
                         }
                         value
                     } else {
-                        self.typed_expr(rhs, element)?
+                        self.store_expr(rhs, element)?
                     };
                     self.emit(p, Op::Store(array, index, value));
                     self.leave(p, mark, true);
@@ -2206,7 +2489,7 @@ impl<'a> Lower<'a> {
                     let mark = self.pending;
                     // This is the only context that can discard Unit. Nested
                     // arguments still pass through the ordinary value check.
-                    let v = self.expression(expr, None)?;
+                    let v = self.expression(expr, None, false)?;
                     self.leave(p, mark, true);
                     if v.1.scoped() && !matches!(expr.kind, E::Name(_)) {
                         self.scope_drop(v, p, true);
@@ -2303,7 +2586,7 @@ impl<'a> Lower<'a> {
                 S::Switch(value, arms) => self.switch(p, value, arms)?,
                 S::Block(stmts) => self.block(stmts)?,
                 S::If(cond, yes, no) => {
-                    let test = self.expr(cond)?.expect(Kind::Bool, p)?;
+                    let test = self.typed_expr(cond, Kind::Bool)?;
                     let other = self.emit(p, Op::Unless(test, 0));
                     self.block(yes)?;
                     let end = self.emit(p, Op::Jump(0));
@@ -2326,8 +2609,12 @@ fn lower<'a>(
     body: &[Stmt],
     pos: Pos,
     module: Option<(&'a crate::native::Prepared<'a>, usize)>,
+    shadowed_casts: &[&str],
 ) -> Result<Function> {
     let mut lower = Lower::new(resolve, Some(sig), module);
+    for &name in shadowed_casts {
+        lower.locals.insert(name.into(), None);
+    }
     lower.parameters(params, sig, pos)?;
     lower.f.result = Some(sig.result);
     lower.block(body)?;
@@ -2336,13 +2623,9 @@ fn lower<'a>(
         lower.emit(pos, Op::Return(unit));
         return Ok(lower.f);
     }
-    if !crate::syntax::returns_on_all_paths(body)
-        || !lower
-            .f
-            .ops
-            .iter()
-            .any(|(_, op)| matches!(op, Op::Return(_) | Op::Call(None, ..) | Op::TailView(..)))
-    {
+    // Self tail calls become jumps to the entry, with no Return instruction.
+    // Verify source completion here and check exits on the linked graph.
+    if !crate::syntax::returns_on_all_paths(body) {
         return Err(pos.error("JX backend requires a return on every path"));
     }
     Ok(lower.f)
@@ -2355,67 +2638,158 @@ pub(super) struct Candidate {
     pub group: Vec<(usize, Rc<Function>)>,
 }
 
-// A tail-only cycle with no value exit is not a valid scalar function. Normal
-// recursion is bounded at runtime; a tail edge reuses the current frame.
-fn missing_exit<'a>(
-    functions: impl Iterator<Item = (usize, &'a Function)> + Clone,
-) -> Option<usize> {
-    let mut exits = HashSet::new();
-    loop {
-        let before = exits.len();
-        let mut pending = None;
-        for (id, f) in functions.clone() {
-            if exits.contains(&id) {
-                continue;
-            }
-            if f.ops.iter().any(|(_, op)| match op {
-                Op::Return(_) => true,
-                Op::Call(None, target, _) | Op::TailView(_, _, target, _) => exits.contains(target),
-                Op::Route(arms) => arms.iter().any(|(_, target)| exits.contains(target)),
-                _ => false,
-            }) {
-                exits.insert(id);
-            } else {
-                pending.get_or_insert(id);
-            }
-        }
-        if pending.is_none() || before == exits.len() {
-            return pending;
-        }
-    }
+enum ExitPolicy {
+    Value,
+    ValueOrError,
 }
 
-// Resolve only definitions from this immutable module. A rejected callee
-// disqualifies its callers, not unrelated functions, and never becomes a VM
-// callback from RX code. Lower each body once, including forward references.
+// A standalone tail cycle can report a checked fault even if it never returns
+// a value. The JIT still requires a possible value exit. Neither policy admits
+// a cycle of pure tail transfers, or relies on dead code after a transfer.
+fn missing_exit<'a>(
+    functions: impl Iterator<Item = (usize, &'a Function)> + Clone,
+    policy: ExitPolicy,
+) -> Option<usize> {
+    let mut callers: HashMap<usize, Vec<usize>> = HashMap::new();
+    let mut exits = HashSet::new();
+    let mut pending = Vec::new();
+    for (id, f) in functions.clone() {
+        // As in verify_edges, every reachable loop header has a forward
+        // entry. A backedge (including a self tail jump) adds no new paths.
+        let mut reachable = vec![false; f.ops.len() + 1];
+        reachable[0] = true;
+        for (pc, (_, op)) in f.ops.iter().enumerate() {
+            if !reachable[pc] {
+                continue;
+            }
+            let effects = op.effects();
+            if matches!(op, Op::Return(_))
+                || matches!(policy, ExitPolicy::ValueOrError) && effects.may_fail
+            {
+                exits.insert(id);
+                pending.push(id);
+                break;
+            }
+            match op {
+                Op::Call(None, target, _) | Op::TailView(_, _, target, _) => {
+                    callers.entry(*target).or_default().push(id);
+                }
+                Op::Route(arms) => {
+                    for (_, target) in arms {
+                        callers.entry(*target).or_default().push(id);
+                    }
+                }
+                _ => {}
+            }
+            if effects.flow.falls_through() {
+                reachable[pc + 1] = true;
+            }
+            if let Some(to) = effects.flow.target()
+                && let Some(slot) = reachable.get_mut(to)
+            {
+                *slot = true;
+            }
+        }
+    }
+    while let Some(target) = pending.pop() {
+        if let Some(ids) = callers.remove(&target) {
+            for id in ids {
+                if exits.insert(id) {
+                    pending.push(id);
+                }
+            }
+        }
+    }
+    functions.map(|(id, _)| id).find(|id| !exits.contains(id))
+}
+
+// An export retains only its closed IR graph, never a VM frame, executable
+// address or a reference to a dependency's hot counter. A transitive call
+// still needs the original module for diagnostics, even after inlining.
+pub(super) struct Definition {
+    signature: Signature,
+    pub candidate: Candidate,
+    pub modules: HashMap<usize, usize>,
+}
+
+#[cfg(test)]
 pub(super) fn candidates(body: &[Stmt], abi: Convention) -> Vec<(String, Candidate)> {
+    jit_definitions(body, abi, 0, 0, |_| false, HashMap::new())
+        .into_iter()
+        .map(|(name, definition)| (name, definition.candidate))
+        .collect()
+}
+
+// A rejected callee disqualifies its callers, not unrelated functions, and
+// never becomes a VM callback from RX code. Imports are resolved by their
+// local alias exactly once. Their IR already names globally unique targets.
+pub(super) fn jit_definitions(
+    body: &[Stmt],
+    abi: Convention,
+    module: usize,
+    first: usize,
+    shadows: impl Fn(&str) -> bool,
+    imports: HashMap<&str, &Definition>,
+) -> Vec<(String, Definition)> {
     let mut symbols = HashMap::new();
     for (id, stmt) in body.iter().enumerate() {
         if let S::Function(name, params, result, _) = &stmt.kind
             && !name.starts_with('#')
             // The VM entry ABI carries four arguments and no omission mask.
             && params.len() <= abi.registers.len() && Param::required_count(params) == params.len()
-            && let Ok(sig) = signature(abi, id, params, params.iter().map(|p| &p.ty), Some(result), stmt.pos)
+            && let Ok(sig) = signature(abi, first + id, params, params.iter().map(|p| &p.ty), Some(result), stmt.pos)
             // VM references are not native pool offsets or ELF descriptors.
-            && sig.args.iter().chain([&sig.result]).all(|ty| matches!(ty, Kind::Int | Kind::Bool | Kind::Float))
+            && sig.args.iter().chain([&sig.result]).all(|ty| matches!(ty, Kind::Int | Kind::Long | Kind::Bool | Kind::Float))
         {
             symbols.insert(name.clone(), sig);
         }
     }
+    // Never reinterpret an unsupported module declaration or imported
+    // binding as a numeric conversion in an otherwise eligible function.
+    let shadowed_casts = ["i32", "i64", "f64"]
+        .into_iter()
+        .filter(|&name| {
+            !symbols.contains_key(name)
+                && !imports.contains_key(name)
+                && (shadows(name)
+                    || body
+                        .iter()
+                        .any(|s| s.kind.declared_names().any(|n| n == name)))
+        })
+        .collect::<Vec<_>>();
     let mut lowered = HashMap::new();
+    for import in imports.values() {
+        for (id, function) in &import.candidate.group {
+            lowered
+                .entry(*id)
+                .or_insert_with(|| (import.modules[id], Rc::clone(function)));
+        }
+    }
     for sig in symbols.values() {
-        let stmt = &body[sig.index];
+        let stmt = &body[sig.index - first];
         let S::Function(_, params, _, inner) = &stmt.kind else {
             unreachable!()
         };
         // JIT cannot rule out a non-scalar or imported binding named String.
-        if let Ok(f) = lower(&|n, _| symbols.get(n), sig, params, inner, stmt.pos, None)
+        if let Ok(f) = lower(
+            &|n, _| {
+                symbols
+                    .get(n)
+                    .or_else(|| imports.get(n).map(|def| &def.signature))
+            },
+            sig,
+            params,
+            inner,
+            stmt.pos,
+            None,
+            &shadowed_casts,
+        ) && f.verify_inline_arrays().is_ok()
             && !f
                 .ops
                 .iter()
                 .any(|(_, op)| op.allocates() || matches!(op, Op::Print(_) | Op::Defer { .. }))
         {
-            lowered.insert(sig.index, Rc::new(f));
+            lowered.insert(sig.index, (module, Rc::new(f)));
         }
     }
     body.iter()
@@ -2423,12 +2797,14 @@ pub(super) fn candidates(body: &[Stmt], abi: Convention) -> Vec<(String, Candida
             let S::Function(name, ..) = &stmt.kind else {
                 return None;
             };
-            let sig = symbols.get(name)?;
+            let sig = symbols.remove(name)?;
             let mut group = Vec::new();
+            let mut modules = HashMap::new();
             let mut pending = vec![sig.index];
             let mut seen = HashSet::from([sig.index]);
             while let Some(id) = pending.pop() {
-                let f = lowered.get(&id)?;
+                let (owner, f) = lowered.get(&id)?;
+                modules.insert(id, *owner);
                 for (_, op) in &f.ops {
                     if let Op::Call(_, target, _) = op
                         && seen.insert(*target)
@@ -2441,15 +2817,24 @@ pub(super) fn candidates(body: &[Stmt], abi: Convention) -> Vec<(String, Candida
                 }
                 group.push((id, Rc::clone(f)));
             }
-            if missing_exit(group.iter().map(|(id, f)| (*id, f.as_ref()))).is_some() {
+            if missing_exit(
+                group.iter().map(|(id, f)| (*id, f.as_ref())),
+                ExitPolicy::Value,
+            )
+            .is_some()
+            {
                 return None;
             }
             Some((
                 name.clone(),
-                Candidate {
-                    args: sig.args.clone(),
-                    result: sig.result,
-                    group,
+                Definition {
+                    candidate: Candidate {
+                        args: sig.args.clone(),
+                        result: sig.result,
+                        group,
+                    },
+                    signature: sig,
+                    modules,
                 },
             ))
         })
@@ -2562,6 +2947,7 @@ pub(super) fn program_with_entry<'a>(
             instance.body,
             instance.pos,
             Some((&prepared, instance.module)),
+            &[],
         )
         .map_err(|e| ModuleError::new(source, e))?;
         if sig.layout.is_some() {
@@ -2575,9 +2961,11 @@ pub(super) fn program_with_entry<'a>(
         functions.push(f);
     }
     let mut displays = std::collections::BTreeMap::new();
-    for (f, source) in functions.iter().zip(&sources) {
-        for (pos, op) in &f.ops {
-            records::verify(&prepared, *pos, op).map_err(|e| ModuleError::new(source, e))?;
+    let mut offsets = HashMap::new();
+    for (f, source) in functions.iter_mut().zip(&sources) {
+        for (pos, op) in &mut f.ops {
+            records::verify(&prepared, *pos, op, &mut offsets)
+                .map_err(|e| ModuleError::new(source, e))?;
             if let Op::Record(Slot(_, Kind::Record(id)), values) = op {
                 displays.entry(id.0).or_insert_with(|| {
                     let def = prepared.record_fields(*id).expect("verified record");
@@ -2594,16 +2982,25 @@ pub(super) fn program_with_entry<'a>(
             }
         }
     }
-    if let Some(id) = missing_exit(functions.iter().enumerate().skip(initializers)) {
+    if let Some(id) = missing_exit(
+        functions.iter().enumerate().skip(initializers),
+        ExitPolicy::ValueOrError,
+    ) {
         let pos = functions[id]
             .ops
             .iter()
-            .find(|(_, op)| matches!(op, Op::Call(None, ..) | Op::TailView(..) | Op::Route(_)))
-            .unwrap()
+            .find(|(_, op)| {
+                matches!(
+                    op,
+                    Op::Jump(0) | Op::Call(None, ..) | Op::TailView(..) | Op::Route(_)
+                )
+            })
+            .or_else(|| functions[id].ops.first())
+            .expect("a lowered function has at least one instruction")
             .0;
         return Err(ModuleError::new(
             sources[id],
-            pos.error("JX backend: tail call cycle without a value exit"),
+            pos.error("JX backend: tail call cycle without a value or error exit"),
         ));
     }
     let entry = name

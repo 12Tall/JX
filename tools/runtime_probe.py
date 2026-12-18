@@ -36,6 +36,8 @@ def records(trace):
 
 def check_trace(phase, traces):
     """Read independent strace -ff logs. Never infer ordering across threads."""
+    # Apply the same dependency and publication rules to both CLI spellings.
+    phase = {"default-build": "jx-build", "default-run": "jx-run"}.get(phase, phase)
     counts = Counter()
     successful = set()
     source = reclaimed = False
@@ -141,9 +143,12 @@ def probe(jx, cwd):
     shutil.copyfile(EXAMPLES / "runtime.jx", source)
     report["source_sha256"] = digest(source)
     report["vm"] = trace("vm", [jx, "run", source.name], cwd, OUTPUT)
-    build = [jx, "build", source.name, "--aot=strict"]
+    build = [jx, "build", source.name]
+    report["default-build"] = trace("default-build", [*build, "-o", "default"], cwd, b"")
     report["jx-build"] = trace("jx-build", [*build, "--backend=jx", "-o", "app"], cwd, b"")
-    rust = [*build, "-o", "reference"]
+    if digest(cwd / "default") != digest(cwd / "app"):
+        raise ValueError("default build differs from --backend=jx")
+    rust = [*build, "--backend=rust", "-o", "reference"]
     refused, _ = run(rust, cwd)
     if (refused.returncode != 1 or refused.stdout or b"cannot launch rustc" not in refused.stderr
             or (cwd / "reference").exists()):
@@ -153,7 +158,7 @@ def probe(jx, cwd):
     if compiled.returncode or compiled.stdout or compiled.stderr:
         raise ValueError(f"strict Rust build failed: {compiled.stderr[:256]!r}")
     source.unlink()
-    for phase, name in (("jx-run", "app"), ("rust-run", "reference")):
+    for phase, name in (("default-run", "default"), ("jx-run", "app"), ("rust-run", "reference")):
         exe = cwd / name
         if not check_elf(exe):
             raise ValueError(f"{phase}: unexpected ELF headers")
@@ -177,7 +182,7 @@ def main():
             out.write("\n")
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         parser.exit(1, f"runtime probe failed: {error}\n")
-    print("matched VM, JIT, JX build, independent ELF and Rust AOT")
+    print("matched VM, JIT, default and explicit JX builds, independent ELFs and Rust AOT")
 
 
 if __name__ == "__main__":

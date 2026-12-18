@@ -1,6 +1,6 @@
-//! x86-64. Slots without a register or immediate keep a 4-byte stack home.
+//! x86-64. Scalar stack homes hold 4 bytes, or 8 for f64 and i64.
 //! SysV integer arguments; RAX contains a low 32-bit result or an error index
-//! in its high half. F64 uses RDX for the full payload on success. Only
+//! in its high half. Wide values use RDX for the full payload on success. Only
 //! caller-saved registers and a saved RBP are used by JIT. An ELF with
 //! owned records or dynamic text also reserves R12 for its private free list.
 use super::abi::Convention;
@@ -19,6 +19,7 @@ mod inline;
 mod kernel;
 mod layout;
 mod mailbox;
+mod object;
 mod resource;
 mod runtime;
 pub(super) use runtime::Runtime;
@@ -30,13 +31,16 @@ mod worker;
 pub(super) use layout::Frame;
 use layout::Home;
 
+// Sign, 19 digits, one separator, rounded to the stack alignment.
+const INTEGER_BUFFER: u8 = 32;
+
 // The VM entry matches the first four SysV integer registers. R8 and R9
 // carry arena bounds. Only internal ELF calls can also use R10/R11 and
 // the transfer area. Neither convention describes an external C function.
 pub(super) const INTERNAL: Convention = Convention {
     registers: &[7, 6, 2, 1, 10, 11],
     volatile_locals: &[8, 9, 10, 11],
-    frame_limit: super::MAX_STRIDE as u32,
+    frame_limit: super::STANDALONE_FRAME_LIMIT,
     float_alignment: 4,
     transfer_width: 8,
     transfer_limit: i32::MAX as u32,
@@ -65,22 +69,27 @@ fn comparison(op: &str) -> Option<u8> {
 pub(super) struct Code {
     pub bytes: Vec<u8>,
     pub errors: Vec<(Pos, std::borrow::Cow<'static, str>)>,
-    error_functions: Vec<usize>,
+    pub(super) error_functions: Vec<usize>,
     homes: Vec<Home>,
     arena: bool,
     stride: i32,
     arena_bytes: usize,
+    arena_span: usize,
+    variable_frames: bool,
+    frame_bytes: HashMap<usize, i32>,
     calls: Vec<(usize, usize)>,
     prints: Vec<usize>,
     decimal_calls: Vec<usize>,
     text_prints: Vec<usize>,
     record_prints: Vec<usize>,
+    box_kinds: Vec<Kind>,
     comparisons: Vec<usize>,
     stdout_writes: Vec<usize>,
     pool: text::Pool,
     array_literals: Vec<(usize, Vec<u32>)>,
     text: text_heap::Heap,
     pub(super) arrays: usize,
+    pub(super) addressed_arrays: usize,
     windows: Option<windows::Links>,
     arg_buffer: Option<(u32, u32)>,
     string_sink: Option<u32>,
@@ -147,7 +156,7 @@ impl Code {
         }
     }
     // REX.R selects R8D..R11D in the ModRM reg field. No scratch
-    // register is needed, so RAX and the f64 return in RDX stay intact.
+    // register is needed, so RAX and the wide return in RDX stay intact.
     fn transfer_locals(&mut self, saves: &[layout::Spill], pc: usize, dst: Slot, opcode: u8) {
         for spill in saves {
             if spill.live_across(pc, dst) {
@@ -234,7 +243,15 @@ impl Code {
         true
     }
     fn arithmetic(&mut self, op: &str, pos: Pos) -> Result<(), String> {
-        // EAX = left, ECX = right. EDX is scratch for signed division.
+        self.integer_binary(op, pos, Kind::Int)
+    }
+    fn integer_binary(&mut self, op: &str, pos: Pos, kind: Kind) -> Result<(), String> {
+        // RAX = left, RCX = right. RDX is scratch for signed division.
+        // REX.W applies to the instruction immediately following it.
+        let long = kind == Kind::Long;
+        if long {
+            self.emit(&[0x48]);
+        }
         match op {
             "+" | "-" | "*" => {
                 match op {
@@ -242,7 +259,11 @@ impl Code {
                     "-" => self.emit(&[0x29, 0xc8]),
                     _ => self.emit(&[0x0f, 0xaf, 0xc1]),
                 }
-                self.guard(0x71, pos, "i32 overflow"); // jno
+                self.guard(
+                    0x71,
+                    pos,
+                    if long { "i64 overflow" } else { "i32 overflow" },
+                ); // jno
             }
             "#range_index" => {
                 self.emit(&[0x29, 0xc8]);
@@ -252,15 +273,34 @@ impl Code {
             "|" => self.emit(&[0x09, 0xc8]),
             "^" => self.emit(&[0x31, 0xc8]),
             "<<" | ">>" | ">>>" => {
-                // Reject negative counts too, before the CPU masks CL to five bits.
-                self.emit(&[0x83, 0xf9, 32]); // cmp ecx,32
-                self.guard(0x72, pos, "shift count must be in 0..31"); // jb
+                // Reject negative counts too, before the CPU masks CL.
+                self.emit(&[0x83, 0xf9, if long { 64 } else { 32 }]);
+                self.guard(
+                    0x72,
+                    pos,
+                    if long {
+                        "shift count must be in 0..63"
+                    } else {
+                        "shift count must be in 0..31"
+                    },
+                ); // jb
                 let shift = match op {
                     "<<" => 0xe0,
                     ">>" => 0xf8,
                     _ => 0xe8,
                 };
+                if long {
+                    self.emit(&[0x48]);
+                }
                 self.emit(&[0xd3, shift]);
+            }
+            "%" if long => {
+                self.emit(&[0x85, 0xc9]); // test rcx,rcx
+                self.guard(0x75, pos, "remainder by zero");
+                // i64::MIN % -1 is zero. Skip IDIV for every -1 divisor.
+                self.emit(&[0x31, 0xd2, 0x48, 0x83, 0xf9, 0xff]); // xor edx,edx; cmp rcx,-1
+                self.emit(&[0x74, 5, 0x48, 0x99, 0x48, 0xf7, 0xf9]); // je done; cqo; idiv rcx
+                self.emit(&[0x48, 0x89, 0xd0]); // mov rax,rdx
             }
             "%" => {
                 // Neither hardware division exception may escape the JX frame.
@@ -272,6 +312,13 @@ impl Code {
                 self.guard(0x75, pos, "i32 overflow");
                 self.here(safe)?;
                 self.emit(&[0x99, 0xf7, 0xf9, 0x89, 0xd0]); // cdq; idiv ecx; mov eax,edx
+            }
+            "min" | "max" => {
+                self.emit(&[0x39, 0xc8]); // cmp rax,rcx
+                if long {
+                    self.emit(&[0x48]);
+                }
+                self.emit(&[0x0f, if op == "min" { 0x4f } else { 0x4c }, 0xc1]);
             }
             _ => {
                 let cc = comparison(op).ok_or("invalid scalar comparison")?;
@@ -318,10 +365,45 @@ impl Code {
         }
         Ok(())
     }
-    fn check_depth(&mut self, pos: Pos) {
-        if self.arena {
+    fn check_depth(&mut self, pos: Pos, callee: Option<usize>) {
+        if !self.arena {
+            return;
+        }
+        if self.variable_frames {
+            self.emit(&[0x41, 0x81, 0x38]); // cmp dword [r8],MAX_DEPTH
+            self.emit(&(super::MAX_DEPTH as u32).to_le_bytes());
+            self.guard(0x72, pos, "call depth exceeded");
+            if let Some(target) = callee {
+                let bytes = self.frame_bytes[&target];
+                self.emit(&[0x48, 0x8d, 0x85]); // lea rax,[rbp+callee frame]
+                self.emit(&bytes.to_le_bytes());
+                self.emit(&[0x4c, 0x39, 0xc0]); // cmp rax,r8
+                self.guard(0x76, pos, "call depth exceeded");
+            }
+        } else {
             self.emit(&[0x4c, 0x39, 0xc5]); // cmp rbp,r8
             self.guard(0x72, pos, "call depth exceeded");
+        }
+    }
+    fn check_tail_space(&mut self, pos: Pos, current: usize, target: usize) {
+        if !self.variable_frames {
+            return;
+        }
+        let current = current.next_multiple_of(16) as i32;
+        let target = self.frame_bytes[&target];
+        self.emit(&[0x48, 0x8d, 0x85]); // lea rax,[rbp-current+target]
+        self.emit(&(target - current).to_le_bytes());
+        self.emit(&[0x4c, 0x39, 0xc0]); // cmp rax,r8
+        self.guard(0x76, pos, "call depth exceeded");
+    }
+    fn enter_call(&mut self) {
+        if self.arena && self.variable_frames {
+            self.emit(&[0x41, 0xff, 0x00]); // inc dword [r8]
+        }
+    }
+    fn leave_call(&mut self) {
+        if self.arena && self.variable_frames {
+            self.emit(&[0x41, 0xff, 0x08]); // dec dword [r8]
         }
     }
     // A module cell owns its current value for the lifetime of the program.
@@ -382,8 +464,13 @@ impl Code {
         if self.arena {
             // R8 = exclusive data limit, R9 = incoming frame base. No
             // dynamic stack allocation: host stack cost is 16 bytes/call.
-            self.emit(&[0x49, 0x8d, 0xa9]); // lea rbp,[r9 + stride]
-            self.emit(&self.stride.to_le_bytes());
+            let bytes = if self.variable_frames {
+                frame.bytes.next_multiple_of(16) as i32
+            } else {
+                self.stride
+            };
+            self.emit(&[0x49, 0x8d, 0xa9]); // lea rbp,[r9 + frame bytes]
+            self.emit(&bytes.to_le_bytes());
         } else {
             self.emit(&[0x48, 0x89, 0xe5, 0x48, 0x81, 0xec]);
             self.emit(&(frame.bytes.next_multiple_of(16) as u32).to_le_bytes());
@@ -429,26 +516,50 @@ impl Code {
                     }
                     self.emit(&[0xb8]);
                     self.emit(&n.to_le_bytes());
-                    self.save(0, *dst);
+                    self.save_result(op);
                 }
                 Op::Float(dst, n) => {
                     self.emit(&[0x48, 0xb8]);
                     self.emit(&n.to_le_bytes());
                     self.save(0, *dst);
                 }
+                Op::Long(dst, n) => {
+                    self.emit(&[0x48, 0xb8]);
+                    self.emit(&n.to_le_bytes());
+                    self.save(0, *dst);
+                }
+                Op::Cast(dst, src) => {
+                    self.load(0, *src);
+                    match (src.1, dst.1) {
+                        (Kind::Int, Kind::Long) => self.emit(&[0x48, 0x63, 0xc0]), // movsxd rax,eax
+                        (Kind::Long, Kind::Int) => {
+                            self.emit(&[0x48, 0x63, 0xc8, 0x48, 0x39, 0xc8]); // movsxd rcx,eax; cmp rax,rcx
+                            self.guard(0x74, *pos, "expected an in-range i32 integer");
+                        }
+                        (Kind::Long, Kind::Float) => self.widen(0, Kind::Long),
+                        (Kind::Float, Kind::Long) => self.narrow(*pos, Kind::Long),
+                        _ => return Err("invalid IR i64 conversion".into()),
+                    }
+                    self.save(0, *dst);
+                }
                 Op::Narrow(dst, src) => {
                     self.load(0, *src);
-                    self.narrow(*pos);
+                    self.narrow(*pos, dst.1);
                     self.save(0, *dst);
                 }
                 Op::Widen(dst, src) => {
                     self.load(0, *src);
-                    self.widen(0);
+                    self.widen(0, src.1);
                     self.save(0, *dst);
                 }
                 Op::Negate(dst, src) => {
                     self.load(0, *src);
-                    self.emit(&[0x48, 0x0f, 0xba, 0xf8, 63]); // btc rax,63 (preserve signed zero)
+                    if src.1 == Kind::Long {
+                        self.emit(&[0x48, 0xf7, 0xd8]); // neg rax
+                        self.guard(0x71, *pos, "i64 overflow");
+                    } else {
+                        self.emit(&[0x48, 0x0f, 0xba, 0xf8, 63]); // btc rax,63 (preserve signed zero)
+                    }
                     self.save(0, *dst);
                 }
                 Op::Text(_, text) => {
@@ -468,7 +579,7 @@ impl Code {
                 Op::Length(dst, src) => self.array_length(*dst, *src),
                 Op::Global(dst, id, name) => {
                     self.global(*id, dst.1, Some(name), *pos)?;
-                    if dst.1 == Kind::Float {
+                    if dst.1.wide() {
                         self.emit(&[0x48]);
                     }
                     self.emit(&[0x8b, 0x07]);
@@ -485,40 +596,51 @@ impl Code {
                         self.emit(&[0x87, 0x07]);
                         self.release_text();
                     } else {
-                        if value.1 == Kind::Float {
+                        if value.1.wide() {
                             self.emit(&[0x48]);
                         }
                         self.emit(&[0x89, 0x07]);
                     }
                 }
                 Op::Route(_) => return Err("invalid mixed IR route".into()),
+                Op::Object(dst) => self.new_object(*dst, *pos),
+                Op::BoxValue(dst, value) => self.box_value(*dst, *value, *pos)?,
+                Op::Unbox(dst, value) => self.unbox(*dst, *value, *pos)?,
+                Op::Is(dst, value, ty) => self.is_kind(*dst, *value, *ty)?,
+                Op::Get(dst, base, key) => self.object_get(*dst, *base, key)?,
+                Op::Set(base, key, value) => self.object_set(*base, key, *value, *pos)?,
                 Op::Record(dst, values) => {
                     let Kind::Record(id) = dst.1 else {
                         return Err("invalid IR record".into());
                     };
                     self.emit(&[0xb9]);
-                    self.emit(&(8 + 4 * values.len() as u32).to_le_bytes());
+                    let bytes: u32 = values.iter().map(|v| if v.1.wide() { 8 } else { 4 }).sum();
+                    self.emit(&(8 + bytes).to_le_bytes());
                     self.alloc_text();
                     self.emit(&[0x85, 0xc0]);
                     self.guard(0x75, *pos, "record allocation failed");
                     self.emit(&[0xc7, 0x40, 8]);
                     let tag = !(i32::try_from(id.0).map_err(|_| "invalid record layout")? as u32);
-                    if tag <= mailbox::TICKET {
+                    if tag <= object::LAST_BOX {
                         return Err("invalid record layout".into());
                     }
                     self.emit(&tag.to_le_bytes());
                     self.emit(&[0x48, 0xc7, 0x40, 12, 0, 0, 0, 0]); // graph links
                     self.emit(&[0x89, 0xc2]); // edx = parent
                     let mut children = Vec::new();
-                    for (i, value) in values.iter().enumerate() {
-                        let offset = 20 + 4 * i as u32;
+                    let mut offset = 20u32;
+                    for value in values {
                         self.load(0, *value);
                         if value.1.managed() {
                             self.retain_text();
                             children.push(offset);
                         }
-                        self.emit(&[0x89, 0x82]); // [rdx + offset] = eax
+                        if value.1.wide() {
+                            self.emit(&[0x48]);
+                        }
+                        self.emit(&[0x89, 0x82]);
                         self.emit(&offset.to_le_bytes());
+                        offset += if value.1.wide() { 8 } else { 4 };
                     }
                     if !children.is_empty() {
                         self.text.children.insert(tag, children);
@@ -526,9 +648,13 @@ impl Code {
                     self.emit(&[0x89, 0xd0, 0xf7, 0xd8]); // tag the low address
                     self.save_result(op);
                 }
-                Op::Field(_, base, i) => {
+                Op::Field(dst, base, i) => {
                     self.load(0, *base);
-                    self.emit(&[0xf7, 0xd8, 0x8b, 0x80]); // eax = [untag(base) + offset]
+                    self.emit(&[0xf7, 0xd8]);
+                    if dst.1.wide() {
+                        self.emit(&[0x48]);
+                    }
+                    self.emit(&[0x8b, 0x80]);
                     self.emit(&(20 + 4 * *i as u32).to_le_bytes());
                     self.save_result(op);
                 }
@@ -545,7 +671,11 @@ impl Code {
                     if managed {
                         self.retain_text();
                     }
-                    self.emit(&[0xf7, 0xda, if managed { 0x87 } else { 0x89 }, 0x82]);
+                    self.emit(&[0xf7, 0xda]);
+                    if value.1.wide() {
+                        self.emit(&[0x48]);
+                    }
+                    self.emit(&[if managed { 0x87 } else { 0x89 }, 0x82]);
                     self.emit(&(20 + 4 * *i as u32).to_le_bytes());
                     if managed {
                         self.release_text();
@@ -568,7 +698,11 @@ impl Code {
                     self.array_index(*base, *index, *pos);
                     self.save_result(op);
                 }
-                Op::Store(base, index, value) => self.array_store(*base, *index, *value, *pos),
+                Op::ConstrainArray(base) => self.constrain_array(*base)?,
+                Op::CheckStore(base, index, value) => {
+                    self.check_store(*base, *index, *value, *pos)?
+                }
+                Op::Store(base, index, value) => self.array_store(*base, *index, *value, *pos)?,
                 Op::Push(dst, base, value) => self.array_push(*dst, *base, *value, *pos)?,
                 Op::Pop(_, base) => {
                     self.array_pop(*base, *pos);
@@ -577,6 +711,9 @@ impl Code {
                 Op::View(_, arg) | Op::Copy(_, arg) => {
                     self.load(0, *arg);
                     self.save_result(op);
+                }
+                Op::Binary(dst, op, a, b) if a.1 == Kind::Variant => {
+                    self.variant_equal(*dst, *a, *b, *op == "!=", *pos)?;
                 }
                 Op::Binary(dst, op, a, b) if a.1 == Kind::Text && self.text.managed => {
                     self.text_binary(*dst, op, *a, *b, *pos)?;
@@ -598,7 +735,7 @@ impl Code {
                     } else if matches!(self.homes[dst.0], Home::Flags(_)) {
                         self.emit(&[0x39, 0xc8]); // cmp eax,ecx
                     } else {
-                        self.arithmetic(op, *pos)?;
+                        self.integer_binary(op, *pos, l.1)?;
                         self.save(0, *dst);
                     }
                 }
@@ -623,14 +760,14 @@ impl Code {
                         .resize(self.errors.len(), self.workers.function);
                     self.workers.function = module.unwrap_or(definition);
                 }
-                Op::CheckDepth => self.check_depth(*pos),
+                Op::CheckDepth => self.check_depth(*pos, None),
                 Op::Call(_, callee, args) | Op::TailView(_, _, callee, args) => {
                     let dst = match op {
                         Op::Call(dst, ..) => dst,
                         _ => &None,
                     };
                     if let Some(dst) = dst {
-                        self.check_depth(*pos);
+                        self.check_depth(*pos, Some(*callee));
                         // Preserve the original depth failure even when the
                         // callee needs neither a new frame nor argument moves.
                         if let Some(leaf) = leaves.get(callee) {
@@ -641,6 +778,7 @@ impl Code {
                         self.transfer_locals(&frame.spills, index + 1, *dst, 0x89);
                         self.ordinary_args(args)?;
                     } else {
+                        self.check_tail_space(*pos, frame.bytes, *callee);
                         self.retain_args(args);
                         // Keep arguments live while dropping the old frame, then
                         // reload their still-intact slots into incoming registers.
@@ -651,8 +789,13 @@ impl Code {
                         if !self.arena {
                             return Err("tail transfer without frame arena".into());
                         }
-                        self.emit(&[0x4c, 0x8d, 0x8d]); // lea r9,[rbp - stride]
-                        self.emit(&(-self.stride).to_le_bytes());
+                        let bytes = if self.variable_frames {
+                            frame.bytes.next_multiple_of(16) as i32
+                        } else {
+                            self.stride
+                        };
+                        self.emit(&[0x4c, 0x8d, 0x8d]); // lea r9,[rbp - frame bytes]
+                        self.emit(&(-bytes).to_le_bytes());
                         self.emit(&[0x5d]); // restore caller RBP, retain return address
                         let at = self.offset(&[0xe9]);
                         self.calls.push((at, *callee));
@@ -661,18 +804,20 @@ impl Code {
                     if self.arena {
                         self.emit(&[0x49, 0x89, 0xe9]); // mov r9,rbp
                     }
+                    self.enter_call();
                     let at = self.offset(&[0xe8]);
                     self.calls.push((at, *callee));
+                    self.leave_call();
                     self.propagate();
                     self.transfer_locals(&frame.spills, index + 1, *dst, 0x8b);
-                    if dst.1 == Kind::Float {
+                    if dst.1.wide() {
                         self.save(2, *dst);
                     } else {
                         self.save_result(op);
                     }
                 }
                 Op::Return(src) => {
-                    if src.1 == Kind::Float {
+                    if src.1.wide() {
                         self.load(2, *src);
                         self.emit(&[0x31, 0xc0]);
                     } else {
@@ -724,6 +869,15 @@ impl Code {
         if targets.len() != frames.len() {
             return Err("inconsistent function layouts".into());
         }
+        self.frame_bytes = functions
+            .clone()
+            .zip(&frames)
+            .map(|((id, _), frame)| {
+                i32::try_from(frame.bytes.next_multiple_of(16))
+                    .map(|bytes| (id, bytes))
+                    .map_err(|_| "JX backend: frame displacement overflow")
+            })
+            .collect::<Result<_, _>>()?;
         // Only standalone programs have staged arrays and dense function
         // ids. Build edges while checking every linked call, including
         // dispatch, tail transfers and deferred calls.
@@ -826,16 +980,17 @@ impl Code {
         Ok(code)
     }
     fn print_int(&mut self) -> Result<(), String> {
-        // Build decimal digits backwards in a local 16-byte buffer so calling
+        // Build decimal digits backwards in a local buffer so calling
         // stdout_write never clobbers the digits.
-        self.emit(&[0x48, 0x83, 0xec, 16]); // sub rsp,16
-        self.emit(&[0x40, 0x88, 0x74, 0x24, 15]); // mov [rsp+15],sil (separator)
-        self.emit(&[0x48, 0x8d, 0x74, 0x24, 15]); // lea rsi,[rsp+15]
+        let sep = INTEGER_BUFFER - 1;
+        self.emit(&[0x48, 0x83, 0xec, INTEGER_BUFFER]);
+        self.emit(&[0x40, 0x88, 0x74, 0x24, sep]); // mov [rsp+sep],sil
+        self.emit(&[0x48, 0x8d, 0x74, 0x24, sep]); // lea rsi,[rsp+sep]
         self.decimal_digits()?;
-        self.emit(&[0x48, 0x8d, 0x54, 0x24, 16, 0x48, 0x29, 0xf2]); // rdx=(rsp+16)-rsi
-        self.emit(&[0x80, 0x7c, 0x24, 15, 0, 0x75, 3, 0x48, 0xff, 0xca]); // omit NUL separator
+        self.emit(&[0x48, 0x8d, 0x54, 0x24, INTEGER_BUFFER, 0x48, 0x29, 0xf2]); // rdx=end-rsi
+        self.emit(&[0x80, 0x7c, 0x24, sep, 0, 0x75, 3, 0x48, 0xff, 0xca]); // omit NUL separator
         self.call_stdout_write();
-        self.emit(&[0x48, 0x83, 0xc4, 16, 0xc3]); // add rsp,16; ret
+        self.emit(&[0x48, 0x83, 0xc4, INTEGER_BUFFER, 0xc3]);
         Ok(())
     }
     pub(super) fn call_stdout_write(&mut self) {
@@ -895,14 +1050,17 @@ impl Code {
         Ok(())
     }
     fn decimal_digits(&mut self) -> Result<(), String> {
-        self.emit(&[0x89, 0xf8, 0x85, 0xff, 0x79, 2, 0xf7, 0xd8]); // eax=abs(edi)
+        // Negating i64::MIN gives its exact unsigned magnitude for DIV.
+        self.emit(&[
+            0x48, 0x89, 0xf8, 0x48, 0x85, 0xff, 0x79, 3, 0x48, 0xf7, 0xd8,
+        ]);
         self.emit(&[0xb9, 10, 0, 0, 0]);
         let digit = self.bytes.len();
-        self.emit(&[0x31, 0xd2, 0xf7, 0xf1, 0x80, 0xc2, 48]); // xor edx,edx; div ecx; add dl,'0'
-        self.emit(&[0x48, 0xff, 0xce, 0x88, 0x16, 0x85, 0xc0]);
+        self.emit(&[0x31, 0xd2, 0x48, 0xf7, 0xf1, 0x80, 0xc2, 48]); // xor edx,edx; div rcx; add dl,'0'
+        self.emit(&[0x48, 0xff, 0xce, 0x88, 0x16, 0x48, 0x85, 0xc0]);
         let again = self.offset(&[0x0f, 0x85]);
         self.patch(again, digit)?;
-        self.emit(&[0x85, 0xff, 0x79, 6, 0x48, 0xff, 0xce, 0xc6, 0x06, 45]); // negative sign
+        self.emit(&[0x48, 0x85, 0xff, 0x79, 6, 0x48, 0xff, 0xce, 0xc6, 0x06, 45]); // negative sign
         Ok(())
     }
     // EAX retains either the positive final write count or Linux -errno.
@@ -941,8 +1099,9 @@ impl Code {
             windows: runtime.windows.then(windows::Links::default),
             arena: area.enabled,
             arena_base: area.base,
-            stride: area.stride,
             arena_bytes: area.arena_bytes,
+            arena_span: area.arena_span,
+            variable_frames: true,
             array_base: area.cells,
             ..Self::default()
         };

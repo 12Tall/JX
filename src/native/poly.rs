@@ -106,10 +106,10 @@ impl Definitions {
                     let mut params = vec![bound(id)];
                     let mut names = vec!["#this".into()];
                     for p in &m.params {
-                        params.push(resolve_type(symbols, &p.ty, p.pos)?);
+                        params.push(self.scalar_annotation(symbols, &p.ty, p.pos)?);
                         names.push(p.name.clone());
                     }
-                    let result = resolve_type(symbols, &m.result, m.pos)?;
+                    let result = self.scalar_annotation(symbols, &m.result, m.pos)?;
                     let slot = self.contracts.len();
                     self.interface_methods.insert((id, m.name.clone()), slot);
                     self.contracts.push(Contract {
@@ -250,6 +250,15 @@ impl Definitions {
         if a == b {
             return Some(a.clone());
         }
+        if matches!((a, b), (Type::I32, Type::I64) | (Type::I64, Type::I32)) {
+            return Some(Type::I64);
+        }
+        if matches!(
+            (a, b),
+            (Type::I32, Type::Number) | (Type::Number, Type::I32)
+        ) {
+            return Some(Type::Number);
+        }
         let (&Type::Struct(a), &Type::Struct(b)) = (a, b) else {
             return None;
         };
@@ -297,6 +306,10 @@ impl Definitions {
 
     pub(super) fn accepts(&self, actual: &Type, expected: &Type) -> bool {
         actual == expected
+            || matches!(
+                (actual, expected),
+                (Type::I32, Type::I64 | Type::Number) | (Type::Number, Type::I32)
+            )
             || matches!((actual, bound_id(expected)), (Type::Struct(id), Some(to)) if self.nominal_subtype(layout(*id), to))
     }
 
@@ -311,6 +324,14 @@ impl Definitions {
             return Ok(text);
         }
         if self.accepts(actual, expected) {
+            match (actual, expected) {
+                (Type::I32, Type::I64) => return Ok(format!("i64::from({text})")),
+                (Type::I32, Type::Number) => return Ok(format!("f64::from({text})")),
+                (Type::Number, Type::I32) => {
+                    return Ok(format!("f64_to_i32({text}, {:?})", pos.to_string()));
+                }
+                _ => {}
+            }
             if bound_id(actual).is_none()
                 && let Type::Struct(id) = actual
             {
@@ -318,8 +339,16 @@ impl Definitions {
             }
             return Ok(text); // Upcasting an already tagged value needs no work.
         }
-        require(actual, expected, pos)?;
-        Ok(text)
+        let message = match (actual, expected) {
+            (Type::I64, Type::I32) => "expected an in-range i32 integer",
+            (Type::Number, Type::I64) => "expected an in-range i64 integer",
+            (Type::I64, Type::Number) => "i64 and f64 require an explicit conversion",
+            _ => {
+                require(actual, expected, pos)?;
+                return Ok(text);
+            }
+        };
+        Err(pos.error(message))
     }
 
     pub(super) fn emit_poly(&self, code: &mut String) {

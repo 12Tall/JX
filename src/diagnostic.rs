@@ -29,6 +29,15 @@ pub(crate) fn classify(message: &str) -> (&'static str, Option<&'static str>) {
         "shift count must be in 0..31" => ("JX1003", "Use a shift count from 0 through 31."),
         "index out of bounds" => ("JX1004", "Check that 0 <= index < length at this access."),
         "call depth exceeded" => ("JX1005", "Check the recursion base case or use a loop."),
+        "i64 overflow" => (
+            "JX1006",
+            "Check the operands and intermediate results against the signed 64-bit range.",
+        ),
+        "shift count must be in 0..63" => ("JX1007", "Use a shift count from 0 through 63."),
+        "expected an in-range i64 integer" => (
+            "JX1008",
+            "Use an integer-valued finite number within the signed 64-bit range.",
+        ),
         "unsupported JX backend operator '/'" => (
             "JX2001",
             "Division returns a floating-point value. Run this source with the VM.",

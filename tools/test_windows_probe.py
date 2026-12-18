@@ -51,6 +51,15 @@ class WindowsProbeTests(unittest.TestCase):
     def save(self):
         (self.root / 'manifest.json').write_text(json.dumps(self.manifest), encoding='utf-8')
 
+    def test_variable_frame_cases_are_in_the_native_bundle(self):
+        cases = {case.name: case for case in probe.cases()}
+        self.assertEqual(len(probe.PROGRAMS), 19)
+        self.assertIn('a16384:i32', cases['large_frame'].source)
+        self.assertEqual(cases['large_frame'].stdout, b'42\n')
+        self.assertIn('print(big(1023,', cases['mixed_frames'].source)
+        self.assertIn('print(big(1024,', cases['mixed_frames'].source)
+        self.assertIn(b'call depth exceeded', cases['mixed_frames'].stderr)
+
     @patch('windows_probe.subprocess.run')
     def test_verifies_all_hashes_and_case_names_before_running(self, run):
         with self.assertRaisesRegex(ValueError, 'missing C ABI'):
@@ -78,7 +87,7 @@ class WindowsProbeTests(unittest.TestCase):
             status, out, err = 1, b'ok\n', b'error\n'
             report = probe.verify(self.root, self.wine)
             self.assertEqual(report['runner']['mode'], 'wine')
-            self.assertEqual(report['counts'], {'match': 17})
+            self.assertEqual(report['counts'], {'match': 19})
             for status, out, err in [(0, b'ok\n', b'error\n'), (1, b'ok\r\n', b'error\n'),
                                      (1, b'ok\n', b'')]:
                 with self.assertRaises(ValueError):

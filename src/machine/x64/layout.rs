@@ -60,6 +60,9 @@ impl Frame {
 
     fn plan(f: &Function, arena: bool, mode: Mode) -> Result<Self, String> {
         let incoming = f.verify_for(mode.convention())?;
+        if mode == Mode::Jit {
+            f.verify_inline_arrays()?;
+        }
         let analysis = liveness::analyze(f);
         cfg::verify_intervals(f, &analysis.uses)?;
         let homes = select(f, &analysis, arena);
@@ -80,13 +83,39 @@ impl Frame {
         mode: Mode,
     ) -> Result<u32, String> {
         let mut bytes = 0u32;
+        // The JIT verifier excludes pushes on backedges and escaping
+        // handles. Charge every push to every dynamic array, even across
+        // branches or aliases, so mutation never needs a runtime allocator.
+        let pushes = if mode == Mode::Jit {
+            f.ops
+                .iter()
+                .filter(|(_, op)| matches!(op, Op::Push(..)))
+                .count()
+        } else {
+            0
+        };
         for (_, op) in &f.ops {
             let Op::Fixed(dst, values) = op else { continue };
             if mode != Mode::Jit || uses[dst.0].writes != 1 {
                 return Err("JX backend: invalid inline array definition".into());
             }
-            let words =
-                u16::try_from(values.len().max(1)).map_err(|_| "JIT inline array too large")?;
+            let words = if dst.1.element() == Some(Kind::Float) {
+                // One shared length word, then two words per f64 payload.
+                let extra = if dst.1.fixed_len().is_none() {
+                    pushes
+                } else {
+                    0
+                };
+                values
+                    .len()
+                    .checked_add(extra)
+                    .and_then(|n| n.checked_mul(2))
+                    .and_then(|n| n.checked_add(1))
+                    .ok_or("JIT inline array too large")?
+            } else {
+                values.len().max(1)
+            };
+            let words = u16::try_from(words).map_err(|_| "JIT inline array too large")?;
             let first = bytes / 4 + 1;
             bytes = bytes
                 .checked_add(u32::from(words) * 4)
@@ -190,7 +219,7 @@ impl Frame {
                     Mode::Standalone => "JX backend: frame exceeds standalone arena limit",
                     Mode::Jit => "JX backend: frame exceeds JIT arena limit",
                 })?;
-                if kind == Kind::Float {
+                if kind.wide() {
                     Home::Double(-(bytes as i32))
                 } else {
                     Home::Stack(-(bytes as i32))
@@ -251,9 +280,9 @@ fn select(f: &Function, analysis: &liveness::Analysis, arena: bool) -> Vec<Home>
         let Op::Binary(dst, op, left, _) = &pair[0].1 else {
             continue;
         };
-        // UCOMISD flags encode unordered as well; never forward them as
-        // the condition codes of an integer comparison.
-        if matches!(left.1, Kind::Float | Kind::Text) {
+        // EAX forwarding is for 32-bit scalars only. Float flags also
+        // encode unordered and cannot use integer condition codes.
+        if left.1.wide() || matches!(left.1, Kind::Text | Kind::Variant) {
             continue;
         }
         let u = &uses[dst.0];
@@ -276,9 +305,7 @@ fn select(f: &Function, analysis: &liveness::Analysis, arena: bool) -> Vec<Home>
         // Prefer frequently referenced bindings. EAX, ECX and EDX are reserved
         // for instruction selection; no incoming SysV argument uses R8 or R9.
         let mut slots: Vec<_> = (0..uses.len())
-            .filter(|&i| {
-                homes[i] == Home::Unassigned && f.slots[i] != Kind::Float && uses[i].reads != 0
-            })
+            .filter(|&i| homes[i] == Home::Unassigned && !f.slots[i].wide() && uses[i].reads != 0)
             .collect();
         slots.sort_unstable_by_key(|&i| (std::cmp::Reverse(uses[i].reads + uses[i].writes), i));
         for (reg, i) in calls::registers(INTERNAL, arena, f.params).zip(slots) {
@@ -432,7 +459,7 @@ mod tests {
     #[test]
     fn physical_budget_counts_live_bytes_and_keeps_float_payloads_wide() {
         let p = Pos { line: 1, col: 1 };
-        let limit = crate::machine::MAX_STRIDE as usize / 8;
+        let standalone_wide = 8193;
         let make = |n, overlap| {
             let mut f = Function {
                 slots: vec![Kind::Float; n],
@@ -456,18 +483,14 @@ mod tests {
             jit_limit * 8
         );
         assert!(Frame::jit(&make(jit_limit + 1, true), true).is_err());
-        let frame = Frame::standalone(&make(limit * 3, false), false).unwrap();
+        let frame = Frame::standalone(&make(standalone_wide * 3, false), false).unwrap();
         assert_eq!(frame.bytes, 8);
         assert!(frame.homes.iter().all(|h| *h == Home::Double(-8)));
         assert_eq!(
-            Frame::standalone(&make(limit, true), true).unwrap().bytes,
-            limit * 8
-        );
-        assert_eq!(
-            Frame::standalone(&make(limit + 1, true), true)
-                .err()
-                .as_deref(),
-            Some("JX backend: frame exceeds standalone arena limit")
+            Frame::standalone(&make(standalone_wide, true), true)
+                .unwrap()
+                .bytes,
+            standalone_wide * 8
         );
     }
 

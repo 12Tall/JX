@@ -61,7 +61,7 @@ def benchmark(runs, threshold):
         }
         builds = {
             'elf': [JX, 'build', SOURCE, '--backend=jx', '-o', outputs['elf']],
-            'rust': [JX, 'build', SOURCE, '--aot=strict', '-o', outputs['rust']],
+            'rust': [JX, 'build', SOURCE, '--backend=rust', '-o', outputs['rust']],
             'c': [cc, '-std=c11', '-O2', EXAMPLES / 'c/scalar_control.c', '-o', outputs['c']],
         }
         try:

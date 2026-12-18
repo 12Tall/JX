@@ -56,13 +56,15 @@ impl<'a> Lower<'a> {
         }
         let mark = self.pending;
         let expected = kind(g.ty, pos)?;
-        let value = if g.annotated && expected.array() {
-            self.typed_expr(expr, expected)?
+        let value = if g.annotated && (expected.array() || expected.record_choice(expr)) {
+            self.store_expr(expr, expected)?
         } else {
             self.expr(expr)?
         };
-        let value = if g.annotated {
+        let value = if g.annotated || expected == Kind::Variant {
             self.convert(value, expected, pos)?
+        } else if value.1 == Kind::Variant {
+            self.unbox(value, expected, pos)?
         } else {
             value.expect(expected, expr.pos)?
         };
@@ -83,7 +85,7 @@ impl<'a> Lower<'a> {
             return g.annotated.then(|| kind(g.ty, pos)).transpose();
         }
         let target = self.binding(name, pos)?;
-        Ok(target.annotated.then_some(target.slot.1))
+        Ok(target.constrained.then_some(target.slot.1))
     }
     pub(super) fn pattern(
         &mut self,
@@ -94,7 +96,7 @@ impl<'a> Lower<'a> {
     ) -> Result<()> {
         if !match pattern.kind {
             PatternKind::Array => base.1.array(),
-            PatternKind::Object => matches!(base.1, Kind::Record(_)),
+            PatternKind::Object => matches!(base.1, Kind::Record(_) | Kind::Object | Kind::Variant),
         } {
             return Err(pattern.pos.error(pattern.kind.expected()));
         }
@@ -117,7 +119,8 @@ impl<'a> Lower<'a> {
                 Binding {
                     slot,
                     mutable,
-                    annotated: false,
+                    constrained: false,
+                    module_scope,
                 },
                 module_scope,
                 b.pos,

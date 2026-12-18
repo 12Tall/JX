@@ -11,7 +11,7 @@ import tempfile
 
 PROGRAMS = frozenset(name + '.exe' for name in (
     'arithmetic branch calls remainder overflow globals output loop tail depth '
-    'multiply shift decimal utf8 wide cleanup cells'
+    'multiply shift decimal utf8 wide large_frame mixed_frames cleanup cells'
 ).split())
 CLIENTS = ('abi-static.exe', 'abi-dynamic.exe')
 
@@ -75,6 +75,25 @@ def inspect_pe(image):
     return len(sites)
 
 
+def large_frame_case(Case):
+    params = ','.join(f'a{i}:i32' for i in range(16385))
+    values = ['0'] * 16385
+    values[-1] = '42'
+    source = f'fn wide({params}):i32 => a16384\nprint(wide({",".join(values)}))\n'
+    return Case('large_frame', source, b'42\n')
+
+
+def mixed_frames_case(Case):
+    params = ','.join(f'a{i}:i32' for i in range(16385))
+    values = ','.join('0' for _ in range(16385))
+    small = f'fn small(n:i32):i32 => n==0 ? 0 : 1+big(n-1,{values})'
+    source = (f'fn big(n:i32,{params}):i32 => n==0 ? 0 : 1+small(n-1)\n'
+              f'{small}\nprint(big(1023,{values}))\nprint(big(1024,{values}))\n')
+    column = small.index('big(') + 1
+    stderr = f'main.jx:2:{column}: call depth exceeded\n'.encode()
+    return Case('mixed_frames', source, b'1023\n', stderr)
+
+
 def cases():
     from aarch64_probe import CASES, Case
     yield from CASES
@@ -84,6 +103,8 @@ def cases():
                'JX 中文 🙂 2\n'.encode())
     yield Case('wide', 'fn last(a:i32,b:i32,c:i32,d:i32,e:i32,f:i32,g:i32,h:f64):f64 {'
                'return a+b+c+d+e+f+g+h}\nprint(last(1,2,3,4,5,6,7,0.5))\n', b'28.5\n')
+    yield large_frame_case(Case)
+    yield mixed_frames_case(Case)
     yield Case('cleanup', 'fn note(n:i32):i32 {print(n)\nreturn n}\n'
                'fn outer(n:i32):i32 {defer note(11)\nerrdefer print(22)\nreturn 7%n}\n'
                'print(outer(2))\nprint(outer(0))\n', b'11\n1\n22\n11\n',
