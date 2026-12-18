@@ -13,7 +13,9 @@ use crate::syntax::{
     CallArgs, Expr, Expression, NESTING_LIMIT, Param, Pattern, PatternKind, RecordDecl, RecordKind,
     Statement, Stmt, bind_named,
 };
-use crate::value::{ArrayMethod, BuiltinMethod, StringMethod, StructDef, StructId, Type, Value};
+use crate::value::{
+    ArrayMethod, BuiltinMethod, StringMethod, StructDef, StructId, Type, Unsigned, Value,
+};
 use crate::vm::loan;
 use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -701,8 +703,13 @@ fn lower_pattern(
         } else {
             lower_index(target, &format!("{i}i32"), rhs.pos, binding.pos, ctx)?
         };
-        types.push(ty);
-        write!(text, "{read},").unwrap();
+        if i == 0 && pattern.fallible == Some(crate::syntax::PairValue::Written) {
+            types.push(Type::I32);
+            write!(text, "({read}).len() as i32,").unwrap();
+        } else {
+            types.push(ty);
+            write!(text, "{read},").unwrap();
+        }
     }
     text.push_str(")\n}");
     Ok((types, text))
@@ -712,15 +719,52 @@ fn lower(expr: &Expr, vars: &Scope, ctx: &Context) -> Result<(Type, String)> {
     lower_expected(expr, vars, ctx, None)
 }
 
-// A generic builtin accepts the independently inferred type of each
-// argument, including when the call is captured for deferred execution.
-fn lower_builtin_arg(
-    expr: &Expr,
-    ty: &Type,
+// Keep the original numeric value until a formatting boundary, including
+// the value captured by a deferred print.
+fn display_value((ty, value): (Type, String)) -> String {
+    if ty == Type::Number {
+        format!("JxNumber({value})")
+    } else {
+        value
+    }
+}
+
+// Infer numeric overloads from the original expressions before widening
+// their results. A defer must capture exactly the same values as a call.
+fn builtin_inputs(
+    function: &mut crate::stdlib::Builtin,
+    args: &[Expr],
+    pos: Pos,
     vars: &Scope,
     ctx: &Context,
-) -> Result<(Type, String)> {
-    lower_expected(expr, vars, ctx, (ty != &Type::Dynamic).then_some(ty))
+) -> Result<Vec<(Type, String)>> {
+    use crate::stdlib::Builtin;
+    let overloaded = matches!(*function, Builtin::Abs | Builtin::Clamp);
+    let mut values = args
+        .iter()
+        .zip(function.signature().0)
+        .map(|(arg, ty)| {
+            let contextual = !overloaded && !matches!(ty, Type::Dynamic | Type::Number);
+            lower_expected(arg, vars, ctx, contextual.then_some(ty))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    if overloaded {
+        let types = values.iter().map(|v| v.0.clone()).collect::<Vec<_>>();
+        *function = function.math_overload(&types, pos)?;
+    }
+    for ((actual, value), expected) in values.iter_mut().zip(function.signature().0) {
+        match (&*actual, expected) {
+            (Type::I32, Type::I64 | Type::Number) => {
+                *value = format!("{}::from({value})", rust_type(expected));
+                *actual = expected.clone();
+            }
+            (Type::I64, Type::Number) => {
+                return Err(pos.error("i64 and f64 require an explicit conversion"));
+            }
+            _ => {}
+        }
+    }
+    Ok(values)
 }
 
 fn is_component_field(name: &str) -> bool {
@@ -1092,6 +1136,18 @@ fn lower_expr(
     )
 }
 
+fn numeric_argument<'a>(name: &str, args: &'a CallArgs, pos: Pos) -> Result<&'a Expr> {
+    // Inherited defaults can carry a linker-only #u8 spelling.
+    let name = name.strip_prefix('#').unwrap_or(name);
+    if !args.named.is_empty() {
+        return Err(pos.error(format!("{name} does not accept named arguments")));
+    }
+    let [arg] = args.values.as_slice() else {
+        return Err(pos.error(format!("{name} expects one argument")));
+    };
+    Ok(arg)
+}
+
 fn lower_with_context(
     expr: &Expr,
     vars: &Scope,
@@ -1346,7 +1402,7 @@ fn lower_with_context(
                 if let Expression::Literal(Value::Text(literal)) = &part.kind {
                     writeln!(text, "buf.push_str({literal:?});").unwrap();
                 } else {
-                    let (_, value) = sub(part)?;
+                    let value = display_value(sub(part)?);
                     writeln!(text, "write!(&mut buf, \"{{}}\", {value}).unwrap();").unwrap();
                 }
             }
@@ -1395,25 +1451,15 @@ fn lower_with_context(
                 let text = if ty == Type::String {
                     value
                 } else {
+                    let value = display_value((ty, value));
                     ctx.consume(format!("Rc::<str>::from(({value}).to_string())"))
                 };
                 return Ok((Type::String, text));
             }
-            if matches!(name.as_str(), "i32" | "i64" | "f64")
+            if let Some(target) = Type::numeric_target(name)
                 && !ctx.symbols.contains_key(name.as_str())
             {
-                if !args.named.is_empty() {
-                    return Err(pos.error(format!("{name} does not accept named arguments")));
-                }
-                let [arg] = args.values.as_slice() else {
-                    return Err(pos.error(format!("{name} expects one argument")));
-                };
-                let target = match name.as_str() {
-                    "i32" => Type::I32,
-                    "i64" => Type::I64,
-                    "f64" => Type::Number,
-                    _ => unreachable!(),
-                };
+                let arg = numeric_argument(name, args, pos)?;
                 if ctx.inferring_globals {
                     return Ok((target, String::new()));
                 }
@@ -1426,6 +1472,24 @@ fn lower_with_context(
                     },
                 )?;
                 let at = ctx.location(pos);
+                let name = name.strip_prefix('#').unwrap_or(name);
+                if let Some(width) = Unsigned::parse(name) {
+                    let error = width.error();
+                    let checked = match actual {
+                        Type::I32 | Type::I64 => format!(
+                            "{name}::try_from({value}).unwrap_or_else(|_| fail({at}, {error:?}))"
+                        ),
+                        // Every value through u32::MAX is exactly representable
+                        // in f64. The round trip rejects fractions and saturation.
+                        Type::Number => format!(
+                            "{{ let n = {value}; let v = n as {name}; \
+                             if f64::from(v) != n {{ fail({at}, {error:?}) }} v }}"
+                        ),
+                        _ => return Err(pos.error("numeric conversion expects a number")),
+                    };
+                    let carrier = rust_type(&target);
+                    return Ok((target, format!("{carrier}::from({checked})")));
+                }
                 let text = match (&target, actual) {
                     (Type::I32, Type::I32)
                     | (Type::I64, Type::I64)
@@ -1440,7 +1504,7 @@ fn lower_with_context(
                 };
                 return Ok((target, text));
             }
-            if let Some(Symbol::Builtin(f)) = ctx.symbols.get(name.as_str()).map(|b| b.symbol) {
+            if let Some(Symbol::Builtin(mut f)) = ctx.symbols.get(name.as_str()).map(|b| b.symbol) {
                 let result = f.check(args.values.len(), !args.named.is_empty(), pos)?;
                 if matches!(f, crate::stdlib::Builtin::Min | crate::stdlib::Builtin::Max) {
                     let [left, right] = args.values.as_slice() else {
@@ -1479,15 +1543,19 @@ fn lower_with_context(
                     let suffix = if ty == Type::I64 { "_i64" } else { "" };
                     return Ok((ty, format!("jx_std::{}{suffix}({a}, {b})", f.name())));
                 }
+                if ctx.inferring_globals
+                    && !matches!(
+                        f,
+                        crate::stdlib::Builtin::Abs | crate::stdlib::Builtin::Clamp
+                    )
+                {
+                    return Ok((result, String::new()));
+                }
+                let values = builtin_inputs(&mut f, &args.values, pos, vars, ctx)?;
+                let result = f.signature().1;
                 if ctx.inferring_globals {
                     return Ok((result, String::new()));
                 }
-                let values = args
-                    .values
-                    .iter()
-                    .zip(f.signature().0)
-                    .map(|(arg, ty)| lower_builtin_arg(arg, ty, vars, ctx))
-                    .collect::<Result<Vec<_>>>()?;
                 return Ok((result, f.lower(&values, &ctx.location(pos), pos)?));
             }
             let Some(id) = ctx.target(name, expr) else {
@@ -1826,6 +1894,17 @@ use std::{cell::RefCell, collections::HashSet, fmt, marker::PhantomData, rc::Rc}
 type Node = Rc<dyn Graph>;
 type Cell<D> = Rc<RefCell<Storage<D>>>;
 
+struct JxNumber(f64);
+impl fmt::Display for JxNumber {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.0 {
+            x if x.is_infinite() => f.write_str(if x > 0.0 { "Infinity" } else { "-Infinity" }),
+            0.0 => f.write_str("0"),
+            x => write!(f, "{x}"),
+        }
+    }
+}
+
 trait Graph {
     fn record(&self) -> Option<&'static str>;
     fn shape(&self) -> (Option<usize>, usize);
@@ -1944,9 +2023,7 @@ fn display(root: Node, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match item {
             Item::Int(x) => write!(f, "{x}")?,
             Item::Long(x) => write!(f, "{x}")?,
-            Item::Number(x) if x.is_infinite() => f.write_str(if x > 0.0 { "Infinity" } else { "-Infinity" })?,
-            Item::Number(x) if x == 0.0 => f.write_str("0")?,
-            Item::Number(x) => write!(f, "{x}")?,
+            Item::Number(x) => write!(f, "{}", JxNumber(x))?,
             Item::Bool(x) => write!(f, "{x}")?,
             Item::Text(x) => f.write_str(&x)?,
             Item::Handle(x) => write!(f, "{x}")?,
@@ -2628,6 +2705,25 @@ fn report(pos: &str, message: &str) -> String {
         code.push_str(include_str!("stdlib/ops.rs"));
         code.push_str("}\n");
     }
+    let file_tools = graph.modules.iter().flat_map(|m| m.builtins).any(|b| {
+        use crate::stdlib::Builtin;
+        b.pair().is_some() || matches!(b, Builtin::ArgCount | Builtin::SetExitCode)
+    });
+    if file_tools {
+        code.push_str("#[allow(dead_code)] mod jx_fs {\n");
+        code.push_str(include_str!("stdlib/fs.rs"));
+        code.push_str("\n}\n");
+    }
+    code.push_str(if file_tools && header.is_some() {
+        "fn before_diagnostic() { jx_fs::ensure_diagnostic_line(); }\n"
+    } else {
+        "fn before_diagnostic() {}\n"
+    });
+    code.push_str(if file_tools {
+        "fn exit_status() -> std::process::ExitCode { jx_fs::exit_code().into() }\n"
+    } else {
+        "fn exit_status() -> std::process::ExitCode { std::process::ExitCode::SUCCESS }\n"
+    });
     if graph
         .modules
         .iter()
@@ -2709,16 +2805,20 @@ fn report(pos: &str, message: &str) -> String {
     } else {
         code.push_str(
             r#"fn fail(pos: &str, message: &str) -> ! {
+    before_diagnostic();
     eprintln!("{}", report(pos, message));
     std::process::exit(1)
 }
-fn main() {
+fn main() -> std::process::ExitCode {
 "#,
         );
     }
     code.push_str("let env = Env::default();\n");
     for index in 0..graph.modules.len() {
         writeln!(code, "init_m{index}(&env);").unwrap();
+    }
+    if !defs.cleanup {
+        code.push_str("exit_status()\n");
     }
     code.push_str("}\n");
     Ok(code)
@@ -3544,7 +3644,7 @@ fn deferred_call(call: &Expr, on_error: bool, vars: &Scope, ctx: &Context) -> Re
         let values = args
             .values
             .iter()
-            .map(|e| lower(e, vars, ctx).map(|(_, v)| v))
+            .map(|e| lower(e, vars, ctx).map(display_value))
             .collect::<Result<Vec<_>>>()?;
         let format = vec!["{}"; values.len()].join(" ");
         return Ok(capture(&values.join(","), values.len(), &|names| {
@@ -3557,12 +3657,14 @@ fn deferred_call(call: &Expr, on_error: bool, vars: &Scope, ctx: &Context) -> Re
     if vars.layout.resolve(name, pos)?.is_some() {
         return Err(pos.error(format!("'{name}' is not callable")));
     }
-    if let Some(Symbol::Builtin(f)) = ctx.symbols.get(name.as_str()).map(|b| b.symbol) {
+    if let Some(Symbol::Builtin(mut f)) = ctx.symbols.get(name.as_str()).map(|b| b.symbol) {
         f.check(args.values.len(), !args.named.is_empty(), pos)?;
         let mut inputs = Vec::new();
         let mut captured = Vec::new();
-        for (i, (e, ty)) in args.values.iter().zip(f.signature().0).enumerate() {
-            let (actual, value) = lower_builtin_arg(e, ty, vars, ctx)?;
+        for (i, (actual, value)) in builtin_inputs(&mut f, &args.values, pos, vars, ctx)?
+            .into_iter()
+            .enumerate()
+        {
             inputs.push(value);
             captured.push((actual, format!("captured{i}")));
         }
@@ -3934,9 +4036,8 @@ fn statement<'a>(
             let mut formats = Vec::new();
             let mut values = Vec::new();
             for e in args {
-                let (_, s) = lower(e, vars, ctx)?;
                 formats.push("{}");
-                values.push(s);
+                values.push(display_value(lower(e, vars, ctx)?));
             }
             let format = formats.join(" ");
             let values = values.join(",");

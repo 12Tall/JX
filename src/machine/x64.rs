@@ -20,6 +20,7 @@ mod kernel;
 mod layout;
 mod mailbox;
 mod object;
+mod read_text;
 mod resource;
 mod runtime;
 pub(super) use runtime::Runtime;
@@ -84,6 +85,8 @@ pub(super) struct Code {
     record_prints: Vec<usize>,
     box_kinds: Vec<Kind>,
     comparisons: Vec<usize>,
+    read_text_calls: Vec<usize>,
+    process_state: Option<u32>,
     stdout_writes: Vec<usize>,
     pool: text::Pool,
     array_literals: Vec<(usize, Vec<u32>)>,
@@ -537,14 +540,32 @@ impl Code {
                             self.guard(0x74, *pos, "expected an in-range i32 integer");
                         }
                         (Kind::Long, Kind::Float) => self.widen(0, Kind::Long),
-                        (Kind::Float, Kind::Long) => self.narrow(*pos, Kind::Long),
+                        (Kind::Float, Kind::Long) => {
+                            self.narrow(*pos, Kind::Long, "expected an in-range i64 integer")
+                        }
                         _ => return Err("invalid IR i64 conversion".into()),
                     }
                     self.save(0, *dst);
                 }
                 Op::Narrow(dst, src) => {
                     self.load(0, *src);
-                    self.narrow(*pos, dst.1);
+                    self.narrow(*pos, dst.1, "expected an in-range i32 integer");
+                    self.save(0, *dst);
+                }
+                Op::Unsigned(dst, src, width) => {
+                    self.load(0, *src);
+                    // Compare the full integer before storing its carrier. Sign
+                    // extension makes a negative i32 fail even at u32::MAX.
+                    match src.1 {
+                        Kind::Int => self.emit(&[0x48, 0x63, 0xc0]), // movsxd rax,eax
+                        Kind::Long => (),
+                        Kind::Float => self.narrow(*pos, Kind::Long, width.error()),
+                        _ => return Err("invalid IR unsigned conversion".into()),
+                    }
+                    self.emit(&[0xb9]); // mov ecx,max (zero extends to rcx)
+                    self.emit(&(width.max() as u32).to_le_bytes());
+                    self.emit(&[0x48, 0x39, 0xc8]); // cmp rax,rcx
+                    self.guard(0x76, *pos, width.error()); // jbe
                     self.save(0, *dst);
                 }
                 Op::Widen(dst, src) => {
@@ -575,6 +596,12 @@ impl Code {
                 Op::Stringify(dst, src) => self.stringify(*dst, *src, *pos)?,
                 Op::Slice(dst, src, start, end) => self.slice(*dst, *src, *start, *end, *pos)?,
                 Op::Find(dst, src, needle) => self.find_text(*dst, *src, *needle)?,
+                Op::ByteLength(dst, src) => {
+                    self.load(7, *src);
+                    self.text_address();
+                    self.emit(&[0x8b, 0x06]); // eax = byte count
+                    self.save(0, *dst);
+                }
                 Op::Length(dst, src) if src.1 == Kind::Text => self.length(*dst, *src),
                 Op::Length(dst, src) => self.array_length(*dst, *src),
                 Op::Global(dst, id, name) => {
@@ -1105,6 +1132,15 @@ impl Code {
             array_base: area.cells,
             ..Self::default()
         };
+        if needs.process_state {
+            // Snapshot the kernel's initial stack before any generated calls.
+            // The remaining zero-initialized words hold exit status and the
+            // flag for a partial line written by writeStderr.
+            let state = c.reserve_cell()?;
+            c.process_state = Some(state);
+            c.data_address(0, state);
+            c.emit(&[0x48, 0x89, 0x20]); // [rax] = rsp
+        }
         c.text.managed = needs.managed;
         if c.text.managed {
             c.emit(&[0x45, 0x31, 0xe4]); // xor r12d,r12d
@@ -1149,12 +1185,18 @@ impl Code {
             c.emit(&[0x48, 0xc1, 0xe8, 32]); // error ID, zero on success
             errors.push(c.offset(&[0x0f, 0x85]));
         }
-        c.exit(0);
+        if let Some(state) = c.process_state {
+            c.data_address(0, state);
+            c.emit(&[0x8b, 0x78, 8, 0xb8, 60, 0, 0, 0, 0x0f, 0x05]); // exit([rax+8])
+        } else {
+            c.exit(0);
+        }
         c.link(
             program.functions.iter().enumerate(),
             frames,
             program.initializers,
         )?;
+        c.emit_read_text(runtime)?;
         c.emit_heap()?;
         c.emit_workers(runtime)?;
         c.emit_display(program)?;
@@ -1194,6 +1236,23 @@ impl Code {
         let mut prefix = header.unwrap_or_default().to_owned();
         if program.initializers == 1 {
             prefix.push_str(&location(0));
+        }
+        if header.is_some()
+            && !c.errors.is_empty()
+            && let Some(state) = c.process_state
+        {
+            // Keep engine JSON on its own line after user-supplied stderr.
+            c.data_address(1, state);
+            c.emit(&[0x80, 0x79, 12, 0]); // cmp byte [rcx+12],0
+            let clean = c.offset(&[0x0f, 0x84]);
+            c.emit(&[0x50, 0xbf, 2, 0, 0, 0, 0xba, 1, 0, 0, 0]);
+            let lf = c.offset(&[0x48, 0x8d, 0x35]);
+            let failed = c.write_all()?;
+            c.here(failed)?;
+            c.emit(&[0x58, 0xeb, 1]); // restore error and skip LF
+            c.here(lf)?;
+            c.emit(b"\n");
+            c.here(clean)?;
         }
         if !c.errors.is_empty() && !prefix.is_empty() {
             // Preserve the error index across write(2). The prefix is shared

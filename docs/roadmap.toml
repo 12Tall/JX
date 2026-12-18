@@ -2,6 +2,87 @@
 # 键为 tests/cli.rs 中的验收测试名。发布时只计入本次 musl 测试通过的项；
 # 尚未实现的测试名是预留的验收目标。首个未完成阶段的剩余项成为下一步计划。
 
+["v0.3.0 · 虚拟机二元运算"]
+"vm_regression::packed_sieve_matches_reference" = "位图素数筛的个数、和与校验值一致"
+"vm_regression::indexed_operations_keep_first_error_and_destination" = "索引、溢出和移位错误保留位置及清理时的数组内容"
+"vm_regression::ordering_alternates_numeric_and_method_calls_at_one_site" = "同一比较位置在普通数值和用户方法间切换，失败时正常清理"
+
+["v0.3.0 · 独立源码统计工具"]
+"source_stats::counts_match_lexer_and_line_rules" = "VM 和无源码独立 ELF 按相同规则统计行数和四类词法单元"
+"source_stats::rejects_invalid_input_before_publication" = "参数、读取、编码和扫描失败时给出首错，保留输入，不写部分报告"
+"source_stats::reports_permission_failures" = "区分输入不可读和输出目录不可写"
+"source_stats::preserves_reports_and_cleans_up" = "重复运行不覆盖旧文件，清理临时文件，标准输出失败时保留已发布报告"
+
+["v0.3.0 · JX 词法分析子集"]
+"bootstrap::tokens_match_reference" = "对照 Rust 参照样例检查词法类别、解码值和 Unicode 起止位置"
+"bootstrap::first_error_matches_reference" = "首错位置、消息和未完成标记一致，失败时丢弃部分结果"
+"bootstrap::rejects_outside_subset" = "遇到范围外的字符、运算符和字面量停止扫描"
+"bootstrap::long_values_preserve_text_and_source_spans" = "长名称、分隔数字和转义文本保留词值与原始位置"
+"bootstrap::example_counts_tokens_and_reports_first_error" = "两行中文源码得到八个词法单元，错误示例定位到首个非法下划线"
+
+["v0.3.0 · 基础数学"]
+"math::example_scales_and_bounds_a_vector" = "用平方根、范围限制和半值取偶计算摇杆力度"
+"math::absolute_and_clamp_preserve_numeric_widths" = "绝对值与范围限制保留合适的数值宽度"
+"math::dynamic_math_observes_aliased_values_and_bounds" = "属性经别名更新后，按调用时的值与边界选择数值宽度"
+"math::overflow_and_invalid_bounds_run_cleanup" = "最小负数与非法边界触发错误并执行清理"
+"math::arguments_run_once_in_order_and_defer_captures_values" = "实参顺序求值一次，延迟调用保留登记时的值"
+"math::classification_observes_sign_exponent_and_mantissa" = "区分正规数、次正规数、负零、无穷与 NaN"
+"math::rounding_handles_ties_neighbors_and_signed_zero" = "验证半值取偶、相邻可表示值和有符号零"
+"math::square_root_and_float_bounds_preserve_special_values" = "平方根与范围限制处理非有限值和正负零"
+"math::aliases_enforce_arity_and_numeric_domains" = "导入别名保留实参个数、位置与数值类型检查"
+"math::explicit_float_inputs_keep_the_same_display_in_all_backends" = "三端对照显式浮点运算、直接输出、字符串转换与延迟打印"
+
+["v0.3.0 · 文本、UTF-8 与字节序"]
+"text_bytes::scalar_search_split_and_replacement_preserve_empty_fields" = "按 Unicode 标量查找、分割和替换，保留空字段"
+"text_bytes::utf8_validation_matches_scalar_boundaries_and_rejects_bad_bytes" = "校验 UTF-8 边界，识别非法字节、代理项、过长和截断编码"
+"text_bytes::endian_conversions_preserve_width_order_and_offsets" = "按指定偏移和字节序读写 16 位和 32 位无符号数"
+"text_bytes::invalid_words_bytes_and_offsets_fail_without_truncation" = "拒绝越界整数、无效字节和非法偏移"
+"text_bytes::embedded_modules_are_distinct_from_files_and_keep_aliases" = "内嵌 JX 模块与同名文件独立，导入别名保留绑定"
+"text_bytes::repeated_ascii_scalars_fit_in_bounded_elf_memory" = "在限定内存内将重复的 ASCII 字符拆分成独立可写的数组元素"
+
+["v0.3.0 · 无符号转换与字节序"]
+"unsigned::bounds_preserve_exact_values_and_result_widths" = "验证 8、16、32 位范围上限和转换结果宽度"
+"unsigned::out_of_range_integers_never_wrap" = "越界整数报错且不回绕"
+"unsigned::fractional_nonfinite_and_oversize_float_inputs_are_rejected" = "拒绝小数、非有限值和超范围浮点"
+"unsigned::arguments_are_lazy_evaluated_once_and_checked_before_cleanup" = "实参只求值一次，错误按既有规则清理"
+"unsigned::compiled_scalar_failure_keeps_the_conversion_site" = "编译后的转换失败保留源码位置"
+"unsigned::little_and_big_endian_bytes_round_trip_without_sign_extension" = "高位为 1 的字节在大小端重组后均还原原值"
+"unsigned::declarations_and_imports_shadow_conversions" = "用户声明与导入优先于同名转换"
+"unsigned::inherited_defaults_resolve_conversions_in_the_declaring_module" = "继承的默认值使用声明模块的转换入口"
+"unsigned::arity_non_numbers_and_non_callable_shadows_are_rejected" = "拒绝错误参数和不可调用的同名绑定"
+"unsigned::dynamic_property_conversion_checks_the_current_value" = "动态对象通过别名更新后检查实际值"
+
+["v0.3.0 · 同步文件工具与程序参数"]
+"file_tools::arguments_preserve_user_bytes_and_normal_exit" = "保留空参数、原始字节和选项形状的参数，设置退出码后执行正常清理"
+"file_tools::lexical_join_checks_both_inputs_and_utf8_length" = "路径拼接校验分量和结果的 UTF-8 字节数"
+"file_tools::exclusive_creation_counts_bytes_and_preserves_targets" = "按字节计数，保留已有目标与悬空链接"
+"file_tools::streams_consume_one_lookahead_and_keep_output_order" = "标准输入超限只多取一字节，标准输出保持调用顺序"
+"file_tools::pipe_failure_is_recoverable" = "标准流写入失效管道返回可检查错误"
+"file_tools::diagnostics_separate_user_stderr_and_override_exit" = "引擎 JSON 诊断另起一行，运行时错误覆盖正常退出状态"
+"file_tools::write_counts_require_their_own_success_guard" = "写入计数只能用同次调用的成功检查解锁"
+"file_tools::line_count_example_preserves_previous_report" = "统计行数示例验证读写失败、权限与重复运行"
+"file_tools::write_limits_use_encoded_bytes_before_any_io" = "按编码字节数限制整次写入"
+"file_tools::operation_aliases_still_require_their_call_forms" = "别名保留双变量、位置参数和语句限制"
+"file_tools::repl_keeps_aliases_and_separates_write_proofs" = "REPL 区分不同轮次的写入结果"
+
+["v0.3.0 · 可恢复的文件读取"]
+"read_text::runtime_reads_preserve_empty_lines_unicode_and_embedded_nul" = "空文件、换行、Unicode 标量与内嵌 NUL 在三种执行方式下一致"
+"read_text::size_precedes_utf8_validation_including_at_a_partial_code_point" = "超限与非法 UTF-8 可区分"
+"read_text::invalid_limits_precede_path_checks_and_paths_are_limited_in_bytes" = "先检查字节上限，再验证路径"
+"read_text::missing_paths_non_files_and_access_failures_are_recoverable" = "路径缺失、非普通文件与权限失败可恢复"
+"read_text::only_a_guard_on_the_paired_error_allows_access_to_data" = "仅同一次声明的成功分支可读取结果"
+"read_text::paired_bindings_require_the_imported_reader_and_positional_arguments" = "双变量声明只接受具名导入的可恢复操作和位置参数"
+"read_text::unchecked_vm_access_warns_and_cannot_read_a_failed_result" = "VM 提示未检查的读取并拒绝使用失败结果"
+"read_text::warnings_are_once_per_read_site_and_never_corrupt_runtime_json" = "相同位置只警告一次，JSON 错误保持单行"
+"read_text::formatting_preserves_aliased_reads_and_guarded_ternary_returns" = "格式化保留导入别名与三元表达式中的检查"
+"read_text::inherited_constructor_defaults_guard_the_pair_in_the_defining_module" = "跨模块继承的构造默认值使用声明方的配对检查"
+"read_text::repl_preserves_pairs_but_does_not_reuse_a_previous_guard" = "REPL 保留配对关系，下一轮重新检查"
+"read_text::repl_forward_call_cannot_return_the_raw_pair_from_a_later_import" = "前向调用不能暴露内部结果对"
+"read_text::repl_forward_reference_checks_the_later_binding_before_returning_data" = "前向引用检查后续绑定并遵守导入回滚"
+"read_text::repl_unreached_bindings_and_discarded_pairs_leave_no_names_or_warnings" = "未执行的声明和忽略的结果不污染交互环境"
+"read_text::handled_error_returns_normally_and_the_success_path_keeps_data" = "已处理的文件失败按正常路径退出"
+"read_text::runtime_and_cleanup_failures_run_errdefer_and_keep_the_first_error" = "运行或清理出错时执行错误清理并保留首错"
+
 ["v0.2.0 默认构建与兼容性"]
 "build_backend::default_matches_explicit_jx_without_rustc" = "无工具链默认构建与显式 JX 产物一致"
 "build_backend::default_rejection_never_invokes_a_fallback_compiler" = "自研后端拒绝时不调用外部编译器"

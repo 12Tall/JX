@@ -50,13 +50,17 @@ impl<'a> Program<'a> {
             for &builtin in m.builtins {
                 use crate::stdlib::Builtin::*;
                 match builtin {
-                    DeepEqual | Min | Max | IsEven | IsOdd | IsAscii | ToUpper | ToLower
-                    | CodeAt | FromCode | Buffer | BorrowRead | BorrowWrite | Read | Write
-                    | Release | Close | TryClose | Transfer | TryTransfer | State | Slot
-                    | Submit | Pending | Receive | Cancel | Status | Shutdown | StartScan
-                    | StartMap | PlanScan | PlanReadScan | PlanRangeScan | PlanWriteMap
-                    | PlanMap | After | AfterEither | AfterBoth | RunPlan | RequestStop | Join
-                    | JoinFor | SetDeadline | CancelGroup | Joined | ResultBuffer => {
+                    ReadText | WriteTextNew | JoinPath | ReadStdin | WriteStdout | WriteStderr
+                    | ArgCount | Arg | SetExitCode | DeepEqual | Min | Max | IsEven | IsOdd
+                    | Abs | AbsI64 | AbsF64 | Clamp | ClampI64 | ClampF64 | IsNaN | IsFinite
+                    | IsInfinite | IsNormal | IsSubnormal | IsNegativeZero | Floor | Ceil
+                    | Trunc | Round | Sqrt | IsAscii | ToUpper | ToLower | CodeAt | FromCode
+                    | Buffer | BorrowRead | BorrowWrite | Read | Write | Release | Close
+                    | TryClose | Transfer | TryTransfer | State | Slot | Submit | Pending
+                    | Receive | Cancel | Status | Shutdown | StartScan | StartMap | PlanScan
+                    | PlanReadScan | PlanRangeScan | PlanWriteMap | PlanMap | After
+                    | AfterEither | AfterBoth | RunPlan | RequestStop | Join | JoinFor
+                    | SetDeadline | CancelGroup | Joined | ResultBuffer => {
                         // Opaque handles and pending deliveries never hold JX
                         // containers or mutate their reference graph.
                         space.names.insert(builtin.name(), Symbol::Scalar);

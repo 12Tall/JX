@@ -30,6 +30,82 @@ pub enum Type {
     Struct(StructId),
 }
 
+// These are checked conversion targets, not storage types. Keep the entire
+// unsigned domain in an existing signed carrier, including u32's high bit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Unsigned {
+    U8,
+    U16,
+    U32,
+}
+
+impl Unsigned {
+    pub(crate) fn parse(name: &str) -> Option<Self> {
+        match name {
+            "u8" => Some(Self::U8),
+            "u16" => Some(Self::U16),
+            "u32" => Some(Self::U32),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn carrier(self) -> Type {
+        match self {
+            Self::U8 | Self::U16 => Type::I32,
+            Self::U32 => Type::I64,
+        }
+    }
+
+    pub(crate) fn max(self) -> i64 {
+        match self {
+            Self::U8 => u8::MAX.into(),
+            Self::U16 => u16::MAX.into(),
+            Self::U32 => u32::MAX.into(),
+        }
+    }
+
+    pub(crate) fn error(self) -> &'static str {
+        match self {
+            Self::U8 => "expected an in-range u8 integer",
+            Self::U16 => "expected an in-range u16 integer",
+            Self::U32 => "expected an in-range u32 integer",
+        }
+    }
+
+    pub(crate) fn convert(self, value: &Value, pos: Pos) -> Result<Value> {
+        let n = match value {
+            Value::Int(n) => i64::from(*n),
+            Value::Long(n) => *n,
+            // Every in-range value is exactly representable as f64.
+            Value::Number(n) if n.is_finite() && n.fract() == 0.0 => *n as i64,
+            _ => return Err(pos.error(self.error())),
+        };
+        if !(0..=self.max()).contains(&n) {
+            return Err(pos.error(self.error()));
+        }
+        Ok(match self {
+            Self::U8 | Self::U16 => Value::Int(n as i32),
+            Self::U32 => Value::Long(n),
+        })
+    }
+}
+
+impl Type {
+    pub(crate) const NUMERIC_CONVERSIONS: [&'static str; 6] =
+        ["i32", "i64", "f64", "u8", "u16", "u32"];
+
+    pub(crate) fn numeric_target(name: &str) -> Option<Self> {
+        // Inherited defaults retain the builtin from their defining module.
+        let name = name.strip_prefix('#').unwrap_or(name);
+        match name {
+            "i32" => Some(Self::I32),
+            "i64" => Some(Self::I64),
+            "f64" => Some(Self::Number),
+            _ => Unsigned::parse(name).map(Unsigned::carrier),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct StructId(pub usize);
 

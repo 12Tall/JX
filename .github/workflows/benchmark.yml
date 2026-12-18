@@ -94,6 +94,59 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
+  regression:
+    # Compare the same published CLI with v0.2.0. Keep this report separate
+    # from the two release assets and off the attach job's dependency path.
+    needs: measure
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    env:
+      RUSTUP_TOOLCHAIN: '1.93.0'
+      TARGET: x86_64-unknown-linux-musl
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          ref: ${{ github.event.workflow_run.head_sha }}
+          persist-credentials: false
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          ref: 279297a67a48de754858b508b0208e56caefc3df # v0.2.0
+          path: target/baseline
+          persist-credentials: false
+      - uses: actions/setup-node@6044e13b5dc448c55e2357c09f80417699197238 # v6.2.0
+        with:
+          node-version: '24.14.0'
+          package-manager-cache: false
+      - name: Verify the binary measured by the release job
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DIGEST: ${{ needs.measure.outputs.digest }}
+        run: |
+          set -euo pipefail
+          tag="${RELEASE_TITLE#Release }"
+          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          gh release download "$tag" --repo "$GITHUB_REPOSITORY" \
+            -p "jx-$tag-linux-x86_64-musl" -O "$RUNNER_TEMP/candidate"
+          test "$(sha256sum "$RUNNER_TEMP/candidate" | cut -d' ' -f1)" = "$DIGEST"
+          chmod +x "$RUNNER_TEMP/candidate"
+      - name: Compare compilation, execution and peak RSS on one CPU
+        run: |
+          set -euo pipefail
+          test -x /usr/bin/time
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --no-self-update --target "$TARGET"
+          cargo build --manifest-path target/baseline/Cargo.toml --target-dir "$RUNNER_TEMP/v020" \
+            --release --locked --offline --target "$TARGET"
+          python3 -B tools/benchmark_regression.py --baseline "$RUNNER_TEMP/v020/$TARGET/release/jx" \
+            --jx "$RUNNER_TEMP/candidate" --runs 14 --out target/regression.json
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: regression-v020-${{ github.run_id }}-${{ github.run_attempt }}
+          path: target/regression.json
+          if-no-files-found: error
+          retention-days: 14
+
   attach:
     needs: measure
     runs-on: ubuntu-24.04

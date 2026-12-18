@@ -20,9 +20,64 @@ OPEN = 'openat(AT_FDCWD, "main.jx", O_RDONLY|O_CLOEXEC) = 3\n'
 PROTECT = "mprotect(0x8000, 4096, PROT_READ|PROT_EXEC) = 0\n"
 UNMAP = "munmap(0x8000, 4096) = 0\n"
 JIT = EXEC + OPEN + 'read(3, "print(42)", 9) = 9\n' + MAP + PROTECT + UNMAP + OUTPUT
+INPUT = 'openat(AT_FDCWD, "input.txt", O_RDONLY|O_NONBLOCK|O_CLOEXEC) = 3\n'
+MISSING = INPUT.replace("input.txt", "absent.txt").replace(
+    "= 3", "= -1 ENOENT (No such file or directory)")
+STAT = 'fstat(3, {st_mode=S_IFREG|0644, st_size=3, ...}) = 0\n'
+READ = 'read(3, "JX\\n", 4097) = 3\n'
+EOF = 'read(3, "", 4094) = 0\n'
+CLOSE = "close(3) = 0\n"
+BUFFER = MAP.replace("4096", "4097")
+RELEASE = UNMAP.replace("4096", "4097")
+FILE_OUTPUT = 'write(1, "3\\nNotFound\\n", 11) = 11\nexit(0) = ?\n'
+FILE_ELF = EXEC + INPUT + STAT + BUFFER + READ + EOF + CLOSE + RELEASE + MISSING + FILE_OUTPUT
 
 
 class RuntimeProbeTests(unittest.TestCase):
+    def test_file_probe_tracks_descriptor_reuse_after_source_loading(self):
+        source = OPEN + 'read(3, "program", 7) = 7\n' + CLOSE
+        body = INPUT + READ + CLOSE + MISSING + FILE_OUTPUT
+        for phase, prefix in (("file-vm", source), ("file-rust-run", "")):
+            trace = EXEC + prefix + body
+            for calls in (trace, trace.replace("openat(AT_FDCWD, ", "open(")):
+                counts = check_trace(phase, [calls])
+                self.assertEqual(counts["close"], 2 if prefix else 1)
+            for old, new in ((READ, ""), (READ, READ.replace("read(3", "read(4")),
+                             (CLOSE, ""), (CLOSE, "close(4) = 0\n"), (MISSING, ""),
+                             (MISSING, MISSING.replace("ENOENT", "EACCES"))):
+                with self.subTest(phase=phase, old=old, new=new), self.assertRaises(ValueError):
+                    check_trace(phase, [EXEC + prefix + body.replace(old, new)])
+        with self.assertRaises(ValueError):
+            check_trace("file-vm", [EXEC + body])
+
+    def test_file_elf_requires_one_complete_buffer_and_file_lifetime(self):
+        self.assertEqual(check_trace("file-jx-run", [FILE_ELF])["openat"], 2)
+        split = 'read(3, "J", 4097) = 1\nread(3, "X\\n", 4096) = 2\n'
+        counts = check_trace("file-jx-run", [FILE_ELF.replace(READ, split)])
+        self.assertEqual(counts["read"], 3)
+        for old, new in ((INPUT, INPUT.replace("O_RDONLY", "O_RDWR")),
+                         (STAT, STAT.replace("fstat(3", "fstat(4")),
+                         (BUFFER, MAP), (BUFFER, BUFFER.replace("MAP_PRIVATE", "MAP_SHARED")),
+                         (READ, READ.replace("= 3", "= 2")),
+                         (READ, READ.replace("4097", "2")),
+                         (EOF, EOF.replace("4094", "0")), (EOF, EOF.replace("4094", "5120")),
+                         (EOF, ""), (READ + EOF, EOF + READ), (CLOSE, CLOSE * 2),
+                         (CLOSE, "close(3) = -1 EIO (Input/output error)\n"),
+                         (RELEASE, UNMAP), (RELEASE, RELEASE.replace("0x8000", "0x9000")),
+                         (CLOSE + RELEASE, RELEASE + CLOSE), (MISSING, INPUT),
+                         (MISSING, MISSING.replace("ENOENT", "EACCES"))):
+            with self.subTest(old=old, new=new), self.assertRaises(ValueError):
+                check_trace("file-jx-run", [FILE_ELF.replace(old, new)])
+
+    def test_worker_and_file_elf_keep_separate_syscall_contracts(self):
+        for extra in (INPUT, MISSING, READ, CLOSE):
+            with self.subTest(extra=extra), self.assertRaises(ValueError):
+                check_trace("jx-run", [PROGRAM, extra + THREAD])
+        for extra in (OPEN, MISSING.replace("absent", "unrelated"), EXEC,
+                      "futex(0xc000, FUTEX_WAKE, 1) = 0\n", 'write(3, "x", 1) = 1\n'):
+            with self.subTest(extra=extra), self.assertRaises(ValueError):
+                check_trace("file-jx-run", [FILE_ELF.replace(EXEC, EXEC + extra)])
+
     def test_default_run_has_the_same_syscall_contract_as_explicit_jx(self):
         self.assertEqual(check_trace("default-run", [PROGRAM, THREAD]),
                          check_trace("jx-run", [PROGRAM, THREAD]))

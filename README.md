@@ -11,6 +11,10 @@ JX 是一门独立的编程语言，面向系统工具、并发服务和计算�
 
 > **MVP · Linux x86-64**：当前源码只接受 `.jx` 源文件，可用交互式 REPL，并把静态子集编译为独立的 Linux 可执行文件。完整兼容 ECMAScript 或 Node.js 不是设计目标。
 
+**v0.3.0 本地候选**　新增同步文件操作、命令行参数、文本与字节处理、基础数学和无符号范围检查。可用 JX 编写的[源码统计工具](docs/file-tools.md#03-e1-源码统计工具)验证从读取到生成报告的完整流程。
+
+文件操作以 `const data, err = readText(path, limit)` 接收结果。先判断 `err == null` 再使用数据，失败时可按错误类别处理。见[操作手册](docs/manual.md#stdfs-限长文本读取)。
+
 **v0.2.0 构建迁移**　`jx build` 默认直接生成 Linux x86-64 ELF，无需安装 Rust。脚本和 REPL 仍由 VM 执行。
 
 ```sh
@@ -348,6 +352,8 @@ parallel {
 
 ### 内置标准模块
 
+[`std.math` 示例](examples/math.jx)用平方根和范围限制计算摇杆力度。运行 `jx examples/math.jx` 可看到 `62.5` 按半值取偶规则舍入为 `62`。
+
 ```typescript
 import { min, max, isEven, isOdd } from "std.math"
 import { isAscii, toUpper, toLower, codeAt, fromCode } from "std.ascii"
@@ -359,6 +365,18 @@ print(codeAt("JX", 0), fromCode(88)) // 74 X
 ```
 
 [标准库示例](examples/stdlib.jx)可直接运行或严格编译，不需要安装包。`std.math` 与 `./std.math.jx` 分别指向内置模块和本地文件。VM 的 `min` 和 `max` 还支持浮点数。ASCII 转换和取码严格检查输入，普通字符串仍支持 Unicode。详见[操作手册](docs/manual.md)。
+
+[文本与字节示例](examples/text_bytes.jx)用 `std.string` 查找、分割和替换文本，用 `std.bytes` 校验 UTF-8 并转换 32 位整数的字节序。
+
+运行 `jx run examples/file_lines.jx -- input.jx report.txt` 可[统计行数](docs/file-tools.md)。示例最多读取 26 字节，已有报告不会被覆盖。
+
+运行 `jx run examples/lexer.jx` 可查看[用 JX 编写的词法分析器](docs/lexer-bootstrap.md)如何扫描两行中文源码，列出 8 个词法单元的位置，并定位另一个输入中的错误。
+
+[源码统计工具](docs/file-tools.md#03-e1-源码统计工具)统计行数和四类词法单元。首版限 26 字节，只接受词法子集，报告必须使用新文件名。
+
+```sh
+jx run examples/source_stats.jx -- input.jx report.txt
+```
 
 ### v0.1.5：简洁语法、面向对象与调用点推断
 
@@ -392,7 +410,7 @@ print(Counter().set(21).double().get()) // 42
 
 类可以重载二元 `+ - * / %`。只查左操作数的类，优先级不变，`==`、`!=` 仍做严格比较。见[向量示例](examples/operators.jx)。
 
-开发版中，`< <= > >=` 调用左侧类实例的 `compareTo(rhs)`，按返回的 `i32` 符号判断。`equals` 需显式调用，`==` 仍比较身份。见[排序示例](examples/ordering.jx)。
+`< <= > >=` 调用左侧类实例的 `compareTo(rhs)`，按返回的 `i32` 符号判断。`equals` 需显式调用，`==` 仍比较身份。见[排序示例](examples/ordering.jx)。
 
 比较嵌套内容时，用 `import { deepEqual } from "std.compare"` 导入 `deepEqual(a, b)`。数组按顺序比较，结构体和类要求实际类型相同。两个位置可以共享同一对象，也可以各自持有内容相同的副本。每次调用最多检查 65,536 对值。见[深比较示例](examples/deep-equal.jx)。
 
@@ -491,6 +509,8 @@ print(`坐标：${x}, ${height}`); // 坐标：7, 7
 
 ## 与 Node.js 和 C 比较示例性能
 
+开发版另有[与 v0.2.0 的同机回归](docs/v0.3.0-regression.md)。它在三个负载上比较两版 JX、C、独立 Rust 和 Node.js，分别记录编译时间、运行时间、峰值内存和产物大小。
+
 先按上文构建 musl release，再准备 Python 3.11+、Node.js 和支持 C11 与 Linux pthread 的 `cc`（可用 `CC=gcc` 指定编译器）。无需安装 Python 或 npm 包。
 
 ```sh
@@ -584,6 +604,8 @@ Release 页面提供 Linux x86-64 musl 程序、`.tar.gz` 和 `SHA256SUMS`。 [�
 发布说明按标签提交的[公开验收清单](docs/roadmap.toml)和本次 [CLI 测试](tests/cli.rs)生成。每个键对应一个测试名，通过才计入进度。正文按阶段汇总通过数，不逐条展开已通过的用例。第一个未完成阶段的剩余项自动列为下一阶段计划。新目标只需加入清单，无需手改历史 Release。
 
 ## 后续设计方向
+
+[v0.3.0 与后续开发路线图](docs/v0.3.0-plan.md)从用 JX 编写源码统计工具开始，分阶段推进标准库、宿主独立化、跨平台运行与编译器自举。
 
 以下为完整目标，不是 MVP 已实现的功能清单。完整语言的热点 JIT、混合 AOT、挂起帧跨线程迁移与完整标准库仍待实现。
 

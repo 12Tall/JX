@@ -1,0 +1,22 @@
+// 0x89ABCDEF is a negative i32 literal in JX. Use its positive decimal value.
+const word = u32(2_309_737_967)
+const a = u8(word >> 24)
+const b = u8((word >> 16) & 255)
+const c = u8((word >> 8) & 255)
+const d = u8(word & 255)
+
+const big = [a, b, c, d]
+const little = [d, c, b, a]
+print(big, little)
+
+fn pair(hi: i32, lo: i32): i32 {
+    return u16((u8(hi) << 8) | u8(lo))
+}
+
+fn joinHalves(hi: i32, lo: i32): i64 {
+    return u32((i64(u16(hi)) << 16) | u16(lo))
+}
+
+const fromBig = joinHalves(pair(big[0], big[1]), pair(big[2], big[3]))
+const fromLittle = joinHalves(pair(little[3], little[2]), pair(little[1], little[0]))
+print(fromBig, fromLittle, fromBig == word, fromLittle == word)

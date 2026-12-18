@@ -57,20 +57,18 @@ impl Code {
         self.emit(&[0x66, 0x48, 0x0f, 0x7e, 0xc0 | reg]); // movq r64,xmm0
     }
 
-    pub(super) fn narrow(&mut self, pos: Pos, to: Kind) {
+    pub(super) fn narrow(&mut self, pos: Pos, to: Kind, error: &'static str) {
         // CVTTSD2SI returns INT_MIN for both a valid boundary value and an
         // invalid input. An ordered round trip also rejects fractional values,
         // NaN and infinities without rejecting either sign of zero.
         self.emit(&[0x66, 0x48, 0x0f, 0x6e, 0xc0]); // movq xmm0,rax
-        let error = if to == Kind::Long {
+        if to == Kind::Long {
             self.emit(&[0xf2, 0x48, 0x0f, 0x2c, 0xc0]); // cvttsd2si rax,xmm0
             self.emit(&[0xf2, 0x48, 0x0f, 0x2a, 0xc8]); // cvtsi2sd xmm1,rax
-            "expected an in-range i64 integer"
         } else {
             self.emit(&[0xf2, 0x0f, 0x2c, 0xc0]); // cvttsd2si eax,xmm0
             self.emit(&[0xf2, 0x0f, 0x2a, 0xc8]); // cvtsi2sd xmm1,eax
-            "expected an in-range i32 integer"
-        };
+        }
         self.emit(&[0xf2, 0x0f, 0xc2, 0xc1, 0]); // cmpeqsd xmm0,xmm1
         self.emit(&[0x66, 0x0f, 0x50, 0xc8, 0xf6, 0xc1, 1]); // movmskpd ecx,xmm0; test cl,1
         self.guard(0x75, pos, error);

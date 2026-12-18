@@ -23,6 +23,7 @@ pub(super) type Structs = HashMap<String, Layout>;
 
 #[derive(Default, Clone)]
 pub(crate) struct Scope {
+    pub(crate) results: crate::recover::Bindings,
     helpers: HashMap<String, Rc<Helper>>,
     structs: Structs,
     kernels: HashMap<String, Kernel>,
@@ -34,6 +35,7 @@ pub(crate) struct Scope {
 
 impl Scope {
     pub(crate) fn extend(&mut self, other: Scope) {
+        self.results.extend(other.results);
         self.helpers.extend(other.helpers);
         self.structs.extend(other.structs);
         self.kernels.extend(other.kernels);

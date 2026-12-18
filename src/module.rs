@@ -1,6 +1,7 @@
 //! Source loading and dependency order, shared independently of the backend.
 use crate::lexer::{Error, Pos};
 use crate::safety::functions::{self, Scope};
+use crate::stdlib::StandardModule;
 use crate::syntax::{ImportDecl, ImportName, Program, parse};
 use std::collections::{HashMap, HashSet};
 use std::fmt;
@@ -123,6 +124,7 @@ pub(crate) struct FileSource {
 
 struct Pending {
     module: Module,
+    recovery_syntax: bool,
     module_loans: bool,
     loan_functions: HashSet<Pos>,
     base: PathBuf,
@@ -132,6 +134,7 @@ struct Pending {
 impl Pending {
     fn new(program: Program, source: String, path: Option<PathBuf>, base: PathBuf) -> Self {
         Self {
+            recovery_syntax: program.recovery_syntax,
             module_loans: program.module_loans,
             loan_functions: program.loan_functions,
             module: Module {
@@ -156,6 +159,23 @@ impl Pending {
 
     fn file(path: PathBuf, source: String) -> ModuleResult<Self> {
         FileSource::read(path, source)?.entry()
+    }
+
+    fn standard(path: PathBuf, name: String, module: StandardModule) -> ModuleResult<Self> {
+        let (program, builtins) = match module {
+            StandardModule::Source(text) => {
+                let program = parse(text).map_err(|e| ModuleError::new(&name, e))?;
+                (program, &[][..])
+            }
+            StandardModule::Builtins(functions) => (Program::default(), functions),
+        };
+        let mut pending = Self::new(program, name, Some(path), PathBuf::new());
+        pending.module.builtins = builtins;
+        pending
+            .module
+            .exports
+            .extend(builtins.iter().map(|f| f.name().to_owned()));
+        Ok(pending)
     }
 }
 
@@ -322,6 +342,7 @@ impl ModuleGraph {
                     },
                 )
                 .map_err(|e| ModuleError::new(&finished.source, e))?;
+                finished.loans.results.syntax = pending.recovery_syntax;
                 if let Some(path) = &finished.path {
                     states.insert(path.clone(), State::Loaded(modules.len()));
                 }
@@ -330,8 +351,8 @@ impl ModuleGraph {
             };
             // File identities are canonical absolute paths. Only registered
             // standard modules get a relative key, never passed to the OS.
-            let builtin = crate::stdlib::exports(&import.path);
-            let target = if builtin.is_some() {
+            let standard = crate::stdlib::lookup(&import.path);
+            let target = if standard.is_some() {
                 PathBuf::from(&import.path)
             } else if import.path.starts_with("std.") {
                 return Err(ModuleError::new(
@@ -371,19 +392,8 @@ impl ModuleGraph {
                     states.insert(target, State::Cached);
                 }
                 None => {
-                    let pending = if let Some(functions) = builtin {
-                        let mut pending = Pending::new(
-                            Program::default(),
-                            import.path,
-                            Some(target.clone()),
-                            PathBuf::new(),
-                        );
-                        pending.module.builtins = functions;
-                        pending
-                            .module
-                            .exports
-                            .extend(functions.iter().map(|f| f.name().to_owned()));
-                        pending
+                    let pending = if let Some(module) = standard {
+                        Pending::standard(target.clone(), import.path, module)?
                     } else {
                         Pending::file(target.clone(), target.display().to_string())?
                     };

@@ -40,6 +40,9 @@ fn scalar_image_ignores_unused_services_and_helpers() {
     target.runtime.heap = false;
     target.runtime.clock = false;
     target.runtime.threads = false;
+    target.runtime.synchronization = false;
+    target.runtime.file_read = false;
+    target.runtime.read_text = None;
     target.runtime.decimal = None;
     target.runtime.compare = None;
     target.runtime.workers = None;
@@ -49,6 +52,121 @@ fn scalar_image_ignores_unused_services_and_helpers() {
     let result = std::process::Command::new(path).output().unwrap();
     assert!(result.status.success());
     assert_eq!(result.stdout, b"42\n");
+
+    let unused = load(
+        &dir,
+        "import {readText} from 'std.fs'\nimport {join} from 'std.task'\nprint(42)",
+    );
+    assert_eq!(image(&target, &unused), image(&LinuxX64::new(), &unused));
+}
+
+#[test]
+fn file_service_and_helper_are_checked_separately_in_imported_initializers() {
+    let dir = Fixture::new();
+    dir.write(
+        "lib.jx",
+        "import {readText as load} from 'std.fs'\nconst _, e = load('missing',1)\nexport const ok = e == null",
+    );
+    let graph = load(&dir, "import {ok} from './lib.jx'\nprint(ok)");
+    let mut target = LinuxX64::new();
+    let baseline = image(&target, &graph);
+    target.runtime.synchronization = false;
+    target.runtime.file_read = false;
+    rejects(
+        &target,
+        &graph,
+        "lib.jx:2:14: JX backend: x86_64-linux requires file read",
+    );
+    target.runtime.file_read = true;
+    let helper = target.runtime.read_text.take();
+    rejects(&target, &graph, "readText runtime");
+    target.runtime.read_text = helper;
+    assert_eq!(image(&target, &graph), baseline);
+
+    let error = Target::WindowsX86_64
+        .image(&graph, None)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains(
+            "lib.jx:2:14: JX backend: x86_64-windows: runtime service unavailable: file read"
+        ),
+        "{error}"
+    );
+}
+
+#[test]
+fn file_tools_check_only_the_services_their_calls_use() {
+    let dir = Fixture::new();
+    let mut target = LinuxX64::new();
+    target.runtime.file_read = false;
+    target.runtime.file_create = false;
+    target.runtime.stdin = false;
+    target.runtime.process = false;
+    let join = load(
+        &dir,
+        "import {joinPath} from 'std.path'\nconst p, e = joinPath('a', 'b')",
+    );
+    image(&target, &join);
+    let helper = target.runtime.read_text.take();
+    rejects(&target, &join, "file tools runtime");
+    target.runtime.read_text = helper;
+    for (source, reason) in [
+        (
+            "import {argCount} from 'std.process'\nargCount()",
+            "process",
+        ),
+        (
+            "import {setExitCode} from 'std.process'\nsetExitCode(2)",
+            "process",
+        ),
+        (
+            "import {arg} from 'std.process'\nconst a, e = arg(0)",
+            "process",
+        ),
+        (
+            "import {writeTextNew} from 'std.fs'\nconst n, e = writeTextNew('x', '')",
+            "file create",
+        ),
+        (
+            "import {readStdin} from 'std.io'\nconst s, e = readStdin(10)",
+            "standard input",
+        ),
+        (
+            "import {writeStderr} from 'std.io'\nconst n, e = writeStderr('x')",
+            "output",
+        ),
+        (
+            "import {writeStdout} from 'std.io'\nconst n, e = writeStdout('x')",
+            "output",
+        ),
+    ] {
+        let graph = load(&dir, source);
+        image(&LinuxX64::new(), &graph);
+        target.runtime.write = reason != "output";
+        rejects(&target, &graph, &format!("x86_64-linux requires {reason}"));
+        assert!(Target::WindowsX86_64.image(&graph, None).is_err());
+    }
+}
+
+#[test]
+fn synchronization_is_required_even_in_an_untaken_error_cleanup() {
+    let dir = Fixture::new();
+    let graph = load(
+        &dir,
+        "import {cancelGroup} from 'std.task'\nfn run(x:i32):i32 {if x==0 {\nerrdefer cancelGroup()\n} return x}\nprint(run(1))",
+    );
+    let mut target = LinuxX64::new();
+    let baseline = image(&target, &graph);
+    target.runtime.file_read = false;
+    target.runtime.synchronization = false;
+    rejects(
+        &target,
+        &graph,
+        "main.jx:3:10: JX backend: x86_64-linux requires synchronization",
+    );
+    target.runtime.synchronization = true;
+    assert_eq!(image(&target, &graph), baseline);
 }
 
 #[test]
@@ -66,6 +184,9 @@ fn worker_services_and_entry_relocations_are_mandatory() {
     target.runtime.threads = false;
     rejects(&target, &graph, "threads");
     target.runtime.threads = true;
+    target.runtime.synchronization = false;
+    rejects(&target, &graph, "synchronization");
+    target.runtime.synchronization = true;
     target.runtime.workers = None;
     rejects(&target, &graph, "worker runtime");
     target.runtime.workers = Some(&[64; 3]);

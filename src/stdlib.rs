@@ -1,5 +1,6 @@
 //! Closed registry of standard modules. File paths cannot match these names.
 pub(crate) mod compare;
+pub(crate) mod fs;
 mod ops;
 #[cfg(test)]
 mod ops_tests;
@@ -12,15 +13,41 @@ mod waits;
 pub(crate) mod worker;
 
 use crate::lexer::{Pos, Result};
-use crate::value::{Type, Value};
+use crate::value::{ArrayConstraintUndo, Type, Value};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Builtin {
+    ReadText,
+    WriteTextNew,
+    JoinPath,
+    ReadStdin,
+    WriteStdout,
+    WriteStderr,
+    ArgCount,
+    Arg,
+    SetExitCode,
     DeepEqual,
     Min,
     Max,
     IsEven,
     IsOdd,
+    Abs,
+    AbsI64,
+    AbsF64,
+    Clamp,
+    ClampI64,
+    ClampF64,
+    IsNaN,
+    IsFinite,
+    IsInfinite,
+    IsNormal,
+    IsSubnormal,
+    IsNegativeZero,
+    Floor,
+    Ceil,
+    Trunc,
+    Round,
+    Sqrt,
     IsAscii,
     ToUpper,
     ToLower,
@@ -64,13 +91,43 @@ pub(crate) enum Builtin {
     ResultBuffer,
 }
 
-pub(crate) fn exports(module: &str) -> Option<&'static [Builtin]> {
+pub(crate) enum StandardModule {
+    Builtins(&'static [Builtin]),
+    Source(&'static str),
+}
+
+pub(crate) fn lookup(module: &str) -> Option<StandardModule> {
     use Builtin::*;
-    match module {
-        "std.compare" => Some(&[DeepEqual]),
-        "std.math" => Some(&[Min, Max, IsEven, IsOdd]),
-        "std.ascii" => Some(&[IsAscii, ToUpper, ToLower, CodeAt, FromCode]),
-        "std.task" => Some(&[
+    use StandardModule::{Builtins, Source};
+    Some(match module {
+        "std.bytes" => Source(include_str!("stdlib/bytes.jx")),
+        "std.string" => Source(include_str!("stdlib/string.jx")),
+        "std.fs" => Builtins(&[ReadText, WriteTextNew]),
+        "std.path" => Builtins(&[JoinPath]),
+        "std.io" => Builtins(&[ReadStdin, WriteStdout, WriteStderr]),
+        "std.process" => Builtins(&[ArgCount, Arg, SetExitCode]),
+        "std.compare" => Builtins(&[DeepEqual]),
+        "std.math" => Builtins(&[
+            Min,
+            Max,
+            IsEven,
+            IsOdd,
+            Abs,
+            Clamp,
+            IsNaN,
+            IsFinite,
+            IsInfinite,
+            IsNormal,
+            IsSubnormal,
+            IsNegativeZero,
+            Floor,
+            Ceil,
+            Trunc,
+            Round,
+            Sqrt,
+        ]),
+        "std.ascii" => Builtins(&[IsAscii, ToUpper, ToLower, CodeAt, FromCode]),
+        "std.task" => Builtins(&[
             Slot,
             Submit,
             Pending,
@@ -97,7 +154,7 @@ pub(crate) fn exports(module: &str) -> Option<&'static [Builtin]> {
             Joined,
             ResultBuffer,
         ]),
-        "std.resource" => Some(&[
+        "std.resource" => Builtins(&[
             Buffer,
             BorrowRead,
             BorrowWrite,
@@ -110,18 +167,61 @@ pub(crate) fn exports(module: &str) -> Option<&'static [Builtin]> {
             TryTransfer,
             State,
         ]),
-        _ => None,
-    }
+        _ => return None,
+    })
 }
 
 impl Builtin {
+    pub(crate) fn pair(self) -> Option<crate::syntax::PairValue> {
+        use crate::syntax::PairValue;
+        match self {
+            Self::ReadText | Self::JoinPath | Self::ReadStdin | Self::Arg => Some(PairValue::Text),
+            Self::WriteTextNew | Self::WriteStdout | Self::WriteStderr => Some(PairValue::Written),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn binding_error(self, pos: Pos) -> crate::lexer::Error {
+        if self == Self::ReadText {
+            pos.error("readText requires const value, err = readText(path, limit)")
+        } else {
+            pos.error(format!(
+                "{} requires const value, err = {}(...)",
+                self.name(),
+                self.name()
+            ))
+        }
+    }
+
     pub(crate) fn name(self) -> &'static str {
         match self {
+            Self::ReadText => "readText",
+            Self::WriteTextNew => "writeTextNew",
+            Self::JoinPath => "joinPath",
+            Self::ReadStdin => "readStdin",
+            Self::WriteStdout => "writeStdout",
+            Self::WriteStderr => "writeStderr",
+            Self::ArgCount => "argCount",
+            Self::Arg => "arg",
+            Self::SetExitCode => "setExitCode",
             Self::DeepEqual => "deepEqual",
             Self::Min => "min",
             Self::Max => "max",
             Self::IsEven => "isEven",
             Self::IsOdd => "isOdd",
+            Self::Abs | Self::AbsI64 | Self::AbsF64 => "abs",
+            Self::Clamp | Self::ClampI64 | Self::ClampF64 => "clamp",
+            Self::IsNaN => "isNaN",
+            Self::IsFinite => "isFinite",
+            Self::IsInfinite => "isInfinite",
+            Self::IsNormal => "isNormal",
+            Self::IsSubnormal => "isSubnormal",
+            Self::IsNegativeZero => "isNegativeZero",
+            Self::Floor => "floor",
+            Self::Ceil => "ceil",
+            Self::Trunc => "trunc",
+            Self::Round => "round",
+            Self::Sqrt => "sqrt",
             Self::IsAscii => "isAscii",
             Self::ToUpper => "toUpper",
             Self::ToLower => "toLower",
@@ -166,15 +266,67 @@ impl Builtin {
         }
     }
 
+    // Only the public names are registered. Resolve an internal fixed
+    // signature once the caller knows the original types of all arguments.
+    pub(crate) fn math_overload(self, types: &[Type], pos: Pos) -> Result<Self> {
+        if !matches!(self, Self::Abs | Self::Clamp) {
+            return Ok(self);
+        }
+        if types
+            .iter()
+            .any(|t| !matches!(t, Type::I32 | Type::I64 | Type::Number | Type::Dynamic))
+        {
+            return Err(self.wrong_type(pos));
+        }
+        match (types.contains(&Type::I64), types.contains(&Type::Number)) {
+            (true, true) => Err(pos.error("i64 and f64 require an explicit conversion")),
+            (true, false) => Ok(if self == Self::Abs {
+                Self::AbsI64
+            } else {
+                Self::ClampI64
+            }),
+            (false, true) => Ok(if self == Self::Abs {
+                Self::AbsF64
+            } else {
+                Self::ClampF64
+            }),
+            (false, false) => Ok(self),
+        }
+    }
+
     // Integer min/max select i64 when needed. The VM also selects a floating
     // overload for min/max if either operand is a floating-point value.
     pub(crate) fn signature(self) -> (&'static [Type], Type) {
-        use Type::{Bool, I32, String};
+        use Type::{Bool, I32, I64, Number, String};
         match self {
+            // The internal pair never escapes its binding. A successful write
+            // carries the input text so both AOTs can project its byte count.
+            Self::ReadText => (&[String, I32], Type::Array(Box::new(String), 2)),
+            Self::JoinPath | Self::WriteTextNew => {
+                (&[String, String], Type::Array(Box::new(String), 2))
+            }
+            Self::ReadStdin | Self::Arg => (&[I32], Type::Array(Box::new(String), 2)),
+            Self::WriteStdout | Self::WriteStderr => (&[String], Type::Array(Box::new(String), 2)),
+            Self::ArgCount => (&[], I32),
+            Self::SetExitCode => (&[I32], I32),
             // Dynamic here means either argument keeps its own type.
             Self::DeepEqual => (&[Type::Dynamic, Type::Dynamic], Bool),
             Self::Min | Self::Max => (&[I32, I32], I32),
             Self::IsEven | Self::IsOdd => (&[I32], Bool),
+            Self::Abs => (&[I32], I32),
+            Self::AbsI64 => (&[I64], I64),
+            Self::Clamp => (&[I32, I32, I32], I32),
+            Self::ClampI64 => (&[I64, I64, I64], I64),
+            Self::ClampF64 => (&[Number, Number, Number], Number),
+            Self::IsNaN
+            | Self::IsFinite
+            | Self::IsInfinite
+            | Self::IsNormal
+            | Self::IsSubnormal
+            | Self::IsNegativeZero => (&[Number], Bool),
+            Self::AbsF64 | Self::Floor | Self::Ceil | Self::Trunc | Self::Round | Self::Sqrt => {
+                (&[Number], Number)
+            }
             Self::IsAscii => (&[String], Bool),
             Self::ToUpper | Self::ToLower => (&[String], String),
             Self::CodeAt => (&[String, I32], I32),
@@ -230,8 +382,26 @@ impl Builtin {
 
     pub(crate) fn wrong_type(self, pos: Pos) -> crate::lexer::Error {
         let expected = match self {
+            Self::ReadText => "a string path and an i32 limit",
+            Self::JoinPath | Self::WriteTextNew => "two strings",
+            Self::ReadStdin | Self::Arg | Self::SetExitCode => "an i32",
+            Self::WriteStdout | Self::WriteStderr => "a string",
+            Self::ArgCount => "no arguments",
             Self::DeepEqual => "two values",
             Self::Min | Self::Max => "two numbers",
+            Self::Abs | Self::AbsI64 | Self::AbsF64 => "a number",
+            Self::Clamp | Self::ClampI64 | Self::ClampF64 => "three numbers",
+            Self::IsNaN
+            | Self::IsFinite
+            | Self::IsInfinite
+            | Self::IsNormal
+            | Self::IsSubnormal
+            | Self::IsNegativeZero
+            | Self::Floor
+            | Self::Ceil
+            | Self::Trunc
+            | Self::Round
+            | Self::Sqrt => "an f64 or i32",
             Self::IsEven | Self::IsOdd | Self::FromCode => "an i32",
             Self::IsAscii | Self::ToUpper | Self::ToLower => "a string",
             Self::CodeAt => "a string and an i32 index",
@@ -265,11 +435,46 @@ impl Builtin {
         pos.error(format!("{} expects {expected}", self.name()))
     }
 
-    pub(crate) fn call(self, args: &[Value], named: bool, pos: Pos, source: &str) -> Result<Value> {
+    pub(crate) fn call(
+        self,
+        args: &[Value],
+        named: bool,
+        pos: Pos,
+        source: &str,
+        undo: &ArrayConstraintUndo,
+    ) -> Result<Value> {
         use Value::{Bool, Int, Long, Number, Text};
         self.check(args.len(), named, pos)?;
         let error = |message| pos.error(message);
+        if let Some(kind) = self.pair() {
+            let [text, error] = match (self, args) {
+                (Self::ReadText, [Text(path), Int(limit)]) => fs::read_text(path, *limit),
+                (Self::JoinPath, [Text(base), Text(part)]) => fs::join_path(base, part),
+                (Self::ReadStdin, [Int(limit)]) => fs::read_stdin(*limit),
+                (Self::Arg, [Int(index)]) => fs::arg(*index),
+                (Self::WriteTextNew, [Text(path), Text(text)]) => fs::write_text_new(path, text),
+                (Self::WriteStdout, [Text(text)]) => fs::write_stdout(text),
+                (Self::WriteStderr, [Text(text)]) => fs::write_stderr(text),
+                _ => return Err(self.wrong_type(pos)),
+            };
+            let data = if !error.is_empty() {
+                Value::Undefined
+            } else if kind == crate::syntax::PairValue::Written {
+                Int(text.len() as i32)
+            } else {
+                Text(text)
+            };
+            return Ok(undo.array(vec![data, Text(error)]));
+        }
+        let number = |v: &Value| match v {
+            Int(i) => Ok(f64::from(*i)),
+            Number(n) => Ok(*n),
+            Long(_) => Err(pos.error("i64 and f64 require an explicit conversion")),
+            _ => Err(self.wrong_type(pos)),
+        };
         Ok(match (self, args) {
+            (Self::ArgCount, []) => Int(fs::arg_count()),
+            (Self::SetExitCode, [Int(code)]) => Int(fs::set_exit_code(*code).map_err(error)?),
             (Self::DeepEqual, [a, b]) => {
                 Bool(compare::deep_equal(a.clone(), b.clone()).map_err(error)?)
             }
@@ -280,12 +485,6 @@ impl Builtin {
             (Self::Min, [Long(a), Long(b)]) => Long((*a).min(*b)),
             (Self::Max, [Long(a), Long(b)]) => Long((*a).max(*b)),
             (Self::Min | Self::Max, [a, b]) => {
-                let number = |v: &Value| match v {
-                    Int(i) => Ok(f64::from(*i)),
-                    Number(n) => Ok(*n),
-                    Long(_) => Err(pos.error("i64 and f64 require an explicit conversion")),
-                    _ => Err(self.wrong_type(pos)),
-                };
                 let (a, b) = (number(a)?, number(b)?);
                 // Propagate NaN, and distinguish -0 from +0 on ties.
                 Number(if a.is_nan() || b.is_nan() {
@@ -300,6 +499,35 @@ impl Builtin {
             }
             (Self::IsEven, [Int(x)]) => Bool(ops::is_even(*x)),
             (Self::IsOdd, [Int(x)]) => Bool(ops::is_odd(*x)),
+            (Self::Abs, [Int(x)]) => Int(ops::abs(*x).map_err(error)?),
+            (Self::Abs | Self::AbsI64, [Long(x)]) => Long(ops::abs_i64(*x).map_err(error)?),
+            (Self::Abs | Self::AbsF64, [Number(x)]) => Number(x.abs()),
+            (Self::Clamp, [Int(x), Int(lo), Int(hi)]) => {
+                Int(ops::clamp(*x, *lo, *hi).map_err(error)?)
+            }
+            (Self::Clamp | Self::ClampI64 | Self::ClampF64, [x, lo, hi]) => {
+                if args.iter().any(|v| matches!(v, Number(_))) {
+                    Number(ops::clamp(number(x)?, number(lo)?, number(hi)?).map_err(error)?)
+                } else {
+                    let long = |v: &Value| match v {
+                        Int(i) => Ok(i64::from(*i)),
+                        Long(n) => Ok(*n),
+                        _ => Err(self.wrong_type(pos)),
+                    };
+                    Long(ops::clamp(long(x)?, long(lo)?, long(hi)?).map_err(error)?)
+                }
+            }
+            (Self::IsNaN, [x]) => Bool(number(x)?.is_nan()),
+            (Self::IsFinite, [x]) => Bool(number(x)?.is_finite()),
+            (Self::IsInfinite, [x]) => Bool(number(x)?.is_infinite()),
+            (Self::IsNormal, [x]) => Bool(number(x)?.is_normal()),
+            (Self::IsSubnormal, [x]) => Bool(number(x)?.is_subnormal()),
+            (Self::IsNegativeZero, [x]) => Bool(ops::is_negative_zero(number(x)?)),
+            (Self::Floor, [x]) => Number(number(x)?.floor()),
+            (Self::Ceil, [x]) => Number(number(x)?.ceil()),
+            (Self::Trunc, [x]) => Number(number(x)?.trunc()),
+            (Self::Round, [x]) => Number(number(x)?.round_ties_even()),
+            (Self::Sqrt, [x]) => Number(number(x)?.sqrt()),
             (Self::IsAscii, [Text(s)]) => Bool(ops::is_ascii(s)),
             (Self::ToUpper, [Text(s)]) => Text(ops::to_upper(s).map_err(error)?.into()),
             (Self::ToLower, [Text(s)]) => Text(ops::to_lower(s).map_err(error)?.into()),
@@ -396,11 +624,37 @@ impl Builtin {
         let checked = |call: String| format!("{call}.unwrap_or_else(|e| fail({location}, e))");
         let text = |call| format!("Rc::<str>::from({})", checked(call));
         Ok(match self {
+            Self::ReadText => format!("Array::new(jx_fs::read_text(&({a}), {}))", b()),
+            Self::JoinPath => format!("Array::new(jx_fs::join_path(&({a}), &({})))", b()),
+            Self::WriteTextNew => format!("Array::new(jx_fs::write_text_new(&({a}), &({})))", b()),
+            Self::ReadStdin => format!("Array::new(jx_fs::read_stdin({a}))"),
+            Self::WriteStdout => format!("Array::new(jx_fs::write_stdout(&({a})))"),
+            Self::WriteStderr => format!("Array::new(jx_fs::write_stderr(&({a})))"),
+            Self::ArgCount => "jx_fs::arg_count()".into(),
+            Self::Arg => format!("Array::new(jx_fs::arg({a}))"),
+            Self::SetExitCode => checked(format!("jx_fs::set_exit_code({a})")),
             Self::DeepEqual => format!("deep_equal({a}, {}, {location})", b()),
             Self::Min => format!("jx_std::min({a}, {})", b()),
             Self::Max => format!("jx_std::max({a}, {})", b()),
             Self::IsEven => format!("jx_std::is_even({a})"),
             Self::IsOdd => format!("jx_std::is_odd({a})"),
+            Self::Abs => checked(format!("jx_std::abs({a})")),
+            Self::AbsI64 => checked(format!("jx_std::abs_i64({a})")),
+            Self::AbsF64 => format!("f64::abs({a})"),
+            Self::Clamp | Self::ClampI64 | Self::ClampF64 => {
+                checked(format!("jx_std::clamp({a}, {}, {})", b(), args[2].1))
+            }
+            Self::IsNaN => format!("f64::is_nan({a})"),
+            Self::IsFinite => format!("f64::is_finite({a})"),
+            Self::IsInfinite => format!("f64::is_infinite({a})"),
+            Self::IsNormal => format!("f64::is_normal({a})"),
+            Self::IsSubnormal => format!("f64::is_subnormal({a})"),
+            Self::IsNegativeZero => format!("jx_std::is_negative_zero({a})"),
+            Self::Floor => format!("f64::floor({a})"),
+            Self::Ceil => format!("f64::ceil({a})"),
+            Self::Trunc => format!("f64::trunc({a})"),
+            Self::Round => format!("f64::round_ties_even({a})"),
+            Self::Sqrt => format!("f64::sqrt({a})"),
             Self::IsAscii => format!("jx_std::is_ascii(&({a}))"),
             Self::ToUpper => text(format!("jx_std::to_upper(&({a}))")),
             Self::ToLower => text(format!("jx_std::to_lower(&({a}))")),

@@ -1,4 +1,7 @@
 //! Linked standard-module calls, selected by declaration identity, not spelling.
+#[path = "math.rs"]
+mod math;
+
 use super::{Code, Pos, Slot};
 use crate::stdlib::Builtin;
 
@@ -12,7 +15,26 @@ impl Code {
     ) -> Result<(), String> {
         use Builtin::*;
         match b {
+            ReadText | ReadStdin | JoinPath | WriteTextNew | WriteStdout | WriteStderr | Arg => {
+                return self.file_tools(dst, b, args, pos);
+            }
+            ArgCount => {
+                self.data_address(0, self.process_state.expect("process state"));
+                // Exclude argv[0], saturating for an empty argument vector.
+                self.emit(&[0x48, 0x8b, 0, 0x8b, 0, 0x83, 0xe8, 1, 0x83, 0xd0, 0]);
+            }
+            SetExitCode => {
+                self.load(0, args[0]);
+                self.emit(&[0x3d, 255, 0, 0, 0]);
+                self.guard(0x76, pos, "exit code must be in 0..255");
+                self.data_address(1, self.process_state.expect("process state"));
+                self.emit(&[0x89, 0x41, 8, 0x31, 0xc0]);
+            }
             DeepEqual => return self.deep_equal(dst, args[0], args[1], pos),
+            Abs | AbsI64 | AbsF64 | Clamp | ClampI64 | ClampF64 | IsNaN | IsFinite | IsInfinite
+            | IsNormal | IsSubnormal | IsNegativeZero | Floor | Ceil | Trunc | Round | Sqrt => {
+                self.scalar_math(b, args, pos)?
+            }
             Min | Max => {
                 self.load(0, args[0]);
                 self.load(1, args[1]);

@@ -1,0 +1,12 @@
+import { readText } from "std.fs"
+
+fn count(path: string): i32 {
+    const data, err = readText(path, 4096)
+    if err != null {
+        print(path, err)
+        return 0
+    }
+    return data.length
+}
+
+print(count("examples/read_text.jx"))

@@ -7,7 +7,7 @@ use crate::module::{ModuleError, ModuleGraph, ModuleResult};
 use crate::native::LiteralContext;
 use crate::stdlib::Builtin;
 use crate::syntax::{Expr, Expression as E, Param, Statement as S, Stmt};
-use crate::value::{Type, Value};
+use crate::value::{Type, Unsigned, Value};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 mod arguments;
@@ -312,10 +312,36 @@ pub(super) fn supported_builtin(b: Builtin) -> bool {
     matches!(
         b,
         DeepEqual
+            | ReadText
+            | WriteTextNew
+            | JoinPath
+            | ReadStdin
+            | WriteStdout
+            | WriteStderr
+            | ArgCount
+            | Arg
+            | SetExitCode
             | Min
             | Max
             | IsEven
             | IsOdd
+            | Abs
+            | AbsI64
+            | AbsF64
+            | Clamp
+            | ClampI64
+            | ClampF64
+            | IsNaN
+            | IsFinite
+            | IsInfinite
+            | IsNormal
+            | IsSubnormal
+            | IsNegativeZero
+            | Floor
+            | Ceil
+            | Trunc
+            | Round
+            | Sqrt
             | IsAscii
             | ToUpper
             | ToLower
@@ -398,7 +424,8 @@ pub(super) enum Op {
     Imm(Slot, i32),
     Long(Slot, i64),
     Float(Slot, f64),
-    Cast(Slot, Slot), // numeric conversion to or from i64
+    Cast(Slot, Slot),               // numeric conversion to or from i64
+    Unsigned(Slot, Slot, Unsigned), // checked range with a signed carrier
     Widen(Slot, Slot),
     Narrow(Slot, Slot),
     Negate(Slot, Slot),
@@ -407,6 +434,7 @@ pub(super) enum Op {
     Slice(Slot, Slot, Slot, Option<Slot>), // missing end means index
     Find(Slot, Slot, Slot),
     Length(Slot, Slot),
+    ByteLength(Slot, Slot),
     Global(Slot, usize, Rc<str>),
     SetGlobal(usize, Slot, Option<Rc<str>>), // no name on first initialization
     Record(Slot, Vec<Slot>),
@@ -665,6 +693,13 @@ impl Function {
                     return Err("invalid IR narrowing");
                 }
             }
+            Op::Unsigned(dst, src, width) => {
+                if !matches!(src.1, Kind::Int | Kind::Long | Kind::Float)
+                    || kind(&width.carrier(), pos).ok() != Some(dst.1)
+                {
+                    return Err("invalid IR unsigned conversion");
+                }
+            }
             Op::Negate(dst, src) => {
                 if src.1 != dst.1 || !src.1.wide() {
                     return Err("invalid IR negation");
@@ -782,6 +817,11 @@ impl Function {
             Op::Store(base, index, value) => {
                 if base.1.element() != Some(value.1) || index.1 != Kind::Int {
                     return Err("invalid IR array write");
+                }
+            }
+            Op::ByteLength(dst, src) => {
+                if src.1 != Kind::Text || dst.1 != Kind::Int {
+                    return Err("invalid IR byte length");
                 }
             }
             Op::Length(dst, src) | Op::Pop(dst, src) => {
@@ -1362,6 +1402,7 @@ impl<'a> Lower<'a> {
     fn numeric_cast(
         &mut self,
         name: &str,
+        ty: Kind,
         args: &crate::syntax::CallArgs,
         pos: Pos,
     ) -> Result<Slot> {
@@ -1371,13 +1412,10 @@ impl<'a> Lower<'a> {
         let [arg] = args.values.as_slice() else {
             return Err(pos.error(format!("{name} expects one argument")));
         };
-        let ty = match name {
-            "i32" => Kind::Int,
-            "i64" => Kind::Long,
-            "f64" => Kind::Float,
-            _ => unreachable!(),
-        };
         let src = self.expr(arg)?;
+        if let Some(width) = Unsigned::parse(name) {
+            return self.unsigned_cast(src, ty, width, pos);
+        }
         if src.1 == Kind::Variant {
             self.dynamic_cast(src, ty, true, pos)
         } else if src.1 == ty {
@@ -1471,9 +1509,59 @@ impl<'a> Lower<'a> {
             self.convert(value, sig.result, pos)
         }
     }
+    // Overloads widen the already evaluated operands. In particular, a
+    // wider bound cannot change overflow checks inside an i32 expression.
+    fn builtin_inputs(
+        &mut self,
+        builtin: &mut Builtin,
+        args: &[Expr],
+        pos: Pos,
+    ) -> Result<Vec<Slot>> {
+        if matches!(*builtin, Builtin::Abs | Builtin::Clamp) {
+            let mut values = Vec::with_capacity(args.len());
+            let mut types = Vec::with_capacity(args.len());
+            for arg in args {
+                let value = self.expr(arg)?;
+                types.push(match value.1 {
+                    Kind::Int => Type::I32,
+                    Kind::Long => Type::I64,
+                    Kind::Float => Type::Number,
+                    Kind::Variant => Type::Dynamic,
+                    _ => return Err(builtin.wrong_type(pos)),
+                });
+                values.push(value);
+            }
+            *builtin = builtin.math_overload(&types, pos)?;
+            let target = kind(&builtin.signature().1, pos)?;
+            if target == Kind::Int && types.contains(&Type::Dynamic) {
+                // Only a runtime tag can now determine the result width.
+                return Ok(values);
+            }
+            for value in &mut values {
+                if target == Kind::Long && value.1 == Kind::Variant {
+                    self.reject_layout(
+                        *value,
+                        Kind::Float,
+                        pos,
+                        "i64 and f64 require an explicit conversion",
+                    )?;
+                }
+                *value = self.convert(*value, target, pos)?;
+            }
+            Ok(values)
+        } else {
+            args.iter()
+                .zip(builtin.signature().0)
+                .map(|(arg, ty)| self.builtin_arg(arg, ty))
+                .collect()
+        }
+    }
     fn builtin_arg(&mut self, arg: &Expr, ty: &Type) -> Result<Slot> {
         if *ty == Type::Dynamic {
             self.expr(arg)
+        } else if *ty == Type::Number {
+            let value = self.expr(arg)?;
+            self.convert(value, Kind::Float, arg.pos)
         } else {
             self.typed_expr(arg, kind(ty, arg.pos)?)
         }
@@ -1841,20 +1929,21 @@ impl<'a> Lower<'a> {
                     return self.loan(p, loan, args);
                 }
                 let Some(sig) = (self.resolve)(n, e) else {
-                    if matches!(n.as_str(), "i32" | "i64" | "f64")
+                    if let Some(target) = Type::numeric_target(n)
                         && self
                             .module
                             .is_none_or(|(prepared, m)| prepared.has_builtin(m, n))
                     {
-                        return self.numeric_cast(n, args, p);
+                        let name = n.strip_prefix('#').unwrap_or(n);
+                        return self.numeric_cast(name, kind(&target, p)?, args, p);
                     }
                     if let Some((prepared, module)) = self.module
-                        && let Some(b) = prepared.builtin_target(module, n)
+                        && let Some(mut b) = prepared.builtin_target(module, n)
                     {
                         if !supported_builtin(b) {
                             return Err(p.error(format!("unsupported JX backend builtin '{n}'")));
                         }
-                        let result = b.check(args.values.len(), !args.named.is_empty(), p)?;
+                        b.check(args.values.len(), !args.named.is_empty(), p)?;
                         let values = if matches!(b, Builtin::Min | Builtin::Max) {
                             let a = self.expr(&args.values[0])?;
                             let b_arg = self.expr(&args.values[1])?;
@@ -1864,13 +1953,14 @@ impl<'a> Lower<'a> {
                             }
                             vec![a.expect(Kind::Int, p)?, b_arg.expect(Kind::Int, p)?]
                         } else {
-                            let mut values = Vec::new();
-                            for (arg, ty) in args.values.iter().zip(b.signature().0) {
-                                values.push(self.builtin_arg(arg, ty)?);
-                            }
-                            values
+                            self.builtin_inputs(&mut b, &args.values, p)?
                         };
-                        let dst = self.slot(kind(&result, p)?, p)?;
+                        if matches!(b, Builtin::Abs | Builtin::Clamp)
+                            && values.iter().any(|v| v.1 == Kind::Variant)
+                        {
+                            return self.dynamic_math(b, &values, p);
+                        }
+                        let dst = self.slot(kind(&b.signature().1, p)?, p)?;
                         self.emit(p, Op::Builtin(dst, b, values));
                         return Ok(dst);
                     }
@@ -2182,21 +2272,23 @@ impl<'a> Lower<'a> {
         }
         if !self.locals.contains_key(name)
             && let Some((prepared, m)) = self.module
-            && let Some(b) = prepared
+            && let Some(mut b) = prepared
                 .builtin_target(m, name)
                 .filter(|&b| supported_builtin(b))
         {
-            let result = b.check(actual.values.len(), !actual.named.is_empty(), pos)?;
+            b.check(actual.values.len(), !actual.named.is_empty(), pos)?;
             let mut args = Vec::new();
-            for (arg, ty) in actual.values.iter().zip(b.signature().0) {
-                let value = self.builtin_arg(arg, ty)?;
+            for value in self.builtin_inputs(&mut b, &actual.values, pos)? {
+                if matches!(b, Builtin::Abs | Builtin::Clamp) && value.1 == Kind::Variant {
+                    return Err(pos.error("deferred math on a dynamic property requires an explicit numeric conversion"));
+                }
                 let copy = self.snapshot(value, pos)?;
                 if copy.1.scoped() {
                     self.scope_drop(copy, pos, false);
                 }
                 args.push(copy);
             }
-            let dst = self.slot(kind(&result, pos)?, pos)?;
+            let dst = self.slot(kind(&b.signature().1, pos)?, pos)?;
             self.emit(pos, Op::DeferBuiltin(dst, b, args, on_error));
             self.pending += 1;
             return Ok(());
@@ -2746,7 +2838,7 @@ pub(super) fn jit_definitions(
     }
     // Never reinterpret an unsupported module declaration or imported
     // binding as a numeric conversion in an otherwise eligible function.
-    let shadowed_casts = ["i32", "i64", "f64"]
+    let shadowed_casts = Type::NUMERIC_CONVERSIONS
         .into_iter()
         .filter(|&name| {
             !symbols.contains_key(name)

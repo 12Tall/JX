@@ -4,6 +4,7 @@
 use super::{Code, Kind, Op, Program};
 use crate::machine::pe::{self, Import};
 use crate::module::{ModuleError, ModuleResult};
+use crate::stdlib::Builtin;
 
 #[derive(Default)]
 pub(super) struct Links {
@@ -28,6 +29,10 @@ pub(super) fn check(program: &Program<'_>, decimal: bool) -> ModuleResult<()> {
                 } if !decimal && args.iter().any(|s| s.1 == Kind::Float) => {
                     "missing decimal formatter"
                 }
+                Op::Builtin(_, Builtin::ReadText, _)
+                | Op::DeferBuiltin(_, Builtin::ReadText, _, _) => {
+                    "runtime service unavailable: file read"
+                }
                 Op::Group(_) | Op::Kernel(..) | Op::Builtin(..) | Op::DeferBuiltin(..) => {
                     "runtime service unavailable"
                 }
@@ -35,6 +40,7 @@ pub(super) fn check(program: &Program<'_>, decimal: bool) -> ModuleResult<()> {
                 Op::Imm(..)
                 | Op::Float(..)
                 | Op::Narrow(..)
+                | Op::Unsigned(..)
                 | Op::Widen(..)
                 | Op::Negate(..)
                 | Op::Text(..)

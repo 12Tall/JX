@@ -111,6 +111,13 @@ impl<'a> Lower<'a> {
                 self.emit(b.pos, Op::Index(dst, base, index));
                 dst
             };
+            let slot = if i == 0 && pattern.fallible == Some(crate::syntax::PairValue::Written) {
+                let count = self.slot(Kind::Int, b.pos)?;
+                self.emit(b.pos, Op::ByteLength(count, slot));
+                count
+            } else {
+                slot
+            };
             selected.push((b, slot));
         }
         for (b, slot) in selected {

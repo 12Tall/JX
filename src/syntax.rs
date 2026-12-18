@@ -196,9 +196,17 @@ pub struct PatternBinding {
     pub pos: Pos,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum PairValue {
+    Text,
+    Written,
+}
+
 #[derive(Clone)]
 pub struct Pattern {
     pub kind: PatternKind,
+    // Only an unbracketed pair may consume a fallible operation.
+    pub fallible: Option<PairValue>,
     pub bindings: Vec<PatternBinding>,
     pub pos: Pos,
 }
@@ -328,6 +336,10 @@ pub fn visit_exits<'a>(body: &'a [Stmt], tail_only: bool, visit: &mut impl FnMut
 
 pub fn returns_on_all_paths(stmts: &[Stmt]) -> bool {
     completion(stmts) == 0
+}
+
+pub(crate) fn falls_through(stmts: &[Stmt]) -> bool {
+    completion(stmts) & NEXT != 0
 }
 
 fn completion(stmts: &[Stmt]) -> u8 {
@@ -570,6 +582,7 @@ pub struct Composition {
 // execution, and export is metadata on an ordinary declaration.
 #[derive(Default)]
 pub struct Program {
+    pub(crate) recovery_syntax: bool,
     // Imported helpers can introduce loans even in a file with no `&` or
     // `raw`. Lower only after the dependency summaries are available.
     pub module_loans: bool,
@@ -631,6 +644,7 @@ struct Parser<'a> {
     // their operator positions until method lowering can resolve the target.
     method_updates: Option<HashSet<Pos>>,
     loan_syntax: Option<Pos>,
+    recovery_syntax: bool,
 }
 
 enum ExprStmtContext {
@@ -664,6 +678,7 @@ impl<'a> Parser<'a> {
             function_result: None,
             method_updates: None,
             loan_syntax: None,
+            recovery_syntax: false,
             marks: None,
         }
     }
@@ -1025,6 +1040,7 @@ impl<'a> Parser<'a> {
             // The constructor shares the class's export; methods are hidden.
             program.body.extend(generated);
         }
+        program.recovery_syntax = self.recovery_syntax;
         Ok(program)
     }
 
@@ -1719,6 +1735,7 @@ impl<'a> Parser<'a> {
         }
         Ok(Pattern {
             kind,
+            fallible: None,
             bindings,
             pos,
         })
@@ -1790,6 +1807,42 @@ impl<'a> Parser<'a> {
             return Ok(Statement::DefinePattern(pattern, mutable, self.expr(0)?));
         }
         let var = self.param(false)?;
+        if allow_pattern && self.take(",") {
+            if mutable || var.ty != Type::Dynamic {
+                return Err(var
+                    .pos
+                    .error("use const value, err = readText(path, limit)"));
+            }
+            self.recovery_syntax = true;
+            let pos = self.peek().pos;
+            let error = self.name()?;
+            if error == var.name && error != "_" {
+                return Err(pos.error(format!("'{error}' is already defined")));
+            }
+            self.expect("=")?;
+            let bindings = [(var.name, var.pos), (error, pos)]
+                .into_iter()
+                .map(|(name, pos)| PatternBinding {
+                    name: if name == "_" {
+                        format!("#discard{pos}")
+                    } else {
+                        name
+                    },
+                    name_pos: pos,
+                    field: None,
+                    assignment_target: None,
+                    pos,
+                })
+                .collect();
+            let pattern = Pattern {
+                kind: PatternKind::Array,
+                // Recovery resolves the imported operation before lowering.
+                fallible: Some(PairValue::Text),
+                bindings,
+                pos: var.pos,
+            };
+            return Ok(Statement::DefinePattern(pattern, false, self.expr(0)?));
+        }
         self.expect("=")?;
         if self.take("&") {
             let pos = self.last.pos;
@@ -2169,6 +2222,11 @@ impl<'a> Parser<'a> {
             Kind::Word(s) if s == "undefined" => {
                 self.bump();
                 Expression::Literal(Value::Undefined)
+            }
+            Kind::Word(s) if s == "null" => {
+                self.bump();
+                self.recovery_syntax = true;
+                Expression::Name("#null".into())
             }
             Kind::Word(s) if s == "true" || s == "false" => {
                 self.bump();
