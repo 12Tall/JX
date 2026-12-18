@@ -185,7 +185,9 @@ impl Code {
             // The primary error is already on the stack. A failing deferred
             // builtin skips to its epilogue instead of leaving this frame.
             let at = self.offset(&[0x0f, (success ^ 1) + 0x10]);
-            self.secondary.as_mut().unwrap().push(at);
+            if let Some(jumps) = &mut self.secondary {
+                jumps.push(at);
+            }
             return;
         }
         if self.worker_scalar {

@@ -471,7 +471,7 @@ print(`坐标：${x}, ${height}`); // 坐标：7, 7
 - **调用**：VM 在没有待执行清理时复用返回类型相同的尾调用帧，普通调用深度上限为 1024。示例见 [相互尾递归](examples/tail.jx)。
 - **严格 AOT**：`build` 共用 JX 前端，生成有类型的 Rust 代码并调用 `rustc` 链接 musl ELF。支持 `i32`、`bool`、字符串（`Rc<str>` 拼接、内容比较与 Unicode 标量方法）、定长数组 `[T; N]`、动态数组 `T[]`、局部类型推断、函数参数和返回值的调用点推断、静态递归与相互递归、`if` / `switch` 分支和 `while` / `do…while` / `for` 循环。可将多个 `.jx` 模块和结构体编译进同一程序，函数可访问定义模块的顶层绑定。与 VM 一样，条件必须是 `bool`。不支持 `undefined`、浮点、内置除法或隐式类型拼接。不能编译时直接报错，不回退到 VM。
 - **开发版目标选择** 运行 `jx build examples/scalar.jx --backend=jx --target=x86_64-linux -o scalar` 可显式选择 Linux x86-64。省略 `--target` 时目标相同。换用 `--target=aarch64-linux` 可从本机生成实验性 Linux AArch64 标量程序。见[使用示例](docs/manual.md#交叉生成-linux-aarch64-elf实验)。另可用 `--target=aarch64-none-virt` 构建[裸机样例](examples/virt.jx)，按[全系统模拟步骤](docs/manual.md#qemu-virt-裸机启动实验)从复位入口运行。
-- **Windows x64 实验目标** 在 Linux x86-64 上运行 `jx build examples/answer.jx --backend=jx --target=x86_64-windows -o answer.exe` 可生成 [PE32+ 控制台程序](docs/manual.md#交叉生成-windows-x64-pe实验)。已通过 Wine 测试，原生 Windows 待验收。
+- **Windows x64 实验目标** 在 Linux x86-64 上运行 `jx build examples/answer.jx --backend=jx --target=x86_64-windows -o answer.exe` 可生成 [PE32+ 控制台程序](docs/manual.md#交叉生成-windows-x64-pe实验)。已通过 Wine 与原生 Windows Server 2025 测试。
 - **输出保护** `-o` 必填，不覆盖已有文件。重复构建时请指定一个新路径。默认后端编译时需要 `rustc`。实验选项 `--backend=jx` 只接受目标已支持的语言子集，直接生成 ELF 或 PE。两种后端的产物运行都不需要 `rustc`、JX 或源文件。
 - **运行时依赖**见[宿主和生成程序的依赖清单](docs/native-backend-plan.md#linux-x86-64-依赖核对开发版)。可在 Linux x86-64 上用 `tools/runtime_probe.py` 核对内存、文件、时钟和线程调用。
 

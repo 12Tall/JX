@@ -1,6 +1,6 @@
 # 跨平台交叉编译与裸机运行计划
 
-**前端运行于 Linux x86-64，可交叉生成 Linux AArch64、QEMU virt 裸机和 Windows x64 程序。** 开发版已完成[调用布局改造](v0.2.0-plan.md#p2-02-调用布局与实际容量)和[显式目标选择](#p2-03-的回归基线)。版本和默认后端不变。[AArch64 已通过用户态验证](#p2-04-执行环境)。[裸机样例](#裸机首个可运行样例)已在 QEMU virt 启动。[Windows x64](#t-02-windows-x64) 已通过 Wine 测试，原生 Windows 和实体板仍待验证。
+**前端运行于 Linux x86-64，可交叉生成 Linux AArch64、QEMU virt 裸机和 Windows x64 程序。** 开发版已完成[调用布局改造](v0.2.0-plan.md#p2-02-调用布局与实际容量)和[显式目标选择](#p2-03-的回归基线)。版本和默认后端不变。[AArch64 已通过用户态验证](#p2-04-执行环境)。[裸机样例](#裸机首个可运行样例)已在 QEMU virt 启动。[Windows x64](#t-02-windows-x64) 已通过 Wine 与原生 Windows Server 2025 测试，实体板仍待验证。
 
 ## 前端先在本机运行
 
@@ -40,7 +40,7 @@ flowchart LR
 | P2-04 第二种 CPU | P2-03 | 已从 Linux x86-64 生成 Linux AArch64 静态 ELF。以目标执行器运行固定算术、分支、调用及错误样例，核对 VM |
 | P2-05 无 OS 启动 | P2-04 | 已复用 AArch64 指令生成，在 QEMU 的 virt 模型上从复位启动，无 Linux、文件系统或通用堆 |
 | T-01 实体验证 | P2-05 | 选一块可用开发板，按其启动协议生成镜像，保存上电、重复复位、内存及失败证据。只登记该板已验证的配置 |
-| T-02 第二种桌面系统 | P2-03 | 已生成 Windows x64 PE。原生系统仍需核对装载、重定位、系统服务和 C ABI |
+| T-02 第二种桌面系统 | P2-03 | 已完成。原生 Windows Server 2025 上 19 个程序通过，覆盖装载、重定位、系统服务、诊断和 C ABI |
 
 P2-02 和 P2-03 建立了调用布局和目标选择的边界。P2-04 先只换 CPU，P2-05 再只换运行环境。T-02 可独立推进。外部目标的实现不阻塞 Linux 版就绪复验。
 
@@ -135,7 +135,7 @@ python -B tools/windows_probe.py run --bundle target/windows --require-abi --out
 
 也可手动触发 [Windows x64 工作流](../.github/workflows/windows-target.yml)。Linux 作业检查 VM 与固定预期、重定位和文件摘要，Windows 作业运行同批程序，核对退出码和两条输出流，保存清单与报告。在 Linux 使用 `run --wine /path/to/wine64` 时报告单独标为 `wine`，`WINEPREFIX` 须在仓库外（如 `~/.cache/jx-wine`），否则探针拒绝运行。仅在原生 Windows 上通过完整验收后才可登记该平台。
 
-[Win64 互调测试](../tools/windows_abi.py)让 C 客户端直接链接适配对象，或通过导入库调用同一适配对象生成的 DLL。两条路径都向 JX 的四参数整数叶函数传值，再由适配器调用第五个参数指定的 C 回调。检查负数、正常结果、三处溢出和回调次数。此固定签名仅供测试。尚未提供通用 FFI、生成用户 DLL 或 JX 帧的 Windows 异常展开信息。原生加载器实际重定位和终端代码页显示仍待验证。
+[Win64 互调测试](../tools/windows_abi.py)让 C 客户端直接链接适配对象，或通过导入库调用同一适配对象生成的 DLL。两条路径都向 JX 的四参数整数叶函数传值，再由适配器调用第五个参数指定的 C 回调。检查负数、正常结果、三处溢出和回调次数。此固定签名仅供测试。尚未提供通用 FFI、生成用户 DLL 或 JX 帧的 Windows 异常展开信息。原生加载器在 ASLR 下的重定位已由 [Windows x64 工作流](https://github.com/12Tall/JX/actions/runs/50201878364)验证。控制台代码页下的终端显示仍待验证。
 
 ### 在 GitHub Actions 上复验
 
