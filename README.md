@@ -11,7 +11,18 @@ JX 是一门独立的编程语言，面向系统工具、并发服务和计算�
 
 > **MVP · Linux x86-64**：当前源码只接受 `.jx` 源文件，可用交互式 REPL，并把静态子集编译为独立的 Linux 可执行文件。完整兼容 ECMAScript 或 Node.js 不是设计目标。
 
-**开发中，尚未切换默认后端**：[递归与互尾调用](examples/recursion.jx)可在 JIT 和独立 ELF 运行。实验 ELF 还支持具名参数、解构、借用、清理、类与接口分派，以及[缓冲区所有权转移](examples/ownership.jx)和[单槽投递](examples/handoff.jx)。[后台任务](examples/workers.jx)已能使用真实线程执行扫描和封闭标量函数，支持[依赖等待](examples/waits.jx)与[区间读写](examples/mixed_ranges.jx)。可运行[配送路线](examples/bench/routes.jx)、[组件车队](examples/bench/fleet.jx)与[递归树](examples/bench/tree.jx)。见[支持范围](docs/manual.md#标量-jit-和本机-elf实验)和[就绪门槛](docs/v0.2.0-plan.md)。
+**v0.2.0 构建迁移**　`jx build` 默认直接生成 Linux x86-64 ELF，无需安装 Rust。脚本和 REPL 仍由 VM 执行。
+
+```sh
+jx build examples/answer.jx -o answer
+./answer                           # JX 42
+```
+
+需要旧版构建方式时，使用 `jx build examples/answer.jx --backend=rust -o answer-rust`。已有脚本可保留 `--aot=strict`。详见[后端选择与迁移](docs/manual.md#7-严格-aot)和[验收记录](docs/v0.2.0-plan.md)。
+
+自研后端支持[递归与互尾调用](examples/recursion.jx)、类与接口分派、[缓冲区所有权转移](examples/ownership.jx)和[单槽投递](examples/handoff.jx)。[后台任务](examples/workers.jx)支持[依赖等待](examples/waits.jx)与[区间读写](examples/mixed_ranges.jx)。
+
+可运行[配送路线](examples/bench/routes.jx)、[组件车队](examples/bench/fleet.jx)与[递归树](examples/bench/tree.jx)。见[自研后端支持范围](docs/manual.md#标量-jit-和本机-elf)。
 
 **v0.1.11**：标量 JIT 和独立 ELF 支持[整数位运算、移位与余数](examples/scalar_bits.jx)。叶函数可用寄存器保存常用值，减少循环访存。见[计划与实测](docs/v0.1.11-plan.md)。
 
@@ -469,10 +480,11 @@ print(`坐标：${x}, ${height}`); // 坐标：7, 7
 - **数组与字符串**：支持定长数组 `[T; N]` 与动态数组 `T[]`（`.push(x)`、`.pop()`）、索引读写、复合赋值、`arr.length`。VM / AOT 使用共享引用语义，`const` 限制绑定重赋值而非元素修改；复合索引赋值的目标和下标只求值一次，越界报 `index out of bounds`。VM 拒绝产生循环引用的写入，共享数组持久保存元素类型与定长/动态约束（类型边界先完整验证再提交），接受有限整数浮点索引（含 `-0`），`.length` 与 `indexOf` 返回 `i32`。字符串支持 Unicode 标量值 `.length`、`s[i]`、`s.slice(start, end)`、`s.indexOf(sub)` 及严格 AOT `Rc<str>` 拼接与内容比较。解析类型/后缀链受 64 层深度保护，深层无环数组迭代格式化和释放。
 - **文件与 REPL**：使用自研栈式字节码 VM。不再加载 `.js`。`.jx`、REPL 和 `-e` 的十进制整数字面量限于 `i32`，整数运算检查溢出。支持 `i32` / `int32`、`f64` / `float64`、`bool`、`string` 的运行时边界检查。
 - **调用**：VM 在没有待执行清理时复用返回类型相同的尾调用帧，普通调用深度上限为 1024。示例见 [相互尾递归](examples/tail.jx)。
-- **严格 AOT**：`build` 共用 JX 前端，生成有类型的 Rust 代码并调用 `rustc` 链接 musl ELF。支持 `i32`、`bool`、字符串（`Rc<str>` 拼接、内容比较与 Unicode 标量方法）、定长数组 `[T; N]`、动态数组 `T[]`、局部类型推断、函数参数和返回值的调用点推断、静态递归与相互递归、`if` / `switch` 分支和 `while` / `do…while` / `for` 循环。可将多个 `.jx` 模块和结构体编译进同一程序，函数可访问定义模块的顶层绑定。与 VM 一样，条件必须是 `bool`。不支持 `undefined`、浮点、内置除法或隐式类型拼接。不能编译时直接报错，不回退到 VM。
-- **开发版目标选择** 运行 `jx build examples/scalar.jx --backend=jx --target=x86_64-linux -o scalar` 可显式选择 Linux x86-64。省略 `--target` 时目标相同。换用 `--target=aarch64-linux` 可从本机生成实验性 Linux AArch64 标量程序。见[使用示例](docs/manual.md#交叉生成-linux-aarch64-elf实验)。另可用 `--target=aarch64-none-virt` 构建[裸机样例](examples/virt.jx)，按[全系统模拟步骤](docs/manual.md#qemu-virt-裸机启动实验)从复位入口运行。
+- **默认构建**　`jx build` 与 `jx build --backend=jx` 使用同一个自研后端。Linux x86-64 产物直接调用内核接口。无法编译时直接报错，不会自动改用 Rust 或 VM。
+- **Rust 参考后端**　`--backend=rust` 调用 `rustc` 链接静态 musl。只写 `--aot=strict` 也会选择 Rust。两者同时出现时，以显式后端为准。
+- **目标选择** 运行 `jx build examples/scalar.jx --backend=jx --target=x86_64-linux -o scalar` 可显式选择 Linux x86-64。省略 `--target` 时目标相同。换用 `--target=aarch64-linux` 可从本机生成实验性 Linux AArch64 标量程序。见[使用示例](docs/manual.md#交叉生成-linux-aarch64-elf实验)。另可用 `--target=aarch64-none-virt` 构建[裸机样例](examples/virt.jx)，按[全系统模拟步骤](docs/manual.md#qemu-virt-裸机启动实验)从复位入口运行。
 - **Windows x64 实验目标** 在 Linux x86-64 上运行 `jx build examples/answer.jx --backend=jx --target=x86_64-windows -o answer.exe` 可生成 [PE32+ 控制台程序](docs/manual.md#交叉生成-windows-x64-pe实验)。已通过 Wine 与原生 Windows Server 2025 测试。
-- **输出保护** `-o` 必填，不覆盖已有文件。重复构建时请指定一个新路径。默认后端编译时需要 `rustc`。实验选项 `--backend=jx` 只接受目标已支持的语言子集，直接生成 ELF 或 PE。两种后端的产物运行都不需要 `rustc`、JX 或源文件。
+- **输出保护**　`-o` 必填，不覆盖已有文件。重复构建时请指定一个新路径。两种后端的产物运行时均不需要 `rustc`、JX 或源文件。
 - **运行时依赖**见[宿主和生成程序的依赖清单](docs/native-backend-plan.md#linux-x86-64-依赖核对开发版)。可在 Linux x86-64 上用 `tools/runtime_probe.py` 核对内存、文件、时钟和线程调用。
 
 运行 `cargo test --locked --offline` 可验证 CLI、异常输入、尾调用和 VM / 原生输出一致性。当前版本用于本机可信输入，没有不可信代码隔离能力。
@@ -486,7 +498,7 @@ python3 tools/benchmark.py --runs 12 --json target/benchmark.json
 python3 tools/benchmark_scalar.py --runs 5 --hot 32 --json target/scalar.json
 ```
 
-第二条命令单测[标量控制流](examples/bench/scalar_control.jx)，不计入下表或发布基准。`elf` 为自研 AOT，`rust` 为原严格 AOT，`jit` 和 `hot` 每轮核对机器码调用数。运行耗时含进程启动，构建时间与文件大小另列。
+通用基准的 AOT 列继续使用 Rust 参考后端，以便与历史记录比较。第二条命令单测[标量控制流](examples/bench/scalar_control.jx)，不计入下表或发布基准。`elf` 为自研 AOT，`rust` 为原严格 AOT，`jit` 和 `hot` 每轮核对机器码调用数。运行耗时含进程启动，构建时间与文件大小另列。
 
 [C 对照程序](examples/c/)覆盖下表全部 41 项。源文件与 JX 同名，但三个奇偶判断共用 `parity.c`，两个多模块入口分别对应 `orders.c` 和 `dispatch.c`。六个后台用例用 pthread 创建真实线程，按原顺序核对结果；任务依赖由互斥锁和条件变量协调，限时等待使用 Linux 的 `pthread_timedjoin_np`。这些程序对照计算和数据流，不复刻 JX 的完整运行时安全检查。
 

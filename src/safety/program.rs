@@ -126,7 +126,7 @@ impl<'a> Program<'a> {
                             mandatory,
                             scalar_result: matches!(
                                 result,
-                                Type::I32 | Type::Number | Type::Bool | Type::String
+                                Type::I32 | Type::I64 | Type::Number | Type::Bool | Type::String
                             ),
                             forwards: None,
                             pure: false,

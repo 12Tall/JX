@@ -1,6 +1,6 @@
 //! UTF-8 operations for verified text handles. All byte traversal stops at
 //! an explicit end address, including a final scalar at a page boundary.
-use super::{Code, Kind, Pos, Slot};
+use super::{Code, INTEGER_BUFFER, Kind, Pos, Slot};
 
 impl Code {
     fn text_pair(&mut self, a: Slot, b: Slot) {
@@ -117,9 +117,12 @@ impl Code {
             self.format_float();
             self.emit(&[0x89, 0xd1]); // ecx = byte and scalar count
         } else {
-            self.emit(&[0x48, 0x89, 0xe6, 0x48, 0x83, 0xec, 16]);
+            if src.1 == Kind::Int {
+                self.emit(&[0x48, 0x63, 0xff]); // movsxd rdi,edi
+            }
+            self.emit(&[0x48, 0x89, 0xe6, 0x48, 0x83, 0xec, INTEGER_BUFFER]);
             self.decimal_digits()?;
-            self.emit(&[0x48, 0x8d, 0x4c, 0x24, 16, 0x48, 0x29, 0xf1]);
+            self.emit(&[0x48, 0x8d, 0x4c, 0x24, INTEGER_BUFFER, 0x48, 0x29, 0xf1]);
         }
         self.alloc_text();
         self.emit(&[0x85, 0xc0]);
@@ -129,7 +132,7 @@ impl Code {
         if src.1 == Kind::Float {
             self.finish_float();
         } else {
-            self.emit(&[0x48, 0x83, 0xc4, 16]);
+            self.emit(&[0x48, 0x83, 0xc4, INTEGER_BUFFER]);
         }
         self.check_text(pos);
         self.finish_text(dst);

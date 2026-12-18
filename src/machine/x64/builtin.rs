@@ -16,8 +16,7 @@ impl Code {
             Min | Max => {
                 self.load(0, args[0]);
                 self.load(1, args[1]);
-                // cmp eax,ecx; cmovg/l eax,ecx (no subtract overflow)
-                self.emit(&[0x39, 0xc8, 0x0f, if b == Min { 0x4f } else { 0x4c }, 0xc1]);
+                self.integer_binary(if b == Min { "min" } else { "max" }, pos, dst.1)?;
             }
             IsEven | IsOdd => {
                 self.load(0, args[0]);

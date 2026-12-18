@@ -3,6 +3,10 @@ use super::*;
 
 #[path = "machine_data.rs"]
 mod data;
+#[path = "machine_jit_imports.rs"]
+mod jit_imports;
+#[path = "machine_objects.rs"]
+mod objects;
 #[path = "machine_windows.rs"]
 mod windows;
 
@@ -666,6 +670,43 @@ print(outer(3,2,5,6))
     assert_eq!(out.stderr, b"jit: compiled=2 calls=2\n");
     success(compile(&p));
     assert_eq!(success(p.app()), expected);
+}
+
+#[test]
+fn annotated_tail_cycles_preserve_overflow_sites_without_jit_compilation() {
+    let p = Project::new("jx-total-tail-cycles");
+    // Both bodies always transfer control. Only the checked increment can
+    // terminate the program, either immediately or after many frame reuses.
+    for (n, line) in [(i32::MAX, 1), (i32::MAX - 20001, 2)] {
+        let source = format!(
+            "fn left(n:i32):i32 => right(n+1)\nfn right(n:i32):i32 => left(n+1)\n\
+             print(12)\nprint(left({n}))"
+        );
+        p.write("main.jx", &source);
+        let reference = p.backends();
+        assert_eq!(reference.status.code(), Some(1));
+        assert_eq!(reference.stdout, b"12\n");
+        assert_eq!(
+            reference.stderr,
+            format!("main.jx:{line}:30: i32 overflow\n").as_bytes()
+        );
+        for (flag, stats) in [
+            ("--jit", "jit: compiled=0 calls=0\n"),
+            (
+                "--jit-hot=2",
+                "jit: compiled=0 calls=0 cold=0 declined=0 bytes=0\n",
+            ),
+        ] {
+            let out = isolated(&p, &["run", "main.jx", flag, "--jit-stats"]);
+            assert_eq!(out.status, reference.status);
+            assert_eq!(out.stdout, reference.stdout);
+            assert_eq!(
+                out.stderr.strip_prefix(stats.as_bytes()),
+                Some(reference.stderr.as_slice()),
+                "{flag}: {out:?}"
+            );
+        }
+    }
 }
 
 #[test]

@@ -329,13 +329,14 @@ fn simple_result(result: &Type, body: &[Stmt]) -> Type {
     {
         return match &e.kind {
             Expression::Literal(Value::Int(_)) => Type::I32,
+            Expression::Literal(Value::Long(_)) => Type::I64,
             Expression::Literal(Value::Bool(_)) => Type::Bool,
             Expression::Literal(Value::Text(_)) | Expression::Template(_) => Type::String,
             _ => Type::Dynamic,
         };
     }
     match result {
-        Type::I32 | Type::Bool | Type::String => result.clone(),
+        Type::I32 | Type::I64 | Type::Bool | Type::String => result.clone(),
         _ => Type::Dynamic,
     }
 }

@@ -67,7 +67,7 @@ impl Code {
             let empty = self.pool.intern("")?;
             self.emit(&[0xbf]);
             self.emit(&empty.to_le_bytes());
-            self.print_call(true, true);
+            self.print_call(Kind::Text, true);
         }
         for (i, value) in values.iter().enumerate() {
             let last = i + 1 == values.len();
@@ -93,7 +93,7 @@ impl Code {
                     self.bool_text()?;
                     self.emit(&[0x89, 0xc7]); // mov edi,eax
                 }
-                self.print_call(value.1 != Kind::Int, last);
+                self.print_call(value.1, last);
             }
             if !last {
                 self.emit(&[0x85, 0xc0]);
@@ -129,24 +129,33 @@ impl Code {
         self.emit(&[0x85, 0xff, 0x0f, 0x45, 0xc2]); // test edi,edi; cmovne eax,edx
         Ok(())
     }
-    fn print_call(&mut self, text: bool, last: bool) {
+    fn print_call(&mut self, kind: Kind, last: bool) {
         self.emit(&[0xbe, if last { b'\n' } else { b' ' }, 0, 0, 0]);
-        self.print_with_separator(text);
+        self.print_with_separator(kind);
     }
     pub(super) fn print_byte(&mut self, byte: u8) -> Result<(), String> {
         let empty = self.pool.intern("")?;
         self.emit(&[0xbf]);
         self.emit(&empty.to_le_bytes());
         self.emit(&[0xbe, byte, 0, 0, 0]);
-        self.print_with_separator(true);
+        self.print_with_separator(Kind::Text);
         Ok(())
     }
-    pub(super) fn print_with_separator(&mut self, text: bool) {
+    // RDI holds numeric bits or an already formatted text handle.
+    // ESI holds the separator, including zero for a string sink.
+    pub(super) fn print_with_separator(&mut self, kind: Kind) {
+        if kind == Kind::Float {
+            self.print_float_element();
+            return;
+        }
+        if kind == Kind::Int {
+            self.emit(&[0x48, 0x63, 0xff]); // movsxd rdi,edi
+        }
         let at = self.offset(&[0xe8]);
-        if text {
-            self.text_prints.push(at);
-        } else {
+        if matches!(kind, Kind::Int | Kind::Long) {
             self.prints.push(at);
+        } else {
+            self.text_prints.push(at);
         }
     }
     // All expressions have finished. No user code runs between the length
@@ -172,11 +181,15 @@ impl Code {
         self.emit(&[0x83, 0x7c, 0x24, 8, 0]);
         let empty = self.offset(&[0x0f, 0x84]);
         let next = self.bytes.len();
-        self.emit(&[0x48, 0x8b, 0x04, 0x24, 0x8b, 0x38]); // edi = *cursor
+        let element = kind.element().unwrap();
+        self.emit(&[0x48, 0x8b, 0x04, 0x24]); // rax = cursor
+        if element.wide() {
+            self.emit(&[0x48]);
+        }
+        self.emit(&[0x8b, 0x38]); // edi/rdi = *cursor
         self.emit(&[
             0xff, 0x4c, 0x24, 8, 0xbe, b']', 0, 0, 0, 0x74, 5, 0xbe, b',', 0, 0, 0,
         ]);
-        let element = kind.element().unwrap();
         if element.array() {
             self.print_array_value(element)?;
         } else {
@@ -188,14 +201,14 @@ impl Code {
                 self.emit(&[0xbf]);
                 self.emit(&offset.to_le_bytes());
             }
-            self.print_with_separator(element != Kind::Int);
+            self.print_with_separator(element);
         }
         check(self, &mut failed);
         self.emit(&[0x83, 0x7c, 0x24, 8, 0]);
         let closed = self.offset(&[0x0f, 0x84]);
         self.print_byte(b' ')?;
         check(self, &mut failed);
-        self.emit(&[0x48, 0x83, 0x04, 0x24, 4]);
+        self.emit(&[0x48, 0x83, 0x04, 0x24, if element.wide() { 8 } else { 4 }]);
         let again = self.offset(&[0xe9]);
         self.patch(again, next)?;
         self.here(empty)?;
@@ -205,7 +218,7 @@ impl Code {
         self.emit(&[0x8b, 0x74, 0x24, 16, 0xbf]); // mov esi,[rsp+16]; mov edi,empty
         let blank = self.pool.intern("")?;
         self.emit(&blank.to_le_bytes());
-        self.print_with_separator(true);
+        self.print_with_separator(Kind::Text);
         for at in failed {
             self.here(at)?;
         }

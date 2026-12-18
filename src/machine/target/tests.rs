@@ -144,6 +144,23 @@ fn relocated_frames_and_cells_run_from_a_different_working_directory() {
 }
 
 #[test]
+fn full_width_scratch_may_cross_the_tagged_address_limit() {
+    let dir = Fixture::new();
+    let graph = load(&dir, "const a:i32[]=[1];print(a==a)");
+    let mut target = LinuxX64::new();
+    target.map.data = 0xeff0_0000;
+    let base = target.map.data;
+    let image = image(&target, &graph);
+    let data_header = 64 + 2 * 56;
+    let memory_size = u64::from_le_bytes(
+        image[data_header + 40..data_header + 48]
+            .try_into()
+            .unwrap(),
+    );
+    assert!(base + memory_size >= 0xf000_0000);
+}
+
+#[test]
 fn elf_checks_alignment_overlap_and_exact_end_without_allocating_bss() {
     let mut map = MemoryMap::LINUX;
     map.end = map.data + 4096;

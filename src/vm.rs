@@ -398,18 +398,23 @@ enum LoopTest<'a> {
     After(&'a Expr),
 }
 
+type FunctionTypes = HashMap<String, Vec<(String, Type)>>;
+
 struct Compiler<'a> {
     code: Code,
     controls: Vec<Control>,
     pending: usize,
     imports: &'a Imports,
+    functions: &'a FunctionTypes,
     layouts: &'a HashMap<StructId, &'a StructDef>,
     super_class: Option<StructId>,
+    result: Type,
 }
 
 impl Compiler<'_> {
     fn new<'a>(
         imports: &'a Imports,
+        functions: &'a FunctionTypes,
         layouts: &'a HashMap<StructId, &'a StructDef>,
     ) -> Compiler<'a> {
         Compiler {
@@ -417,9 +422,51 @@ impl Compiler<'_> {
             controls: Vec::new(),
             pending: 0,
             imports,
+            functions,
             layouts,
             super_class: None,
+            result: Type::Dynamic,
         }
+    }
+
+    fn contextual_expr(expr: &Expr, expected: &Type) -> Expr {
+        let mut expr = expr.clone();
+        match expected {
+            Type::I64 => Self::promote_i64_literals(&mut expr),
+            Type::Array(elem, _) | Type::DynArray(elem) => {
+                if let Expression::Array(values) = &mut expr.kind {
+                    for value in values {
+                        *value = Self::contextual_expr(value, elem);
+                    }
+                }
+            }
+            _ => {}
+        }
+        expr
+    }
+
+    fn promote_i64_literals(expr: &mut Expr) {
+        match &mut expr.kind {
+            Expression::Literal(Value::Int(n)) => {
+                expr.kind = Expression::Literal(Value::Long(i64::from(*n)))
+            }
+            Expression::Unary(_, value) => Self::promote_i64_literals(value),
+            Expression::Binary(_, left, right) | Expression::Choose(_, left, right) => {
+                Self::promote_i64_literals(left);
+                Self::promote_i64_literals(right);
+            }
+            Expression::Arithmetic(_, args) => {
+                for value in &mut args.values {
+                    Self::promote_i64_literals(value);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn expr_contextual(&mut self, scope: &Scope, expr: &Expr, expected: &Type, tail: bool) {
+        let expr = Self::contextual_expr(expr, expected);
+        self.expr(scope, &expr, tail);
     }
 
     fn emit(&mut self, pos: Pos, op: Op) -> usize {
@@ -528,7 +575,7 @@ impl Compiler<'_> {
                         // Keep fused branches for checked numeric locals. Otherwise
                         // evaluate the pair once and dispatch only for objects.
                         let numeric = matches!(&a.kind, Expression::Name(n) if scope.lookup(n, a.pos).ok().flatten()
-                            .is_some_and(|local| matches!(local.ty, Type::I32 | Type::Number)));
+                            .is_some_and(|local| matches!(local.ty, Type::I32 | Type::I64 | Type::Number)));
                         if !numeric {
                             self.expr(scope, a, false);
                             self.expr(scope, b, false);
@@ -587,24 +634,28 @@ impl Compiler<'_> {
                 }
                 Op::MakeArray(elements.len())
             }
-            Expression::Record(kind, fields) => {
-                for field in fields {
-                    self.expr(scope, &field.value, false);
-                }
-                match kind {
-                    RecordKind::Struct(def) => Op::MakeStruct(
+            Expression::Record(kind, fields) => match kind {
+                RecordKind::Struct(def) => {
+                    for field in fields {
+                        let slot = def.slot(&field.name).unwrap();
+                        self.expr_contextual(scope, &field.value, &def.field_types()[slot], false);
+                    }
+                    Op::MakeStruct(
                         Rc::clone(def),
                         fields
                             .iter()
                             .map(|field| (def.slot(&field.name).unwrap(), field.pos))
                             .collect(),
-                    ),
-                    RecordKind::Object => {
-                        Op::MakeObject(fields.iter().map(|field| field.name.clone()).collect())
-                    }
-                    RecordKind::Named(_) => unreachable!("structs are resolved before compilation"),
+                    )
                 }
-            }
+                RecordKind::Object => {
+                    for field in fields {
+                        self.expr(scope, &field.value, false);
+                    }
+                    Op::MakeObject(fields.iter().map(|field| field.name.clone()).collect())
+                }
+                RecordKind::Named(_) => unreachable!("structs are resolved before compilation"),
+            },
             Expression::Index(target, idx) => {
                 self.expr(scope, target, false);
                 self.expr(scope, idx, false);
@@ -638,8 +689,25 @@ impl Compiler<'_> {
                 }
                 // For methods values[0] evaluates the receiver exactly once,
                 // before any argument can mutate or rebind it.
-                for arg in &args.values {
-                    self.expr(scope, arg, false);
+                let signature = (!method).then(|| self.functions.get(name)).flatten();
+                let positional = args.values.len() - args.named.len();
+                for (index, arg) in args.values.iter().enumerate() {
+                    let expected = signature.and_then(|params| {
+                        if index < positional {
+                            params.get(index).map(|(_, ty)| ty)
+                        } else {
+                            let label = &args.named[index - positional].0;
+                            params
+                                .iter()
+                                .find(|(name, _)| name == label)
+                                .map(|(_, ty)| ty)
+                        }
+                    });
+                    if let Some(expected) = expected {
+                        self.expr_contextual(scope, arg, expected, false);
+                    } else {
+                        self.expr(scope, arg, false);
+                    }
                 }
                 let parent = name.strip_prefix("#super.");
                 let site = CallSite {
@@ -856,7 +924,7 @@ impl Compiler<'_> {
             }
             Statement::Define(p, mutable, expr) => {
                 // Keep the initializer's value on the stack as the next local slot.
-                self.expr(scope, expr, false);
+                self.expr_contextual(scope, expr, &p.ty, false);
                 if p.ty != Type::Dynamic {
                     self.emit(pos, Op::Cast(p.ty.clone()));
                 }
@@ -869,8 +937,13 @@ impl Compiler<'_> {
                 }
             }
             Statement::Assign(name, expr) => {
-                self.expr(scope, expr, false);
-                let op = match scope.lookup(name, pos) {
+                let local = scope.lookup(name, pos);
+                if let Ok(Some(v)) = &local {
+                    self.expr_contextual(scope, expr, &v.ty, false);
+                } else {
+                    self.expr(scope, expr, false);
+                }
+                let op = match local {
                     Ok(Some(v)) if v.mutable => Op::SetLocal(v.index, v.ty),
                     Ok(Some(_)) => Op::Fail(format!("cannot assign to const '{name}'")),
                     Ok(None) if self.imports.contains_key(name) => {
@@ -1003,7 +1076,8 @@ impl Compiler<'_> {
                 self.emit(pos, Op::Jump(0));
             }
             Statement::Return(expr) => {
-                self.expr(scope, expr, self.pending == 0);
+                let result = self.result.clone();
+                self.expr_contextual(scope, expr, &result, self.pending == 0);
                 self.emit(pos, Op::Return(self.pending));
             }
             Statement::Defer { on_error, call } => {
@@ -1420,7 +1494,9 @@ impl<'vm> Runtime<'vm> {
                 }
                 Op::JumpCase(ip) => {
                     let test = stack.pop().unwrap();
-                    if stack.last().unwrap().strict_eq(&test) {
+                    if let Value::Bool(true) =
+                        stack.last().unwrap().binary(BinaryOp::Eq, &test, *pos)?
+                    {
                         stack.pop();
                         frame.pc = *ip;
                     }
@@ -1508,7 +1584,13 @@ impl<'vm> Runtime<'vm> {
                 Op::LoanScalar => {
                     if !matches!(
                         stack.last(),
-                        Some(Value::Int(_) | Value::Number(_) | Value::Bool(_) | Value::Text(_))
+                        Some(
+                            Value::Int(_)
+                                | Value::Long(_)
+                                | Value::Number(_)
+                                | Value::Bool(_)
+                                | Value::Text(_)
+                        )
                     ) {
                         return Err(pos.error(loan::SCALAR_ERROR));
                     }
@@ -1768,6 +1850,27 @@ impl<'vm> Runtime<'vm> {
                             stack.push(value.into_text());
                             continue;
                         }
+                        if matches!(name.as_str(), "i32" | "i64" | "f64")
+                            && !namespace.contains(name)
+                        {
+                            if site.named.is_some() {
+                                return Err(
+                                    pos.error(format!("{name} does not accept named arguments"))
+                                );
+                            }
+                            if site.argc != 1 {
+                                return Err(pos.error(format!("{name} expects one argument")));
+                            }
+                            let ty = match name.as_str() {
+                                "i32" => Type::I32,
+                                "i64" => Type::I64,
+                                "f64" => Type::Number,
+                                _ => unreachable!(),
+                            };
+                            let value = stack.pop().unwrap().convert_numeric(&ty, *pos)?;
+                            stack.push(value);
+                            continue;
+                        }
                         let (module, original) = namespace.definition(frame.module, name);
                         if let Some(f) = self.modules[module].builtin(original) {
                             let base = stack.len() - site.argc;
@@ -1856,7 +1959,10 @@ impl<'vm> Runtime<'vm> {
                         && let Some(entry) = &f.jit
                         && let Some(value) = entry.call(&stack[base..], depth)
                     {
-                        let value = value.inspect_err(|_| *active = module)?;
+                        let value = value.map_err(|(source, error)| {
+                            *active = source;
+                            error
+                        })?;
                         stack.truncate(base);
                         stack.push(value);
                         continue;
@@ -2039,17 +2145,74 @@ impl Vm {
             .chain(namespace.structs.values())
             .map(|def| (def.id, def.as_ref()))
             .collect();
-        let mut entries = self
-            .jit
-            .as_ref()
-            .map(|jit| jit.prepare(&body))
-            .unwrap_or_default();
-        let mut init = Compiler::new(&visible_imports, &layouts);
         let owner = if session.is_some() {
             SESSION
         } else {
             self.modules.len()
         };
+        let mut entries = self
+            .jit
+            .as_ref()
+            .map(|jit| {
+                let imports = visible_imports
+                    .iter()
+                    .filter_map(|(alias, (module, name))| {
+                        let dependency = &self.modules[*module];
+                        let slot = dependency.functions.get(name)?;
+                        let entry = dependency.bodies[*slot].jit.as_deref()?;
+                        Some((alias.as_str(), entry))
+                    });
+                jit.prepare_module(
+                    &body,
+                    owner,
+                    |name| namespace.contains(name) || session_contains(name),
+                    imports,
+                    |name| namespace.exports.contains(name),
+                )
+            })
+            .unwrap_or_default();
+        let mut function_types: FunctionTypes = body
+            .iter()
+            .filter_map(|stmt| match &stmt.kind {
+                Statement::Function(name, params, ..) => Some((
+                    name.clone(),
+                    params
+                        .iter()
+                        .map(|p| (p.name.clone(), p.ty.clone()))
+                        .collect(),
+                )),
+                _ => None,
+            })
+            .collect();
+        if let Some(scope) = session {
+            for (name, slot) in &scope.functions {
+                let function = &scope.bodies[*slot];
+                function_types.insert(
+                    name.clone(),
+                    function
+                        .names
+                        .iter()
+                        .cloned()
+                        .zip(function.params.iter().cloned())
+                        .collect(),
+                );
+            }
+        }
+        for (alias, (module, original)) in &visible_imports {
+            let dependency = &self.modules[*module];
+            if let Some(slot) = dependency.functions.get(original) {
+                let function = &dependency.bodies[*slot];
+                function_types.entry(alias.clone()).or_insert_with(|| {
+                    function
+                        .names
+                        .iter()
+                        .cloned()
+                        .zip(function.params.iter().cloned())
+                        .collect()
+                });
+            }
+        }
+        let mut init = Compiler::new(&visible_imports, &function_types, &layouts);
         let mut methods = HashMap::new();
         let mut declare = |name: String, ty, mutable| {
             let slot = global_base + globals.len();
@@ -2089,7 +2252,8 @@ impl Vm {
                 }
                 Statement::StructDecl(..) => {}
                 Statement::Function(name, params, result, body) => {
-                    let mut compiler = Compiler::new(&visible_imports, &layouts);
+                    let mut compiler = Compiler::new(&visible_imports, &function_types, &layouts);
+                    compiler.result = result.clone();
                     if let Some((class, _)) = name.strip_prefix('#').and_then(|s| s.split_once('.'))
                     {
                         compiler.super_class = parents
@@ -2128,7 +2292,7 @@ impl Vm {
                             compiler.emit(default.pos, Op::Source(id));
                         }
                         // Each default leaves its value at the next parameter slot.
-                        compiler.expr(&param_scope, default, false);
+                        compiler.expr_contextual(&param_scope, default, &p.ty, false);
                         if p.ty != Type::Dynamic {
                             compiler.emit(default.pos, Op::Cast(p.ty.clone()));
                         }
@@ -2178,7 +2342,7 @@ impl Vm {
                     });
                 }
                 Statement::Define(p, mutable, expr) => {
-                    init.expr(&Scope::default(), &expr, false);
+                    init.expr_contextual(&Scope::default(), &expr, &p.ty, false);
                     init.emit(pos, declare(p.name, p.ty, mutable));
                 }
                 Statement::DefinePattern(pattern, mutable, rhs) => {
@@ -2942,7 +3106,7 @@ print(row.push(7),child.rows)
             (
                 "invert(true)",
                 "2:15",
-                "bitwise operators require i32 operands",
+                "bitwise operators require integer operands",
             ),
             ("flip(0)", "3:13", "expected bool"),
         ] {

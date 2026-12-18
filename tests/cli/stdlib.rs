@@ -112,7 +112,7 @@ fn floating_overloads_are_dynamic_and_never_truncated() {
             p.run(&format!(
                 "import {{min}} from 'std.math'; print(min({args}) & 1)"
             )),
-            "bitwise operators require i32",
+            "bitwise operators require integer operands",
         );
         p.rejects_build("strict AOT");
     }

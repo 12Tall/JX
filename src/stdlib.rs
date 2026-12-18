@@ -166,7 +166,7 @@ impl Builtin {
         }
     }
 
-    // The static subset has only i32 numbers. The VM also selects a floating
+    // Integer min/max select i64 when needed. The VM also selects a floating
     // overload for min/max if either operand is a floating-point value.
     pub(crate) fn signature(self) -> (&'static [Type], Type) {
         use Type::{Bool, I32, String};
@@ -228,7 +228,7 @@ impl Builtin {
         Ok(result)
     }
 
-    fn wrong_type(self, pos: Pos) -> crate::lexer::Error {
+    pub(crate) fn wrong_type(self, pos: Pos) -> crate::lexer::Error {
         let expected = match self {
             Self::DeepEqual => "two values",
             Self::Min | Self::Max => "two numbers",
@@ -266,7 +266,7 @@ impl Builtin {
     }
 
     pub(crate) fn call(self, args: &[Value], named: bool, pos: Pos, source: &str) -> Result<Value> {
-        use Value::{Bool, Int, Number, Text};
+        use Value::{Bool, Int, Long, Number, Text};
         self.check(args.len(), named, pos)?;
         let error = |message| pos.error(message);
         Ok(match (self, args) {
@@ -275,10 +275,15 @@ impl Builtin {
             }
             (Self::Min, [Int(a), Int(b)]) => Int(ops::min(*a, *b)),
             (Self::Max, [Int(a), Int(b)]) => Int(ops::max(*a, *b)),
+            (Self::Min, [Int(a), Long(b)] | [Long(b), Int(a)]) => Long(i64::from(*a).min(*b)),
+            (Self::Max, [Int(a), Long(b)] | [Long(b), Int(a)]) => Long(i64::from(*a).max(*b)),
+            (Self::Min, [Long(a), Long(b)]) => Long((*a).min(*b)),
+            (Self::Max, [Long(a), Long(b)]) => Long((*a).max(*b)),
             (Self::Min | Self::Max, [a, b]) => {
                 let number = |v: &Value| match v {
                     Int(i) => Ok(f64::from(*i)),
                     Number(n) => Ok(*n),
+                    Long(_) => Err(pos.error("i64 and f64 require an explicit conversion")),
                     _ => Err(self.wrong_type(pos)),
                 };
                 let (a, b) = (number(a)?, number(b)?);

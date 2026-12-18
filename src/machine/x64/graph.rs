@@ -3,10 +3,12 @@
 //! reuses the refcount of dead nodes. Neither walk allocates or calls user code.
 use super::{Code, Pos, Slot};
 
-// The low bits distinguish managed elements (bit 0) and inline data (bit 1).
+// The low bits distinguish managed elements, inline data, 8-byte elements
+// and an explicit element constraint shared by all aliases.
 // Other negative tags are nominal records. Nonnegative metadata denotes text.
 pub(super) const ARRAY: u32 = 1 << 31;
-pub(super) const LAST_ARRAY: u32 = ARRAY + 3;
+pub(super) const CONSTRAINED: u8 = 8;
+pub(super) const LAST_ARRAY: u32 = ARRAY + 15;
 
 impl Code {
     pub(super) fn check_edge(
@@ -90,6 +92,7 @@ impl Code {
             // Fixed arrays have zero capacity: no separate mapping to unmap.
             self.emit(&[0x8b, 0x73, 36, 0x85, 0xf6]);
             let empty = self.offset(&[0x0f, 0x84]);
+            self.emit(&[0xf6, 0x43, 8, 4, 0x74, 3, 0x48, 0x01, 0xf6]); // double wide capacity
             self.emit(&[0x48, 0xc1, 0xe6, 2, 0x48, 0x8b, 0x7b, 24]);
             self.emit(&[0xb8, 11, 0, 0, 0, 0x0f, 0x05]);
             self.here(empty)?;

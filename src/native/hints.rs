@@ -65,6 +65,8 @@ type TypeNames<'a> = HashMap<StructId, &'a str>;
 fn jx_type(ty: &Type, names: &TypeNames<'_>) -> Option<String> {
     Some(match ty {
         Type::I32 => "i32".into(),
+        Type::I64 => "i64".into(),
+        Type::Number => "f64".into(),
         Type::Bool => "bool".into(),
         Type::String => "string".into(),
         Type::Array(elem, len) => format!("[{}; {len}]", jx_type(elem, names)?),
@@ -72,7 +74,6 @@ fn jx_type(ty: &Type, names: &TypeNames<'_>) -> Option<String> {
         // An inaccessible name might refer to a different type in the entry.
         Type::Struct(id) => names.get(&poly::layout(*id))?.to_string(),
         Type::Dynamic
-        | Type::Number
         | Type::Buffer
         | Type::Lease
         | Type::TaskSlot
@@ -341,7 +342,7 @@ mod tests {
         for (source, message) in [
             ("let x = 1; x = true", "expected I32"),
             ("fn unused(a, b) => a + b", "without a call"),
-            ("const x = 1.5", "strict AOT"),
+            ("const x = i64(1) + 1.5", "explicit conversion"),
         ] {
             let error = source_hints(source).unwrap_err();
             assert_eq!(error.source, "entry.jx");

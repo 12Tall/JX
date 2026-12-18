@@ -22,7 +22,7 @@ enum Storage {
 impl Storage {
     fn typed(ty: &Type) -> Self {
         match ty {
-            Type::I32 | Type::Bool | Type::String | Type::Number => Self::Scalar,
+            Type::I32 | Type::I64 | Type::Bool | Type::String | Type::Number => Self::Scalar,
             Type::Array(t, _) | Type::DynArray(t) if **t == Type::I32 => Self::Array,
             _ => Self::Unknown,
         }
@@ -316,7 +316,13 @@ impl Plan<'_, '_> {
                 );
             } else if matches!(
                 init.kind,
-                E::Literal(Value::Int(_) | Value::Bool(_) | Value::Number(_) | Value::Text(_))
+                E::Literal(
+                    Value::Int(_)
+                        | Value::Long(_)
+                        | Value::Bool(_)
+                        | Value::Number(_)
+                        | Value::Text(_)
+                )
             ) && !self.bindings[&slot].mutable
                 && p.ty == Type::Dynamic
             {

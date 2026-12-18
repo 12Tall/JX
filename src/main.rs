@@ -31,9 +31,11 @@ const USAGE: &str = "JX — Linux x86-64 MVP
   jx check FILE [--explain]      inspect container aliases without executing
   jx run FILE --check-safety     check before running; also available on build
   jx -e SOURCE                    evaluate JX source
-  jx build FILE -o OUT [--aot=strict]  compile a static .jx subset (rustc + musl)
+  jx build FILE -o OUT [--check-safety]  default JX backend (Linux x86-64, no rustc or libc)
+  jx build FILE -o OUT --backend=rust    strict Rust AOT (rustc + musl)
+                                  --aot=strict selects Rust unless --backend is given
   jx build FILE -o OUT --backend=jx [--target=x86_64-linux|x86_64-windows|aarch64-linux|aarch64-none-virt]
-                                  experimental ELF without rustc or libc (AArch64: scalar subset)
+                                  --target requires explicit --backend=jx (AArch64: scalar subset)
   jx run FILE --jit [--jit-stats]      compile supported scalar call graphs in memory
   jx run FILE --jit-hot=N [--jit-stats]  compile each eligible function on call N
   jx run FILE --coroutines FN...       schedule named zero-argument VM functions
@@ -65,12 +67,12 @@ _jx() {
                     if [[ $prev == = ]]; then option=${COMP_WORDS[COMP_CWORD-2]}; fi
                     case "$option" in
                         --aot) words=strict ;;
-                        --backend) words=jx ;;
+                        --backend) words='jx rust' ;;
                         --target) words='x86_64-linux x86_64-windows aarch64-linux aarch64-none-virt' ;;
                     esac
                     cur=${cur#=}
                 else
-                    words='--aot=strict --backend=jx --target=x86_64-linux --target=x86_64-windows --target=aarch64-linux --target=aarch64-none-virt --check-safety -o'
+                    words='--aot=strict --backend=jx --backend=rust --target=x86_64-linux --target=x86_64-windows --target=aarch64-linux --target=aarch64-none-virt --check-safety -o'
                     if (( COMP_CWORD == 2 )); then files=source; fi
                 fi
                 ;;
@@ -119,44 +121,128 @@ fn run(path: &str) -> Result<(), CliError> {
     Ok(())
 }
 
-fn build(args: &[String], json: bool) -> Result<(), CliError> {
-    let mut args = args.iter();
-    let path = args.next().ok_or(USAGE)?;
-    let mut output = None;
-    let mut check = false;
-    let mut machine = false;
-    let mut target_name = None;
-    while let Some(arg) = args.next() {
-        match arg.as_str() {
-            "--aot=strict" => {}
-            "--backend=jx" if !machine => machine = true,
-            "--target" | "--target=" => return Err("--target requires a target name".into()),
-            option if option.starts_with("--target=") => {
-                if target_name.is_some() {
-                    return Err("duplicate --target".into());
-                }
-                target_name = option.strip_prefix("--target=");
-            }
-            "--check-safety" if !check => check = true,
-            "-o" if output.is_none() => {
-                output = Some(args.next().ok_or("missing output path after -o")?)
-            }
-            _ => return Err(format!("unsupported build option '{arg}'\n{USAGE}").into()),
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Backend {
+    Jx,
+    Rust,
+}
+
+impl Backend {
+    fn mode(self) -> &'static str {
+        match self {
+            Self::Jx => "jx-aot",
+            Self::Rust => "rust-aot",
         }
     }
+}
+
+struct BuildOptions<'a> {
+    backend: Backend,
+    output: Option<&'a str>,
+    target_name: Option<&'a str>,
+    check: bool,
+    error: Option<String>,
+}
+
+impl<'a> BuildOptions<'a> {
+    // Scan past the first error so JSON diagnostics still identify the
+    // selected backend. Every -o consumes a path, even on invalid commands.
+    fn parse(args: &'a [String]) -> Self {
+        let mut args = args.iter().skip(1).map(String::as_str);
+        let mut explicit = None;
+        let mut fallback = Backend::Jx;
+        let mut output = None;
+        let mut target_name = None;
+        let mut check = false;
+        let mut error = None;
+        while let Some(arg) = args.next() {
+            match arg {
+                "--aot=strict" => fallback = Backend::Rust,
+                "--backend=jx" | "--backend=rust" => {
+                    let backend = if arg == "--backend=jx" {
+                        Backend::Jx
+                    } else {
+                        Backend::Rust
+                    };
+                    match explicit {
+                        None => explicit = Some(backend),
+                        Some(first) if first == backend => {
+                            error.get_or_insert_with(|| "duplicate --backend".into());
+                        }
+                        Some(_) => {
+                            error.get_or_insert_with(|| "conflicting --backend options".into());
+                        }
+                    }
+                }
+                "--target" | "--target=" => {
+                    error.get_or_insert_with(|| "--target requires a target name".into());
+                }
+                option if option.starts_with("--target=") => {
+                    if target_name.is_some() {
+                        error.get_or_insert_with(|| "duplicate --target".into());
+                    }
+                    target_name = option.strip_prefix("--target=");
+                }
+                "--check-safety" if !check => check = true,
+                "-o" => {
+                    let path = args.next();
+                    if output.is_some() {
+                        error.get_or_insert_with(|| {
+                            format!("unsupported build option '-o'\n{USAGE}")
+                        });
+                    } else if path.is_none() {
+                        error.get_or_insert_with(|| "missing output path after -o".into());
+                    }
+                    output = path;
+                }
+                _ => {
+                    error.get_or_insert_with(|| {
+                        format!("unsupported build option '{arg}'\n{USAGE}")
+                    });
+                }
+            }
+        }
+        if output.is_some() && target_name.is_some() && explicit != Some(Backend::Jx) {
+            error.get_or_insert_with(|| "--target requires --backend=jx".into());
+        }
+        Self {
+            backend: explicit.unwrap_or(fallback),
+            output,
+            target_name,
+            check,
+            error,
+        }
+    }
+}
+
+fn build(args: &[String], json: bool) -> Result<(), CliError> {
+    let path = args.first().ok_or(USAGE)?;
+    let BuildOptions {
+        backend,
+        output,
+        target_name,
+        check,
+        error,
+    } = BuildOptions::parse(args);
+    if let Some(error) = error {
+        return Err(error.into());
+    }
     let output = output.ok_or("build requires -o OUT")?;
-    let target = match (machine, target_name) {
-        (false, Some(_)) => return Err("--target requires --backend=jx".into()),
-        (false, None) => None,
-        (true, Some(name)) => Some(machine::Target::parse(name)?),
-        (true, None) => Some(machine::Target::default()),
+    let target = match backend {
+        Backend::Rust => None,
+        Backend::Jx => Some(
+            target_name
+                .map(machine::Target::parse)
+                .transpose()?
+                .unwrap_or_default(),
+        ),
     };
     let mut graph = ModuleGraph::from_file(Path::new(path))?;
     inheritance::link_graph(&mut graph)?;
     if check {
         safety::Analysis::new(false).analyze(&graph)?;
     }
-    let header = json.then(|| cli_error::artifact_header(path, machine, target_name, check));
+    let header = json.then(|| cli_error::artifact_header(path, backend, target_name, check));
     if let Some(target) = target {
         return machine::build(&graph, Path::new(output), header.as_deref(), target);
     }

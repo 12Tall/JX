@@ -85,6 +85,8 @@ print(add(2, 3), add("a", "b"), name, age)"#;
     assert_eq!(success(jx(&["-e", source])), "5 ab Li 18\n");
     p.write("main.jx", source);
     p.rejects_build("strict AOT");
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    check_elf_only(&p.0, "main.jx", "5 ab Li 18\n", "object");
     for source in ["if 1 {}", "while 0 { break }"] {
         failure(p.run(source), "expected bool");
         p.rejects_build("expected Bool");

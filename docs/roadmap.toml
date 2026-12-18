@@ -2,6 +2,16 @@
 # 键为 tests/cli.rs 中的验收测试名。发布时只计入本次 musl 测试通过的项；
 # 尚未实现的测试名是预留的验收目标。首个未完成阶段的剩余项成为下一步计划。
 
+["v0.2.0 默认构建与兼容性"]
+"build_backend::default_matches_explicit_jx_without_rustc" = "无工具链默认构建与显式 JX 产物一致"
+"build_backend::default_rejection_never_invokes_a_fallback_compiler" = "自研后端拒绝时不调用外部编译器"
+"build_backend::explicit_backends_override_strict_in_either_order" = "显式后端优先于旧选项，保留原有 Rust 构建路径"
+"build_backend::invalid_backends_and_implicit_targets_preserve_outputs" = "后端冲突和不合法目标组合不产生或替换文件"
+"build_backend::json_mode_and_repro_follow_the_selected_backend" = "JSON 诊断与运行期复现保留后端选择"
+"build_backend::output_names_are_never_parsed_as_backend_flags" = "输出文件名不改变后端或目标"
+"build_backend::safety_rejection_precedes_compilation" = "两种后端在编译之前执行请求的安全检查"
+"machine::annotated_tail_cycles_preserve_overflow_sites_without_jit_compilation" = "直接或多次互尾调用报告正确的溢出位置，JIT 仍要求返回值出口"
+
 ["脚本与交互"]
 run_jx_files_directly_and_with_run = "直接或通过 run 执行 .jx 文件"
 rejects_non_jx_source_paths = "拒绝 .js 等非 JX 源文件"
@@ -13,6 +23,65 @@ syntax_errors_precede_execution_and_report_source_positions = "执行前报告�
 function_calls_preserve_earlier_values_and_check_returns = "检查函数参数、返回类型和调用栈上的值"
 checks_integer_overflow_and_retains_f64_arithmetic = "检查 i32 运算溢出，保留显式浮点运算"
 tail_calls_reuse_frames_but_non_tail_calls_are_bounded = "验证百万次相互尾调用及普通调用深度上限"
+
+["i64 与数值转换"]
+"int64::mixed_width_arguments_and_returns_keep_all_bits" = "混合宽度参数和返回值保留高位"
+"int64::wide_values_survive_non_tail_compiled_calls" = "普通调用前后保留宽整数"
+"int64::compiled_operations_handle_signed_extremes_and_large_shift_counts" = "机器码正确处理符号边界与大移位"
+"int64::compiled_faults_preserve_prior_output_and_operator_location" = "已执行的输出和首个错误位置保持一致"
+"int64::literals_context_and_mixed_integer_operations_agree" = "字面量、期望类型、混合整数运算与 min/max"
+"int64::array_growth_preserves_aliases_and_high_words" = "数组扩容保留别名和高位"
+"int64::strict_context_inferred_array_writes_keep_the_vm_integer_width" = "未约束数组写入小整数时，严格编译不得静默改变移位和溢出结果"
+"int64::strict_context_unconstrained_aliases_and_rows_cannot_widen_writes" = "经别名、参数及嵌套行写入时保留原有类型约束"
+"int64::strict_context_annotated_arrays_and_explicit_wide_updates_keep_high_bits" = "显式宽整数数组、跨函数别名和复合更新保持高位"
+"int64::mixed_record_updates_preserve_adjacent_fields_and_compare_high_words" = "更新宽字段不影响相邻字段，比较时检查高位"
+"int64::conversions_round_and_check_ranges" = "显式数值转换、舍入和范围检查"
+"int64::checked_arithmetic_remainder_and_shifts_agree" = "宽整数溢出、余数与移位"
+"int64::overflow_diagnostics_keep_code_and_position" = "溢出诊断保留错误码和位置"
+"int64::invalid_literals_and_float_mixing_are_rejected" = "拒绝越界字面量及 i64 与 f64 隐式混合"
+
+["独立 ELF 和 JIT 浮点数组"]
+"machine::data::float_arrays::display_snapshots_and_structural_comparison_keep_ieee_semantics" = "显示快照与按值比较保留浮点语义"
+"machine::data::float_arrays::growth_across_pages_preserves_returned_alias_and_sign_bits" = "跨页扩容后返回的别名与符号位保持完整"
+"machine::data::float_arrays::bounded_local_mutation_runs_as_machine_code_after_warmup" = "有界局部更新进入热点机器码"
+"machine::data::float_arrays::frame_budget_includes_the_length_and_each_push" = "长度和每次追加都计入帧预算"
+"machine::data::float_arrays::cross_frame_aliases_and_unbounded_growth_fall_back_to_vm" = "跨帧别名和无界增长回退 VM"
+"machine::data::float_arrays::compiled_index_and_pop_errors_keep_first_location" = "索引和空数组弹出保留首错位置"
+"machine::data::float_arrays::failed_store_after_rhs_pop_unwinds_each_scope_once" = "右侧弹出元素导致写回失败时各作用域只清理一次"
+
+["独立 ELF 动态对象"]
+"machine::objects::compound_write_captures_the_original_receiver_and_value_once" = "复合写入只求值一次并保留原接收者和旧值"
+"machine::objects::destructuring_reads_missing_keys_without_inserting_them" = "解构读取缺失字段不插入键"
+"machine::objects::shared_objects_keep_key_order_and_replacing_fields_preserves_snapshots" = "共享引用保留键序，覆盖字段不影响旧快照"
+"machine::objects::property_equality_uses_numeric_values_and_string_contents" = "属性相等按数值与文本内容判断"
+"machine::objects::deep_equal_matches_nested_keys_by_name_and_distinguishes_absent_fields" = "深比较按键名查找并区分缺键和已有的 undefined"
+"machine::objects::deep_equal_compares_boxed_numbers_and_visits_nan_even_in_shared_arrays" = "深比较检查装箱数值和共享浮点数组内的 NaN"
+"machine::objects::deep_equal_charges_one_visit_per_value_including_the_array_and_object" = "深比较预算按实际访问的值计数，超限执行清理"
+"machine::objects::compound_updates_use_the_current_numeric_type" = "连续复合赋值按实时数值类型计算"
+"machine::objects::unary_operators_use_the_current_field_width" = "取负和按位取反使用属性当前的数值类型"
+"machine::objects::annotations_and_explicit_conversions_follow_numeric_replacements" = "属性改型后按当前值执行标注和显式转换"
+"machine::objects::invalid_numeric_conversions_unwind_once_at_the_call_site" = "非法数值转换保留调用位置和清理顺序"
+"machine::objects::length_and_index_follow_array_to_string_replacement" = "数组替换为文本后按 Unicode 标量读取长度和索引"
+"machine::objects::two_objects_can_store_different_array_layouts_under_the_same_key" = "同名属性可以读取不同元素宽度的数组"
+"machine::objects::same_key_record_writes_use_the_actual_field_offset" = "按实际记录布局写回字段，不影响相邻值"
+"machine::objects::same_key_array_writes_respect_each_element_width" = "同名数组属性分别按实际元素宽度写入"
+"machine::objects::push_and_pop_use_the_dynamic_row_under_the_shared_key" = "同名属性上的追加和弹出按实际数组类型执行"
+"machine::objects::rhs_rebinding_and_type_changes_preserve_the_receiver_and_left_value" = "右侧表达式重绑或改型仍保留原接收者和左值"
+"machine::objects::index_evaluation_retains_the_original_receiver_without_replaying_calls" = "计算索引时替换属性仍从原数组读取，副作用只执行一次"
+"machine::objects::dynamic_index_errors_and_numeric_boundaries_preserve_evaluation_order" = "动态索引的整数边界、错误位置和求值顺序与 VM 一致"
+"machine::objects::boolean_properties_work_in_positive_and_negated_conditions" = "布尔属性支持条件及取反"
+"machine::objects::missing_values_fail_where_used_and_leave_no_new_fields" = "缺失属性在使用点报错且不写入新键"
+"machine::objects::repeated_replacement_keeps_the_original_child_reachable" = "反复替换仍保留旧子对象的独立引用"
+"machine::objects::overflow_preserves_the_last_successful_value_for_defer" = "溢出时清理读取最后成功写入的值"
+"machine::objects::cyclic_inserts_and_replacements_leave_prior_fields_intact_for_cleanup" = "成环插入和替换均保留原有字段"
+
+["跨模块纯标量 JIT"]
+"machine::jit_imports::aliases_share_one_counter_but_same_named_definitions_stay_distinct" = "导入别名共享热点计数，同名定义各自计数"
+"machine::jit_imports::wide_parameters_and_results_cross_module_boundaries" = "宽参数与结果跨模块传递"
+"machine::jit_imports::inlined_leaf_and_its_caller_report_their_own_overflow_sites" = "内联叶函数与调用者各自保留溢出位置"
+"machine::jit_imports::transitive_tail_calls_keep_the_original_failure_module" = "传递尾调用保留定义文件和首错"
+"machine::jit_imports::a_shadowing_parameter_prevents_calling_the_import" = "同名形参遮蔽导入函数"
+"machine::jit_imports::effectful_import_keeps_its_caller_in_the_vm" = "有副作用的导入使调用者回退 VM"
 
 ["严格 AOT 子集"]
 strict_build_rejects_dynamic_code_without_publishing_an_output = "拒绝不支持的动态代码，不生成残缺产物"
@@ -120,6 +189,9 @@ import_aliases_preserve_live_bindings_types_and_read_only_access = "具名导入
 "interfaces::interface_calls_mix_direct_receivers_and_runtime_arrays" = "同一接口函数接收具体实例或混合数组元素"
 "interfaces::multiple_contracts_accept_shared_signatures_and_forward_declarations" = "多接口、共享方法、前向声明与实例身份"
 "interfaces::interface_array_writes_keep_identity_and_observe_live_replacements" = "动态与定长接口数组、实时元素替换、共享修改"
+"interfaces::strict_context_conditionals_dispatch_through_parameters_assignments_and_fields" = "条件表达式在实参、赋值和字段位置按接口或父类分派"
+"interfaces::strict_context_nested_conditional_returns_keep_identity_and_skip_unused_arms" = "嵌套条件返回保留身份、清理和分支求值顺序"
+"interfaces::strict_context_conditionals_reject_unrelated_lookalikes" = "拒绝没有实现接口或继承父类的同形分支"
 "interfaces::parent_interface_and_super_share_state_without_slicing" = "父类、接口、super 访问同一实例的状态"
 "interfaces::exported_interfaces_keep_private_types_and_defining_module_state" = "接口导出、私有类型、跨模块实现及状态"
 "interfaces::interface_contract_errors_prevent_initialization_and_artifacts" = "拒绝缺失方法、签名不匹配与接口冲突"
@@ -453,6 +525,7 @@ import_aliases_preserve_live_bindings_types_and_read_only_access = "具名导入
 ["编译器生命周期与存储分配"]
 "machine::data::jit_frame_capacity_counts_array_words_and_reuses_float_temporaries" = "JIT 按内联元素实际占用检查帧上限，复用浮点临时槽，热点拒绝仅发生一次"
 "machine::windows::cross_build_has_relocatable_pe_imports_and_separate_permissions" = "Linux 直接生成 Windows x64 PE32+，检查导入、基址重定位和节权限"
+"machine::windows::variable_frames_cross_the_old_64_kib_pe_limit" = "16385 个 i32 参数跨过旧 64 KiB 单帧边界并成功生成 PE"
 "machine::windows::unsupported_services_fail_before_pe_publication" = "Windows 目标拒绝未支持的堆和并发服务，保留已有输出"
 "machine::data::scalar_leaf_imported_fault_runs_caller_cleanup_once" = "跨模块叶函数的溢出指向定义位置，调用方按序清理一次"
 "machine::data::scalar_leaf_depth_precedes_body_overflow_at_the_last_frame" = "最后一帧可调用，超出深度时先在调用点失败"
@@ -508,7 +581,10 @@ import_aliases_preserve_live_bindings_types_and_read_only_access = "具名导入
 "machine::data::extra_argument_slots_keep_bits_owners_and_virtual_default_masks" = "第六至第八参数保留浮点位、文本所有权与虚调用缺省掩码"
 "machine::data::default_argument_masks_preserve_the_last_bit_and_next_word" = "31、32、33 个形参的缺省掩码保留首尾参数和具名覆盖"
 "machine::data::wide_calls_preserve_nested_virtual_tail_and_deferred_arguments" = "4100 个参数在嵌套求值、虚方法尾调用和异常清理中保留首尾值"
-"machine::data::wide_declarations_are_checked_without_aliasing_the_next_entry" = "16385 个 i32 形参超过 64 KiB 帧容量，声明仍检查类型并拒绝调用，保留下一函数入口"
+"machine::data::wide_declarations_are_checked_without_aliasing_the_next_entry" = "16385 个 i32 形参跨过旧 64 KiB 边界并返回最后一项，错误函数体仍在发布前拒绝"
+"machine::data::standalone_accepts_8192_independent_float_literal_arguments" = "8192 个独立 f64 字面量实参在 VM 与 x64 独立产物中一致输出 42"
+"machine::data::variable_frames_match_vm_at_the_exact_mixed_depth_limit" = "大帧与小帧交替递归时第 1024 层成功，第 1025 层在同一调用位置报 JX1005"
+"machine::data::standalone_rejects_frames_beyond_32_bit_data_space_before_publication" = "最大帧与清理竞技场超过 32 位数据空间时 ELF 与 PE 均带位置拒绝且不发布文件"
 "machine::data::argument_narrowing_runs_after_explicit_expressions_and_depth_check" = "显式参数转换不得抢在后续表达式或深度检查之前报错"
 "diagnostics::standalone_argument_cast_keeps_the_call_site_after_cleanup_and_relocation" = "移除源码后独立程序的参数转换错误仍定位到定义模块的调用点"
 

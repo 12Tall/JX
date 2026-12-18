@@ -780,6 +780,7 @@ impl<'a> Parser<'a> {
     fn primitive_type(name: &str) -> Option<TypeRef> {
         Some(match name {
             "i32" | "int32" => Type::I32,
+            "i64" | "int64" => Type::I64,
             "f64" | "float64" => Type::Number,
             "bool" => Type::Bool,
             "string" => Type::String,
@@ -2059,10 +2060,10 @@ impl<'a> Parser<'a> {
 
     fn decimal_literal(s: &str, pos: Pos) -> Result<Value> {
         if !s.contains(['.', 'e']) {
-            return s
-                .parse()
-                .map(Value::Int)
-                .map_err(|_| pos.error("integer literal outside MVP i32 range"));
+            let value = s
+                .parse::<i64>()
+                .map_err(|_| pos.error("integer literal outside i64 range"))?;
+            return Ok(i32::try_from(value).map_or(Value::Long(value), Value::Int));
         }
         s.parse()
             .map(Value::Number)
@@ -2878,8 +2879,8 @@ mod tests {
             "0x1_0000_0000",
             "0o40_000_000_000",
             "0b100000000000000000000000000000000",
-            "2147483648",
-            "-2_147_483_649",
+            "9223372036854775808",
+            "-9_223_372_036_854_775_809",
             "0x_1",
             "0b_1",
             "0o_1",

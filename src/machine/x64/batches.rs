@@ -78,7 +78,8 @@ impl Batches {
 impl Code {
     // Frame zero is reserved for module initialization.
     pub(super) fn batch_frames(&self) -> usize {
-        (self.array_base - self.arena_base) as usize / self.stride as usize - 1
+        let arenas = (self.array_base - self.arena_base) as usize / self.arena_span;
+        arenas * (crate::machine::MAX_DEPTH + 1)
     }
 
     // Place demand-zero scratch after all cells that need 32-bit addresses.
@@ -125,12 +126,19 @@ impl Code {
             return;
         }
         debug_assert!(self.arena && self.batches.stride > 0);
-        // The first ordinary callee's RBP points to the end of frame one.
-        self.emit(&[0x89, 0xe8, 0x2d]); // mov eax,ebp; sub eax,first_rbp
-        self.emit(&((self.arena_base as u32) + 2 * self.stride as u32).to_le_bytes());
-        self.emit(&[0x31, 0xd2, 0xb9]); // xor edx,edx; mov ecx,stride
-        self.emit(&self.stride.to_le_bytes());
-        self.emit(&[0xf7, 0xf1, 0x48, 0x69, 0xc0]); // div ecx; imul rax,rax,batch_stride
+        // Select by cleanup arena and explicit ordinary-call depth. Frame
+        // widths are variable, so RBP no longer encodes either quantity.
+        self.data_address(0, self.arena_base as u32);
+        self.emit(&[0x48, 0x05]); // add rax,arena_bytes (first depth cell)
+        self.emit(&(self.arena_bytes as u32).to_le_bytes());
+        self.emit(&[0x4c, 0x89, 0xc1, 0x48, 0x29, 0xc1]); // rcx=r8-first cell
+        self.emit(&[0x48, 0x89, 0xc8, 0x31, 0xd2, 0xb9]); // rax=rcx; xor edx; mov ecx,span
+        self.emit(&(self.arena_span as u32).to_le_bytes());
+        self.emit(&[0xf7, 0xf1]); // div ecx
+        self.emit(&[0x48, 0x69, 0xc0]); // imul rax,rax,MAX_DEPTH+1
+        self.emit(&((crate::machine::MAX_DEPTH + 1) as u32).to_le_bytes());
+        self.emit(&[0x41, 0x8b, 0x10, 0x48, 0x01, 0xd0]); // edx=[r8]; add rax,rdx
+        self.emit(&[0x48, 0x69, 0xc0]); // imul rax,rax,batch_stride
         self.emit(&(self.batches.stride as u32).to_le_bytes());
         self.emit(&[0x49, 0x01, 0xc2]); // add r10,rax
     }

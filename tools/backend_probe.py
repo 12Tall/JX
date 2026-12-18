@@ -1,4 +1,4 @@
-"""Local AOT compatibility probe, not a release benchmark or a default switch."""
+"""Compare the default build against explicit JX and Rust on local AOT cases."""
 import argparse
 from collections import Counter
 import hashlib
@@ -32,22 +32,34 @@ def check_elf(path):
 def probe(jx, case, cwd):
     src = EXAMPLES / case.source
     row = {"source": case.source}
-    for name, flag in (("rust", "--aot=strict"), ("jx", "--backend=jx")):
+    rejection = None
+    for name, flags in (("rust", ["--backend=rust"]), ("jx", ["--backend=jx"]), ("default", [])):
         exe = cwd / name
-        compiled, build_ns = run([jx, "build", src, flag, "-o", exe], cwd, isolated=name == "jx")
+        before = set(cwd.iterdir())
+        compiled, build_ns = run([jx, "build", src, *flags, "-o", exe], cwd, isolated=name != "rust")
         data = row[name] = {"build_ns": build_ns, "build_status": compiled.returncode}
         if compiled.returncode != 0:
             reason = compiled.stderr.decode(errors="replace").strip()
             data["reason"] = reason[:512]
-            if (name == "jx" and compiled.returncode == 1 and not exe.exists()
+            if (name != "rust" and compiled.returncode == 1 and set(cwd.iterdir()) == before
                     and not compiled.stdout and "JX backend" in reason):
-                return {**row, "status": "unsupported"}
+                # A coverage gap must reproduce with and without the selector.
+                if name == "jx":
+                    rejection = compiled.stderr
+                    continue
+                status = "unsupported" if compiled.stderr == rejection else "default-build-mismatch"
+                return {**row, "status": status}
             return {**row, "status": f"{name}-build-failure"}
         if compiled.stdout or compiled.stderr or not exe.is_file():
             return {**row, "status": f"{name}-build-contract"}
+        if rejection is not None:
+            return {**row, "status": "default-build-mismatch"}
         data["bytes"] = exe.stat().st_size
-        if name == "jx" and not check_elf(exe):
-            return {**row, "status": "jx-elf-failure"}
+        data["sha256"] = hashlib.sha256(exe.read_bytes()).hexdigest()
+        if name != "rust" and not check_elf(exe):
+            return {**row, "status": f"{name}-elf-failure"}
+        if name == "default" and data["sha256"] != row["jx"]["sha256"]:
+            return {**row, "status": "default-image-mismatch"}
         result, run_ns = run([exe], cwd)
         data.update(run_ns=run_ns, run_status=result.returncode,
                     stdout_sha256=hashlib.sha256(result.stdout).hexdigest())

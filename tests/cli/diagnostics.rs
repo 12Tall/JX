@@ -2,7 +2,7 @@ use super::*;
 
 const JSON: &str = "--diagnostic=json";
 
-fn report(out: Output, stdout: &[u8]) -> String {
+pub(super) fn report(out: Output, stdout: &[u8]) -> String {
     assert_eq!(out.status.code(), Some(1), "{out:?}");
     assert_eq!(out.stdout, stdout);
     let line = String::from_utf8(out.stderr).unwrap();

@@ -5,6 +5,11 @@ impl compare::DeepValue for Item {
         use compare::Pair::{Branch, Leaf};
         match (self, other) {
             (Self::Int(a), Self::Int(b)) => Leaf(a == b),
+            (Self::Long(a), Self::Long(b)) => Leaf(a == b),
+            (Self::Int(a), Self::Long(b)) | (Self::Long(b), Self::Int(a)) => {
+                Leaf(i64::from(*a) == *b)
+            }
+            (Self::Number(a), Self::Number(b)) => Leaf(a == b),
             (Self::Bool(a), Self::Bool(b)) => Leaf(a == b),
             (Self::Text(a), Self::Text(b)) => Leaf(a == b),
             (Self::Handle(a), Self::Handle(b)) => Leaf(a.same(b.as_ref())),

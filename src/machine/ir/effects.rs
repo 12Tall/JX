@@ -169,9 +169,11 @@ impl Op {
         };
         (e.inputs, e.output) = match self {
             Self::Source(_) => (Inputs::None, None),
-            Self::Imm(d, _) | Self::Float(d, _) | Self::Text(d, _) | Self::Omitted(d) => {
-                (Inputs::None, Some(Value(*d)))
-            }
+            Self::Imm(d, _)
+            | Self::Long(d, _)
+            | Self::Float(d, _)
+            | Self::Text(d, _)
+            | Self::Omitted(d) => (Inputs::None, Some(Value(*d))),
             Self::Kernel(d, _) => {
                 e.needs_heap = true;
                 (Inputs::None, Some(Value(*d)))
@@ -209,21 +211,53 @@ impl Op {
                 e.may_fail = name.is_some();
                 (One(*value, Retain), None)
             }
+            Self::Object(dst) => {
+                e.needs_heap = true;
+                e.calls_runtime = true;
+                e.may_fail = true;
+                (Inputs::None, Some(Value(*dst)))
+            }
+            Self::BoxValue(dst, src) => {
+                e.needs_heap = true;
+                e.calls_runtime = true;
+                e.may_fail = true;
+                (One(*src, Retain), Some(Value(*dst)))
+            }
+            Self::Unbox(dst, src) | Self::Get(dst, src, _) => {
+                e.calls_runtime = true;
+                e.may_fail = matches!(self, Self::Unbox(..));
+                (One(*src, Read), Some(Borrowed(*dst)))
+            }
+            Self::Is(dst, src, _) => (One(*src, Read), Some(Value(*dst))),
+            Self::Set(base, _, value) => {
+                e.needs_heap = true;
+                e.calls_runtime = true;
+                e.may_fail = true;
+                (Inputs::Store(*base, None, *value), None)
+            }
             Self::Copy(d, s) | Self::View(d, s) | Self::Field(d, s, _) => {
                 (One(*s, Read), Some(Borrowed(*d)))
             }
-            Self::Widen(d, s) | Self::Negate(d, s) | Self::Length(d, s) => {
+            Self::Cast(d, s) => {
+                e.may_fail = s.1 == Kind::Float || d.1 == Kind::Int;
                 (One(*s, Read), Some(Value(*d)))
             }
+            Self::Negate(d, s) => {
+                e.may_fail = s.1 == Kind::Long;
+                (One(*s, Read), Some(Value(*d)))
+            }
+            Self::Widen(d, s) | Self::Length(d, s) => (One(*s, Read), Some(Value(*d))),
             Self::Narrow(d, s) | Self::Pop(d, s) | Self::Stringify(d, s) => {
                 e.needs_heap = matches!(self, Self::Stringify(..));
                 e.may_fail = true;
                 (One(*s, Read), Some(Value(*d)))
             }
             Self::Binary(d, op, a, b) => {
+                e.calls_runtime = a.1 == Kind::Variant;
                 e.needs_heap = d.1 == Kind::Text && *op == "+";
-                e.may_fail = e.needs_heap
-                    || (a.1 == Kind::Int
+                e.may_fail = a.1 == Kind::Variant
+                    || e.needs_heap
+                    || (matches!(a.1, Kind::Int | Kind::Long)
                         && matches!(
                             *op,
                             "+" | "-" | "*" | "%" | "<<" | ">>" | ">>>" | "#range_index"
@@ -267,6 +301,11 @@ impl Op {
             Self::SetField(base, _, value) => {
                 e.may_fail = value.1.record_graph();
                 (Inputs::Store(*base, None, *value), None)
+            }
+            Self::ConstrainArray(base) => (One(*base, Read), None),
+            Self::CheckStore(base, index, value) => {
+                e.may_fail = true;
+                (Triple(*base, *index, *value), None)
             }
             Self::Store(base, index, value) => {
                 e.may_fail = true;

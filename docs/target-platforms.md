@@ -1,6 +1,6 @@
 # 跨平台交叉编译与裸机运行计划
 
-**前端运行于 Linux x86-64，可交叉生成 Linux AArch64、QEMU virt 裸机和 Windows x64 程序。** 开发版已完成[调用布局改造](v0.2.0-plan.md#p2-02-调用布局与实际容量)和[显式目标选择](#p2-03-的回归基线)。版本和默认后端不变。[AArch64 已通过用户态验证](#p2-04-执行环境)。[裸机样例](#裸机首个可运行样例)已在 QEMU virt 启动。[Windows x64](#t-02-windows-x64) 已通过 Wine 与原生 Windows Server 2025 测试，实体板仍待验证。
+**前端运行于 Linux x86-64，可交叉生成 Linux AArch64、QEMU virt 裸机和 Windows x64 程序。** 开发版已完成[调用布局改造](v0.2.0-plan.md#p2-02-调用布局与实际容量)和[显式目标选择](#p2-03-的回归基线)。v0.2.0 默认构建 Linux x86-64 ELF，显式指定目标时仍须写出 `--backend=jx`。[AArch64 已通过用户态验证](#p2-04-执行环境)。[裸机样例](#裸机首个可运行样例)已在 QEMU virt 启动。[Windows x64](#t-02-windows-x64) 已通过 Wine 与原生 Windows Server 2025 测试，实体板仍待验证。
 
 ## 前端先在本机运行
 
@@ -40,7 +40,7 @@ flowchart LR
 | P2-04 第二种 CPU | P2-03 | 已从 Linux x86-64 生成 Linux AArch64 静态 ELF。以目标执行器运行固定算术、分支、调用及错误样例，核对 VM |
 | P2-05 无 OS 启动 | P2-04 | 已复用 AArch64 指令生成，在 QEMU 的 virt 模型上从复位启动，无 Linux、文件系统或通用堆 |
 | T-01 实体验证 | P2-05 | 选一块可用开发板，按其启动协议生成镜像，保存上电、重复复位、内存及失败证据。只登记该板已验证的配置 |
-| T-02 第二种桌面系统 | P2-03 | 已完成。原生 Windows Server 2025 上 19 个程序通过，覆盖装载、重定位、系统服务、诊断和 C ABI |
+| T-02 第二种桌面系统 | P2-03 | 原生 Windows Server 2025 已有 19 个程序通过；当前验收清单为 21 个，新增大帧用例待原生复验 |
 
 P2-02 和 P2-03 建立了调用布局和目标选择的边界。P2-04 先只换 CPU，P2-05 再只换运行环境。T-02 可独立推进。外部目标的实现不阻塞 Linux 版就绪复验。
 
@@ -89,7 +89,7 @@ P2-02 复用当前 ELF 主执行上下文的传参区。实参先留在各自的
 
 ### P2-03 的回归基线
 
-`jx build main.jx --backend=jx --target=x86_64-linux -o app` 与省略目标时走同一个[目标配置](../src/machine/target.rs)。普通构建的 ELF 应逐字节相同。使用 `--diagnostic=json` 时复现命令保留用户显式指定的目标，因此诊断文本可能不同。默认 Rust AOT 不接受此选项。
+`jx build main.jx --backend=jx --target=x86_64-linux -o app` 与省略目标时走同一个[目标配置](../src/machine/target.rs)。普通构建的 ELF 应逐字节相同。使用 `--diagnostic=json` 时复现命令保留用户显式指定的目标，因此诊断文本可能不同。Rust 参考后端不接受此选项。
 
 默认配置绑定 x86-64 小端指令、内部调用约定、Linux 系统调用与静态 ELF。检查遍历实际发射的全部函数体，包括模块初始化和延迟调用。工作线程片段同时依赖分配器、单调时钟和线程服务。十进制转换、结构比较等隐式调用在生成后按引用解析。Linux 入口和系统调用仍由 x86-64 后端提供。
 
@@ -121,7 +121,7 @@ python3 -B tools/aarch64_probe.py --jx ./jx --qemu qemu-aarch64 --out arm-report
 
 #### 复验步骤
 
-1. 在 Linux 仓库根目录构建编译器并运行[探针](../tools/windows_probe.py)。完整验收需要 MinGW-w64 编译两个独立的 C 客户端。只验证 JX 生成的 17 个 PE 时可省略 `--cc` 和运行阶段的 `--require-abi`。
+1. 在 Linux 仓库根目录构建编译器并运行[探针](../tools/windows_probe.py)。完整验收需要 MinGW-w64 编译两个独立的 C 客户端。只验证 JX 生成的 19 个 PE 时可省略 `--cc` 和运行阶段的 `--require-abi`。其中大帧用例覆盖 16385 个 i32 参数，以及大小帧交替递归的 1024/1025 层边界。
 2. 将整个 `target/windows` 目录及 `tools/windows_probe.py` 复制到 Windows x64，保留相对路径。在 Windows 上只需 Python 3 标准库。每次使用新的输出目录和报告名。
 
 ```sh

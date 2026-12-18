@@ -1,6 +1,6 @@
 //! SSE2 is baseline on x86-64. Use scalar operations, no reassociation or
 //! fused rounding. Integer and float arguments occupy the same GP positions.
-use super::{Code, Pos};
+use super::{Code, Kind, Pos};
 
 // Sign, "0.", up to 323 leading zeroes, 17 digits and one separator.
 const DECIMAL_BUFFER: u32 = 352;
@@ -31,24 +31,49 @@ impl Code {
         self.emit(&DECIMAL_BUFFER.to_le_bytes());
     }
 
-    // Convert a signed i32 in EAX or ECX to binary64 bits in the same GP
+    // Array and record cursors supply a runtime separator in SIL. Preserve
+    // it across decimal conversion, which needs RSI for the output buffer.
+    pub(super) fn print_float_element(&mut self) {
+        self.emit(&[0x56]); // push rsi
+        self.format_float();
+        self.emit(&[0x8a, 0x8c, 0x24]); // mov cl,[rsp+buffer size]
+        self.emit(&DECIMAL_BUFFER.to_le_bytes());
+        self.emit(&[0x84, 0xc9, 0x74, 6]); // skip a zero separator for String(...)
+        self.emit(&[0x88, 0x0c, 0x16, 0x48, 0xff, 0xc2]); // mov [rsi+rdx],cl; inc rdx
+        self.call_stdout_write();
+        self.finish_float();
+        self.emit(&[0x5e]); // pop rsi, preserving the write status in EAX
+    }
+
+    // Convert a signed integer in RAX or RCX to binary64 bits in the same GP
     // register. Explicit conversions and mixed numeric equality share this.
-    pub(super) fn widen(&mut self, reg: u8) {
+    pub(super) fn widen(&mut self, reg: u8, from: Kind) {
         debug_assert!(reg <= 1);
-        self.emit(&[0xf2, 0x0f, 0x2a, 0xc0 | reg]); // cvtsi2sd xmm0,r32
+        self.emit(&[0xf2]);
+        if from == Kind::Long {
+            self.emit(&[0x48]);
+        }
+        self.emit(&[0x0f, 0x2a, 0xc0 | reg]); // cvtsi2sd xmm0,r32/r64
         self.emit(&[0x66, 0x48, 0x0f, 0x7e, 0xc0 | reg]); // movq r64,xmm0
     }
 
-    pub(super) fn narrow(&mut self, pos: Pos) {
+    pub(super) fn narrow(&mut self, pos: Pos, to: Kind) {
         // CVTTSD2SI returns INT_MIN for both a valid boundary value and an
         // invalid input. An ordered round trip also rejects fractional values,
         // NaN and infinities without rejecting either sign of zero.
         self.emit(&[0x66, 0x48, 0x0f, 0x6e, 0xc0]); // movq xmm0,rax
-        self.emit(&[0xf2, 0x0f, 0x2c, 0xc0]); // cvttsd2si eax,xmm0
-        self.emit(&[0xf2, 0x0f, 0x2a, 0xc8]); // cvtsi2sd xmm1,eax
+        let error = if to == Kind::Long {
+            self.emit(&[0xf2, 0x48, 0x0f, 0x2c, 0xc0]); // cvttsd2si rax,xmm0
+            self.emit(&[0xf2, 0x48, 0x0f, 0x2a, 0xc8]); // cvtsi2sd xmm1,rax
+            "expected an in-range i64 integer"
+        } else {
+            self.emit(&[0xf2, 0x0f, 0x2c, 0xc0]); // cvttsd2si eax,xmm0
+            self.emit(&[0xf2, 0x0f, 0x2a, 0xc8]); // cvtsi2sd xmm1,eax
+            "expected an in-range i32 integer"
+        };
         self.emit(&[0xf2, 0x0f, 0xc2, 0xc1, 0]); // cmpeqsd xmm0,xmm1
         self.emit(&[0x66, 0x0f, 0x50, 0xc8, 0xf6, 0xc1, 1]); // movmskpd ecx,xmm0; test cl,1
-        self.guard(0x75, pos, "expected an in-range i32 integer");
+        self.guard(0x75, pos, error);
     }
 
     // Inputs: RAX and RCX (bits). Output: RAX (bits) or EAX (0/1).

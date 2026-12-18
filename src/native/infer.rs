@@ -36,10 +36,9 @@ pub(super) fn resolve(
         .values()
         .any(|methods| !methods.is_empty())
         || !defs.interfaces.is_empty();
-    // Even a single initializer can read a later binding or itself. The ELF
-    // needs a checked cell for those reads, with or without any functions.
-    let captures = defs.machine && !defs.globals.is_empty();
-    if !captures
+    // ELF also collects possible dynamic property payloads, including
+    // literals inside fully annotated functions with no globals.
+    if !defs.machine
         && !has_methods
         && defs.parents.is_empty()
         && !defs
@@ -445,6 +444,25 @@ struct Probe<'a, 'b> {
 }
 
 impl Probe<'_, '_> {
+    // Unrelated objects can use the same key, and an assignment may change
+    // the type of a property. Keep possible layouts, never a type per key.
+    fn dynamic_layout(&mut self, ty: Type, pos: Pos) {
+        // The object itself is already known even if a forward call hasn't
+        // supplied the layout of its payload. Retry that owner explicitly.
+        if ty == Type::Dynamic {
+            self.defer(pos, "dynamic property value");
+            return;
+        }
+        let layouts = &mut self.solver.defs.dynamic_layouts;
+        if matches!(
+            ty,
+            Type::Array(..) | Type::DynArray(_) | Type::Struct(_) | Type::String
+        ) && !layouts.contains(&ty)
+        {
+            layouts.push(ty);
+        }
+    }
+
     fn defer(&mut self, pos: Pos, what: &str) {
         self.pending.get_or_insert_with(|| {
             pos.error(format!(
@@ -660,9 +678,23 @@ impl Probe<'_, '_> {
                     self.expr(index, vars)?;
                     self.expr(rhs, vars)?;
                 }
-                AssignProperty { target, rhs, .. } => {
-                    self.expr(target, vars)?;
-                    self.expr(rhs, vars)?;
+                AssignProperty {
+                    target,
+                    rhs,
+                    update,
+                    ..
+                } => {
+                    let base = self.expr(target, vars)?;
+                    let ty = self.expr(rhs, vars)?;
+                    if self.solver.defs.machine && update.is_none() {
+                        match &base {
+                            Type::Dynamic => self.defer(target.pos, "property receiver"),
+                            Type::Named(n) if n == "#object" || n == "#variant" => {
+                                self.dynamic_layout(ty, rhs.pos);
+                            }
+                            _ => {}
+                        }
+                    }
                 }
                 Print(args) => {
                     for e in args {
@@ -734,6 +766,7 @@ impl Probe<'_, '_> {
 
     fn property(&self, ty: &Type, name: &str) -> Type {
         match ty {
+            Type::Named(n) if n == "#object" || n == "#variant" => variant(),
             Type::Struct(id) => {
                 let def = &self.solver.defs.structs[poly::layout(*id).0];
                 def.slot(name)
@@ -775,14 +808,14 @@ impl Probe<'_, '_> {
             pos.error("strict AOT inference work limit exceeded; add type annotations")
         })?;
         Ok(match &e.kind {
+            Literal(Value::Int(_)) if hint == Some(&Type::I64) => Type::I64,
             Literal(Value::Int(_)) => Type::I32,
+            Literal(Value::Long(_)) => Type::I64,
             Literal(Value::Kernel(_)) => Type::Kernel,
             Literal(Value::Bool(_)) => Type::Bool,
             Literal(Value::Text(_)) => Type::String,
-            Literal(Value::Number(_)) if self.solver.defs.machine => Type::Number,
-            Literal(Value::Number(_)) => {
-                return Err(pos.error("strict AOT supports only i32 numeric literals"));
-            }
+            Literal(Value::Undefined) if self.solver.defs.machine => variant(),
+            Literal(Value::Number(_)) => Type::Number,
             Literal(_) => return Err(pos.error("strict AOT does not support undefined")),
             Name(name) => {
                 if let Some(v) = vars.resolve(name, pos)? {
@@ -809,25 +842,18 @@ impl Probe<'_, '_> {
                 }
             }
             Unary(op, arg) => {
-                let ty = self.expr(arg, vars)?;
-                if *op == "!" {
-                    Type::Bool
-                } else if *op == "-" && ty == Type::Number {
-                    Type::Number
-                } else {
-                    Type::I32
-                }
+                let ty = self.expr_hint(arg, vars, hint, false)?;
+                if *op == "!" { Type::Bool } else { ty }
             }
             Binary(op, lhs, rhs) => {
                 let a = self.expr(lhs, vars)?;
                 let b = self.expr(rhs, vars)?;
                 match *op {
                     "==" | "!=" | "<" | ">" | "<=" | ">=" => Type::Bool,
-                    _ if self.solver.defs.machine
-                        && (*op == "/" || a == Type::Number || b == Type::Number) =>
-                    {
-                        Type::Number
-                    }
+                    _ if is_variant(&a) || is_variant(&b) => variant(),
+                    _ if *op == "/" && a != Type::I64 && b != Type::I64 => Type::Number,
+                    _ if a == Type::Number || b == Type::Number => Type::Number,
+                    _ if a == Type::I64 || b == Type::I64 => Type::I64,
                     "+" => known(a, b),
                     _ => Type::I32,
                 }
@@ -846,9 +872,13 @@ impl Probe<'_, '_> {
             }
             Record(kind, fields) => {
                 for f in fields {
-                    self.expr(&f.value, vars)?;
+                    let ty = self.expr(&f.value, vars)?;
+                    if matches!(kind, RecordKind::Object) && self.solver.defs.machine {
+                        self.dynamic_layout(ty, f.value.pos);
+                    }
                 }
                 match kind {
+                    RecordKind::Object if self.solver.defs.machine => Type::Named("#object".into()),
                     RecordKind::Object => {
                         return Err(
                             pos.error("strict AOT does not support dynamic object literals")
@@ -949,10 +979,29 @@ impl Probe<'_, '_> {
                     || (name == "String" && !self.symbols.contains_key(name.as_str()))
                 {
                     Type::String
+                } else if matches!(name.as_str(), "i32" | "i64" | "f64")
+                    && !self.symbols.contains_key(name.as_str())
+                {
+                    if values.len() != 1 || !args.named.is_empty() {
+                        return Err(pos.error(format!("{name} expects one argument")));
+                    }
+                    match name.as_str() {
+                        "i32" => Type::I32,
+                        "i64" => Type::I64,
+                        "f64" => Type::Number,
+                        _ => unreachable!(),
+                    }
                 } else if let Some(Symbol::Builtin(f)) =
                     self.symbols.get(name.as_str()).map(|b| b.symbol)
                 {
-                    f.check(values.len(), !args.named.is_empty(), pos)?
+                    f.check(values.len(), !args.named.is_empty(), pos)?;
+                    if matches!(f, crate::stdlib::Builtin::Min | crate::stdlib::Builtin::Max)
+                        && values.contains(&Type::I64)
+                    {
+                        Type::I64
+                    } else {
+                        f.signature().1
+                    }
                 } else {
                     let id = self
                         .symbols
@@ -989,11 +1038,17 @@ impl Probe<'_, '_> {
             }
             self.solver.defs.sites.remove(&site);
             self.solver.defs.dispatch_sites.remove(&site);
+            if is_variant(&ty) || is_variant(&rhs) {
+                return Ok(variant());
+            }
             return Ok(
-                if self.solver.defs.machine
-                    && (*op == "/" || ty == Type::Number || rhs == Type::Number)
+                if *op == "/" && ty != Type::I64 && rhs != Type::I64
+                    || ty == Type::Number
+                    || rhs == Type::Number
                 {
                     Type::Number
+                } else if ty == Type::I64 || rhs == Type::I64 {
+                    Type::I64
                 } else if *op == "+" {
                     known(ty, rhs)
                 } else {
@@ -1246,8 +1301,17 @@ fn known(a: Type, b: Type) -> Type {
     if a == Type::Dynamic { b } else { a }
 }
 
+fn variant() -> Type {
+    Type::Named("#variant".into())
+}
+
+fn is_variant(ty: &Type) -> bool {
+    matches!(ty, Type::Named(n) if n == "#variant")
+}
+
 fn element(ty: &Type) -> Type {
     match ty {
+        t if is_variant(t) => variant(),
         Type::String => Type::String,
         Type::Array(t, _) | Type::DynArray(t) => *t.clone(),
         _ => Type::Dynamic,

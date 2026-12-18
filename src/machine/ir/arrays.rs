@@ -1,6 +1,6 @@
 //! Container types describe both the storage and the exact element contract.
 //! Upcasts are permitted on insertion, never on a mutable container alias.
-use super::{BATCH, E, Expr, Kind, Lower, Op, PackItem, Slot, Type, Value, kind};
+use super::{BATCH, E, Expr, Function, Kind, Lower, Op, PackItem, Slot, Type, Value, kind};
 use crate::lexer::{Pos, Result};
 use std::collections::HashMap;
 use std::sync::{OnceLock, RwLock};
@@ -65,7 +65,7 @@ pub(super) fn intern(element: Kind, len: Option<usize>, pos: Pos) -> Result<Arra
 }
 
 pub(super) fn container(element: Kind, n: Option<usize>, pos: Pos) -> Result<Kind> {
-    if matches!(element, Kind::Float | Kind::Kernel | Kind::Unit) {
+    if matches!(element, Kind::Kernel | Kind::Unit) {
         return Err(pos.error("unsupported JX backend array element layout"));
     }
     if element.type_depth() >= NESTING_LIMIT {
@@ -79,6 +79,63 @@ pub(super) fn container(element: Kind, n: Option<usize>, pos: Pos) -> Result<Kin
         (Kind::Text, Some(n)) => Kind::FixedText(n),
         _ => Kind::Seq(intern(element, n, pos)?),
     })
+}
+
+impl Function {
+    // The scalar JIT owns every floating array in its current frame. A
+    // handle can only come from an allocation site or a copy of a handle.
+    // Include every push in every site's capacity: aliases need no tracking.
+    pub(in crate::machine) fn verify_inline_arrays(&self) -> std::result::Result<(), &'static str> {
+        let floats = |k: Kind| k.element() == Some(Kind::Float);
+        if !self.slots.iter().copied().any(floats) {
+            return Ok(());
+        }
+        if self.slots.iter().take(self.params).copied().any(floats)
+            || self.result.is_some_and(floats)
+        {
+            return Err("JIT inline array cannot cross a frame boundary");
+        }
+        let mut last_site = None;
+        for (pc, (_, op)) in self.ops.iter().enumerate() {
+            let effects = op.effects();
+            if let Some(write) = effects.output
+                && floats(write.slot().1)
+                && !matches!(op, Op::Fixed(..) | Op::Copy(..))
+            {
+                return Err("invalid JIT inline array definition");
+            }
+            if !matches!(
+                op,
+                Op::Copy(..)
+                    | Op::Length(..)
+                    | Op::Index(..)
+                    | Op::Store(..)
+                    | Op::Push(..)
+                    | Op::Pop(..)
+                    | Op::Binary(_, "==" | "!=", ..)
+            ) {
+                effects.try_inputs(|s, _| {
+                    if floats(s.1) {
+                        Err("JIT inline array escapes its frame")
+                    } else {
+                        Ok(())
+                    }
+                })?;
+            }
+            if matches!(op, Op::Fixed(s, _) | Op::Push(_, s, _) if floats(s.1)) {
+                last_site = Some(pc);
+            }
+            // Any cycle revisiting a site has a backedge spanning that
+            // site. Repeating a push could overflow the reserved range;
+            // repeating a literal could overwrite a still-live alias.
+            if let (Some(site), Some(to)) = (last_site, effects.flow.target())
+                && to <= site
+            {
+                return Err("JIT inline allocation or push in loop");
+            }
+        }
+        Ok(())
+    }
 }
 
 impl PackItem {
@@ -105,7 +162,7 @@ impl Lower<'_> {
     pub(super) fn constrained_target(&self, target: &Expr) -> bool {
         match &target.kind {
             E::Name(name) => match self.locals.get(name) {
-                Some(binding) => binding.is_some_and(|b| b.annotated),
+                Some(binding) => binding.is_some_and(|b| b.constrained),
                 None => self.capture(name).is_some_and(|g| g.annotated),
             },
             E::Property(..) => true,
@@ -130,6 +187,7 @@ impl Lower<'_> {
         expected: Option<Kind>,
         items: &[Expr],
         pos: Pos,
+        literals: super::LiteralContext,
     ) -> Result<Slot> {
         let mut element = None;
         if let Some(array) = expected {
@@ -161,7 +219,12 @@ impl Lower<'_> {
             }
             let first_id = self.f.slots.len();
             let value = match element {
-                Some(k) => self.typed_expr(item, k)?,
+                // An inferred sibling is not a declaration. Promoting a
+                // later element could hide an i32 overflow on a future read.
+                Some(k) if expected.is_none() && k.fixed_leaf().wide() => {
+                    self.expr(item)?.expect(k, item.pos)?
+                }
+                Some(k) => self.expected_expr(item, k, literals)?,
                 None => self.expr(item)?,
             };
             element = Some(value.1);
@@ -215,7 +278,9 @@ impl Lower<'_> {
             self.batch_blocks = first_block;
         } else {
             // Only the scalar JIT can prove these arrays cannot escape.
-            if !matches!(element, Kind::Int | Kind::Text) {
+            if !(element == Kind::Float
+                || layout.fixed_len().is_some() && matches!(element, Kind::Int | Kind::Text))
+            {
                 return Err(pos.error("unsupported JIT inline element"));
             }
             // The target assigns a contiguous range to this allocation site.

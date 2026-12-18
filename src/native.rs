@@ -87,6 +87,7 @@ struct Global {
     ty: Option<Type>, // Filled in before lowering any function body.
     class_bound: Option<Type>,
     annotated: bool,
+    constrained_alias: bool,
     mutable: bool,
 }
 
@@ -189,6 +190,8 @@ type Symbols<'a> = HashMap<&'a str, Binding>;
 #[derive(Default)]
 struct Definitions {
     machine: bool,
+    // Possible receivers of a chained property access, in discovery order.
+    dynamic_layouts: Vec<Type>,
     resources: bool,
     tasks: bool,
     cleanup: bool,
@@ -223,6 +226,7 @@ struct Context<'a> {
     symbols: &'a Symbols<'a>,
     defs: &'a Definitions,
     inferring_globals: bool,
+    numeric_cast: bool,
     owner: Owner,
     tail_group: Option<usize>,
 }
@@ -298,9 +302,9 @@ fn resolve_type(symbols: &Symbols, ty: &Type, pos: Pos) -> Result<Type> {
         Type::Array(elem, len) => Type::Array(Box::new(resolve_type(symbols, elem, pos)?), *len),
         Type::DynArray(elem) => Type::DynArray(Box::new(resolve_type(symbols, elem, pos)?)),
         Type::Dynamic | Type::Number => {
-            return Err(
-                pos.error("strict AOT requires an i32, bool, string, array or struct signature")
-            );
+            return Err(pos.error(
+                "strict AOT requires an i32, i64, bool, string, array or struct signature",
+            ));
         }
         _ => ty.clone(),
     })
@@ -353,6 +357,8 @@ fn type_depth(mut ty: &Type) -> usize {
 fn rust_type(ty: &Type) -> String {
     match ty {
         Type::I32 => "i32".into(),
+        Type::I64 => "i64".into(),
+        Type::Number => "f64".into(),
         Type::Bool => "bool".into(),
         Type::String => "Rc<str>".into(),
         Type::Buffer => "resource::Buffer".into(),
@@ -376,6 +382,8 @@ fn missing_property(name: &str, pos: Pos) -> crate::lexer::Error {
 fn type_label(ty: &Type) -> String {
     match ty {
         Type::I32 => "I32".into(),
+        Type::I64 => "I64".into(),
+        Type::Number => "Number".into(),
         Type::Bool => "Bool".into(),
         Type::String => "String".into(),
         Type::Buffer => "buffer".into(),
@@ -388,7 +396,6 @@ fn type_label(ty: &Type) -> String {
         Type::DynArray(elem) => format!("DynArray({})", type_label(elem)),
         Type::Struct(_) => "struct".into(),
         Type::Dynamic => "Dynamic".into(),
-        Type::Number => "Number".into(),
         Type::Named(name) => name.clone(),
     }
 }
@@ -422,6 +429,7 @@ fn require_cast(actual: &Type, expected: &Type, pos: Pos) -> Result<()> {
     }
     let message = match (expected, actual) {
         (Type::I32, _) => "expected an in-range i32 integer",
+        (Type::I64, _) => "expected an in-range i64 integer",
         (Type::Bool, _) => "expected bool",
         (Type::String, _) => "expected string",
         (Type::Array(elem, n), Type::Array(actual_elem, len)) => {
@@ -456,59 +464,120 @@ fn lower_binary(
     if matches!(ty, Type::Struct(_)) && crate::syntax::infix_method(op).is_some() {
         return Err(pos.error(crate::value::RESTRICTED_ARITHMETIC));
     }
-    // Distinct exact layouts cannot share an instance, but two nominal
-    // views (or a view and an exact layout) may point to the same object.
-    if matches!(op, "==" | "!=") && ty != other {
-        if matches!((&ty, &other), (Type::Struct(_), Type::Struct(_)))
-            && (poly::bound_id(&ty).is_some() || poly::bound_id(&other).is_some())
-        {
-            let not = if op == "!=" { "!" } else { "" };
-            return Ok((Type::Bool, format!("{not}same_node(&({a}), &({b}))")));
-        }
-        return Ok((
-            Type::Bool,
-            format!("{{ let _ = (&({a}), &({b})); {} }}", op == "!="),
-        ));
+    let integer = |t: &Type| matches!(t, Type::I32 | Type::I64);
+    let numeric = |t: &Type| integer(t) || *t == Type::Number;
+    let bitwise = matches!(op, "&" | "|" | "^" | "<<" | ">>" | ">>>");
+    if bitwise && !(integer(&ty) && integer(&other)) {
+        return Err(pos.error("bitwise operators require integer operands"));
     }
-    if matches!(op, "&" | "|" | "^" | "<<" | ">>" | ">>>") {
-        if ty != Type::I32 || other != Type::I32 {
-            return Err(pos.error("bitwise operators require i32 operands"));
+    if matches!(
+        (&ty, &other),
+        (Type::I64, Type::Number) | (Type::Number, Type::I64)
+    ) {
+        return Err(pos.error("i64 and f64 require an explicit conversion"));
+    }
+    if !numeric(&ty) || !numeric(&other) {
+        if matches!(op, "==" | "!=") {
+            if ty == other {
+                return Ok((Type::Bool, format!("({a} {op} {b})")));
+            }
+            if matches!((&ty, &other), (Type::Struct(_), Type::Struct(_)))
+                && (poly::bound_id(&ty).is_some() || poly::bound_id(&other).is_some())
+            {
+                let not = if op == "!=" { "!" } else { "" };
+                return Ok((Type::Bool, format!("{not}same_node(&({a}), &({b}))")));
+            }
+            return Ok((
+                Type::Bool,
+                format!("{{ let _ = (&({a}), &({b})); {} }}", op == "!="),
+            ));
         }
+        if op == "+" && ty == Type::String && other == Type::String {
+            return Ok((Type::String, format!("str_concat(&({a}), &({b}))")));
+        }
+        require(&other, &ty, pos)?;
+        return Err(pos.error("expected I32 or I64"));
+    }
+    let result = if ty == Type::Number || other == Type::Number {
+        Type::Number
+    } else if ty == Type::I64 || other == Type::I64 {
+        Type::I64
+    } else {
+        require(&other, &ty, pos)?;
+        Type::I32
+    };
+    let convert = |ty: &Type, text: String| match (&result, ty) {
+        (Type::I64, Type::I32) => format!("i64::from({text})"),
+        (Type::Number, Type::I32) => format!("f64::from({text})"),
+        _ => text,
+    };
+    let (a, b) = (convert(&ty, a), convert(&other, b));
+    if bitwise {
         let text = match op {
             "&" | "|" | "^" => format!("({a} {op} {b})"),
             _ => {
-                let count = format!("shift_count({b}, {})", ctx.location(pos));
-                if op == ">>>" {
+                let at = ctx.location(pos);
+                let count = if result == Type::I64 {
+                    format!("shift_count_i64({b}, {at})")
+                } else {
+                    format!("shift_count({b}, {at})")
+                };
+                if op == ">>>" && result == Type::I64 {
+                    format!("((({a}) as u64 >> {count}) as i64)")
+                } else if op == ">>>" {
                     format!("((({a}) as u32 >> {count}) as i32)")
                 } else {
                     format!("({a} {op} {count})")
                 }
             }
         };
-        return Ok((Type::I32, text));
+        return Ok((result, text));
     }
-    require(&other, &ty, pos)?;
     Ok(match op {
-        "==" | "!=" => (Type::Bool, format!("({a} {op} {b})")),
-        "+" if ty == Type::String => (ty, format!("str_concat(&({a}), &({b}))")),
-        "<" | ">" | "<=" | ">=" => {
-            require(&ty, &Type::I32, pos)?;
-            (Type::Bool, format!("({a} {op} {b})"))
+        "==" | "!=" | "<" | ">" | "<=" | ">=" => (Type::Bool, format!("({a} {op} {b})")),
+        "/" if result != Type::I64 && !ctx.numeric_cast => {
+            return Err(pos.error("unsupported strict AOT operator '/'"));
         }
+        "/" if result != Type::I64 => {
+            let a = if result == Type::I32 {
+                format!("f64::from({a})")
+            } else {
+                a
+            };
+            let b = if result == Type::I32 {
+                format!("f64::from({b})")
+            } else {
+                b
+            };
+            (Type::Number, format!("({a} / {b})"))
+        }
+        "+" | "-" | "*" | "%" if result == Type::Number => (result, format!("({a} {op} {b})")),
+        "/" => return Err(pos.error("i64 and f64 require an explicit conversion")),
         _ => {
-            require(&ty, &Type::I32, pos)?;
             let at = ctx.location(pos);
+            if op == "#loan_add" {
+                return Ok((result, format!("({a} + {b})")));
+            }
+            if op == "%" {
+                let function = if result == Type::I64 {
+                    "i64_rem"
+                } else {
+                    "int_rem"
+                };
+                return Ok((result, format!("{function}({a}, {b}, {at})")));
+            }
             let method = match op {
-                // Only emitted for a proven relative subscript. Admission
-                // guarantees 0 <= start + i < end <= i32::MAX.
-                "#loan_add" => return Ok((ty, format!("({a} + {b})"))),
                 "+" => "checked_add",
                 "-" => "checked_sub",
                 "*" => "checked_mul",
-                "%" => return Ok((ty, format!("int_rem({a}, {b}, {at})"))),
                 _ => return Err(pos.error(format!("unsupported strict AOT operator '{op}'"))),
             };
-            (ty, format!("check({a}.{method}({b}), {at})"))
+            let check = if result == Type::I64 {
+                "check_i64"
+            } else {
+                "check"
+            };
+            (result, format!("{check}({a}.{method}({b}), {at})"))
         }
     })
 }
@@ -606,7 +675,8 @@ fn lower_pattern(
             } else {
                 None
             };
-            let (ty, value) = lower_expected(item, vars, ctx, expected)?;
+            let (ty, value) =
+                lower_with_context(item, vars, ctx, expected, None, LiteralContext::Write)?;
             types.push(ty);
             write!(text, "{value},").unwrap();
         }
@@ -814,7 +884,8 @@ fn constrained_target(expr: &Expr, vars: &Scope, ctx: &Context) -> Result<bool> 
         Expression::Name(name) => match vars.lookup(name, expr.pos)? {
             Some(v) => vars.annotated(v.index),
             None => matches!(ctx.symbols.get(name.as_str()).map(|b| b.symbol),
-                Some(Symbol::Global(id)) if ctx.defs.globals[id].annotated),
+                Some(Symbol::Global(id)) if ctx.defs.globals[id].annotated
+                    || ctx.defs.globals[id].constrained_alias),
         },
         Expression::Property(..) => true, // Strict record fields always have types.
         Expression::Call(name, _) => ctx
@@ -833,6 +904,30 @@ fn constrained_target(expr: &Expr, vars: &Scope, ctx: &Context) -> Result<bool> 
         }
         _ => false,
     })
+}
+
+fn fixed_leaf(mut ty: &Type) -> &Type {
+    while let Type::Array(inner, _) = ty {
+        ty = inner;
+    }
+    ty
+}
+
+// Immutable aliases preserve an existing array constraint. A mutable
+// binding can be rebound to an unconstrained literal of the same shape.
+fn constrained_i64_alias(ty: &Type, init: &Expr, vars: &Scope, ctx: &Context) -> Result<bool> {
+    Ok(matches!(ty, Type::Array(..))
+        && *fixed_leaf(ty) == Type::I64
+        && constrained_target(init, vars, ctx)?)
+}
+
+// Declarations give integer literals a width. A write still needs the
+// destination array shape for [] and dynamic rows, but converts each leaf
+// only after evaluating it at the width of the original expression.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LiteralContext {
+    Declared,
+    Write,
 }
 
 fn lower_array_write_value(
@@ -854,7 +949,11 @@ fn lower_array_write_value(
         }
         ctx.defs.convert(&actual, expected, text, pos)
     } else {
-        let (actual, text) = lower_expected(expr, vars, ctx, Some(expected))?;
+        let (actual, text) =
+            lower_with_context(expr, vars, ctx, Some(expected), None, LiteralContext::Write)?;
+        if *expected == Type::I64 {
+            return ctx.defs.convert(&actual, expected, text, pos);
+        }
         require(&actual, expected, expr.pos)?;
         Ok(text)
     }
@@ -870,7 +969,7 @@ fn lower_loan(
     let (operands, message) = kind.operands(args, pos)?;
     if matches!(kind, loan::Kind::Scalar) {
         let value = lower(&operands[0], vars, ctx)?;
-        if !matches!(value.0, Type::I32 | Type::Bool | Type::String) {
+        if !matches!(value.0, Type::I32 | Type::I64 | Type::Bool | Type::String) {
             return Err(pos.error(loan::SCALAR_ERROR));
         }
         return Ok(value);
@@ -983,6 +1082,29 @@ fn lower_expr(
     expected: Option<&Type>,
     cast_pos: Option<Pos>,
 ) -> Result<(Type, String)> {
+    lower_with_context(
+        expr,
+        vars,
+        ctx,
+        expected,
+        cast_pos,
+        LiteralContext::Declared,
+    )
+}
+
+fn lower_with_context(
+    expr: &Expr,
+    vars: &Scope,
+    ctx: &Context,
+    expected: Option<&Type>,
+    cast_pos: Option<Pos>,
+    literals: LiteralContext,
+) -> Result<(Type, String)> {
+    let expected = expected.filter(|ty| {
+        literals == LiteralContext::Declared
+            || **ty != Type::I64
+            || matches!(expr.kind, Expression::Choose(..))
+    });
     let pos = expr.pos;
     let sub = |e: &Expr| lower(e, vars, ctx);
     Ok(match &expr.kind {
@@ -996,12 +1118,17 @@ fn lower_expr(
                 return Err(pos.error("resource handles cannot be literals"));
             }
             Value::Kernel(kernel) => (Type::Kernel, kernel.native_map()),
+            Value::Int(n) if expected == Some(&Type::I64) => (Type::I64, format!("({n}i64)")),
             Value::Int(n) => (Type::I32, format!("({n}i32)")),
+            Value::Long(n) => (Type::I64, format!("({n}i64)")),
             Value::Bool(b) => (Type::Bool, b.to_string()),
             Value::Text(s) => (Type::String, format!("std::rc::Rc::<str>::from({s:?})")),
-            Value::Number(_) => {
-                return Err(pos.error("strict AOT supports only i32 numeric literals"));
+            Value::Number(n) if ctx.numeric_cast || ctx.defs.machine => {
+                (Type::Number, format!("({n:?}f64)"))
             }
+            Value::Number(_) => return Err(pos.error(
+                "strict AOT requires an explicit numeric conversion for floating-point literals",
+            )),
             Value::Array(_) => {
                 return Err(pos.error("array literal expressions must be lowered directly"));
             }
@@ -1096,18 +1223,32 @@ fn lower_expr(
             }
         }
         Expression::Unary(op, e) => {
-            let operand = if *op == "!" { Type::Bool } else { Type::I32 };
-            let (ty, value) = lower_expected(e, vars, ctx, Some(&operand))?;
-            if *op == "~" && ty != Type::I32 {
-                return Err(pos.error("bitwise operators require i32 operands"));
-            }
-            require(&ty, &operand, pos)?;
-            if *op == "#loan_i32" {
-                (ty, value)
-            } else if matches!(*op, "!" | "~") {
-                // Rust uses ! for both boolean negation and bitwise complement.
-                (ty, format!("(!{value})"))
+            let hint = if *op == "!" {
+                Some(&Type::Bool)
             } else {
+                expected.filter(|t| **t == Type::I64)
+            };
+            let (ty, value) = lower_expected(e, vars, ctx, hint)?;
+            if *op == "!" {
+                require(&ty, &Type::Bool, pos)?;
+                (Type::Bool, format!("(!{value})"))
+            } else if *op == "~" {
+                if !matches!(ty, Type::I32 | Type::I64) {
+                    return Err(pos.error("bitwise operators require integer operands"));
+                }
+                (ty, format!("(!{value})"))
+            } else if *op == "#loan_i32" {
+                require(&ty, &Type::I32, pos)?;
+                (ty, value)
+            } else if ty == Type::Number {
+                (ty, format!("(-{value})"))
+            } else if ty == Type::I64 {
+                (
+                    ty,
+                    format!("check_i64({value}.checked_neg(), {})", ctx.location(pos)),
+                )
+            } else {
+                require(&ty, &Type::I32, pos)?;
                 (
                     ty,
                     format!("check({value}.checked_neg(), {})", ctx.location(pos)),
@@ -1134,15 +1275,37 @@ fn lower_expr(
             // type, even when a call in a default argument can only trap.
             let hint = match *op {
                 "==" | "!=" => None,
-                "+" => expected.filter(|ty| matches!(ty, Type::String | Type::I32)),
-                _ => Some(&Type::I32),
+                "+" => expected
+                    .filter(|ty| matches!(ty, Type::String | Type::I32 | Type::I64 | Type::Number)),
+                _ => expected.filter(|ty| matches!(ty, Type::I32 | Type::I64 | Type::Number)),
             };
-            let a = lower_expected(lhs, vars, ctx, hint)?;
+            // Diagnose an i64/float mismatch before the Rust-only restriction
+            // on bare float literals, independent of operand order.
+            let operand = |e: &Expr| {
+                if let Expression::Literal(Value::Number(n)) = e.kind {
+                    Ok((Type::Number, format!("({n:?}f64)")))
+                } else {
+                    lower_expected(e, vars, ctx, hint)
+                }
+            };
+            let a = operand(lhs)?;
             if matches!(a.0, Type::Struct(_)) && matches!(expr.kind, Expression::Arithmetic(..)) {
                 let method = crate::syntax::infix_method(op).unwrap();
                 return Err(pos.error(format!("unknown method '{method}'")));
             }
-            let b = lower_expected(rhs, vars, ctx, hint)?;
+            let b = operand(rhs)?;
+            if matches!((&a.0, &b.0), (Type::I64, Type::Number)) {
+                return Err(rhs.pos.error("i64 and f64 require an explicit conversion"));
+            }
+            if matches!((&a.0, &b.0), (Type::Number, Type::I64)) {
+                return Err(lhs.pos.error("i64 and f64 require an explicit conversion"));
+            }
+            if !ctx.numeric_cast
+                && !ctx.defs.machine
+                && (a.0 == Type::Number || b.0 == Type::Number)
+            {
+                return Err(pos.error("strict AOT requires an explicit numeric conversion for floating-point literals"));
+            }
             let (ty, text) = lower_binary(op, a, b, pos, ctx)?;
             if matches!(*op, "==" | "!=") {
                 (ty, ctx.consume(text))
@@ -1153,8 +1316,18 @@ fn lower_expr(
         Expression::Choose(test, yes, no) => {
             let (cond, test) = lower_expected(test, vars, ctx, Some(&Type::Bool))?;
             require(&cond, &Type::Bool, pos)?;
-            let (ty, a) = lower_expr(yes, vars, ctx, expected, cast_pos)?;
-            let (other, b) = lower_expr(no, vars, ctx, expected, cast_pos)?;
+            let (ty, a) = lower_with_context(yes, vars, ctx, expected, cast_pos, literals)?;
+            let (other, b) = lower_with_context(no, vars, ctx, expected, cast_pos, literals)?;
+            if expected.is_none()
+                && matches!(
+                    (&ty, &other),
+                    (Type::I32, Type::I64) | (Type::I64, Type::I32)
+                )
+            {
+                return Err(
+                    pos.error("strict AOT requires an explicit type for mixed integer branches")
+                );
+            }
             let joined = ctx
                 .defs
                 .join_expected(&ty, &other, expected)
@@ -1226,8 +1399,86 @@ fn lower_expr(
                 };
                 return Ok((Type::String, text));
             }
+            if matches!(name.as_str(), "i32" | "i64" | "f64")
+                && !ctx.symbols.contains_key(name.as_str())
+            {
+                if !args.named.is_empty() {
+                    return Err(pos.error(format!("{name} does not accept named arguments")));
+                }
+                let [arg] = args.values.as_slice() else {
+                    return Err(pos.error(format!("{name} expects one argument")));
+                };
+                let target = match name.as_str() {
+                    "i32" => Type::I32,
+                    "i64" => Type::I64,
+                    "f64" => Type::Number,
+                    _ => unreachable!(),
+                };
+                if ctx.inferring_globals {
+                    return Ok((target, String::new()));
+                }
+                let (actual, value) = lower(
+                    arg,
+                    vars,
+                    &Context {
+                        numeric_cast: true,
+                        ..*ctx
+                    },
+                )?;
+                let at = ctx.location(pos);
+                let text = match (&target, actual) {
+                    (Type::I32, Type::I32)
+                    | (Type::I64, Type::I64)
+                    | (Type::Number, Type::Number) => value,
+                    (Type::I32, Type::I64) => format!("to_i32({value}, {at})"),
+                    (Type::I32, Type::Number) => format!("f64_to_i32({value}, {at})"),
+                    (Type::I64, Type::I32) => format!("i64::from({value})"),
+                    (Type::I64, Type::Number) => format!("f64_to_i64({value}, {at})"),
+                    (Type::Number, Type::I32) => format!("f64::from({value})"),
+                    (Type::Number, Type::I64) => format!("({value} as f64)"),
+                    _ => return Err(pos.error("numeric conversion expects a number")),
+                };
+                return Ok((target, text));
+            }
             if let Some(Symbol::Builtin(f)) = ctx.symbols.get(name.as_str()).map(|b| b.symbol) {
                 let result = f.check(args.values.len(), !args.named.is_empty(), pos)?;
+                if matches!(f, crate::stdlib::Builtin::Min | crate::stdlib::Builtin::Max) {
+                    let [left, right] = args.values.as_slice() else {
+                        unreachable!()
+                    };
+                    let a = lower(left, vars, ctx)?;
+                    let b = lower(right, vars, ctx)?;
+                    let ty = if a.0 == Type::I64 || b.0 == Type::I64 {
+                        Type::I64
+                    } else {
+                        Type::I32
+                    };
+                    if !matches!(a.0, Type::I32 | Type::I64)
+                        || !matches!(b.0, Type::I32 | Type::I64)
+                    {
+                        if a.0 == Type::Number || b.0 == Type::Number {
+                            return Err(
+                                pos.error("strict AOT requires integer operands for min/max")
+                            );
+                        }
+                        return Err(f.wrong_type(pos));
+                    }
+                    if ctx.inferring_globals {
+                        return Ok((ty, String::new()));
+                    }
+                    let a = if a.0 == Type::I32 && ty == Type::I64 {
+                        format!("i64::from({})", a.1)
+                    } else {
+                        a.1
+                    };
+                    let b = if b.0 == Type::I32 && ty == Type::I64 {
+                        format!("i64::from({})", b.1)
+                    } else {
+                        b.1
+                    };
+                    let suffix = if ty == Type::I64 { "_i64" } else { "" };
+                    return Ok((ty, format!("jx_std::{}{suffix}({a}, {b})", f.name())));
+                }
                 if ctx.inferring_globals {
                     return Ok((result, String::new()));
                 }
@@ -1275,8 +1526,19 @@ fn lower_expr(
             let mut elem_ty = expected_elem.cloned();
             let mut values = Vec::with_capacity(len);
             for elem in elements {
-                let (ty, text) = lower_expr(elem, vars, ctx, expected_elem, cast_pos)?;
+                let (ty, text) =
+                    lower_with_context(elem, vars, ctx, expected_elem, cast_pos, literals)?;
                 if let Some(known) = &elem_ty {
+                    if expected_elem.is_none()
+                        && matches!(
+                            (&ty, known),
+                            (Type::I32, Type::I64) | (Type::I64, Type::I32)
+                        )
+                    {
+                        return Err(elem.pos.error(
+                            "strict AOT requires an explicit type for mixed integer elements",
+                        ));
+                    }
                     if expected_elem.is_none()
                         && let Some(joined) = ctx.defs.join(&ty, known)
                     {
@@ -1621,7 +1883,7 @@ fn container<D: Layout>(data: D) -> Cell<D> {
 
 // Item is a temporary graph view. Keep handles typed until the consumer
 // decides whether to display them or compare their identities.
-enum Item { Int(i32), Bool(bool), Text(Rc<str>), Node(Node), Handle(Box<dyn Handle>) }
+enum Item { Int(i32), Long(i64), Number(f64), Bool(bool), Text(Rc<str>), Node(Node), Handle(Box<dyn Handle>) }
 trait Handle: std::any::Any + fmt::Display {
     fn same(&self, other: &dyn std::any::Any) -> bool;
 }
@@ -1635,6 +1897,8 @@ trait NativeValue: Clone + 'static {
     fn item(&self) -> Item;
 }
 impl NativeValue for i32 { fn item(&self) -> Item { Item::Int(*self) } }
+impl NativeValue for i64 { fn item(&self) -> Item { Item::Long(*self) } }
+impl NativeValue for f64 { fn item(&self) -> Item { Item::Number(*self) } }
 impl NativeValue for bool { fn item(&self) -> Item { Item::Bool(*self) } }
 impl NativeValue for Rc<str> { fn item(&self) -> Item { Item::Text(self.clone()) } }
 
@@ -1679,6 +1943,10 @@ fn display(root: Node, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         if node.record().is_some() { write!(f, "{name}: ")?; }
         match item {
             Item::Int(x) => write!(f, "{x}")?,
+            Item::Long(x) => write!(f, "{x}")?,
+            Item::Number(x) if x.is_infinite() => f.write_str(if x > 0.0 { "Infinity" } else { "-Infinity" })?,
+            Item::Number(x) if x == 0.0 => f.write_str("0")?,
+            Item::Number(x) => write!(f, "{x}")?,
             Item::Bool(x) => write!(f, "{x}")?,
             Item::Text(x) => f.write_str(&x)?,
             Item::Handle(x) => write!(f, "{x}")?,
@@ -1825,13 +2093,38 @@ fn str_concat(a: &str, b: &str) -> std::rc::Rc<str> {
 fn check(value: Option<i32>, pos: &str) -> i32 {
     value.unwrap_or_else(|| fail(pos, "i32 overflow"))
 }
+fn check_i64(value: Option<i64>, pos: &str) -> i64 {
+    value.unwrap_or_else(|| fail(pos, "i64 overflow"))
+}
 fn shift_count(n: i32, pos: &str) -> u32 {
     if (n as u32) >= i32::BITS { fail(pos, "shift count must be in 0..31"); }
+    n as u32
+}
+fn shift_count_i64(n: i64, pos: &str) -> u32 {
+    if (n as u64) >= i64::BITS as u64 { fail(pos, "shift count must be in 0..63"); }
     n as u32
 }
 fn int_rem(a: i32, b: i32, pos: &str) -> i32 {
     if b == 0 { fail(pos, "remainder by zero"); }
     check(a.checked_rem(b), pos)
+}
+fn i64_rem(a: i64, b: i64, pos: &str) -> i64 {
+    if b == 0 { fail(pos, "remainder by zero"); }
+    if a == i64::MIN && b == -1 { 0 } else { a % b }
+}
+fn to_i32(n: i64, pos: &str) -> i32 {
+    i32::try_from(n).unwrap_or_else(|_| fail(pos, "expected an in-range i32 integer"))
+}
+fn f64_to_i32(n: f64, pos: &str) -> i32 {
+    let value = n as i32;
+    if n == f64::from(value) { value } else { fail(pos, "expected an in-range i32 integer") }
+}
+fn f64_to_i64(n: f64, pos: &str) -> i64 {
+    if n.is_finite() && n.fract() == 0.0 && n >= i64::MIN as f64 && n < 2.0_f64.powi(63) {
+        n as i64
+    } else {
+        fail(pos, "expected an in-range i64 integer")
+    }
 }
 fn check_index(value: i32, len: usize, pos: &str) -> usize {
     if value < 0 || (value as usize) >= len { fail(pos, "index out of bounds"); }
@@ -2001,9 +2294,24 @@ fn prepare_for(graph: &ModuleGraph, machine: bool) -> ModuleResult<Prepared<'_>>
     // edges. Do not run the Rust expression emitter to infer machine globals.
     if !machine {
         tail::group_cycles(&mut defs, &modules, &declarations);
-        for (index, linked) in modules.iter().enumerate() {
-            defs.resolve_globals(index, linked)
-                .map_err(|e| ModuleError::new(&linked.module.source, e))?;
+    }
+    let vars = Scope::default();
+    for (index, linked) in modules.iter().enumerate() {
+        let located = |e| ModuleError::new(&linked.module.source, e);
+        if !machine {
+            defs.resolve_globals(index, linked).map_err(located)?;
+        }
+        // Both backends now know this module's global types. Propagate
+        // constraints in declaration order, including through imports.
+        for decl in &linked.globals {
+            if let Statement::Define(_, false, init) = &decl.stmt.kind
+                && !defs.globals[decl.first].annotated
+                && let Some(ty) = &defs.globals[decl.first].ty
+            {
+                let ctx = linked.context(&defs, Owner::Module(index));
+                defs.globals[decl.first].constrained_alias =
+                    constrained_i64_alias(ty, init, &vars, &ctx).map_err(located)?;
+            }
         }
     }
     Ok(Prepared {
@@ -2103,8 +2411,12 @@ impl Prepared<'_> {
             .position(|linked| linked.module.path.as_deref() == Some(path))
     }
 
-    pub(crate) fn has_string_builtin(&self, module: usize) -> bool {
-        !self.modules[module].symbols.contains_key("String")
+    pub(crate) fn dynamic_layouts(&self) -> &[Type] {
+        &self.defs.dynamic_layouts
+    }
+
+    pub(crate) fn has_builtin(&self, module: usize, name: &str) -> bool {
+        !self.modules[module].symbols.contains_key(name)
     }
 
     pub(crate) fn is_import(&self, module: usize, name: &str) -> bool {
@@ -2134,7 +2446,9 @@ impl Prepared<'_> {
         Some(Captured {
             id,
             ty: g.ty.as_ref()?,
-            annotated: g.annotated,
+            // A captured const alias keeps the same element constraints
+            // when accessed from a different function or module.
+            annotated: g.annotated || g.constrained_alias,
             mutable: g.mutable,
         })
     }
@@ -2430,6 +2744,7 @@ impl Linked<'_> {
             defs,
             owner,
             inferring_globals: false,
+            numeric_cast: false,
             tail_group: None,
         }
     }
@@ -2437,11 +2752,24 @@ impl Linked<'_> {
 
 impl Definitions {
     fn scalar_annotation(&self, symbols: &Symbols, ty: &Type, pos: Pos) -> Result<Type> {
-        if self.machine && *ty == Type::Number {
-            Ok(Type::Number)
-        } else {
-            resolve_type(symbols, ty, pos)
+        if self.machine {
+            match ty {
+                Type::Number => return Ok(Type::Number),
+                Type::Array(elem, len) => {
+                    return Ok(Type::Array(
+                        Box::new(self.scalar_annotation(symbols, elem, pos)?),
+                        *len,
+                    ));
+                }
+                Type::DynArray(elem) => {
+                    return Ok(Type::DynArray(Box::new(
+                        self.scalar_annotation(symbols, elem, pos)?,
+                    )));
+                }
+                _ => {}
+            }
         }
+        resolve_type(symbols, ty, pos)
     }
 
     fn link_module<'a>(
@@ -2523,6 +2851,7 @@ impl Definitions {
                             ty: None,
                             class_bound: None,
                             annotated,
+                            constrained_alias: false,
                             mutable: *mutable,
                         });
                     }
@@ -2550,7 +2879,7 @@ impl Definitions {
                             "strict AOT requires explicit types for all fields of class '{name}'"
                         )));
                     }
-                    let ty = resolve_type(&symbols, &field.ty, field.pos)?;
+                    let ty = self.scalar_annotation(&symbols, &field.ty, field.pos)?;
                     Ok((field.name.clone(), ty))
                 })
                 .collect::<Result<_>>()?;
@@ -3290,7 +3619,9 @@ fn statement<'a>(
                     ctx.defs.require_subtype(&ty, expected, *pos)?;
                 }
             }
-            let index = vars.define(&param.name, ty, *mutable, expected.is_some());
+            let constrained =
+                expected.is_some() || !*mutable && constrained_i64_alias(&ty, expr, vars, ctx)?;
+            let index = vars.define(&param.name, ty, *mutable, constrained);
             code.push_str(&format!("let mut v{index} = {text};\n"));
         }
         Statement::DefinePattern(pattern, mutable, rhs) => {
@@ -3304,6 +3635,9 @@ fn statement<'a>(
                 }
                 let expected = vars.annotated(var.index).then_some(&var.ty);
                 let (ty, text) = lower_expected(expr, vars, ctx, expected)?;
+                if expected.is_none() && var.ty == Type::I64 && ty == Type::I32 {
+                    return Err(pos.error("strict AOT requires an explicit i64 annotation for a changing integer type"));
+                }
                 let text = ctx.defs.convert(&ty, &var.ty, text, *pos)?;
                 writeln!(code, "v{} = {text};", var.index).unwrap();
             } else {
@@ -3320,8 +3654,17 @@ fn statement<'a>(
                     return Err(const_error());
                 }
                 let expected = global.ty.as_ref().unwrap();
-                let (ty, text) =
-                    lower_expected(expr, vars, ctx, global.annotated.then_some(expected))?;
+                let (ty, text) = lower_with_context(
+                    expr,
+                    vars,
+                    ctx,
+                    global.annotated.then_some(expected),
+                    None,
+                    LiteralContext::Write,
+                )?;
+                if !global.annotated && *expected == Type::I64 && ty == Type::I32 {
+                    return Err(pos.error("strict AOT requires an explicit i64 annotation for a changing integer type"));
+                }
                 let text = ctx.defs.convert(&ty, expected, text, *pos)?;
                 writeln!(
                     code,
@@ -3351,7 +3694,14 @@ fn statement<'a>(
                 return Err(missing_property(name, *access_pos));
             };
             let (slot, field_ty) = ctx.field(id, name, *access_pos)?;
-            let value = lower_expr(rhs, vars, ctx, Some(field_ty), Some(*access_pos))?;
+            let value = lower_with_context(
+                rhs,
+                vars,
+                ctx,
+                Some(field_ty),
+                Some(*access_pos),
+                LiteralContext::Write,
+            )?;
             writeln!(code, "{{\nlet target = {target_str};").unwrap();
             let (ty, text) = if let Some((op, at)) = update {
                 // Clone the old field and release the borrow before the RHS runs.
@@ -3394,7 +3744,8 @@ fn statement<'a>(
             };
             let set_at = ctx.location(*pos);
             if let Some(update) = update {
-                let value = lower_expected(rhs, vars, ctx, Some(&elem_ty))?;
+                let value =
+                    lower_expected(rhs, vars, ctx, (*elem_ty != Type::I64).then_some(&elem_ty))?;
                 let (ty, text) = lower_binary(
                     update.op,
                     ((*elem_ty).clone(), "old".into()),
@@ -3410,18 +3761,17 @@ fn statement<'a>(
                          target.set(index, value, {set_at});\n}}\n"
                 ));
             } else {
-                let mut nested = elem_ty.as_ref();
-                while let Type::Array(inner, _) = nested {
-                    nested = inner;
-                }
+                let nested = fixed_leaf(&elem_ty);
                 let val_str = if fixed
-                    && matches!(nested, Type::DynArray(_))
+                    && matches!(nested, Type::I64 | Type::DynArray(_))
                     && !constrained_target(target, vars, ctx)?
                 {
-                    // An unconstrained destination cannot turn [1] into i32[].
-                    // Require an independently typed RHS or an explicit boundary.
+                    // Inferred storage cannot turn an i32 into an i64 or
+                    // a fixed row into a dynamic one. Check the RHS on its own.
                     let (actual, text) = lower(rhs, vars, ctx)?;
-                    if actual != *elem_ty {
+                    if *nested == Type::I64 {
+                        require(&actual, &elem_ty, rhs.pos)?;
+                    } else if actual != *elem_ty {
                         return Err(pos.error("strict AOT cannot prove the nested array constraint; add an explicit array type"));
                     }
                     text
