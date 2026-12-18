@@ -8,8 +8,13 @@ use crate::stdlib::Builtin;
 pub(in crate::machine) struct Runtime {
     pub(super) windows: bool,
     pub heap: bool,
+    pub file_read: bool,
+    pub file_create: bool,
+    pub stdin: bool,
+    pub process: bool,
     pub clock: bool,
     pub threads: bool,
+    pub synchronization: bool,
     pub write: bool,
     pub decimal: Option<&'static [u8]>,
     pub compare: Option<&'static [u8]>,
@@ -21,6 +26,7 @@ pub(in crate::machine) struct Runtime {
 pub(in crate::machine) struct Needs {
     pub managed: bool,
     pub workers: bool,
+    pub process_state: bool,
 }
 
 impl Runtime {
@@ -36,8 +42,13 @@ impl Runtime {
         let mut runtime = Self {
             windows,
             heap: !windows,
+            file_read: !windows,
+            file_create: !windows,
+            stdin: !windows,
+            process: !windows,
             clock: !windows,
             threads: !windows,
+            synchronization: !windows,
             write: true,
             decimal: None,
             compare: None,
@@ -59,36 +70,52 @@ impl Runtime {
         for (id, function) in program.functions.iter().enumerate() {
             let mut source = id;
             for &(pos, ref op) in &function.ops {
-                let workers = match op {
+                let builtin = match op {
                     Op::Source(module) => {
                         source = module.unwrap_or(id);
                         continue;
                     }
-                    Op::Group(_) => true,
-                    Op::Builtin(_, b, _) | Op::DeferBuiltin(_, b, _, _) => worker_builtin(*b),
-                    _ => false,
+                    Op::Builtin(_, b, _) | Op::DeferBuiltin(_, b, _, _) => Some(*b),
+                    _ => None,
                 };
+                use Builtin::*;
+                let workers = matches!(op, Op::Group(_)) || builtin.is_some_and(worker_builtin);
+                let process = matches!(builtin, Some(Arg | ArgCount | SetExitCode));
+                needs.process_state |= process || builtin == Some(WriteStderr);
+                let file_tools = matches!(
+                    builtin,
+                    Some(JoinPath | WriteTextNew | ReadStdin | WriteStdout | WriteStderr | Arg)
+                );
                 let managed = op.allocates();
                 needs.managed |= managed;
                 needs.workers |= workers;
-                // The worker bundle includes cancellation, deadlines and allocation.
+                // Worker completion and cancellation require wait/wake in
+                // addition to thread creation and the monotonic clock.
                 let missing = if (managed || workers) && !self.heap {
                     "allocator"
                 } else if workers && !self.clock {
                     "monotonic clock"
                 } else if workers && !self.threads {
                     "threads"
+                } else if workers && !self.synchronization {
+                    "synchronization"
                 } else if workers && self.workers.is_none() {
                     "worker runtime"
-                } else if self.read_text.is_none()
-                    && matches!(
-                        op,
-                        Op::Builtin(_, Builtin::ReadText, _)
-                            | Op::DeferBuiltin(_, Builtin::ReadText, _, _)
-                    )
-                {
+                } else if builtin == Some(ReadText) && !self.file_read {
+                    "file read"
+                } else if builtin == Some(ReadText) && self.read_text.is_none() {
                     "readText runtime"
-                } else if !self.write && matches!(op, Op::Print(_) | Op::Defer { target: None, .. })
+                } else if builtin == Some(WriteTextNew) && !self.file_create {
+                    "file create"
+                } else if builtin == Some(ReadStdin) && !self.stdin {
+                    "standard input"
+                } else if process && !self.process {
+                    "process"
+                } else if file_tools && self.read_text.is_none() {
+                    "file tools runtime"
+                } else if !self.write
+                    && (matches!(op, Op::Print(_) | Op::Defer { target: None, .. })
+                        || matches!(builtin, Some(WriteStdout | WriteStderr)))
                 {
                     "output"
                 } else {
@@ -151,7 +178,7 @@ mod bundled {
         unsafe extern "C" {
             static jx_decimal: [u8; 1024];
             static jx_compare: [u8; 1024];
-            static jx_read_text: [u8; 1024];
+            static jx_read_text: [u8; 4096];
             static jx_workers: [u8; 8192];
         }
         // SAFETY: the assembly files define immutable objects padded to these

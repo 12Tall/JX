@@ -196,11 +196,17 @@ pub struct PatternBinding {
     pub pos: Pos,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum PairValue {
+    Text,
+    Written,
+}
+
 #[derive(Clone)]
 pub struct Pattern {
     pub kind: PatternKind,
     // Only an unbracketed pair may consume a fallible operation.
-    pub fallible: bool,
+    pub fallible: Option<PairValue>,
     pub bindings: Vec<PatternBinding>,
     pub pos: Pos,
 }
@@ -1729,7 +1735,7 @@ impl<'a> Parser<'a> {
         }
         Ok(Pattern {
             kind,
-            fallible: false,
+            fallible: None,
             bindings,
             pos,
         })
@@ -1830,7 +1836,8 @@ impl<'a> Parser<'a> {
                 .collect();
             let pattern = Pattern {
                 kind: PatternKind::Array,
-                fallible: true,
+                // Recovery resolves the imported operation before lowering.
+                fallible: Some(PairValue::Text),
                 bindings,
                 pos: var.pos,
             };

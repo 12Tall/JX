@@ -1,5 +1,9 @@
 # JX 语法说明与操作手册
 
+> **v0.3.0 新增**　同步文件操作、程序参数、标准流、文本与字节处理、无符号范围检查和基础数学。文件操作可返回错误类别，写入新文件时保留已有目标。
+>
+> 用 `const data, err = readText(path, limit)` 读取文本。先判断 `err == null` 再使用 `data`。详见[限长文本读取](#stdfs-限长文本读取)。
+
 > **v0.2.0 构建迁移**　`jx build main.jx -o app` 默认使用自研后端，直接生成 Linux x86-64 ELF。依赖旧构建方式的脚本可指定 `--backend=rust`，也可继续使用 `--aot=strict`。运行脚本的默认方式仍是 VM。
 
 > **v0.1.11 不兼容变更**：相等和不等只写 `==` 和 `!=`，仍是严格比较。旧写法 `===`、`!==` 报 `JX2006`。运行 `jx fmt main.jx --migrate` 预览，确认后加 `--write` 写回。
@@ -28,6 +32,7 @@
 | --- | --- |
 | `jx` 或 `jx repl` | 启动使用 JX 语义的 REPL。 |
 | `jx run 文件.jx` | 执行 UTF-8 源文件；也可省略 `run`，如 `jx 文件.jx`。不接受 `.js`。 |
+| `jx run 文件.jx [--check-safety] -- 参数...` | 将分隔符后的原始参数交给程序。也支持 `jx 文件.jx -- 参数...`。独立程序直接接收参数。 |
 | `jx -e 'print(6 * 7)'` | 按 JX 语义执行一段命令行源码，输出 `42`。裸表达式不自动打印。 |
 | `jx build 文件.jx -o 输出路径` | 默认使用自研后端生成无 libc 的独立 Linux x86-64 ELF。输出路径必填，不能覆盖现有文件。 |
 | `jx build 文件.jx --backend=jx -o 输出路径` | 显式选择自研后端。指定 `--target` 时必须写出此选项。 |
@@ -118,7 +123,7 @@ qemu-aarch64 ./sum.arm64
 
 ### QEMU virt 裸机启动（实验）
 
-从项目根目录构建。需要开发版 `jx`、Python 3 和全系统模拟器 `qemu-system-aarch64`。程序的入口为 `fn main(input:i32, initial:i32, zero:i32):i32`。三个参数依次来自串口输入字节、从 Flash 复制到 RAM 的初值 40 和清零区的首字。
+从项目根目录构建。需要 `jx`、Python 3 和全系统模拟器 `qemu-system-aarch64`。程序的入口为 `fn main(input:i32, initial:i32, zero:i32):i32`。三个参数依次来自串口输入字节、从 Flash 复制到 RAM 的初值 40 和清零区的首字。
 
 ```sh
 jx build examples/virt.jx --backend=jx --target=aarch64-none-virt -o virt.elf
@@ -484,9 +489,41 @@ jx fmt main.jx --fix --migrate --interactive --write
 - 例如 `const xs:[[i64;1];1]=[[1]]` 后执行 `xs[0]=[2147483647+1]` 会报 `i32 overflow`。改为 `xs[0]=[i64(2147483647)+1]` 即可。
 - `i32` 与 `i64` 的算术、比较和赋值到 `i64` 位置会无损加宽。`i64` 赋给 `i32` 必须显式写 `i32(x)`，并在运行时检查范围。两种整数的加、减、乘和取负检查溢出；整数对零取余报错。
 - 带小数点或指数的字面量（如 `3.5`、`1e6`）是 `f64`。`i32` 与 `f64` 保持自动提升；`i64` 与 `f64` 必须先显式调用 `i64(x)` 或 `f64(x)`。内置 `/` 始终产生 `f64`，所以不能直接用于 `i64`。
-- 数值转换函数为 `i32(x)`、`i64(x)`、`f64(x)`。浮点转整数只接受有限、范围内且没有小数部分的值；`f64(i64)` 按 IEEE 754 舍入。VM 在类型边界运行时检查，严格 AOT 在编译期检查类型并保留运行时范围与溢出错误位置。
+- `i32(x)`、`i64(x)`、`f64(x)` 在有符号整数和浮点数之间转换。浮点转整数只接受有限、范围内且没有小数部分的值。`f64(i64)` 按 IEEE 754 舍入。
 
 例如 `print(2147483647 + 1);` 仍报 `i32 overflow`，而 `print(2147483648 + 1);` 输出 `2147483649`。`1 == 1.0` 为真；`i64(1) == 1.0` 必须先显式转换。
+
+### 无符号范围检查与字节序
+
+处理二进制数据时，可在输入或写回时检查整数能否放进指定宽度。三个转换都只接受一个位置参数，求值一次。VM、Linux x86-64 JIT、默认 JX 和 Rust 后端均支持。
+
+| 写法 | 可接受的整数范围 | 结果类型 | 字节数 |
+| --- | --- | --- | --- |
+| `u8(x)` | 0 到 255 | `i32` | 1 |
+| `u16(x)` | 0 到 65,535 | `i32` | 2 |
+| `u32(x)` | 0 到 4,294,967,295 | `i64` | 4 |
+
+输入可以是 `i32`、`i64` 或数值恰为整数的有限 `f64`。`-0.0` 得到 0。负值、小数、非有限值和超限值在转换处报错，不截断、不回绕。布尔值和字符串不能转换。
+
+这些名字目前用于调用。声明类型仍写 `i32` 或 `i64`，后续运算按结果类型检查溢出。需要把结果写回一个字节时，再调用 `u8`。
+
+```jx
+const byte: i32 = u8(255)
+print(byte + 1)                 // 256
+print(u32(4_294_967_295) + 1)   // 4294967296
+// print(u8(byte + 1))          // expected an in-range u8 integer
+```
+
+转换检查的是实参求值后的数值。`0xFFFF_FFFF` 仍按 `i32` 解释成 -1，所以 `u32(0xFFFF_FFFF)` 会报错。需要最大值时写 `u32(4_294_967_295)`。
+
+**字节序**仅影响多个字节的排列。大端先放最高有效字节，小端先放最低有效字节。处理 32 位值时，先把高位部分加宽至 `i64` 再左移，避免 `i32` 符号位影响结果。
+
+在仓库根目录运行 `jx examples/byte_order.jx`。[示例](../examples/byte_order.jx)按两种顺序拆分并还原 2,309,737,967。这里的数组保存逐字节数值，元素仍为 `i32`。
+
+```text
+[137, 171, 205, 239] [239, 205, 171, 137]
+2309737967 2309737967 true true
+```
 
 ### 进制与位运算
 
@@ -529,7 +566,7 @@ VM 中省略标注的绑定、参数或返回类型是动态的。`undefined` �
 
 ### 数组写入的位宽与条件表达式的目标类型
 
-下列规则适用于当前开发版。
+下列规则适用于 v0.3.0。
 
 - `const a=[i64(1)]` 只指定了初值的位宽。再写 `a[0]=-1`，VM 存入 `i32`，所以 `a[0]>>>1` 得到 `2147483647`。两种严格 AOT 都拒绝这次写入。
 - 需要 64 位结果时，可声明 `a: [i64; 1]` 或写 `a[0]=i64(-1)`。严格 AOT 也会检查整行替换。无法证明别名仍受原类型约束时，请显式标注类型。
@@ -976,9 +1013,13 @@ print(toUpper("Jx-42"), toLower("Jx-42"))          // JX-42 jx-42
 print(codeAt("JX", 0), fromCode(88))                // 74 X
 ```
 
-`std.math`、`std.ascii`、`std.compare`、`std.fs`、`std.resource` 和 `std.task` 由 JX 内置，无须安装包或另附源文件。它们与 `./std.math.jx` 等本地模块不同。
+JX 内置数学与文本模块 `std.math`、`std.ascii`、`std.string`、`std.bytes` 以及 `std.compare`、`std.resource` 和 `std.task`。
 
-支持 `import { min as smaller } from "std.math"`，导入名只读。标准库函数只接受位置参数。未知的 `std.*` 模块直接报错，不搜索文件系统。
+还内置 `std.fs`、`std.path`、`std.io` 和 `std.process`。所有标准模块都无须安装包或另附源文件。
+
+支持 `import { min as smaller } from "std.math"`，导入名只读。`./std.math.jx` 等本地文件需要显式路径。未知的 `std.*` 模块直接报错，不搜索文件系统。
+
+`std.string` 和 `std.bytes` 使用内嵌的 JX 函数，支持位置参数和命名参数。其余标准模块的内置函数只接受位置参数。
 
 - `min(a, b)` 和 `max(a, b)`：两个 `i32` 返回 `i32`。整数中含 `i64` 时返回 `i64`。VM 中任一参数为 `f64` 时结果为 `f64`，即使选中的是整数也一样；任一参数为 `NaN` 时返回 `NaN`。比较正负零时最小值取负零，最大值取正零。严格 AOT 只支持整数版本。
 - `isEven(n)` 和 `isOdd(n)`：接收 `i32`，零为偶数，负数也按整除关系判断。不隐式截断浮点数。
@@ -986,7 +1027,93 @@ print(codeAt("JX", 0), fromCode(88))                // 74 X
 - `toUpper(s)` 和 `toLower(s)`：只转换 ASCII 英文字母，其他 ASCII 字符保持不变。`codeAt(s, i)` 返回下标 `i` 处的 `i32` 码值，下标为从零开始的 `i32`，越界报错。三个函数都会检查整个字符串，含任何非 ASCII 字符就报错，不做替换或截断。
 - `fromCode(n)`：把 0–127 的 `i32` 转为一个字符的字符串，包括 `fromCode(0)`；越界报错。这里使用普通 JX `string`，没有引入以 NUL 结尾的 C 字符串。原有字符串长度、下标、切片和遍历仍按 Unicode 标量处理。
 
-### `std.fs` 限长文本读取（开发版）
+### `std.math` 绝对值、范围限制与浮点运算
+
+以下函数沿用具名导入和位置参数。所有实参按书写顺序各求值一次。[摇杆力度示例](../examples/math.jx)将位移换算成百分比，再按半值取偶规则取整。
+
+```jx
+import { abs, clamp, isNaN, isNegativeZero, round, sqrt } from "std.math"
+print(abs(-7), clamp(15, 0, 10), sqrt(81))        // 7 10 9
+print(round(f64(-1.5)), round(f64(2.5)))          // -2 2
+print(isNegativeZero(round(f64(-0.5))))           // true
+print(isNaN(sqrt(-1)))                            // true
+```
+
+| 函数 | 结果与边界 |
+| --- | --- |
+| `abs(x)` | 保持输入类型。`i32`、`i64` 的最小负数分别报 `i32 overflow`、`i64 overflow`。浮点负零变为正零，负无穷变为正无穷。 |
+| `clamp(x, low, high)` | 小于下界取下界，大于上界取上界，其余返回原值。上下界相等合法。下界大于上界或任一界为 NaN 报 `invalid clamp bounds`。 |
+
+`clamp` 允许 `i32` 与 `i64` 或 `f64` 混用，返回拓宽后的类型。`i64` 与 `f64` 混用需要显式转换。边界有效时，NaN 输入仍为 NaN。正负零与边界相等时保留输入符号。
+
+下表函数接收一个 `f64` 或可精确拓宽的 `i32`。传入 `i64` 前须显式调用 `f64(x)`，较大的整数可能损失精度。
+
+| 函数 | 返回 | 规则 |
+| --- | --- | --- |
+| `isNaN`、`isInfinite`、`isFinite` | `bool` | 分别判断 NaN、正负无穷、有限值。正负零是有限值。 |
+| `isNormal`、`isSubnormal` | `bool` | 分别判断正规数和次正规数。正负零、无穷与 NaN 两项均为假。 |
+| `isNegativeZero` | `bool` | 仅负零为真。`print`、`String` 和模板都将正负零显示为 `0`。 |
+| `floor`、`ceil`、`trunc` | `f64` | 分别向负无穷、正无穷和零取整。对 `-1.25` 分别得到 `-2`、`-1`、`-1`。 |
+| `round` | `f64` | 取最近的整数，恰好一半时取偶数。`-2.5` 和 `-1.5` 都得到 `-2`，`-0.5` 得到负零。 |
+| `sqrt` | `f64` | 平方根。负数（含负无穷）和 NaN 返回 NaN，正无穷和两种零保留原值。 |
+
+四种取整操作都保留非有限值。结果为零时保留输入的符号。若要得到整数类型，请对结果再调用 `i32` 或 `i64` 做范围检查。
+
+| 执行方式 | 本批支持范围 |
+| --- | --- |
+| Linux x86-64 VM 和默认 ELF | 支持上表全部函数，可使用 `f64` 字面量和函数签名。 |
+| Rust AOT | 支持整数与显式浮点转换的用法，如本节代码。原有的裸浮点字面量、浮点运算与函数签名限制仍适用。 |
+| `--jit`、`--jit-hot` | 使用上述模块的示例由 VM 执行，未生成数学函数的 JIT 代码。 |
+| Windows x64 与 AArch64 实验目标 | 暂不提供这些标准模块调用。 |
+
+默认 ELF 在调用 `abs`、`clamp` 时按动态对象属性的当前数值类型选择运算。延迟调用需在登记时确定宽度。若宽度仅在运行时可知，请写成 `defer abs(i64(obj.x))` 等显式转换。
+
+### `std.string` 文本查找、分割与替换
+
+按字面内容匹配，区分大小写，不做 Unicode 规范化。位置和空分隔符都按 Unicode 标量处理。分割和替换从左到右选取互不重叠的匹配。
+
+| 调用（参数均为 `string`） | 结果 | 空模式 |
+| --- | --- | --- |
+| `find(text, needle)` | `i32`，与 `text.indexOf(needle)` 相同，首次命中的下标或 `-1` | 返回 0 |
+| `split(text, separator)` | `string[]`，保留开头、相邻和结尾的空字段 | 每个标量一项，空文本得到 `[]` |
+| `replaceAll(text, needle, replacement)` | `string`，替换全部命中，不再搜索新插入的内容 | 在首尾和每两个标量间插入，空文本只插入一次 |
+
+分割会为结果数组和字段申请额外内存。独立 ELF 的文本分配受低地址空间限制。大量不同的字段仍可能耗尽内存，即使原文件符合 `readText` 的读取上限。
+
+```jx
+import { find, split, replaceAll } from "std.string"
+print(find("甲🙂乙🙂", "乙"))           // 2
+print(split("甲🙂🙂乙", "🙂").length)   // 3
+print(replaceAll("甲🙂乙", "🙂", "/")) // 甲/乙
+```
+
+### `std.bytes` UTF-8 校验与字节序
+
+字节用动态数组 `i32[]` 传递，每项代表 0 到 255。可直接传数组字面量。已有定长数组受原类型约束，准备字节数据时可显式声明 `const bytes: i32[] = [1, 2]`。
+
+`isValidUtf8(bytes)` 返回 `bool`。空数组合法。越界字节、孤立续字节、过长编码、代理项、超过 U+10FFFF 的码点及截断序列都返回 `false`。
+
+后缀 `BE` 表示高位字节在前，`LE` 表示低位字节在前。`offset` 为从零开始的 `i32` 字节下标。读取只检查指定区间，不改变数组。转换每次返回新的动态数组。
+
+| 调用 | 数据范围 | 返回类型 |
+| --- | --- | --- |
+| `readU16BE(bytes, offset)`、`readU16LE(bytes, offset)` | 读取连续 2 字节 | `i32` |
+| `readU32BE(bytes, offset)`、`readU32LE(bytes, offset)` | 读取连续 4 字节 | `i64` |
+| `toU16BE(value)`、`toU16LE(value)` | `i32`，0 到 65,535 | `i32[]`，2 项 |
+| `toU32BE(value)`、`toU32LE(value)` | `i64`，0 到 4,294,967,295 | `i32[]`，4 项 |
+
+字节序函数遇到负偏移或剩余字节不足会报下标越界。无效字节、超出宽度的整数分别触发 `u8`、`u16` 或 `u32` 范围错误。运行时诊断会指向 `std.bytes` 中的检查位置。
+
+```jx
+import { isValidUtf8, toU32BE, readU32BE } from "std.bytes"
+print(isValidUtf8([0xE7, 0x94, 0xB2]), isValidUtf8([0xC0, 0x80])) // true false
+const bytes = toU32BE(2309737967)
+print(bytes, readU32BE(bytes, 0)) // [137, 171, 205, 239] 2309737967
+```
+
+在 Linux x86-64 可用 VM、默认 JX 后端和 Rust 后端运行[文本与字节示例](../examples/text_bytes.jx)。
+
+### `std.fs` 限长文本读取
 
 在仓库根目录运行 `jx examples/read_text.jx` 可查看[提前返回的示例](../examples/read_text.jx)。Linux x86-64 上的 VM、默认 JX 后端和 Rust 后端均可运行。检查和编译时不读取目标文件。
 
@@ -1022,7 +1149,26 @@ if err == null {
 - 普通 VM 实际读取未检查的结果时，成功则每个使用位置警告一次，失败则报运行时错误。JSON 诊断模式省略文本警告。进入函数或在 REPL 新一轮读取时要重新判断。
 - 取得错误类别后正常退出只运行 `defer`。若后续代码或清理报运行时错误，尚待执行的 `errdefer` 也会运行。详见[清理与首错](design.md#可恢复错误与清理)。
 
-### `std.compare` 深比较（开发版）
+### 路径、新建文件、标准流与程序参数
+
+Linux x86-64 的 VM、默认 ELF 和 Rust 后端共用[文件工具约定](file-tools.md)。以下可失败操作都沿用 `const value, err = …`。请先检查同一次调用的 `err == null`。
+
+| 模块 | 入口与结果 |
+| --- | --- |
+| `std.path` | `joinPath(base, part)` 仅拼接字符串，拒绝绝对的第二项，保留 `..`。路径最多 4095 个 UTF-8 字节。 |
+| `std.fs` | `writeTextNew(path, text)` 写完并关闭临时文件后发布，返回字节数。已有目标返回 `AlreadyExists`，保留原内容。 |
+| `std.io` | `readStdin(limit)` 读到 EOF，超限多消费一个字节。`writeStdout(text)` 和 `writeStderr(text)` 原样写出，不加换行，返回字节数。 |
+| `std.process` | `argCount()` 直接返回参数个数。`arg(i)` 从 0 取参数，越界返回 `ArgOutOfRange`，非法编码返回 `InvalidUtf8`。 |
+
+文本读写每次最多 16 MiB。标准流由进程持有。程序写到标准错误的原始字节可能出现在引擎的 JSON 诊断行之前。
+
+`setExitCode(code)` 从 `std.process` 导入，仅作语句。取值 0 到 255，默认 0。程序继续执行，正常退出采用最后设置的值。未处理的运行时错误以 1 退出。
+
+[统计行数示例](../examples/file_lines.jx)演示如何获取路径、处理失败、排他新建报告并写到标准输出。为便于验证超限，示例的输入上限设为 26 字节。
+
+[源码统计工具](file-tools.md#03-e1-源码统计工具)沿用这一上限，增加词法分析。成功后可在新报告和标准输出中查看行数、词法单元总数及分类计数。
+
+### `std.compare` 深比较
 
 `deepEqual(a, b)` 从左到右各求值一次，返回 `bool`。它不调用 `equals` 或 `compareTo`，也不改变 `==`、`!=`、`switch` 和排序的行为。设计理由见 [`equals` 保持普通方法](language-choices.md#equals-保持普通方法)。
 

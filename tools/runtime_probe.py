@@ -14,24 +14,109 @@ from benchmark import EXAMPLES, JX
 
 
 OUTPUT = b"1024 7 7 7\n"
+FILE_PROGRAM = """\
+import {readText} from "std.fs"
+fn show(path:string):i32 {
+    const data, err = readText(path, 4096)
+    if err != null { print(err); return 0 }
+    print(data.length)
+    return 1
+}
+show("input.txt")
+show("absent.txt")
+"""
+FILE_OUTPUT = b"3\nNotFound\n"
 # Excludes the initial execve performed by the tracer.
 ELF_CALLS = {"mmap", "mremap", "munmap", "write", "clock_gettime",
              "clone", "sched_getaffinity", "futex", "exit"}
+FILE_ELF_CALLS = {"openat", "fstat", "mmap", "read", "close", "munmap", "write", "exit"}
 REQUIRED = {
     "jx-run": ELF_CALLS,
     "jx-build": {"read", "write", "fsync"},
     "jit": {"read", "write", "mmap", "mprotect", "munmap"},
     "vm": {"read", "write"},
     "rust-run": {"write"},
+    "file-vm": {"read", "write", "close"},
+    "file-jx-run": FILE_ELF_CALLS,
+    "file-rust-run": {"read", "write", "close"},
 }
 
 
-def records(trace):
+def _records(trace):
     for line in trace.splitlines():
-        match = re.fullmatch(r"(\w+)\((.*)\)\s+= (0x[0-9a-f]+|-?\d+|\?)(?: .*)?", line)
+        match = re.fullmatch(r"(\w+)\((.*)\)\s+= (0x[0-9a-f]+|-?\d+|\?)"
+                             r"(?: ([A-Z][A-Z0-9_]*))?(?: .*)?", line)
         if not match:
             raise ValueError(f"unrecognized strace record: {line[:80]}")
         yield match.groups()
+
+
+def records(trace):
+    for name, args, result, _ in _records(trace):
+        yield name, args, result
+
+
+def check_file_trace(trace, standalone):
+    """Follow the fixture's descriptor, not unrelated source and startup I/O."""
+    fd = mapping = None
+    total = 0
+    events = []
+    for name, args, result, errno in _records(trace):
+        first = args.split(",", 1)[0]
+        if name in {"open", "openat"}:
+            path = re.fullmatch(r'(?:AT_FDCWD, )?"(input|absent)\.txt", O_RDONLY'
+                                r'(?:\|O_(?:CLOEXEC|NONBLOCK|LARGEFILE))*', args)
+            if standalone and (not path or not args.startswith("AT_FDCWD, ") or
+                               args.split(", ")[-1] != "O_RDONLY|O_NONBLOCK|O_CLOEXEC"):
+                raise ValueError("unexpected file access")
+            if not path:
+                continue
+            if path[1] == "input" and result.isdecimal() and int(result) >= 3:
+                fd = result
+                events.append("open")
+            elif path[1] == "absent" and result == "-1" and errno == "ENOENT":
+                events.append("missing")
+            else:
+                raise ValueError("unexpected file open result")
+        elif standalone and name == "fstat":
+            if first != fd or result != "0":
+                raise ValueError("unexpected metadata check")
+            events.append("stat")
+        elif standalone and name == "mmap" and args.startswith("NULL, 4097, "):
+            if not result.startswith("0x") or args != (
+                    "NULL, 4097, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS, -1, 0"):
+                raise ValueError("invalid read buffer")
+            mapping = result
+            events.append("map")
+        elif name in {"read", "close"} and (standalone or first == fd):
+            if first != fd or not result.isdecimal():
+                raise ValueError("unexpected read or close")
+            if name == "close":
+                if total != 3 or result != "0":
+                    raise ValueError("incomplete file read")
+                fd = None
+                events.append("close")
+            else:
+                if standalone:
+                    if mapping is None or "eof" in events:
+                        raise ValueError("read outside buffer lifetime")
+                    # A zero-byte request can return zero before EOF. Each
+                    # read must fit the remaining limit+1 byte mapping.
+                    count = int(args.rsplit(", ", 1)[-1])
+                    if not 0 < count <= 4097 - total or int(result) > count:
+                        raise ValueError("invalid file read extent")
+                    if result == "0":
+                        events.append("eof")
+                total += int(result)
+        elif standalone and name == "munmap" and first == mapping:
+            if args != f"{mapping}, 4097" or result != "0":
+                raise ValueError("invalid read buffer release")
+            mapping = None
+            events.append("unmap")
+    expected = (["open", "stat", "map", "eof", "close", "unmap", "missing"]
+                if standalone else ["open", "close", "missing"])
+    if events != expected:
+        raise ValueError("incomplete file or buffer lifetime")
 
 
 def check_trace(phase, traces):
@@ -43,14 +128,16 @@ def check_trace(phase, traces):
     source = reclaimed = False
     workers = 0
     for trace in traces:
+        if phase.startswith("file-"):
+            check_file_trace(trace, phase == "file-jx-run")
         writable = set()
         executable = set()
         for index, (name, args, result) in enumerate(records(trace)):
             counts[name] += 1
             if name == "execveat" or (name == "execve" and index != 0):
                 raise ValueError("unexpected external program")
-            if phase == "jx-run":
-                if name not in ELF_CALLS and name != "execve":
+            if phase in {"jx-run", "file-jx-run"}:
+                if name not in REQUIRED[phase] and name != "execve":
                     raise ValueError(f"unexpected independent ELF syscall: {name}")
                 if name == "write" and not args.startswith(("1,", "2,")):
                     raise ValueError("unexpected output descriptor")
@@ -90,7 +177,7 @@ def check_trace(phase, traces):
         raise ValueError("no worker thread created")
     if phase == "jx-run" and counts["exit"] != workers + 1:
         raise ValueError("incomplete worker trace")
-    if phase in {"vm", "jit", "jx-build"} and not source:
+    if phase in {"vm", "jit", "jx-build", "file-vm"} and not source:
         raise ValueError("no source file opened")
     if phase == "jx-build" and not (successful & {"link", "linkat"} and
                                     successful & {"unlink", "unlinkat"}):
@@ -132,6 +219,24 @@ def digest(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+def probe_files(jx, cwd, report):
+    source = cwd / "main.jx"
+    source.write_text(FILE_PROGRAM, encoding="utf-8")
+    report["file_source_sha256"] = digest(source)
+    # Compile before the input exists, then remove the source before AOT runs.
+    for name, flags in (("file-jx-run", []), ("file-rust-run", ["--backend=rust"])):
+        proc, _ = run([jx, "build", source.name, *flags, "-o", name], cwd, isolated=not flags)
+        if proc.returncode or proc.stdout or proc.stderr or not check_elf(cwd / name):
+            raise ValueError(f"{name}: expected successful static build")
+    (cwd / "input.txt").write_bytes(b"JX\n")
+    report["file-vm"] = trace("file-vm", [jx, "run", source.name], cwd, FILE_OUTPUT)
+    source.unlink()
+    for phase in ("file-jx-run", "file-rust-run"):
+        exe = cwd / phase
+        report[phase] = trace(phase, [exe], cwd, FILE_OUTPUT)
+        report[phase]["sha256"] = digest(exe)
+
+
 def probe(jx, cwd):
     if not check_elf(jx):
         raise ValueError("use the static musl CLI")
@@ -164,6 +269,7 @@ def probe(jx, cwd):
             raise ValueError(f"{phase}: unexpected ELF headers")
         report[phase] = trace(phase, [exe], cwd, OUTPUT)
         report[phase]["sha256"] = digest(exe)
+    probe_files(jx, cwd, report)
     if digest(jx) != report["cli_sha256"]:
         raise ValueError("CLI changed during probe")
     return report

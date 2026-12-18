@@ -1,0 +1,183 @@
+// In-memory bootstrap subset. See docs/lexer-bootstrap.md for the comparison contract.
+import { split } from "std.string"
+import { isAscii, codeAt } from "std.ascii"
+
+export class Token(kind: string, value: string, line: i32, col: i32, endLine: i32, endCol: i32)
+export class Scan(tokens: Token[], message: string, line: i32, col: i32, incomplete: bool)
+
+// The empty string stands for EOF. indexOf("") would match every set.
+fn oneOf(ch: string, set: string): bool => ch == "" ? false : set.indexOf(ch) >= 0
+
+// Include the literal Unicode line and paragraph separators (U+2028 and U+2029).
+fn lineBreak(ch: string): bool => oneOf(ch, "\r\n  ")
+
+class Cursor(chars: string[], i: i32 = 0, line: i32 = 1, col: i32 = 1) {
+    peek(offset: i32 = 0): string => i + offset < chars.length ? chars[i + offset] : ""
+
+    bump(): string {
+        const ch = peek()
+        if ch == "" { return "" }
+        i++
+        col++
+        if ch == "\r" { if peek() == "\n" { return ch } }
+        if lineBreak(ch) {
+            line++
+            col = 1
+        }
+        return ch
+    }
+
+    take(expected: string): bool {
+        if peek() != expected { return false }
+        bump()
+        return true
+    }
+}
+
+fn digit(ch: string): bool => oneOf(ch, "0123456789")
+
+fn wordStart(ch: string): bool {
+    if ch == "" { return false }
+    if !isAscii(ch) { return false }
+    if oneOf(ch, "_$") { return true }
+    const n = codeAt(ch, 0)
+    if n >= 97 { return n <= 122 }
+    return n >= 65 ? n <= 90 : false
+}
+
+fn wordPart(ch: string): bool => digit(ch) ? true : wordStart(ch)
+
+fn escape(ch: string): string {
+    if ch == "n" { return "\n" }
+    if ch == "r" { return "\r" }
+    if ch == "t" { return "\t" }
+    if oneOf(ch, "\\'\"") { return ch }
+    return ""
+}
+
+fn failure(line: i32, col: i32, message: string, incomplete: bool = false): Scan {
+    const empty: Token[] = []
+    return Scan(empty, message, line, col, incomplete)
+}
+
+// Without Unicode property queries, reserve unknown non-ASCII characters for
+// future identifier and whitespace support. U+1F600–U+1F64F (Emoticons) are symbols.
+fn unexpected(ch: string): string {
+    if !isAscii(ch) {
+        const emoticons = "😀😁😂😃😄😅😆😇😈😉😊😋😌😍😎😏😐😑😒😓😔😕😖😗😘😙😚😛😜😝😞😟😠😡😢😣😤😥😦😧😨😩😪😫😬😭😮😯😰😱😲😳😴😵😶😷😸😹😺😻😼😽😾😿🙀🙁🙂🙃🙄🙅🙆🙇🙈🙉🙊🙋🙌🙍🙎🙏"
+        if !oneOf(ch, emoticons) { return "outside lexer subset" }
+    } else {
+        const code = codeAt(ch, 0)
+        if code < 32 { return "outside lexer subset" }
+        if code == 127 { return "outside lexer subset" }
+    }
+    if oneOf(ch, ".?!%&|^~<>`") { return "outside lexer subset" }
+    if ch == "\\" { return "unexpected character '\\\\'" }
+    return "unexpected character '" + ch + "'"
+}
+
+// Build long values in balanced halves without rescanning the source.
+fn join(chars: string[], start: i32, end: i32): string {
+    if end == start { return "" }
+    if end == start + 1 { return chars[start] }
+    const mid = start + ((end - start) >> 1)
+    return join(chars, start, mid) + join(chars, mid, end)
+}
+
+export fn lex(source: string): Scan {
+    const c = Cursor(split(source, ""))
+    const tokens: Token[] = []
+    while c.peek() != "" {
+        const line = c.line
+        const col = c.col
+        const ch = c.bump()
+        if oneOf(ch, " \t") { continue }
+        if lineBreak(ch) { continue }
+        if ch == "/" {
+            if c.take("/") {
+                while c.peek() != "" {
+                    if lineBreak(c.bump()) { break }
+                }
+                continue
+            }
+            if c.take("*") {
+                while true {
+                    if c.peek() == "" { return failure(line, col, "unterminated block comment", true) }
+                    if c.bump() == "*" { if c.take("/") { break } }
+                }
+                continue
+            }
+        }
+
+        let kind = "Symbol"
+        let value = ch
+        if wordStart(ch) {
+            kind = "Word"
+            const start = c.i - 1
+            while wordPart(c.peek()) { c.bump() }
+            value = join(c.chars, start, c.i)
+        } else if digit(ch) {
+            kind = "Number"
+            if ch == "0" {
+                if oneOf(c.peek(), "bBoOxX") { return failure(line, col, "outside lexer subset") }
+            }
+            const digits: string[] = [ch]
+            while oneOf(c.peek(), "0123456789_") {
+                if c.peek() == "_" {
+                    if !digit(c.peek(1)) {
+                        return failure(c.line, c.col, "numeric separator must be between digits")
+                    }
+                    c.bump()
+                }
+                digits.push(c.bump())
+            }
+            if oneOf(c.peek(), "eE") { return failure(line, col, "outside lexer subset") }
+            if c.peek() == "." {
+                if c.peek(1) != "." { return failure(line, col, "outside lexer subset") }
+            }
+            value = join(digits, 0, digits.length)
+        } else if oneOf(ch, "'\"") {
+            kind = "Text"
+            const text: string[] = []
+            while !c.take(ch) {
+                const part = c.bump()
+                if part == "" { return failure(line, col, "unterminated string") }
+                if oneOf(part, "\r\n") { return failure(line, col, "unterminated string") }
+                if part == "\\" {
+                    const decoded = escape(c.bump())
+                    if decoded == "" { return failure(line, col, "invalid string escape") }
+                    text.push(decoded)
+                } else {
+                    text.push(part)
+                }
+            }
+            value = join(text, 0, text.length)
+        } else {
+            // Reject longer operators before accepting a one-character prefix.
+            const next = c.peek()
+            if oneOf(ch, "+-*/") {
+                if next == "=" { return failure(line, col, "outside lexer subset") }
+            }
+            if oneOf(ch, "+-") {
+                if next == ch { return failure(line, col, "outside lexer subset") }
+            }
+            const pair = ch + next
+            if pair == "=>" { return failure(line, col, "outside lexer subset") }
+            if pair == ".." {
+                c.bump()
+                value = c.take(".") ? "..." : ".."
+            } else if pair == "==" ? true : pair == "!=" {
+                c.bump()
+                value = pair
+                if c.peek() == "=" {
+                    return failure(line, col, "unsupported operator '" + pair + "='; use '" + pair + "'")
+                }
+            } else if !oneOf(ch, "(){}[],;:=+-*/") {
+                return failure(line, col, unexpected(ch))
+            }
+        }
+        tokens.push(Token(kind, value, line, col, c.line, c.col))
+    }
+    tokens.push(Token("End", "", c.line, c.col, c.line, c.col))
+    return Scan(tokens, "", 0, 0, false)
+}

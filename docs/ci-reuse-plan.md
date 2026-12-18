@@ -51,11 +51,13 @@
 
 ```text
 标签 CI → publish 成功 → 正式版已可用（CI 到此结束）
-                       └─ 独立工作流：measure → attach
+                       └─ 独立工作流：measure ┬─ attach
+                                             └─ regression
 ```
 
 - 仅新标签推送的 CI 使用 `Release vX.Y.Z` 运行标题。独立任务检查同仓库、工作流路径、push、运行尝试、`publish` 成功及标签 SHA，排除 PR 和分支。
 - 只读 `measure` 下载正式程序，对照 `SHA256SUMS`、GitHub 附件摘要和 `--version`。检出上游 SHA，安装测量工具，不重新编译 JX 宿主。
 - 两组基准顺序运行，逐次重建被测 AOT、C 程序并校验输出。单核 12 轮、区间 3 轮。原始结果按 artifact ID 传递，保留 14 天。
+- 只读 `regression` 单独核对已发布程序的摘要，构建固定的 v0.2.0 基线，运行[三组对照](v0.3.0-regression.md)。报告只保留在 Actions 中 14 天，不影响 `attach`。
 - `attach` 单独持有写权限，不检出或执行被测代码。上传前重核发布 ID、标签、SHA、程序摘要、两份报告及样本数。按发布 ID 追加 JSON，不写正文，不替换已有文件。
 - 基准失败不影响 CI、Release 或候选复用。只重试上传时仍使用原 artifact；相同摘要跳过，冲突停止。`SHA256SUMS` 只覆盖原始程序和归档，后附报告以 GitHub 侧摘要核验。

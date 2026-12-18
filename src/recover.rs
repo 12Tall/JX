@@ -3,15 +3,15 @@
 //! call reading the same path) cannot establish success for another result.
 use crate::lexer::Result;
 use crate::module::{Module, ModuleError, ModuleResult};
+use crate::stdlib::{Builtin, StandardModule};
 use crate::syntax::{Expr, Expression as E, Param, Statement as S, Stmt, falls_through};
 use crate::value::Value;
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
 
 #[derive(Clone, Copy)]
 enum Role {
-    Reader,
-    Data(usize),
+    Operation(Builtin),
+    Data(usize, Builtin),
     Error(usize),
     Ordinary,
 }
@@ -28,12 +28,12 @@ pub(crate) struct Bindings {
 impl Bindings {
     pub(crate) fn retain_bound(&mut self, bound: impl Fn(&str) -> bool) {
         self.names
-            .retain(|name, role| matches!(role, Role::Reader) || bound(name));
+            .retain(|name, role| matches!(role, Role::Operation(_)) || bound(name));
     }
 
-    pub(crate) fn data_id(&self, name: &str) -> Option<usize> {
+    pub(crate) fn data_id(&self, name: &str) -> Option<(usize, Builtin)> {
         match self.names.get(name) {
-            Some(Role::Data(id)) => Some(*id),
+            Some(Role::Data(id, operation)) => Some((*id, *operation)),
             _ => None,
         }
     }
@@ -52,10 +52,14 @@ pub(crate) fn checked_link<T>(
 ) -> ModuleResult<T> {
     let mut globals = previous.cloned().unwrap_or_default();
     for import in &module.imports {
-        if import.target == Path::new("std.fs") {
+        if let Some(StandardModule::Builtins(functions)) =
+            import.target.to_str().and_then(crate::stdlib::lookup)
+        {
             for item in &import.names {
-                if item.exported == "readText" {
-                    globals.names.insert(item.name.clone(), Role::Reader);
+                if let Some(&op) = functions.iter().find(|op| op.name() == item.exported)
+                    && (op.pair().is_some() || op == Builtin::SetExitCode)
+                {
+                    globals.names.insert(item.name.clone(), Role::Operation(op));
                 }
             }
         }
@@ -83,7 +87,7 @@ pub(crate) fn checked_link<T>(
     let located = |e| ModuleError::new(&module.source, e);
     for stmt in &mut module.body {
         if let S::DefinePattern(pattern, ..) = &stmt.kind
-            && pattern.fallible
+            && pattern.fallible.is_some()
             && pattern
                 .bindings
                 .iter()
@@ -168,16 +172,19 @@ impl Pass {
     }
 
     fn declare(&mut self, body: &[Stmt]) {
-        let scope = self.scopes.last_mut().unwrap();
         for stmt in body {
-            if let S::DefinePattern(pattern, ..) = &stmt.kind
-                && pattern.fallible
+            if let S::DefinePattern(pattern, _, rhs) = &stmt.kind
+                && pattern.fallible.is_some()
+                && let E::Call(name, _) = &rhs.kind
+                && let Role::Operation(op) = self.role(name)
             {
                 let pair = self.next;
                 self.next += 1;
-                scope.insert(pattern.bindings[0].name.clone(), Role::Data(pair));
+                let scope = self.scopes.last_mut().unwrap();
+                scope.insert(pattern.bindings[0].name.clone(), Role::Data(pair, op));
                 scope.insert(pattern.bindings[1].name.clone(), Role::Error(pair));
             } else {
+                let scope = self.scopes.last_mut().unwrap();
                 for name in stmt.kind.declared_names() {
                     scope.insert(name.to_owned(), Role::Ordinary);
                 }
@@ -204,21 +211,34 @@ impl Pass {
 
     fn statement(&mut self, stmt: &mut Stmt) -> Result<()> {
         match &mut stmt.kind {
-            S::DefinePattern(pattern, _, rhs) if pattern.fallible => {
+            S::DefinePattern(pattern, _, rhs) if pattern.fallible.is_some() => {
                 if let E::Call(name, args) = &mut rhs.kind
-                    && matches!(self.role(name), Role::Reader)
+                    && let Role::Operation(op) = self.role(name)
+                    && let Some(kind) = op.pair()
                 {
-                    crate::stdlib::Builtin::ReadText.check(
-                        args.values.len(),
-                        !args.named.is_empty(),
-                        rhs.pos,
-                    )?;
+                    pattern.fallible = Some(kind);
+                    op.check(args.values.len(), !args.named.is_empty(), rhs.pos)?;
                     self.arguments(&mut args.values)?;
                 } else {
                     return Err(rhs
                         .pos
-                        .error("a fallible binding requires a call to std.fs.readText"));
+                        .error("a fallible binding requires a call to std.fs.readText or another paired standard function"));
                 }
+            }
+            S::Evaluate(Expr {
+                kind: E::Call(name, args),
+                pos,
+            })
+            | S::Defer {
+                call:
+                    Expr {
+                        kind: E::Call(name, args),
+                        pos,
+                    },
+                ..
+            } if matches!(self.role(name), Role::Operation(Builtin::SetExitCode)) => {
+                Builtin::SetExitCode.check(args.values.len(), !args.named.is_empty(), *pos)?;
+                self.arguments(&mut args.values)?;
             }
             S::Define(_, _, e)
             | S::DefinePattern(_, _, e)
@@ -331,7 +351,7 @@ impl Pass {
                 return Err(e.pos.error("null requires an error comparison"));
             }
             E::Name(name) => {
-                if let Role::Data(id) = self.role(name)
+                if let Role::Data(id, op) = self.role(name)
                     && !self.proven.active.contains(&id)
                 {
                     if self.strict {
@@ -339,15 +359,25 @@ impl Pass {
                             "unchecked result '{name}'; check its error against null first"
                         )));
                     }
-                    e.kind = E::Unary("#unchecked", Box::new(e.clone()));
+                    // Private unary markers carry the operation for VM diagnostics.
+                    let site = Expr {
+                        pos: e.pos,
+                        kind: E::Unary(op.name(), Box::new(e.clone())),
+                    };
+                    e.kind = E::Unary("#unchecked", Box::new(site));
                 }
             }
-            E::Call(name, _) if matches!(self.role(name), Role::Reader) => {
-                return Err(e
-                    .pos
-                    .error("readText requires const value, err = readText(path, limit)"));
+            E::Call(name, args) => {
+                if let Role::Operation(op) = self.role(name) {
+                    return Err(if op == Builtin::SetExitCode {
+                        e.pos.error("setExitCode can only be used as a statement")
+                    } else {
+                        op.binding_error(e.pos)
+                    });
+                }
+                self.arguments(&mut args.values)?;
             }
-            E::Call(_, args) | E::Arithmetic(_, args) | E::MethodCall { args, .. } => {
+            E::Arithmetic(_, args) | E::MethodCall { args, .. } => {
                 self.arguments(&mut args.values)?;
             }
             E::Binary(op @ ("==" | "!="), a, b) => {

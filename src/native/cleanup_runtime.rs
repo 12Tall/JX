@@ -66,14 +66,16 @@ fn cleanup_call(pos: &str, f: impl FnOnce()) {
     f();
 }
 
-fn main() {
+fn main() -> std::process::ExitCode {
     if let Err(error) = std::panic::catch_unwind(program) {
         match error.downcast::<Failure>() {
             Ok(e) => {
+                before_diagnostic();
                 eprintln!("{}", e.0);
                 std::process::exit(1);
             }
             Err(other) => std::panic::resume_unwind(other),
         }
     }
+    exit_status()
 }

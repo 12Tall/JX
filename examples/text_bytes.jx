@@ -1,0 +1,13 @@
+import { find, split, replaceAll } from "std.string"
+import { isValidUtf8, toU32BE, readU32BE } from "std.bytes"
+
+// Normalize line endings before splitting a label list.
+const labels = replaceAll("甲🙂\r\n乙", "\r\n", "\n")
+const rows = split(labels, "\n")
+print(rows, find(labels, "乙"))
+
+// A big-endian length followed by the UTF-8 bytes of the first label.
+const payload: i32[] = [0xE7, 0x94, 0xB2, 0xF0, 0x9F, 0x99, 0x82]
+const packet = toU32BE(u32(payload.length))
+for byte in payload { packet.push(byte) }
+print(readU32BE(packet, 0), isValidUtf8(payload))

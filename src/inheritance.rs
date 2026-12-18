@@ -72,7 +72,7 @@ struct Names<'a> {
     path: &'a Path,
     session: Option<&'a Classes>,
     aliases: &'a mut HashMap<String, Origin>,
-    builtin_string: bool,
+    builtin_conversions: HashSet<&'static str>,
 }
 
 impl Names<'_> {
@@ -142,9 +142,12 @@ pub(crate) fn link_all(graph: &mut ModuleGraph) -> ModuleResult<Vec<Classes>> {
     let mut indexed = Vec::with_capacity(graph.modules.len());
     for module in &mut graph.modules {
         let classes = crate::recover::checked_link(module, None, true, |module| {
-            link(module, None, false, |path| {
-                loaded.get(path).map(|&i| &indexed[i])
-            })
+            link(
+                module,
+                None,
+                |_| false,
+                |path| loaded.get(path).map(|&i| &indexed[i]),
+            )
         })?;
         if let Some(path) = &module.path {
             loaded.insert(path.clone(), indexed.len());
@@ -157,7 +160,7 @@ pub(crate) fn link_all(graph: &mut ModuleGraph) -> ModuleResult<Vec<Classes>> {
 pub fn link<'a>(
     module: &mut Module,
     session: Option<&Classes>,
-    session_string: bool,
+    session_contains: impl Fn(&str) -> bool,
     lookup: impl Fn(&Path) -> Option<&'a Classes>,
 ) -> ModuleResult<Classes> {
     let mut scope = Classes::default();
@@ -195,15 +198,25 @@ pub fn link<'a>(
             }
         }
     }
+    // A subclass can shadow a conversion that was builtin at the point
+    // where the inherited default was declared.
+    let mut builtin_conversions = HashSet::new();
+    if !order.is_empty() {
+        builtin_conversions.extend(
+            std::iter::once("String")
+                .chain(Type::NUMERIC_CONVERSIONS)
+                .filter(|name| !session_contains(name) && !scope.aliases.contains_key(*name)),
+        );
+        for stmt in &module.body {
+            for name in stmt.kind.declared_names() {
+                builtin_conversions.remove(name);
+            }
+        }
+    }
     let mut names = Names {
         path: module.path.as_deref().unwrap_or(Path::new("")),
         session,
-        builtin_string: !session_string
-            && !scope.aliases.contains_key("String")
-            && !module
-                .body
-                .iter()
-                .any(|s| s.kind.declared_names().any(|n| n == "String")),
+        builtin_conversions,
         aliases: &mut scope.aliases,
     };
     interfaces::declare(module, &names, &scope.types, &mut scope.interfaces)
@@ -461,9 +474,11 @@ fn link_class(
         origins: HashMap::new(),
     };
     let mut remember = |name: &mut String, lexical: bool| {
-        if lexical && name == "String" && names.builtin_string {
-            *name = "#String".into();
-        } else if name != "#String" {
+        if lexical && names.builtin_conversions.contains(name.as_str()) {
+            name.insert(0, '#');
+        } else if name != "#String"
+            && !(name.starts_with('#') && Type::numeric_target(name).is_some())
+        {
             class.origins.insert(name.clone(), names.origin(name));
         }
     };

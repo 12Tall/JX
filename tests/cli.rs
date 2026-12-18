@@ -10,6 +10,8 @@ use std::process::{Command, Output, Stdio};
 mod audit;
 #[path = "cli/bitwise.rs"]
 mod bitwise;
+#[path = "cli/bootstrap.rs"]
+mod bootstrap;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #[path = "cli/build_backend.rs"]
 mod build_backend;
@@ -33,6 +35,9 @@ mod defaults;
 mod destructuring;
 #[path = "cli/diagnostics.rs"]
 mod diagnostics;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[path = "cli/file_tools.rs"]
+mod file_tools;
 #[path = "cli/formatter.rs"]
 mod formatter;
 #[path = "cli/handoff.rs"]
@@ -51,11 +56,15 @@ mod interloan;
 mod iteration;
 #[path = "cli/kernels.rs"]
 mod kernels;
+#[path = "fixtures/lexer.rs"]
+mod lexer_fixtures;
 #[path = "cli/loans.rs"]
 mod loans;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #[path = "cli/machine.rs"]
 mod machine;
+#[path = "cli/math.rs"]
+mod math;
 #[path = "cli/methods.rs"]
 mod methods;
 #[path = "cli/moduleloan.rs"]
@@ -74,8 +83,17 @@ mod read_text;
 mod resources;
 #[path = "cli/safety.rs"]
 mod safety;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[path = "cli/source_stats.rs"]
+mod source_stats;
 #[path = "cli/stdlib.rs"]
 mod stdlib;
+#[path = "cli/text_bytes.rs"]
+mod text_bytes;
+#[path = "cli/unsigned.rs"]
+mod unsigned;
+#[path = "cli/vm_regression.rs"]
+mod vm_regression;
 #[path = "cli/waits.rs"]
 mod waits;
 #[path = "cli/workers.rs"]

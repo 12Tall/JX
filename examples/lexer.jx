@@ -1,0 +1,20 @@
+// Run with: jx run examples/lexer.jx
+import { lex } from "./modules/lexer"
+
+fn show(source: string): i32 {
+    const result = lex(source)
+    if result.message != "" {
+        print(`error ${result.line}:${result.col}`, result.message)
+        return 0
+    }
+    for token in result.tokens {
+        const start = `${token.line}:${token.col}`
+        const end = `${token.endLine}:${token.endCol}`
+        print(`${start}-${end}`, token.kind, `[${token.value}]`)
+    }
+    // End marks the final position and does not contribute to the count.
+    return result.tokens.length - 1
+}
+
+print("tokens", show("print(\"甲\")\nprint(\"乙\")\n"))
+show("x = 1__0")

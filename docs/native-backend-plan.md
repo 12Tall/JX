@@ -26,10 +26,12 @@
 
 ### 系统接口和待替换部分
 
+[03-B1 宿主依赖与平台服务](host-services.md)分别列出编译器、VM、JIT 和两类产物的服务接口、预算、缺失诊断及文件同步故障基线。
+
 | 接口 | 独立 ELF | 宿主及 Rust 参考路径 |
 | --- | --- | --- |
 | 内存 | 可写数据段按需分配。[动态数组](../src/machine/x64/array.rs)使用 `mmap`、`mremap`、`munmap`。部分句柄用 `MAP_32BIT` | 编译器容器、VM 值和 Rust AOT 用 Rust 分配器。[JIT 代码页](../src/machine.rs)直接调用 Linux，先 RW，再 RX，丢弃时解除映射 |
-| 文件 | 输出与诊断使用 `write`，退出用 `exit`。当前无通用文件读写模块 | [模块读取](../src/module.rs)和发布产物用 `std::fs`。独立构建排他创建同目录临时文件，写完同步，再硬链接到输出名并删除临时名 |
+| 文件 | [限长文本读取](../src/machine/x64/read_text.S)使用 `openat`、`fstat`、`read`、`close`。输出与诊断使用 `write`，退出用 `exit`。 | [模块读取](../src/module.rs)和[产物发布](../src/machine/host.rs)用 `std::fs`。VM 与 Rust 参考产物共用[文件读取实现](../src/stdlib/fs.rs)。 |
 | 时间 | [截止时间](../src/machine/x64/worker.S)读取 `clock_gettime(CLOCK_MONOTONIC)` | VM 和 Rust AOT 共用 [`Instant`、`Duration`](../src/stdlib/worker.rs)。跟踪中没有时钟系统调用也不能推断未读时钟 |
 | 线程 | [调度器](../src/machine/x64/plan.S)用 `clone` 创建线程，`futex` 等待和唤醒，扩容前以 `sched_getaffinity` 查询可用 CPU | VM 和 Rust AOT 共用 Rust 线程、同步原语和 `available_parallelism`。本机观察到对 `/proc/self/cgroup` 和 `/sys/fs/cgroup` 的访问尝试 |
 
@@ -49,7 +51,9 @@ python3 -B -m unittest discover -s tools -p test_runtime_probe.py
 
 探针用[递归示例](../examples/recursion.jx)核对 JIT 调用统计及同一地址、长度的代码页生命周期。再用[运行时示例](../examples/runtime.jx)触发数组扩容、截止时间和三个大分区。移除临时源码后，两份产物均须输出 `1024 7 7 7`，与 VM 一致。
 
-独立 ELF 在启动的 `execve` 之后，所有线程合计须成功使用上表中的九种系统调用。该示例尝试打开文件、执行其他程序或使用额外系统调用即失败。报告记录调用总次数，包含失败尝试。次数受调度影响。
+任务样例的独立 ELF 在启动的 `execve` 之后，所有线程合计须成功使用九种系统调用。该示例尝试打开文件、执行其他程序或使用额外系统调用即失败。报告记录调用总次数，包含失败尝试。次数受调度影响。
+
+文件样例独立核对 `file-vm`、`file-jx-run` 和 `file-rust-run`。独立 ELF 仅允许打开指定输入和缺失路径，核对描述符、完整读取、关闭和临时映射释放，不放宽任务样例的限制。
 
 这些记录只覆盖执行到的路径。静态 musl 也能通过动态依赖检查，因此还要核对生成器的代码来源。跟踪权限不足或记录缺失会令检查失败。
 
@@ -151,6 +155,12 @@ JIT 为每个内联数组预留一段连续空间。句柄记录首个元素距�
 运行 `cargo test --locked --offline --bin jx machine::x64::batches` 检查布局，再用 `cargo test --locked --offline --test cli -- staged_results_` 核对嵌套调用和深层清理。实测范围见[就绪记录](v0.2.0-plan.md#p1-01-降低暂存区虚拟内存占用)。
 
 ### 浮点运算与文本转换
+
+03-C4 的[数学指令](../src/machine/x64/math.rs)使用 x86-64 基线 SSE2。`sqrt` 用 `SQRTSD`，分类按符号位、指数和尾数判定。非有限值和绝对值至少为 2⁵² 的数在取整时直接返回。
+
+`round` 用 `CVTSD2SI`，独立程序沿用启动时 MXCSR 的最近偶数舍入模式。其余取整函数先向零截断，按方向和余数修正。结果为零时保留输入符号。
+
+默认 ELF 先求值一次，再为 `abs` 和 `clamp` 选择 `i32`、`i64` 或 `f64` 实现。动态属性先保存本次读取的值，随后按标签分派。延迟调用的捕获布局需在编译期确定。
 
 JIT 和独立 ELF 共用[浮点指令选择](../src/machine/x64/float.rs)。加减乘除和比较使用 SSE2。浮点余数用 x87 的 `FPREM`，指数相差较大时重复归约，完成后弹出两个操作数。整数余数保留除零和溢出检查。
 

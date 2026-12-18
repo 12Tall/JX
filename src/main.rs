@@ -27,10 +27,10 @@ use vm::Vm;
 
 const USAGE: &str = "JX — Linux x86-64 MVP
   jx [repl]                       interactive JX, .exit to quit
-  jx [run] FILE                   run a .jx source file
+  jx [run] FILE [-- ARG...]       run a .jx source file with program arguments
   jx --diagnostic=json run|check|build ...  JSON errors, including in the built program
   jx check FILE [--explain]      inspect container aliases without executing
-  jx run FILE --check-safety     check before running; also available on build
+  jx run FILE --check-safety [-- ARG...]  check before running; also available on build
   jx -e SOURCE                    evaluate JX source
   jx build FILE -o OUT [--check-safety]  default JX backend (Linux x86-64, no rustc or libc)
   jx build FILE -o OUT --backend=rust    strict Rust AOT (rustc + musl)
@@ -80,7 +80,8 @@ _jx() {
             run|check)
                 if (( COMP_CWORD == 2 )); then files=source
                 elif (( COMP_CWORD == 3 )); then
-                    if [[ ${COMP_WORDS[1]} == check ]]; then words=--explain; else words='--check-safety --jit --jit-hot= --coroutines --isolated='; fi
+                    if [[ ${COMP_WORDS[1]} == check ]]; then words=--explain; else words='--check-safety --jit --jit-hot= --coroutines --isolated= --'; fi
+                elif (( COMP_CWORD == 4 )) && [[ $prev == --check-safety ]]; then words=--
                 elif [[ $prev == --jit || $prev == --jit-hot=* ]]; then words=--jit-stats
                 fi
                 ;;
@@ -346,6 +347,7 @@ fn cli(args: &[String], json: bool) -> Result<(), CliError> {
         Some("run") if args.len() == 3 && args[2] == "--check-safety" => {
             let graph = ModuleGraph::from_file(Path::new(&args[1]))?;
             Vm::default()
+                .with_json(json)
                 .process_graph(
                     graph,
                     false,
@@ -368,14 +370,37 @@ fn cli(args: &[String], json: bool) -> Result<(), CliError> {
 }
 
 fn main() -> ExitCode {
-    let args = env::args().skip(1).collect::<Vec<_>>();
-    let json = args.first().is_some_and(|s| s == cli_error::JSON);
-    let args = &args[usize::from(json)..];
-    match cli(args, json) {
-        Ok(()) => ExitCode::SUCCESS,
+    let mut raw = env::args_os().skip(1).peekable();
+    let json = raw.next_if(|s| s == cli_error::JSON).is_some();
+    let mut args = Vec::<String>::new();
+    // Only ordinary file runs take a program argument tail. Keep it out of
+    // both driver UTF-8 decoding and diagnostic reproduction instructions.
+    let result = (|| {
+        for arg in raw.by_ref() {
+            if arg == "--"
+                && match args.as_slice() {
+                    [path] => path.ends_with(".jx") && !path.starts_with('-'),
+                    [cmd, _] => cmd == "run",
+                    [cmd, _, flag] => cmd == "run" && flag == "--check-safety",
+                    _ => false,
+                }
+            {
+                break;
+            }
+            args.push(
+                arg.into_string()
+                    .map_err(|_| "invalid UTF-8 in driver argument")?,
+            );
+        }
+        stdlib::fs::set_args(raw.collect());
+        cli(&args, json)
+    })();
+    match result {
+        Ok(()) => ExitCode::from(stdlib::fs::exit_code()),
         Err(message) => {
             if json {
-                eprintln!("{}", message.json(args));
+                stdlib::fs::ensure_diagnostic_line();
+                eprintln!("{}", message.json(&args));
             } else {
                 eprintln!("{message}");
             }

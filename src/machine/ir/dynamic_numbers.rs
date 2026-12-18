@@ -1,9 +1,63 @@
 //! Dispatch on the immutable value read from the property. The initializer's
 //! type may be stale after a write through any alias.
-use super::{Kind, Lower, Op, Slot};
+use super::{Kind, Lower, Op, Slot, Unsigned};
 use crate::lexer::{Pos, Result};
+use crate::stdlib::Builtin;
+use crate::value::Type;
 
 impl Lower<'_> {
+    // At this point operands are either i32 or immutable property snapshots.
+    // Branch on the widest tag present, not every combination of argument tags.
+    pub(super) fn dynamic_math(&mut self, op: Builtin, args: &[Slot], pos: Pos) -> Result<Slot> {
+        use Kind::{Float, Int, Long, Variant};
+        let dst = self.slot(Variant, pos)?;
+        let mut exits = Vec::new();
+        for (width, ty) in [(Float, Type::Number), (Long, Type::I64), (Int, Type::I32)] {
+            let skip = if width != Int {
+                let mut matches = Vec::new();
+                for &arg in args.iter().filter(|arg| arg.1 == Variant) {
+                    let test = self.is_kind(arg, width, pos)?;
+                    let next = self.emit(pos, Op::Unless(test, 0));
+                    matches.push(self.emit(pos, Op::Jump(0)));
+                    self.bind(next);
+                }
+                let skip = self.emit(pos, Op::Jump(0));
+                for branch in matches {
+                    self.bind(branch);
+                }
+                Some(skip)
+            } else {
+                None
+            };
+            let mut inputs = Vec::with_capacity(args.len());
+            for &arg in args {
+                let value = if width == Int && arg.1 == Variant {
+                    let valid = self.is_kind(arg, Int, pos)?;
+                    self.emit(pos, Op::Require(valid, op.wrong_type(pos).message.into()));
+                    self.unbox(arg, Int, pos)?
+                } else {
+                    self.convert(arg, width, pos)?
+                };
+                inputs.push(value);
+            }
+            let result = self.slot(width, pos)?;
+            self.emit(
+                pos,
+                Op::Builtin(result, op.math_overload(&[ty], pos)?, inputs),
+            );
+            let boxed = self.box_value(result, pos)?;
+            self.emit(pos, Op::Copy(dst, boxed));
+            if let Some(skip) = skip {
+                exits.push(self.emit(pos, Op::Jump(0)));
+                self.bind(skip);
+            }
+        }
+        for branch in exits {
+            self.bind(branch);
+        }
+        Ok(dst)
+    }
+
     // Evaluate the operand once. Each successful branch defines the same
     // destination, and the last tag check reports the operation's own error.
     fn tagged_number(
@@ -28,6 +82,26 @@ impl Lower<'_> {
             },
         )?;
         Ok(dst)
+    }
+
+    pub(super) fn unsigned_cast(
+        &mut self,
+        src: Slot,
+        ty: Kind,
+        width: Unsigned,
+        pos: Pos,
+    ) -> Result<Slot> {
+        use Kind::{Float, Int, Long, Variant};
+        let cast = |lower: &mut Self, value| {
+            let dst = lower.slot(ty, pos)?;
+            lower.emit(pos, Op::Unsigned(dst, value, width));
+            Ok(dst)
+        };
+        match src.1 {
+            Variant => self.tagged_number(src, ty, &[Int, Long, Float], width.error(), pos, cast),
+            Int | Long | Float => cast(self, src),
+            _ => Err(pos.error("numeric conversion expects a number")),
+        }
     }
 
     pub(super) fn dynamic_cast(

@@ -24,6 +24,34 @@ pub fn is_odd(x: i32) -> bool {
     !is_even(x)
 }
 
+pub fn abs(x: i32) -> Result<i32, &'static str> {
+    x.checked_abs().ok_or("i32 overflow")
+}
+
+pub fn abs_i64(x: i64) -> Result<i64, &'static str> {
+    x.checked_abs().ok_or("i64 overflow")
+}
+
+pub fn clamp<T: PartialOrd>(x: T, low: T, high: T) -> Result<T, &'static str> {
+    // An unordered bound is invalid. An unordered value or a signed zero
+    // equal to a bound must be returned unchanged.
+    if low <= high {
+        Ok(if x < low {
+            low
+        } else if x > high {
+            high
+        } else {
+            x
+        })
+    } else {
+        Err("invalid clamp bounds")
+    }
+}
+
+pub fn is_negative_zero(x: f64) -> bool {
+    x.to_bits() == (-0.0f64).to_bits()
+}
+
 pub fn is_ascii(s: &str) -> bool {
     s.is_ascii()
 }

@@ -306,7 +306,7 @@ impl Resolver<'_> {
 // resolved later is only covered by a guard for the same declaration.
 struct ReadSite {
     name: String,
-    data_id: Option<usize>,
+    data_id: Option<(usize, Builtin)>,
     warned: Cell<bool>,
 }
 
@@ -319,13 +319,15 @@ impl ReadSite {
         }
     }
 
-    fn check(&self, value: &Value, source: &str, pos: Pos) -> Result<()> {
+    fn check(&self, value: &Value, source: &str, pos: Pos, operation: &str) -> Result<()> {
         let name = &self.name;
         if matches!(value, Value::Undefined) {
-            return Err(pos.error(format!("unchecked result '{name}' after readText failed")));
+            return Err(pos.error(format!(
+                "unchecked result '{name}' after {operation} failed"
+            )));
         }
         if !self.warned.replace(true) {
-            eprintln!("{source}:{pos}: warning: unchecked result '{name}' from readText");
+            eprintln!("{source}:{pos}: warning: unchecked result '{name}' from {operation}");
         }
         Ok(())
     }
@@ -333,7 +335,7 @@ impl ReadSite {
 
 enum Op {
     Push(Value),
-    UncheckedResult(ReadSite),
+    UncheckedResult(ReadSite, &'static str),
     Local(usize),
     Global(ReadSite),
     GlobalSlot(usize, usize),
@@ -574,11 +576,14 @@ impl Compiler<'_> {
                 Op::Cast(Type::I32)
             }
             Expression::Unary("#unchecked", e) => {
+                let Expression::Unary(operation, e) = &e.kind else {
+                    unreachable!()
+                };
                 let Expression::Name(name) = &e.kind else {
                     unreachable!()
                 };
                 self.expr(scope, e, false);
-                Op::UncheckedResult(ReadSite::new(name))
+                Op::UncheckedResult(ReadSite::new(name), operation)
             }
             Expression::Unary(op, e) => {
                 if let Expression::Name(name) = &e.kind
@@ -1219,7 +1224,7 @@ impl Function {
 
 struct Binding {
     name: String,
-    data_id: Option<usize>,
+    data_id: Option<(usize, Builtin)>,
     ty: Type,
     mutable: bool,
     value: Option<Value>,
@@ -1426,6 +1431,17 @@ impl Vm {
     }
 }
 
+// Borrow both operands in place instead of moving two Values out of the stack.
+// Consume them even on failure, before unwinding runs any pending cleanups.
+#[inline]
+fn binary_on_stack(stack: &mut Vec<Value>, op: BinaryOp, pos: Pos) -> Result<()> {
+    let lhs = stack.len() - 2;
+    let result = stack[lhs].binary(op, &stack[lhs + 1], pos);
+    stack.truncate(lhs);
+    stack.push(result?);
+    Ok(())
+}
+
 // Nested cleanups share mutable globals and the same rollback journal. Code
 // and method tables remain immutable while any caller holds a frame.
 struct Runtime<'a> {
@@ -1460,11 +1476,12 @@ impl<'vm> Runtime<'vm> {
             frame.pc += 1;
             match op {
                 Op::Push(v) => stack.push(v.clone()),
-                Op::UncheckedResult(site) => {
+                Op::UncheckedResult(site, operation) => {
                     site.check(
                         stack.last().unwrap(),
                         &self.modules[frame.source].source,
                         *pos,
+                        operation,
                     )?;
                 }
                 Op::Local(i) => stack.push(stack[frame.base + i].clone()),
@@ -1478,8 +1495,15 @@ impl<'vm> Runtime<'vm> {
                         .ok_or_else(|| pos.error(format!("unknown variable '{name}'")))?;
                     let binding = &self.globals[module][*slot];
                     let value = binding.read(*pos)?;
-                    if binding.data_id.is_some() && binding.data_id != site.data_id {
-                        site.check(value, &self.modules[frame.source].source, *pos)?;
+                    if let Some((_, operation)) = binding.data_id
+                        && binding.data_id != site.data_id
+                    {
+                        site.check(
+                            value,
+                            &self.modules[frame.source].source,
+                            *pos,
+                            operation.name(),
+                        )?;
                     }
                     stack.push(value.clone());
                 }
@@ -1812,9 +1836,7 @@ impl<'vm> Runtime<'vm> {
                             if method.is_none()
                                 || !matches!(stack[stack.len() - 2], Value::Object(_))
                             {
-                                let rhs = stack.pop().unwrap();
-                                let lhs = stack.pop().unwrap();
-                                stack.push(lhs.binary(*binary, &rhs, *pos)?);
+                                binary_on_stack(stack, *binary, *pos)?;
                                 continue;
                             }
                             method.as_deref()
@@ -1840,9 +1862,7 @@ impl<'vm> Runtime<'vm> {
                         }
                         Op::OrderCall(cmp, method) => {
                             if !matches!(stack[stack.len() - 2], Value::Object(_)) {
-                                let rhs = stack.pop().unwrap();
-                                let lhs = stack.pop().unwrap();
-                                stack.push(lhs.binary(*cmp, &rhs, *pos)?);
+                                binary_on_stack(stack, *cmp, *pos)?;
                                 frame.pc += 1; // skip the paired OrderResult
                                 continue;
                             }
@@ -1910,9 +1930,10 @@ impl<'vm> Runtime<'vm> {
                             stack.push(value.into_text());
                             continue;
                         }
-                        if matches!(name.as_str(), "i32" | "i64" | "f64")
+                        if let Some(ty) = Type::numeric_target(name)
                             && !namespace.contains(name)
                         {
+                            let name = name.strip_prefix('#').unwrap_or(name);
                             if site.named.is_some() {
                                 return Err(
                                     pos.error(format!("{name} does not accept named arguments"))
@@ -1921,14 +1942,11 @@ impl<'vm> Runtime<'vm> {
                             if site.argc != 1 {
                                 return Err(pos.error(format!("{name} expects one argument")));
                             }
-                            let ty = match name.as_str() {
-                                "i32" => Type::I32,
-                                "i64" => Type::I64,
-                                "f64" => Type::Number,
-                                _ => unreachable!(),
-                            };
-                            let value = stack.pop().unwrap().convert_numeric(&ty, *pos)?;
-                            stack.push(value);
+                            let value = stack.pop().unwrap();
+                            stack.push(match crate::value::Unsigned::parse(name) {
+                                Some(width) => width.convert(&value, *pos)?,
+                                None => value.convert_numeric(&ty, *pos)?,
+                            });
                             continue;
                         }
                         let (module, original) = namespace.definition(frame.module, name);
@@ -1936,10 +1954,18 @@ impl<'vm> Runtime<'vm> {
                             // A fallible binding requires an import visible when
                             // the source is checked, so it is always prelinked.
                             // A later REPL import cannot authorize an old call.
-                            if f == Builtin::ReadText {
-                                return Err(pos.error(
-                                    "readText requires const value, err = readText(path, limit)",
-                                ));
+                            if f.pair().is_some() {
+                                return Err(f.binding_error(*pos));
+                            }
+                            // A late REPL import could not be checked when the
+                            // function was compiled. Statement and deferred
+                            // calls discard the internal status immediately.
+                            if f == Builtin::SetExitCode
+                                && !matches!(frame.code.get(frame.pc), Some((_, Op::Discard)))
+                            {
+                                return Err(
+                                    pos.error("setExitCode can only be used as a statement")
+                                );
                             }
                             let base = stack.len() - site.argc;
                             let result = f.call(
@@ -2100,7 +2126,8 @@ impl Vm {
             .path
             .is_none()
             .then_some(&self.modules[SESSION].classes);
-        let session_string = session_classes.is_some() && self.modules[SESSION].contains("String");
+        let session_contains =
+            |name: &str| session_classes.is_some() && self.modules[SESSION].contains(name);
         let classes = match linked {
             Some(classes) => classes,
             None => {
@@ -2109,7 +2136,7 @@ impl Vm {
                     .is_none()
                     .then_some(&self.modules[SESSION].loans.results);
                 crate::recover::checked_link(&mut module, previous, false, |module| {
-                    inheritance::link(module, session_classes, session_string, |path| {
+                    inheritance::link(module, session_classes, session_contains, |path| {
                         dependency_id(path).map(|id| &self.modules[id].classes)
                     })
                 })?
@@ -2429,17 +2456,28 @@ impl Vm {
                     // their untyped global slots; the RHS itself is not a binding.
                     for binding in pattern.bindings.into_iter().rev() {
                         // A discard has no global lifetime or REPL name.
-                        let op = if pattern.fallible && binding.name.starts_with("#discard") {
-                            Op::Discard
-                        } else {
-                            declare(binding.name, Type::Dynamic, mutable)
-                        };
+                        let op =
+                            if pattern.fallible.is_some() && binding.name.starts_with("#discard") {
+                                Op::Discard
+                            } else {
+                                declare(binding.name, Type::Dynamic, mutable)
+                            };
                         init.emit(binding.pos, op);
                     }
                 }
                 Statement::Evaluate(expr) if echo => {
+                    let statement_only = matches!(&expr.kind, Expression::Call(name, _)
+                        if visible_imports.get(name).is_some_and(|(id, original)|
+                            self.modules[*id].builtin(original) == Some(Builtin::SetExitCode)));
                     init.expr(&Scope::default(), &expr, false);
-                    init.emit(pos, Op::Print(1));
+                    init.emit(
+                        pos,
+                        if statement_only {
+                            Op::Discard
+                        } else {
+                            Op::Print(1)
+                        },
+                    );
                 }
                 _ => init
                     .statement(&mut Scope::default(), &stmt)
@@ -2520,7 +2558,7 @@ impl Vm {
                 }
                 // A failed REPL line can keep a function but discard its new
                 // globals. Only link committed names or permanent file slots.
-                Op::UncheckedResult(site) => site.warned.set(self.json),
+                Op::UncheckedResult(site, _) => site.warned.set(self.json),
                 Op::Global(site) => {
                     let name = &site.name;
                     let (id, slot) = match visible_imports.get(name) {

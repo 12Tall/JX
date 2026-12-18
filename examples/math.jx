@@ -1,0 +1,14 @@
+import { abs, clamp, round, sqrt } from "std.math"
+
+// Turn a joystick's displacement into a whole percentage of its range.
+fn strength(x: i32, y: i32, radius: i32): i32 {
+    if radius <= 0 { return 0 }
+    const dx = f64(x)
+    const dy = f64(y)
+    const distance = sqrt(f64(dx * dx + dy * dy))
+    return i32(round(clamp(distance / radius, 0, 1) * 100))
+}
+
+const level = strength(-3, 4, 8) // 62.5 rounds to the even integer 62.
+print(level, abs(level - 50))
+print(strength(9, 12, 8), strength(0, 0, 8))

@@ -1,0 +1,60 @@
+// Run with: jx run examples/source_stats.jx -- input.jx report.txt
+import { argCount, arg, setExitCode } from "std.process"
+import { readText, writeTextNew } from "std.fs"
+import { writeStdout, writeStderr } from "std.io"
+import { lex, Token } from "./modules/lexer"
+
+fn fail(message: string, status: i32): i32 {
+    const _, _ = writeStderr(message + "\n")
+    return status
+}
+
+// Count LF-delimited lines independently of the lexer's Unicode positions.
+fn lines(text: string): i32 {
+    if text == "" { return 0 }
+    let count = text[text.length - 1] == "\n" ? 0 : 1
+    for ch in text {
+        if ch == "\n" { count++ }
+    }
+    return count
+}
+
+fn summarize(text: string, tokens: Token[]): string {
+    let words = 0
+    let numbers = 0
+    let texts = 0
+    let symbols = 0
+    for token in tokens {
+        if token.kind == "Word" { words++ }
+        else if token.kind == "Number" { numbers++ }
+        else if token.kind == "Text" { texts++ }
+        else if token.kind == "Symbol" { symbols++ }
+    }
+    const total = words + numbers + texts + symbols
+    return `lines=${lines(text)}\ntokens=${total}\nwords=${words}\nnumbers=${numbers}\ntexts=${texts}\nsymbols=${symbols}\n`
+}
+
+fn run(): i32 {
+    if argCount() != 2 { return fail("usage INPUT OUTPUT", 2) }
+    const input, first = arg(0)
+    if first != null { return fail("arg " + first, 2) }
+    const output, second = arg(1)
+    if second != null { return fail("arg " + second, 2) }
+
+    // The two-line example in docs/lexer-bootstrap.md uses exactly 26 bytes.
+    const text, err = readText(input, 26)
+    if err != null { return fail("read " + err, 1) }
+    const scan = lex(text)
+    if scan.message != "" {
+        return fail(`lex ${scan.line}:${scan.col} ${scan.message}`, 1)
+    }
+
+    const report = summarize(text, scan.tokens)
+    const _, createErr = writeTextNew(output, report)
+    if createErr != null { return fail("write " + createErr, 1) }
+    const _, printErr = writeStdout(report)
+    if printErr != null { return fail("stdout " + printErr, 1) }
+    return 0
+}
+
+setExitCode(run())

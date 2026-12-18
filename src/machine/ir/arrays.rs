@@ -108,6 +108,7 @@ impl Function {
                 op,
                 Op::Copy(..)
                     | Op::Length(..)
+                    | Op::ByteLength(..)
                     | Op::Index(..)
                     | Op::Store(..)
                     | Op::Push(..)

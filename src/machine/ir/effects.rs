@@ -246,8 +246,13 @@ impl Op {
                 e.may_fail = s.1 == Kind::Long;
                 (One(*s, Read), Some(Value(*d)))
             }
-            Self::Widen(d, s) | Self::Length(d, s) => (One(*s, Read), Some(Value(*d))),
-            Self::Narrow(d, s) | Self::Pop(d, s) | Self::Stringify(d, s) => {
+            Self::Widen(d, s) | Self::Length(d, s) | Self::ByteLength(d, s) => {
+                (One(*s, Read), Some(Value(*d)))
+            }
+            Self::Narrow(d, s)
+            | Self::Unsigned(d, s, _)
+            | Self::Pop(d, s)
+            | Self::Stringify(d, s) => {
                 e.needs_heap = matches!(self, Self::Stringify(..));
                 e.may_fail = true;
                 (One(*s, Read), Some(Value(*d)))

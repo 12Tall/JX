@@ -572,7 +572,7 @@ impl Probe<'_, '_> {
         vars: &mut SlotScope<'a>,
         global: bool,
     ) {
-        for b in &pattern.bindings {
+        for (i, b) in pattern.bindings.iter().enumerate() {
             let value = match &b.field {
                 Some(name) => {
                     let field = self.property(ty, name);
@@ -583,6 +583,9 @@ impl Probe<'_, '_> {
                             .get_or_insert_with(|| missing_property(name, b.pos));
                     }
                     field
+                }
+                None if i == 0 && pattern.fallible == Some(crate::syntax::PairValue::Written) => {
+                    Type::I32
                 }
                 None => element(ty),
             };
@@ -979,23 +982,35 @@ impl Probe<'_, '_> {
                     || (name == "String" && !self.symbols.contains_key(name.as_str()))
                 {
                     Type::String
-                } else if matches!(name.as_str(), "i32" | "i64" | "f64")
+                } else if let Some(target) = Type::numeric_target(name)
                     && !self.symbols.contains_key(name.as_str())
                 {
-                    if values.len() != 1 || !args.named.is_empty() {
-                        return Err(pos.error(format!("{name} expects one argument")));
-                    }
-                    match name.as_str() {
-                        "i32" => Type::I32,
-                        "i64" => Type::I64,
-                        "f64" => Type::Number,
-                        _ => unreachable!(),
-                    }
+                    numeric_argument(name, args, pos)?;
+                    target
                 } else if let Some(Symbol::Builtin(f)) =
                     self.symbols.get(name.as_str()).map(|b| b.symbol)
                 {
                     f.check(values.len(), !args.named.is_empty(), pos)?;
-                    if matches!(f, crate::stdlib::Builtin::Min | crate::stdlib::Builtin::Max)
+                    if matches!(
+                        f,
+                        crate::stdlib::Builtin::Abs | crate::stdlib::Builtin::Clamp
+                    ) {
+                        if values.contains(&Type::Dynamic) {
+                            Type::Dynamic
+                        } else if values.iter().any(is_variant) {
+                            // The default backend dispatches on property tags.
+                            // A statically wide operand fixes the result width.
+                            if values.contains(&Type::I64) {
+                                Type::I64
+                            } else if values.contains(&Type::Number) {
+                                Type::Number
+                            } else {
+                                variant()
+                            }
+                        } else {
+                            f.math_overload(&values, pos)?.signature().1
+                        }
+                    } else if matches!(f, crate::stdlib::Builtin::Min | crate::stdlib::Builtin::Max)
                         && values.contains(&Type::I64)
                     {
                         Type::I64
