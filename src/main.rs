@@ -7,6 +7,7 @@ mod lexer;
 mod machine;
 mod module;
 mod native;
+mod recover;
 mod repl;
 mod safety;
 mod scope;
@@ -115,9 +116,11 @@ _jx() {
 complete -F _jx jx
 "#;
 
-fn run(path: &str) -> Result<(), CliError> {
+fn run(path: &str, json: bool) -> Result<(), CliError> {
     let graph = ModuleGraph::from_file(Path::new(path))?;
-    Vm::default().execute_graph(graph, false, &mut io::stdout().lock())?;
+    Vm::default()
+        .with_json(json)
+        .execute_graph(graph, false, &mut io::stdout().lock())?;
     Ok(())
 }
 
@@ -319,8 +322,11 @@ fn cli(args: &[String], json: bool) -> Result<(), CliError> {
             };
             let graph = ModuleGraph::from_file(Path::new(&args[1]))?;
             let stats = std::rc::Rc::new(machine::Jit::new(threshold));
-            let result =
-                Vm::with_jit(stats.clone()).execute_graph(graph, false, &mut io::stdout().lock());
+            let result = Vm::with_jit(stats.clone()).with_json(json).execute_graph(
+                graph,
+                false,
+                &mut io::stdout().lock(),
+            );
             if args.len() == 4 && (!json || result.is_ok()) {
                 let compiled = stats.compiled.get();
                 let calls = stats.calls.get();
@@ -352,10 +358,11 @@ fn cli(args: &[String], json: bool) -> Result<(), CliError> {
         Some("update") => update::run(&args[1..]).map_err(Into::into),
         Some("completions") => completions(&args[1..]).map_err(Into::into),
         Some("-e") if args.len() == 2 => Vm::default()
+            .with_json(json)
             .eval(&args[1], false, &mut io::stdout().lock())
             .map_err(Into::into),
-        Some("run") if args.len() == 2 => run(&args[1]),
-        Some(path) if args.len() == 1 && !path.starts_with('-') => run(path),
+        Some("run") if args.len() == 2 => run(&args[1], json),
+        Some(path) if args.len() == 1 && !path.starts_with('-') => run(path, json),
         _ => Err(USAGE.into()),
     }
 }

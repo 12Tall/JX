@@ -976,13 +976,51 @@ print(toUpper("Jx-42"), toLower("Jx-42"))          // JX-42 jx-42
 print(codeAt("JX", 0), fromCode(88))                // 74 X
 ```
 
-`std.math`、`std.ascii`、`std.compare`、`std.resource` 和 `std.task` 由 JX 内置，不需要安装包或另附源文件。它们与 `./std.math.jx` 等本地模块不同。支持 `import { min as smaller } from "std.math"`，导入名只读。标准库函数只接受位置参数。未知的 `std.*` 模块直接报错，不搜索文件系统。
+`std.math`、`std.ascii`、`std.compare`、`std.fs`、`std.resource` 和 `std.task` 由 JX 内置，无须安装包或另附源文件。它们与 `./std.math.jx` 等本地模块不同。
+
+支持 `import { min as smaller } from "std.math"`，导入名只读。标准库函数只接受位置参数。未知的 `std.*` 模块直接报错，不搜索文件系统。
 
 - `min(a, b)` 和 `max(a, b)`：两个 `i32` 返回 `i32`。整数中含 `i64` 时返回 `i64`。VM 中任一参数为 `f64` 时结果为 `f64`，即使选中的是整数也一样；任一参数为 `NaN` 时返回 `NaN`。比较正负零时最小值取负零，最大值取正零。严格 AOT 只支持整数版本。
 - `isEven(n)` 和 `isOdd(n)`：接收 `i32`，零为偶数，负数也按整除关系判断。不隐式截断浮点数。
 - `isAscii(s)`：字符串全部为 ASCII（码值 0–127，包括控制字符）时返回 `true`，空串也成立。遇到非 ASCII 字符返回 `false`。
 - `toUpper(s)` 和 `toLower(s)`：只转换 ASCII 英文字母，其他 ASCII 字符保持不变。`codeAt(s, i)` 返回下标 `i` 处的 `i32` 码值，下标为从零开始的 `i32`，越界报错。三个函数都会检查整个字符串，含任何非 ASCII 字符就报错，不做替换或截断。
 - `fromCode(n)`：把 0–127 的 `i32` 转为一个字符的字符串，包括 `fromCode(0)`；越界报错。这里使用普通 JX `string`，没有引入以 NUL 结尾的 C 字符串。原有字符串长度、下标、切片和遍历仍按 Unicode 标量处理。
+
+### `std.fs` 限长文本读取（开发版）
+
+在仓库根目录运行 `jx examples/read_text.jx` 可查看[提前返回的示例](../examples/read_text.jx)。Linux x86-64 上的 VM、默认 JX 后端和 Rust 后端均可运行。检查和编译时不读取目标文件。
+
+```jx
+import { readText } from "std.fs"
+const data, err = readText("examples/read_text.jx", 4096)
+if err == null {
+    print(data.length)
+} else {
+    print(err)
+}
+```
+
+`readText(path, limit)` 同步读取普通文件。相对路径从进程当前工作目录解析，跟随符号链接。成功时 `data` 为字符串，保留换行和 NUL。空文件读取成功，长度为零。
+
+`limit` 按 UTF-8 字节计，`data.length` 按 Unicode 标量计。恰好达到上限时仍可成功。最多多读一个字节判断是否超限，不返回截断文本。
+
+| 失败时的 `err` | 条件（按检查顺序） |
+| --- | --- |
+| `InvalidLimit` | `i32` 上限小于 0 或大于 16,777,216 字节（16 MiB）。 |
+| `InvalidPath` | 路径为空、含 NUL 或超过 4095 个 UTF-8 字节。 |
+| `NotFound` | 路径不存在，或中间分量不是目录。 |
+| `PermissionDenied` | 打开文件时权限不足。 |
+| `IoError` | 其他打开错误、无法取得文件信息、非普通文件、读取或关闭失败。 |
+| `TooLarge` | 文件超过上限，优先于编码错误。 |
+| `InvalidUtf8` | 上限内的内容无法完整解码为 UTF-8。 |
+
+**如何检查结果**
+
+- 使用 `const data, err = readText(path, limit)`，也可给导入的函数起别名。仅支持双变量声明，不能将整对作为数组使用或直接导出。用 `_` 丢弃不需要的绑定。
+- `null` 目前只用于与配对错误做 `==` 或 `!=` 比较。可在成功分支或三元表达式的成功一侧读取数据，也可在失败分支用 `return`、`break` 或 `continue` 离开后再读。
+- `jx check`、`run --check-safety` 和两种构建后端拒绝未证明成功的读取。仅打印错误、检查另一次调用或丢弃错误都无法证明成功。
+- 普通 VM 实际读取未检查的结果时，成功则每个使用位置警告一次，失败则报运行时错误。JSON 诊断模式省略文本警告。进入函数或在 REPL 新一轮读取时要重新判断。
+- 取得错误类别后正常退出只运行 `defer`。若后续代码或清理报运行时错误，尚待执行的 `errdefer` 也会运行。详见[清理与首错](design.md#可恢复错误与清理)。
 
 ### `std.compare` 深比较（开发版）
 

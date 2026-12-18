@@ -68,6 +68,8 @@ mod ownership;
 mod parallel;
 #[path = "cli/rangeloan.rs"]
 mod rangeloan;
+#[path = "cli/read_text.rs"]
+mod read_text;
 #[path = "cli/resources.rs"]
 mod resources;
 #[path = "cli/safety.rs"]

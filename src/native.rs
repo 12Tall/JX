@@ -2631,6 +2631,15 @@ fn report(pos: &str, message: &str) -> String {
     if graph
         .modules
         .iter()
+        .any(|m| m.builtins.contains(&crate::stdlib::Builtin::ReadText))
+    {
+        code.push_str("mod jx_fs {\n");
+        code.push_str(include_str!("stdlib/fs.rs"));
+        code.push_str("\n}\n");
+    }
+    if graph
+        .modules
+        .iter()
         .any(|m| m.builtins.contains(&crate::stdlib::Builtin::DeepEqual))
     {
         code.push_str("mod compare {\n");

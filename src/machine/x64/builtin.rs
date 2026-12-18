@@ -12,6 +12,7 @@ impl Code {
     ) -> Result<(), String> {
         use Builtin::*;
         match b {
+            ReadText => return self.read_text(dst, args, pos),
             DeepEqual => return self.deep_equal(dst, args[0], args[1], pos),
             Min | Max => {
                 self.load(0, args[0]);

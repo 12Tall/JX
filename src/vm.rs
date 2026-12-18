@@ -16,6 +16,7 @@ use crate::syntax::{
 use crate::value::{ArrayConstraintUndo, BinaryOp, Cursor, StructDef, StructId, Type, Value};
 use dispatch::MethodSite;
 use named::{NamedArgs, NamedStack};
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -301,10 +302,40 @@ impl Resolver<'_> {
     }
 }
 
+// A REPL function can outlive the submission that compiled it. A global
+// resolved later is only covered by a guard for the same declaration.
+struct ReadSite {
+    name: String,
+    data_id: Option<usize>,
+    warned: Cell<bool>,
+}
+
+impl ReadSite {
+    fn new(name: &str) -> Self {
+        Self {
+            name: name.to_owned(),
+            data_id: None,
+            warned: Cell::new(false),
+        }
+    }
+
+    fn check(&self, value: &Value, source: &str, pos: Pos) -> Result<()> {
+        let name = &self.name;
+        if matches!(value, Value::Undefined) {
+            return Err(pos.error(format!("unchecked result '{name}' after readText failed")));
+        }
+        if !self.warned.replace(true) {
+            eprintln!("{source}:{pos}: warning: unchecked result '{name}' from readText");
+        }
+        Ok(())
+    }
+}
+
 enum Op {
     Push(Value),
+    UncheckedResult(ReadSite),
     Local(usize),
-    Global(String),
+    Global(ReadSite),
     GlobalSlot(usize, usize),
     DefineGlobal(usize),
     SetGlobal(String),
@@ -535,12 +566,19 @@ impl Compiler<'_> {
             Expression::Literal(v) => Op::Push(v.clone()),
             Expression::Name(name) => match scope.lookup(name, pos) {
                 Ok(Some(local)) => Op::Local(local.index),
-                Ok(None) => Op::Global(name.clone()),
+                Ok(None) => Op::Global(ReadSite::new(name)),
                 Err(e) => Op::Fail(e.message),
             },
             Expression::Unary("#loan_i32", e) => {
                 self.expr(scope, e, false);
                 Op::Cast(Type::I32)
+            }
+            Expression::Unary("#unchecked", e) => {
+                let Expression::Name(name) = &e.kind else {
+                    unreachable!()
+                };
+                self.expr(scope, e, false);
+                Op::UncheckedResult(ReadSite::new(name))
             }
             Expression::Unary(op, e) => {
                 if let Expression::Name(name) = &e.kind
@@ -1181,6 +1219,7 @@ impl Function {
 
 struct Binding {
     name: String,
+    data_id: Option<usize>,
     ty: Type,
     mutable: bool,
     value: Option<Value>,
@@ -1301,6 +1340,7 @@ impl Methods {
 }
 
 pub struct Vm {
+    json: bool,
     jit: Option<Rc<crate::machine::Jit>>,
     modules: Vec<Namespace>,
     // Indexed by nominal identity, not by the caller's spelling or imports.
@@ -1314,6 +1354,7 @@ pub struct Vm {
 impl Default for Vm {
     fn default() -> Self {
         Self {
+            json: false,
             jit: None,
             modules: vec![Namespace::new("<eval>".into())],
             methods: HashMap::new(),
@@ -1339,6 +1380,11 @@ struct Frame<'a> {
 }
 
 impl Vm {
+    pub(crate) fn with_json(mut self, json: bool) -> Self {
+        self.json = json;
+        self
+    }
+
     pub fn with_jit(stats: Rc<crate::machine::Jit>) -> Self {
         Self {
             jit: Some(stats),
@@ -1414,15 +1460,28 @@ impl<'vm> Runtime<'vm> {
             frame.pc += 1;
             match op {
                 Op::Push(v) => stack.push(v.clone()),
+                Op::UncheckedResult(site) => {
+                    site.check(
+                        stack.last().unwrap(),
+                        &self.modules[frame.source].source,
+                        *pos,
+                    )?;
+                }
                 Op::Local(i) => stack.push(stack[frame.base + i].clone()),
-                Op::Global(name) => {
+                Op::Global(site) => {
+                    let name = &site.name;
                     let namespace = &self.modules[frame.module];
                     let (module, original) = namespace.definition(frame.module, name);
                     let slot = self.modules[module]
                         .global_slots
                         .get(original)
                         .ok_or_else(|| pos.error(format!("unknown variable '{name}'")))?;
-                    stack.push(self.globals[module][*slot].read(*pos)?.clone());
+                    let binding = &self.globals[module][*slot];
+                    let value = binding.read(*pos)?;
+                    if binding.data_id.is_some() && binding.data_id != site.data_id {
+                        site.check(value, &self.modules[frame.source].source, *pos)?;
+                    }
+                    stack.push(value.clone());
                 }
                 Op::GlobalSlot(module, slot) => {
                     stack.push(self.globals[*module][*slot].read(*pos)?.clone());
@@ -1735,6 +1794,7 @@ impl<'vm> Runtime<'vm> {
                         *named,
                         *pos,
                         &self.modules[frame.source].source,
+                        undo,
                     )?;
                     stack.truncate(base);
                     stack.push(result);
@@ -1873,12 +1933,21 @@ impl<'vm> Runtime<'vm> {
                         }
                         let (module, original) = namespace.definition(frame.module, name);
                         if let Some(f) = self.modules[module].builtin(original) {
+                            // A fallible binding requires an import visible when
+                            // the source is checked, so it is always prelinked.
+                            // A later REPL import cannot authorize an old call.
+                            if f == Builtin::ReadText {
+                                return Err(pos.error(
+                                    "readText requires const value, err = readText(path, limit)",
+                                ));
+                            }
                             let base = stack.len() - site.argc;
                             let result = f.call(
                                 &stack[base..],
                                 site.named.is_some(),
                                 *pos,
                                 &self.modules[frame.source].source,
+                                undo,
                             )?;
                             stack.truncate(base);
                             stack.push(result);
@@ -2034,9 +2103,17 @@ impl Vm {
         let session_string = session_classes.is_some() && self.modules[SESSION].contains("String");
         let classes = match linked {
             Some(classes) => classes,
-            None => inheritance::link(&mut module, session_classes, session_string, |path| {
-                dependency_id(path).map(|id| &self.modules[id].classes)
-            })?,
+            None => {
+                let previous = module
+                    .path
+                    .is_none()
+                    .then_some(&self.modules[SESSION].loans.results);
+                crate::recover::checked_link(&mut module, previous, false, |module| {
+                    inheritance::link(module, session_classes, session_string, |path| {
+                        dependency_id(path).map(|id| &self.modules[id].classes)
+                    })
+                })?
+            }
         };
         let Module {
             path,
@@ -2218,6 +2295,7 @@ impl Vm {
             let slot = global_base + globals.len();
             namespace.global_slots.insert(name.clone(), slot);
             globals.push(Binding {
+                data_id: namespace.loans.results.data_id(&name),
                 name,
                 ty,
                 mutable,
@@ -2350,7 +2428,13 @@ impl Vm {
                     // Reads ran in source order. Pop the resulting values into
                     // their untyped global slots; the RHS itself is not a binding.
                     for binding in pattern.bindings.into_iter().rev() {
-                        init.emit(binding.pos, declare(binding.name, Type::Dynamic, mutable));
+                        // A discard has no global lifetime or REPL name.
+                        let op = if pattern.fallible && binding.name.starts_with("#discard") {
+                            Op::Discard
+                        } else {
+                            declare(binding.name, Type::Dynamic, mutable)
+                        };
+                        init.emit(binding.pos, op);
                     }
                 }
                 Statement::Evaluate(expr) if echo => {
@@ -2378,7 +2462,7 @@ impl Vm {
             // the original spelling of a global shadowed by a child parameter.
             if !lexical.is_empty() {
                 let binding = match op {
-                    Op::Global(name) => Some(name),
+                    Op::Global(site) => Some(&mut site.name),
                     Op::Call(site) => Some(&mut site.name),
                     _ => None,
                 };
@@ -2436,13 +2520,18 @@ impl Vm {
                 }
                 // A failed REPL line can keep a function but discard its new
                 // globals. Only link committed names or permanent file slots.
-                Op::Global(name) => {
+                Op::UncheckedResult(site) => site.warned.set(self.json),
+                Op::Global(site) => {
+                    let name = &site.name;
                     let (id, slot) = match visible_imports.get(name) {
                         Some((id, original)) => (*id, self.modules[*id].global_slots.get(original)),
                         None => (owner, stable_slots.get(name)),
                     };
                     if let Some(&slot) = slot {
                         *op = Op::GlobalSlot(id, slot);
+                    } else {
+                        site.data_id = namespace.loans.results.data_id(name);
+                        site.warned.set(self.json);
                     }
                 }
                 Op::SetGlobal(name) => {
@@ -2610,7 +2699,16 @@ impl Vm {
         // back its entire namespace; a plain submission keeps its functions
         // even if a later statement fails. Keep their summaries in lockstep.
         if result.is_ok() || !has_imports {
-            self.modules[SESSION].loans.extend(namespace.loans);
+            let scope = &mut self.modules[SESSION];
+            scope.loans.extend(namespace.loans);
+            if result.is_err() {
+                // Unexecuted declarations lost their slots. Keep the next
+                // pair ID unique for functions that survived this submission.
+                scope
+                    .loans
+                    .results
+                    .retain_bound(|n| scope.global_slots.contains_key(n));
+            }
         }
         result
     }

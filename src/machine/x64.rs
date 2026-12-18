@@ -20,6 +20,7 @@ mod kernel;
 mod layout;
 mod mailbox;
 mod object;
+mod read_text;
 mod resource;
 mod runtime;
 pub(super) use runtime::Runtime;
@@ -84,6 +85,7 @@ pub(super) struct Code {
     record_prints: Vec<usize>,
     box_kinds: Vec<Kind>,
     comparisons: Vec<usize>,
+    read_text_calls: Vec<usize>,
     stdout_writes: Vec<usize>,
     pool: text::Pool,
     array_literals: Vec<(usize, Vec<u32>)>,
@@ -1155,6 +1157,7 @@ impl Code {
             frames,
             program.initializers,
         )?;
+        c.emit_read_text(runtime)?;
         c.emit_heap()?;
         c.emit_workers(runtime)?;
         c.emit_display(program)?;

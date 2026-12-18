@@ -123,6 +123,7 @@ pub(crate) struct FileSource {
 
 struct Pending {
     module: Module,
+    recovery_syntax: bool,
     module_loans: bool,
     loan_functions: HashSet<Pos>,
     base: PathBuf,
@@ -132,6 +133,7 @@ struct Pending {
 impl Pending {
     fn new(program: Program, source: String, path: Option<PathBuf>, base: PathBuf) -> Self {
         Self {
+            recovery_syntax: program.recovery_syntax,
             module_loans: program.module_loans,
             loan_functions: program.loan_functions,
             module: Module {
@@ -322,6 +324,7 @@ impl ModuleGraph {
                     },
                 )
                 .map_err(|e| ModuleError::new(&finished.source, e))?;
+                finished.loans.results.syntax = pending.recovery_syntax;
                 if let Some(path) = &finished.path {
                     states.insert(path.clone(), State::Loaded(modules.len()));
                 }

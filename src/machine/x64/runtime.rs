@@ -3,6 +3,7 @@
 use super::{Op, Program};
 use crate::machine::ir::worker_builtin;
 use crate::module::{ModuleError, ModuleResult};
+use crate::stdlib::Builtin;
 
 pub(in crate::machine) struct Runtime {
     pub(super) windows: bool,
@@ -12,6 +13,7 @@ pub(in crate::machine) struct Runtime {
     pub write: bool,
     pub decimal: Option<&'static [u8]>,
     pub compare: Option<&'static [u8]>,
+    pub read_text: Option<&'static [u8]>,
     pub workers: Option<&'static [u8]>,
 }
 
@@ -39,6 +41,7 @@ impl Runtime {
             write: true,
             decimal: None,
             compare: None,
+            read_text: None,
             workers: None,
         };
         bundled::install(&mut runtime);
@@ -77,6 +80,14 @@ impl Runtime {
                     "threads"
                 } else if workers && self.workers.is_none() {
                     "worker runtime"
+                } else if self.read_text.is_none()
+                    && matches!(
+                        op,
+                        Op::Builtin(_, Builtin::ReadText, _)
+                            | Op::DeferBuiltin(_, Builtin::ReadText, _, _)
+                    )
+                {
+                    "readText runtime"
                 } else if !self.write && matches!(op, Op::Print(_) | Op::Defer { target: None, .. })
                 {
                     "output"
@@ -120,6 +131,11 @@ mod bundled {
     use crate::stdlib::compare::LIMIT;
     core::arch::global_asm!(include_str!("decimal.S"), options(raw));
     core::arch::global_asm!(
+        include_str!("read_text.S"),
+        max_limit = const crate::stdlib::fs::MAX_LIMIT,
+        max_path = const crate::stdlib::fs::MAX_PATH_BYTES,
+    );
+    core::arch::global_asm!(
         include_str!("compare.S"),
         limit = const LIMIT,
         shift = const 64 - (2 * LIMIT).ilog2(),
@@ -135,6 +151,7 @@ mod bundled {
         unsafe extern "C" {
             static jx_decimal: [u8; 1024];
             static jx_compare: [u8; 1024];
+            static jx_read_text: [u8; 1024];
             static jx_workers: [u8; 8192];
         }
         // SAFETY: the assembly files define immutable objects padded to these
@@ -144,6 +161,7 @@ mod bundled {
             runtime.decimal = Some(&jx_decimal);
             if !runtime.windows {
                 runtime.compare = Some(&jx_compare);
+                runtime.read_text = Some(&jx_read_text);
                 runtime.workers = Some(&jx_workers);
             }
         }

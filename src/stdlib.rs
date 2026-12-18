@@ -1,5 +1,6 @@
 //! Closed registry of standard modules. File paths cannot match these names.
 pub(crate) mod compare;
+pub(crate) mod fs;
 mod ops;
 #[cfg(test)]
 mod ops_tests;
@@ -12,10 +13,11 @@ mod waits;
 pub(crate) mod worker;
 
 use crate::lexer::{Pos, Result};
-use crate::value::{Type, Value};
+use crate::value::{ArrayConstraintUndo, Type, Value};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Builtin {
+    ReadText,
     DeepEqual,
     Min,
     Max,
@@ -67,6 +69,7 @@ pub(crate) enum Builtin {
 pub(crate) fn exports(module: &str) -> Option<&'static [Builtin]> {
     use Builtin::*;
     match module {
+        "std.fs" => Some(&[ReadText]),
         "std.compare" => Some(&[DeepEqual]),
         "std.math" => Some(&[Min, Max, IsEven, IsOdd]),
         "std.ascii" => Some(&[IsAscii, ToUpper, ToLower, CodeAt, FromCode]),
@@ -117,6 +120,7 @@ pub(crate) fn exports(module: &str) -> Option<&'static [Builtin]> {
 impl Builtin {
     pub(crate) fn name(self) -> &'static str {
         match self {
+            Self::ReadText => "readText",
             Self::DeepEqual => "deepEqual",
             Self::Min => "min",
             Self::Max => "max",
@@ -171,6 +175,7 @@ impl Builtin {
     pub(crate) fn signature(self) -> (&'static [Type], Type) {
         use Type::{Bool, I32, String};
         match self {
+            Self::ReadText => (&[String, I32], Type::Array(Box::new(String), 2)),
             // Dynamic here means either argument keeps its own type.
             Self::DeepEqual => (&[Type::Dynamic, Type::Dynamic], Bool),
             Self::Min | Self::Max => (&[I32, I32], I32),
@@ -230,6 +235,7 @@ impl Builtin {
 
     pub(crate) fn wrong_type(self, pos: Pos) -> crate::lexer::Error {
         let expected = match self {
+            Self::ReadText => "a string path and an i32 limit",
             Self::DeepEqual => "two values",
             Self::Min | Self::Max => "two numbers",
             Self::IsEven | Self::IsOdd | Self::FromCode => "an i32",
@@ -265,11 +271,27 @@ impl Builtin {
         pos.error(format!("{} expects {expected}", self.name()))
     }
 
-    pub(crate) fn call(self, args: &[Value], named: bool, pos: Pos, source: &str) -> Result<Value> {
+    pub(crate) fn call(
+        self,
+        args: &[Value],
+        named: bool,
+        pos: Pos,
+        source: &str,
+        undo: &ArrayConstraintUndo,
+    ) -> Result<Value> {
         use Value::{Bool, Int, Long, Number, Text};
         self.check(args.len(), named, pos)?;
         let error = |message| pos.error(message);
         Ok(match (self, args) {
+            (Self::ReadText, [Text(path), Int(limit)]) => {
+                let [text, error] = fs::read_text(path, *limit);
+                let data = if error.is_empty() {
+                    Text(text)
+                } else {
+                    Value::Undefined
+                };
+                undo.array(vec![data, Text(error)])
+            }
             (Self::DeepEqual, [a, b]) => {
                 Bool(compare::deep_equal(a.clone(), b.clone()).map_err(error)?)
             }
@@ -396,6 +418,7 @@ impl Builtin {
         let checked = |call: String| format!("{call}.unwrap_or_else(|e| fail({location}, e))");
         let text = |call| format!("Rc::<str>::from({})", checked(call));
         Ok(match self {
+            Self::ReadText => format!("Array::new(jx_fs::read_text(&({a}), {}))", b()),
             Self::DeepEqual => format!("deep_equal({a}, {}, {location})", b()),
             Self::Min => format!("jx_std::min({a}, {})", b()),
             Self::Max => format!("jx_std::max({a}, {})", b()),

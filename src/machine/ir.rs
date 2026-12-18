@@ -312,6 +312,7 @@ pub(super) fn supported_builtin(b: Builtin) -> bool {
     matches!(
         b,
         DeepEqual
+            | ReadText
             | Min
             | Max
             | IsEven

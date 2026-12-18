@@ -2,7 +2,9 @@
 
 [首页](../README.md) · [设计纲要](design.md) · [语言设计取舍](language-choices.md) · [当前版本手册](manual.md) · [需求来源：Issue #1](https://github.com/12Tall/JX/issues/1)
 
-**状态：v0.1.6 提供 C0、第一批纯 ASCII 字符串操作、受管缓冲区和结构化后台任务。v0.1.7 增加计划任务调度和跨任务区间借用。文件 I/O 等其余条目仍为规划。** 建议先让 JX 能写一个读文件、做计算、输出结果的命令行工具。数学库不必等网络栈，文件 I/O 也不必等通用 FFI。以下编号供跟踪，不代表版本、工期或已发布 API。
+**开发版已实现 C1 的限长 UTF-8 读取和可恢复错误。** [文件读取示例](../examples/read_text.jx)可直接运行。路径拼接、排他新建写入和标准错误输出仍在规划中。
+
+v0.1.6 提供 C0、第一批纯 ASCII 字符串操作、受管缓冲区和结构化后台任务。v0.1.7 增加计划任务调度和跨任务区间借用。下文按标准库内部编号跟踪，版本分工见[开发路线图](v0.3.0-plan.md)。
 
 参考附件：[统一标准库草案](https://github.com/user-attachments/files/36375520/Rust_Industrial_Standard_Library_Spec.md)（下称“标准库”）、[数学库草案](https://github.com/user-attachments/files/36375514/Rust_Industrial_Math_Library_Spec.md)（下称“数学库”）。采用两份草案的分层和验收思路；Rust 签名、依赖、平台矩阵和发行组合不直接照搬。
 
@@ -24,7 +26,9 @@ C0 是最小验证，不要求先建包管理器。C1 初期可由库内部管�
 
 C2 的互调测试按目标 ABI 分组。对照 C 调用方核对参数位置、返回值、对齐、调用后必须保留的寄存器及缓冲区释放责任。静态链接和动态链接分别标明支持范围。
 
-**已实现的导入方式**：使用具名导入，内置模块名以 `std.` 开头，各层用点分隔。目前开放 `std.math`、`std.ascii`、`std.compare`、`std.resource` 和 `std.task`；`std.fs`、`std.time` 等仍在规划。`./`、`../` 继续指向文件，`./std.math.jx` 不等于 `std.math`。
+具名导入的内置模块包括 `std.math`、`std.ascii`、`std.compare`、[`std.fs`](manual.md#stdfs-限长文本读取开发版)、`std.resource` 和 `std.task`。`std.time` 仍在规划。
+
+`./`、`../` 继续指向文件，`./std.math.jx` 与 `std.math` 分开解析。
 
 **已确认的共享模型**：只支持 `.jx` 源文件，静态与动态调用共用 `std.*` 入口、签名表和底层实现。`Math`、`JSON` 等接口按需纳入，不以补齐全部 JS API 为验收条件。按调用点判断：能证明类型与目标时直接调用，否则运行时检查并分派到同一套实现。
 

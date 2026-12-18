@@ -141,8 +141,10 @@ pub(crate) fn link_all(graph: &mut ModuleGraph) -> ModuleResult<Vec<Classes>> {
     let mut loaded = HashMap::new();
     let mut indexed = Vec::with_capacity(graph.modules.len());
     for module in &mut graph.modules {
-        let classes = link(module, None, false, |path| {
-            loaded.get(path).map(|&i| &indexed[i])
+        let classes = crate::recover::checked_link(module, None, true, |module| {
+            link(module, None, false, |path| {
+                loaded.get(path).map(|&i| &indexed[i])
+            })
         })?;
         if let Some(path) = &module.path {
             loaded.insert(path.clone(), indexed.len());
