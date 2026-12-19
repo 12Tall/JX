@@ -175,7 +175,7 @@ fn shared_initializers_run_only_in_the_generated_program() {
         &p,
         &format!(
             "{MIX}\n#include <unistd.h>\n__attribute__((constructor)) static void init(void) {{\n\
-             (void)write(1, \"loaded\\n\", 7);\n}}"
+             if (write(1, \"loaded\\n\", 7) != 7) _exit(1);\n}}"
         ),
     );
     p.write(
