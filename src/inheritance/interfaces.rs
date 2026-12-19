@@ -174,7 +174,7 @@ impl Contracts {
         let params = &mut args[1..];
         let mut empty = false;
         crate::syntax::visit_returns(body, &mut |expr| {
-            empty |= matches!(expr.kind, Expression::Literal(Value::Undefined))
+            empty |= matches!(expr.kind, Expression::Literal(Value::Null))
         });
         if params.len() != sig.params.len()
             || Param::required_count(params) != sig.required

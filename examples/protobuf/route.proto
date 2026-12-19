@@ -1,0 +1,9 @@
+syntax = "proto3";
+package example;
+
+message Route {
+  int64 id = 1;
+  string name = 2;
+  repeated sint32 stops = 3;
+  bytes marker = 4;
+}

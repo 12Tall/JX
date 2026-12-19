@@ -7,4 +7,4 @@ route.stops.push(Stop { name: "大阪", minutes: 30 })
 print(JSON.stringify(route))
 
 const info = JSON.parse('{"platform-name":"南口","delay":null}')
-print(info["platform-name"], info.delay == null, info.note == undefined)
+print(info["platform-name"], info.delay == null, !JSON.has(info, "note"))

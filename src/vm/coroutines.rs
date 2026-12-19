@@ -1,11 +1,13 @@
 //! Opt-in, single-threaded VM task group. A suspension moves the entire
 //! continuation back to the FIFO; no Rust stack, worker or borrowed pointer
 //! is captured. Each task keeps its own value stack and pending cleanups.
+mod events;
 mod isolated;
 #[cfg(all(test, target_os = "linux"))]
 mod probes;
 use super::*;
 use crate::module::FileSource;
+use events::{Events, Operation};
 use std::collections::VecDeque;
 
 pub(super) struct Frames<'a> {
@@ -35,6 +37,13 @@ impl<'a> Frames<'a> {
 pub(super) enum Request {
     Yield,
     Wait(usize),
+    Event(Operation, u32),
+}
+impl Request {
+    pub(super) fn network(job: crate::stdlib::net::Transfer) -> Self {
+        let ms = job.ms;
+        Self::Event(Operation::Network(job), ms)
+    }
 }
 pub(super) struct Pause<'a> {
     pub frames: Frames<'a>,
@@ -48,10 +57,13 @@ pub(super) fn request(
     pos: Pos,
 ) -> Result<Option<Request>> {
     let name = site.name.as_str();
-    if !matches!(name, "yieldNow" | "awaitTask" | "cancelTasks") {
-        return Ok(None);
-    }
-    if site.named.is_some() || site.argc != usize::from(name == "awaitTask") {
+    let arity = match name {
+        "yieldNow" | "cancelTasks" => 0,
+        "awaitTask" | "sleepMs" | "awaitStdinByte" => 1,
+        "awaitStdoutByte" => 2,
+        _ => return Ok(None),
+    };
+    if site.named.is_some() || site.argc != arity {
         return Err(pos.error(format!("invalid arguments to {name}")));
     }
     let request = match name {
@@ -61,6 +73,23 @@ pub(super) fn request(
                 return Err(pos.error("awaitTask requires an i32 index"));
             };
             Request::Wait(usize::try_from(index).map_err(|_| pos.error("invalid coroutine index"))?)
+        }
+        "sleepMs" | "awaitStdinByte" | "awaitStdoutByte" => {
+            let Some(Value::Int(ms @ 0..)) = stack.pop() else {
+                return Err(pos.error(format!("{name} requires a nonnegative i32 duration")));
+            };
+            let op = match name {
+                "sleepMs" => Operation::Sleep,
+                "awaitStdinByte" => Operation::Read,
+                _ => {
+                    let Some(Value::Int(byte @ 0..=255)) = stack.pop() else {
+                        return Err(pos.error("awaitStdoutByte requires an i32 byte in 0..255"));
+                    };
+                    Operation::Write(byte as u8)
+                }
+            };
+            // The event loop supplies the result when it queues this task.
+            return Ok(Some(Request::Event(op, ms as u32)));
         }
         _ => return Err(pos.error("coroutine group cancelled")),
     };
@@ -110,7 +139,12 @@ fn schedule(
     let mut waiters = vec![Vec::<usize>::new(); tasks.len()];
     let mut waiting = vec![None; tasks.len()];
     let mut run = || -> Result<()> {
-        while let Some(id) = ready.pop_front() {
+        let mut events = Events::default();
+        loop {
+            events.drive(&mut tasks, &mut ready, undo)?;
+            let Some(id) = ready.pop_front() else {
+                break;
+            };
             let task = &mut tasks[id];
             let frames = task.frames.take().expect("one ready entry per task");
             let mut active = frames.frame.source;
@@ -131,6 +165,7 @@ fn schedule(
                     task.frames = Some(frames);
                     match request {
                         Request::Yield => ready.push_back(id),
+                        Request::Event(op, ms) => events.register(id, pos, op, ms),
                         Request::Wait(target) => {
                             check_wait(id, target, &waiting, pos)?;
                             if tasks[target].frames.is_none() {
@@ -159,7 +194,7 @@ fn schedule(
 }
 
 fn entry_calls(graph: &ModuleGraph, names: &[String]) -> ModuleResult<Vec<Code>> {
-    let entry = &graph.modules[0];
+    let entry = graph.modules.last().expect("entry module");
     let error = |message: &str| ModuleError::at_start(&entry.source, message);
     if !(1..=1024).contains(&names.len()) {
         return Err(error("expected 1 to 1024 coroutine entry names"));
@@ -188,13 +223,14 @@ fn entry_calls(graph: &ModuleGraph, names: &[String]) -> ModuleResult<Vec<Code>>
 
 impl Vm {
     pub fn run_coroutines(path: &Path, names: &[String], out: &mut impl Write) -> ModuleResult<()> {
-        let graph = FileSource::open(path)?.coroutine_graph()?;
+        let graph = FileSource::open(path)?.task_graph(true)?;
         let entries = entry_calls(&graph, names)?;
         let mut vm = Self::default();
         vm.execute_graph(graph, false, out)?;
         let module = vm.modules.len() - 1;
         let mut undo = ArrayConstraintUndo::new(vm.next_run);
         let mut runtime = Runtime {
+            running_tasks: true,
             modules: &vm.modules,
             methods: &vm.methods,
             globals: &mut vm.globals,

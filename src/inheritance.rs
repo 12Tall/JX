@@ -395,7 +395,7 @@ fn link_class(
         let mut unit = !known(result);
         let mut empty_return = false;
         crate::syntax::visit_returns(method_body, &mut |e| {
-            let empty = matches!(e.kind, Expression::Literal(Value::Undefined));
+            let empty = matches!(e.kind, Expression::Literal(Value::Null));
             unit &= empty;
             empty_return |= empty;
         });

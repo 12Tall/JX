@@ -1,0 +1,41 @@
+// jx run examples/network.jx --coroutines server client compute
+import { tcpListen, tcpConnect, tcpAccept, tcpSend, tcpReceive,
+         tcpShutdownWrite, localPort, closeSocket } from "std.net"
+
+const loopback = "127.0.0.1"
+const listener = tcpListen(loopback, 0)
+const port = localPort(listener)
+
+fn server() {
+    defer closeSocket(listener)
+    const socket = tcpAccept(listener, 3000)
+    if socket == null { cancelTasks() }
+    defer closeSocket(socket)
+    let sum = 0
+    while true {
+        const part = tcpReceive(socket, 1, 3000)
+        if part == null { cancelTasks() }
+        if part.length == 0 { break }
+        sum += part[0]
+    }
+    print(sum)
+    return 0
+}
+
+fn client() {
+    const socket = tcpConnect(loopback, port, 3000)
+    if socket == null { cancelTasks() }
+    defer closeSocket(socket)
+    for byte in [40, 2] {
+        if tcpSend(socket, [byte], 3000) != 1 { cancelTasks() }
+    }
+    tcpShutdownWrite(socket)
+    return 0
+}
+
+fn compute() {
+    print("computing")
+    awaitTask(0)
+    print("done")
+    return 0
+}

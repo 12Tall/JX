@@ -58,7 +58,7 @@ CASES = [
          ("unicode", "templates", "String", "indexOf", "slice", "indexing", "fixed-arrays",
           "array-destructuring"), aot=True),
     Case("测站统计 · 20,000 条", "bench/telemetry.jx", "北站 true 17142 2858 7913.125 true 19998\n",
-         ("dynamic-objects", "object-destructuring", "aliases", "identity", "undefined", "f64",
+         ("dynamic-objects", "object-destructuring", "aliases", "identity", "null", "f64",
           "division", "defaults")),
     Case("二维滤波 · 24×24×12 轮", "bench/stencil.jx", "651041 117 128 119 0\n",
          ("expression-functions", "bare-conditions", "nested-arrays", "dynamic-arrays", "push",

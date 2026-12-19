@@ -11,7 +11,9 @@ JX 是一门独立的编程语言，面向系统工具、并发服务和计算�
 
 > **MVP · Linux x86-64**：当前源码只接受 `.jx` 源文件，可用交互式 REPL，并把静态子集编译为独立的 Linux 可执行文件。完整兼容 ECMAScript 或 Node.js 不是设计目标。
 
-**开发版**　[泛型栈示例](examples/generic_stack.jx)用同一份类定义存放页码和编辑记录。可从 `Stack([3, 7])` 推断元素类型，空栈写作 `Stack<i32>([])`。详见[泛型类](docs/manual.md#泛型类开发版)。
+**[v0.4.0](https://github.com/12Tall/JX/releases/tag/v0.4.0)**　安装包新增 [jx-lsp](docs/manual.md#jx-lsp)，支持补全、高亮、悬浮文档、跳转定义、查找引用和重命名。
+
+[泛型栈示例](examples/generic_stack.jx)用同一份类定义存放页码和编辑记录。可从 `Stack([3, 7])` 推断元素类型，空栈写作 `Stack<i32>([])`。详见[泛型类](docs/manual.md#泛型类开发版)。
 
 [账户示例](examples/closures.jx)用两个闭包分别存款和取款，同一个账户共享余额。可把闭包或具名函数交给同一个回调参数。详见[函数值与闭包](docs/manual.md#函数值与闭包开发版)。
 
@@ -19,9 +21,21 @@ JX 是一门独立的编程语言，面向系统工具、并发服务和计算�
 
 `Map` 和 `Set` 现在使用哈希索引，也可导入为 `HashMap` 和 `HashSet`。[路线示例](examples/vector.jx)展示了 `Vector<T>` 的容量预留、按位置插入和删除。
 
-VM 和 REPL 内置 `JSON.parse` 和 `JSON.stringify`。[线路示例](examples/json.jx)把 JSON 读入含结构体数组的记录，添加站点后再输出。详见 [JSON 手册](docs/manual.md#json开发版)。
+v0.4.0 可从 `.proto` 导入消息并生成编解码函数。运行 `jx run examples/protobuf/main.jx` 查看[线路示例](examples/protobuf/main.jx)。支持范围和新旧定义检查见 [Protobuf 手册](docs/manual.md#protobuf开发版)。
+
+v0.4.0 已移除 `undefined`。函数自然结束、空返回和读取动态对象缺失属性都得到 `null`。用 `JSON.has(obj, key)` 判断键是否存在。
+
+VM 和 REPL 内置 `JSON.parse`、`JSON.has` 和 `JSON.stringify`。[线路示例](examples/json.jx)把 JSON 读入含结构体数组的记录，添加站点后再输出。详见 [JSON 手册](docs/manual.md#json开发版)。
 
 Linux x86-64 的[固定签名 C ABI 验证](docs/linux-c-abi.md)用同一份 C 测试库对照 VM 和两个编译后端。[通道报告](tools/linux_abi/report.jx)串联 JSON、闭包、集合和 C 调用。仅在构建时显式启用。
+
+验证版的自研后端可从 `.o`、`.a` 静态链接这两个函数，也能在启动时加载指定的 `.so`。示例和依赖见[静态和动态链接](docs/linux-c-abi.md#05-f1-静态和动态链接)。
+
+v0.4.0 可将同一个[采样程序](examples/cross_target.jx)交叉编译到 Linux AArch64 和 Windows x64。支持一维整数与布尔数组、具名对象和整数数学函数。详见[使用范围和容量](docs/manual.md#两个交叉目标共用的数组和对象开发版)。
+
+v0.4.0 单线程 VM 协程支持[定时等待与非阻塞字节流](docs/manual.md#定时等待与非阻塞字节流开发版)。在 Linux x86-64 上运行 `printf A | jx run examples/async_bytes.jx --coroutines reader compute`，查看等待输入时计算任务如何继续执行。
+
+v0.4.0 [`std.net`](docs/network.md) 支持 TCP、UDP、地址解析和明文 HTTP/1.1、WebSocket 客户端。运行 `jx run examples/network.jx --coroutines server client compute` 即可在本机验证 TCP 回环。
 
 **[v0.3.0](https://github.com/12Tall/JX/releases/tag/v0.3.0)**　新增同步文件操作、命令行参数、文本与字节处理、基础数学和无符号范围检查。可用 JX 编写的[源码统计工具](docs/file-tools.md#03-e1-源码统计工具)验证从读取到生成报告的完整流程。
 
@@ -89,6 +103,14 @@ curl -fsSL https://raw.githubusercontent.com/12Tall/JX/master/install.sh | bash
 curl -fsSL https://raw.githubusercontent.com/12Tall/JX/master/install.sh | bash -s -- --dir ~/.local/bin
 curl -fsSL https://raw.githubusercontent.com/12Tall/JX/master/install.sh | bash -s -- --version v0.1.1
 ```
+
+### 编辑器支持
+
+新版 Linux x86-64 安装包同时提供 `jx` 和 `jx-lsp`。后者是指向 `jx` 的相对链接，随主程序一起更新。安装脚本不会修改编辑器配置。
+
+为 `.jx` 文件设置语言 ID `jx`，将 LSP 启动命令设为 `jx-lsp --stdio`。只复制了主程序时可用 `jx lsp --stdio`。用 `jx-lsp --version` 检查安装。
+
+支持未保存文件诊断、名称和对象成员补全、语义高亮、文档符号、悬浮文档、跳转定义、查找引用、重命名和格式化。参见[编辑器设置和 Neovim 示例](docs/manual.md#jx-lsp)。
 
 ### 从源码构建
 
@@ -366,6 +388,16 @@ parallel {
 
 [`std.math` 示例](examples/math.jx)用平方根和范围限制计算摇杆力度。运行 `jx examples/math.jx` 可看到 `62.5` 按半值取偶规则舍入为 `62`。
 
+运行 [`jx examples/elementary.jx`](examples/elementary.jx) 可计算方向角，并用 `log1p` 和 `expm1` 保留微小变化。详见[三角、指数与对数](docs/elementary.md)。
+
+开发版 VM 的 [`std.numeric`](docs/numeric.md) 支持统计、矩阵、频谱和采样计算。运行 [`jx run examples/numeric.jx`](examples/numeric.jx) 查看示例。
+
+运行 [`jx run examples/tui.jx`](examples/tui.jx) 打开[终端仪表盘](docs/tui.md)。按 `b` 切换折线与柱状图，用方向键或鼠标拖动旋转三维线框，按 `q` 退出。重定向时只输出一帧纯文本。
+
+开发版 VM 可以[离线读取模拟寄存器](examples/registers.jx)。运行 `jx run examples/registers.jx` 查看 Modbus/TCP 读数和 JSON 日志，无需接线或联网。
+
+[`examples/industrial.jx`](examples/industrial.jx) 还会生成 SQLite 快照、压缩并核对摘要。这三步需要[系统 Python 及相关模块](docs/industrial.md)。
+
 ```typescript
 import { min, max, isEven, isOdd } from "std.math"
 import { isAscii, toUpper, toLower, codeAt, fromCode } from "std.ascii"
@@ -380,7 +412,23 @@ print(codeAt("JX", 0), fromCode(88)) // 74 X
 
 [文本与字节示例](examples/text_bytes.jx)用 `std.string` 查找、分割和替换文本，用 `std.bytes` 校验 UTF-8 并转换 32 位整数的字节序。
 
+开发版 VM 支持 [`std.regex`](docs/regex.md)。运行 [`jx run examples/regex.jx`](examples/regex.jx) 可从中文和表情混排的文本中提取车票编号，再用捕获组改写编号。
+
 运行 `jx run examples/file_lines.jx -- input.jx report.txt` 可[统计行数](docs/file-tools.md)。示例最多读取 26 字节，已有报告不会被覆盖。
+
+开发版可运行 `jx run compiler/main.jx -- examples/scalar.jx`，用 [JX 编写的前端](docs/frontend.md)解析文件、构建语法树并报告首错。
+
+[自举编译器](docs/selfhost.md)已在 Linux x86-64 上连续三代生成相同的原生 ELF。使用现有 `jx` 和 Python 即可离线复验。
+
+```sh
+work=$(mktemp -d)
+python3 -B tools/selfhost.py --seed "$(command -v jx)" --out "$work/boot" --native-only
+cmp "$work/boot/native1" "$work/boot/native3"
+```
+
+需要支持本仓库开发版语法和标准库的种子 `jx`。自举编译器也能生成 JXB1 字节码。它仍只支持 JX 子集，默认 `jx build` 继续使用生产后端。
+
+运行 `jx run compiler/fmt.jx -- examples/scalar.jx` 可预览 [JX 格式化工具](docs/jx-formatter.md)的输出。支持检查、另存和核对原文后写回。
 
 运行 `jx run examples/lexer.jx` 可查看[用 JX 编写的词法分析器](docs/lexer-bootstrap.md)如何扫描两行中文源码，列出 8 个词法单元的位置，并定位另一个输入中的错误。
 
@@ -506,18 +554,20 @@ print(`坐标：${x}, ${height}`); // 坐标：7, 7
 
 - **语法**：UTF-8 源码、中文标识符、`let` / `const`、赋值、算术及其复合赋值、比较、`==` / `!=`、三元表达式、`print` 和 `console.log`。
 - **位运算**：`i32` 支持 `&`、`|`、`^`、`~`、`<<`、`>>`、`>>>` 及相应复合赋值。移位次数限 0 到 31。可写 `0b1010`、`0o755`、`0xFF_FF` 和 `1_000_000`。见[标志位示例](examples/flags.jx)。
-- **控制流**：顶层声明函数，支持多语句函数体、局部变量、块级作用域、`if` / `else`、`switch` / `case`、`while`、`do…while`、`for`、`break`、`continue` 和提前返回。返回表达式须与 `return` 同行。未标注返回类型的函数可用 `return;` 或自然结束，结果为 `undefined`。标注返回类型时必须保证所有路径返回值，`while` 和 `for` 按可能执行零次处理，`do…while` 至少执行一次。
+- **控制流**：顶层声明函数，支持多语句函数体、局部变量、块级作用域、`if` / `else`、`switch` / `case`、`while`、`do…while`、`for`、`break`、`continue` 和提前返回。返回表达式须与 `return` 同行。未标注返回类型的函数可用 `return;` 或自然结束，结果为 `null`。标注返回类型时必须保证所有路径返回值，`while` 和 `for` 按可能执行零次处理，`do…while` 至少执行一次。
 - **数组与字符串**：支持定长数组 `[T; N]` 与动态数组 `T[]`（`.push(x)`、`.pop()`）、索引读写、复合赋值、`arr.length`。VM / AOT 使用共享引用语义，`const` 限制绑定重赋值而非元素修改；复合索引赋值的目标和下标只求值一次，越界报 `index out of bounds`。VM 拒绝产生循环引用的写入，共享数组持久保存元素类型与定长/动态约束（类型边界先完整验证再提交），接受有限整数浮点索引（含 `-0`），`.length` 与 `indexOf` 返回 `i32`。字符串支持 Unicode 标量值 `.length`、`s[i]`、`s.slice(start, end)`、`s.indexOf(sub)` 及严格 AOT `Rc<str>` 拼接与内容比较。解析类型/后缀链受 64 层深度保护，深层无环数组迭代格式化和释放。
 - **文件与 REPL**：使用自研栈式字节码 VM。不再加载 `.js`。`.jx`、REPL 和 `-e` 的十进制整数字面量限于 `i32`，整数运算检查溢出。支持 `i32` / `int32`、`f64` / `float64`、`bool`、`string` 的运行时边界检查。
 - **调用**：VM 在没有待执行清理时复用返回类型相同的尾调用帧，普通调用深度上限为 1024。示例见 [相互尾递归](examples/tail.jx)。
 - **默认构建**　`jx build` 与 `jx build --backend=jx` 使用同一个自研后端。Linux x86-64 产物直接调用内核接口。无法编译时直接报错，不会自动改用 Rust 或 VM。
 - **Rust 参考后端**　`--backend=rust` 调用 `rustc` 链接静态 musl。只写 `--aot=strict` 也会选择 Rust。两者同时出现时，以显式后端为准。
 - **目标选择** 运行 `jx build examples/scalar.jx --backend=jx --target=x86_64-linux -o scalar` 可显式选择 Linux x86-64。省略 `--target` 时目标相同。换用 `--target=aarch64-linux` 可从本机生成实验性 Linux AArch64 标量程序。见[使用示例](docs/manual.md#交叉生成-linux-aarch64-elf实验)。另可用 `--target=aarch64-none-virt` 构建[裸机样例](examples/virt.jx)，按[全系统模拟步骤](docs/manual.md#qemu-virt-裸机启动实验)从复位入口运行。
-- **Windows x64 实验目标** 在 Linux x86-64 上运行 `jx build examples/answer.jx --backend=jx --target=x86_64-windows -o answer.exe` 可生成 [PE32+ 控制台程序](docs/manual.md#交叉生成-windows-x64-pe实验)。已通过 Wine 与原生 Windows Server 2025 测试。
+- **Windows x64 实验目标** 在 Linux x86-64 上运行 `jx build examples/answer.jx --backend=jx --target=x86_64-windows -o answer.exe` 可生成 [PE32+ 控制台程序](docs/manual.md#交叉生成-windows-x64-pe实验)。原有用例已通过 Wine 与原生 Windows Server 2025 测试。05-T1 新增用例目前只在 Wine 上运行过。
 - **输出保护**　`-o` 必填，不覆盖已有文件。重复构建时请指定一个新路径。两种后端的产物运行时均不需要 `rustc`、JX 或源文件。
 - **运行时依赖**见[宿主和生成程序的依赖清单](docs/native-backend-plan.md#linux-x86-64-依赖核对开发版)。可在 Linux x86-64 上用 `tools/runtime_probe.py` 核对内存、文件、时钟和线程调用。
 
 运行 `cargo test --locked --offline` 可验证 CLI、异常输入、尾调用和 VM / 原生输出一致性。当前版本用于本机可信输入，没有不可信代码隔离能力。
+
+完整测试中的[工业快照用例](docs/industrial.md)需要 `/usr/bin/python3` 3.11+、hashlib、zlib 和支持序列化的 sqlite3。
 
 ## 与 Node.js 和 C 比较示例性能
 
@@ -613,7 +663,7 @@ Release 页面提供 Linux x86-64 musl 程序、`.tar.gz` 和 `SHA256SUMS`。 [�
 
 报告记录程序 SHA256、CPU、工具链与原始样本。基准失败或超时不影响发布，可单独重试。不会改写发布正文、校验表或已有附件。
 
-发布说明按标签提交的[公开验收清单](docs/roadmap.toml)和本次 [CLI 测试](tests/cli.rs)生成。每个键对应一个测试名，通过才计入进度。正文按阶段汇总通过数，不逐条展开已通过的用例。第一个未完成阶段的剩余项自动列为下一阶段计划。新目标只需加入清单，无需手改历史 Release。
+发布说明包含[本版变化](docs/releases/v0.4.0.md)。验收进度按标签提交的[公开验收清单](docs/roadmap.toml)和本次 [CLI 测试](tests/cli.rs)生成。每个键对应一个测试名，通过才计入进度。正文按阶段汇总通过数，不逐条展开已通过的用例。第一个未完成阶段的剩余项自动列为下一阶段计划。新目标只需加入清单，无需手改历史 Release。
 
 ## 后续设计方向
 

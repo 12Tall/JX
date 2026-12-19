@@ -21,17 +21,11 @@ impl MemoryMap {
         end: 1 << 47,
     };
 
-    pub fn image(self, code: &[u8], data_bytes: usize) -> Result<Vec<u8>, String> {
-        let (machine, page) = match self.machine {
-            Machine::X86_64 => (62, 4096),
-            Machine::Aarch64 => (183, 65536),
-        };
-        if code.is_empty() || code.len() >= i32::MAX as usize {
-            return Err("JX backend: invalid image size".into());
-        }
-        let headers = 2 + u8::from(data_bytes != 0);
-        let start = 64 + usize::from(headers) * 56;
-        let size = (start + code.len()) as u64;
+    pub(super) fn code_offset(data_bytes: usize) -> usize {
+        64 + (2 + usize::from(data_bytes != 0)) * 56
+    }
+
+    pub(super) fn validate(self, size: u64, data_bytes: usize, page: u64) -> Result<(), String> {
         if self.text == 0
             || !self.text.is_multiple_of(page)
             || !self.data.is_multiple_of(page)
@@ -47,6 +41,21 @@ impl MemoryMap {
         {
             return Err("JX backend: invalid or overlapping ELF memory regions".into());
         }
+        Ok(())
+    }
+
+    pub fn image(self, code: &[u8], data_bytes: usize) -> Result<Vec<u8>, String> {
+        let (machine, page) = match self.machine {
+            Machine::X86_64 => (62, 4096),
+            Machine::Aarch64 => (183, 65536),
+        };
+        if code.is_empty() || code.len() >= i32::MAX as usize {
+            return Err("JX backend: invalid image size".into());
+        }
+        let headers = 2 + u8::from(data_bytes != 0);
+        let start = Self::code_offset(data_bytes);
+        let size = (start + code.len()) as u64;
+        self.validate(size, data_bytes, page)?;
         let mut image = Vec::with_capacity(size as usize);
         image.extend_from_slice(b"\x7fELF\x02\x01\x01\0\0\0\0\0\0\0\0\0");
         // ET_EXEC, e_machine, version, entry, program headers, no section table.

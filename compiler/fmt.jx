@@ -1,0 +1,111 @@
+// Preview to stdout by default. Formatting never loads the input's imports.
+import { argCount, arg, setExitCode } from "std.process"
+import { readText, writeTextNew, replaceTextIfUnchanged } from "std.fs"
+import { writeStdout, writeStderr } from "std.io"
+import { split, replaceAll } from "std.string"
+import { utf8Length } from "std.unicode"
+import { lineBreak } from "./lexer"
+import { format } from "./formatter"
+
+fn usage(): string => "usage: jx run compiler/fmt.jx -- FILE.jx [--fix] [--migrate] [--check | --out NEW.jx | --write]\n"
+
+fn fail(message: string, code: i32 = 1): i32 {
+    const _, _ = writeStderr(message + "\n")
+    return code
+}
+
+fn output(text: string): i32 {
+    const _, err = writeStdout(text)
+    if err != null { return fail("stdout: " + err) }
+    return 0
+}
+
+fn sourcePath(path: string): bool {
+    const n = path.length
+    if n < 4 { return false }
+    if path[n - 4] == "/" { return false }
+    return path.slice(n - 3, n) == ".jx"
+}
+
+fn label(path: string): string {
+    const rows = replaceAll(replaceAll(path, "\r", "\\r"), "\n", "\\n")
+    return replaceAll(replaceAll(rows, " ", "\\u2028"), " ", "\\u2029")
+}
+
+fn firstChange(source: string, text: string): string {
+    const chars = split(source, "")
+    const changed = split(text, "")
+    let row = 1
+    let col = 1
+    for ch, j in chars {
+        if j == changed.length { break }
+        if ch != changed[j] { break }
+        col++
+        if ch == "\r" ? j + 1 < chars.length : false {
+            if chars[j + 1] == "\n" { continue }
+        }
+        if lineBreak(ch) { row++; col = 1 }
+    }
+    return `${row}:${col}`
+}
+
+fn main(): i32 {
+    let mode = ""
+    let path = ""
+    let dest = ""
+    let fix = false
+    let migrate = false
+    let index = 0
+    while index < argCount() {
+        const value, err = arg(index)
+        if err != null { return fail("argument: " + err, 2) }
+        index++
+        if value == "--help" { return output(usage()) }
+        if value == "--fix" { fix = true; continue }
+        if value == "--migrate" { migrate = true; continue }
+        if value == "--out" ? true : value == "--write" ? true : value == "--check" {
+            if mode != "" { return fail("choose only one output mode", 2) }
+            mode = value
+            if mode == "--out" {
+                const file, missing = arg(index)
+                if missing != null { return fail("--out requires a new .jx file", 2) }
+                if !sourcePath(file) { return fail("--out requires a new .jx file", 2) }
+                dest = file
+                index++
+            }
+        } else {
+            if value.indexOf("-") == 0 { return fail("unsupported option " + label(value), 2) }
+            if path != "" { return fail("expected one input file", 2) }
+            if !sourcePath(value) { return fail("expected a .jx file", 2) }
+            path = value
+        }
+    }
+    if path == "" { return fail(usage(), 2) }
+    const name = label(path)
+    const source, readErr = readText(path, 1048576)
+    if readErr != null { return fail(name + ": " + readErr) }
+    const plan = format(source, fix, migrate)
+    if plan.message != "" {
+        if plan.line == 0 { return fail(name + ": " + plan.message) }
+        return fail(`${name}:${plan.line}:${plan.col}: ${plan.message}`)
+    }
+
+    // Never publish a result that the next invocation cannot read.
+    if utf8Length(plan.text) > 1048576 { return fail(name + ": formatted output too large") }
+    if mode == "" { return output(plan.text) }
+    if mode == "--check" {
+        if source == plan.text { return 0 }
+        return fail(name + ":" + firstChange(source, plan.text) + ": needs formatting")
+    }
+    if mode == "--out" {
+        const _, createErr = writeTextNew(dest, plan.text)
+        if createErr != null { return fail(label(dest) + ": " + createErr) }
+        return output(label(dest) + ": created\n")
+    }
+    if source == plan.text { return output(name + ": no changes\n") }
+    const _, saveErr = replaceTextIfUnchanged(path, source, plan.text)
+    if saveErr != null { return fail(name + ": " + saveErr) }
+    return output(name + ": written\n")
+}
+
+setExitCode(main())

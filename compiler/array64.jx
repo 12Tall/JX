@@ -1,0 +1,101 @@
+// Native arrays use a stable 16-byte descriptor: u32 length, u32 capacity,
+// and a pointer to tagged words. Growth moves the words, never the descriptor.
+import { Image } from "./elf"
+import { failure } from "./print64"
+
+// Low addresses fit the payload. Linux MAP_32BIT | PRIVATE | ANONYMOUS.
+// r13 advances inside this process-lifetime arena, rbx holds its exclusive
+// end. Computed strings and arrays share this allocation cursor.
+export fn arena(a: Image, files: bool) {
+    // Source tools retain parser trees and output buffers together.
+    const size = files ? 268435456 : 16777216
+    a.bytes("b80900000031ffbe"); a.word(size)
+    a.bytes("ba03000000")
+    a.bytes("41ba6200000049c7c0ffffffff4531c90f054885c0")
+    a.rel("0f88", "!memory")
+    a.bytes("4989c5488d98"); a.word(size)
+    a.bytes("4531d2") // r10d tracks print nesting
+}
+
+fn punctuation(a: Image, text: string) {
+    a.rel("8d05", a.stringLabel(text))
+    a.bytes("bf01000000")
+    a.rel("e8", "!text")
+}
+
+fn display(a: Image) {
+    a.label("!printArray")
+    a.bytes("41ffc24183fa40")
+    a.rel("0f87", "!nesting")
+    // Save end and cursor on the stack so nested calls may use scratch regs.
+    a.bytes("89c78b0f488b7708488d3cce5756")
+    punctuation(a, "[")
+    a.rel("e9", "!testItem")
+    a.label("!separator")
+    punctuation(a, ", ")
+    a.label("!testItem")
+    a.bytes("488b3424483b742408")
+    a.rel("0f84", "!endArray")
+    a.bytes("488b064883042408")
+    a.rel("e8", "!print")
+    a.bytes("488b3424483b742408")
+    a.rel("0f85", "!separator")
+    a.label("!endArray")
+    punctuation(a, "]")
+    a.bytes("4883c41041ffcac3")
+}
+
+export fn arrayHelpers(a: Image) {
+    failure(a, "!index", "index out of bounds")
+    failure(a, "!empty", "pop from empty array")
+    failure(a, "!nesting", "display depth limit")
+    display(a)
+
+    // ecx = count. Return tagged descriptor in rax, data in rdx.
+    // Leave rcx and rsi intact for a snapshot copy.
+    a.label("!allocate")
+    a.bytes("4489ef498d55104c8d2cca4939dd")
+    a.rel("0f87", "!memory")
+    a.bytes("890f894f044889570889f8480fbae822c3")
+
+    a.label("!snapshot")
+    a.bytes("89c08b08488b7008")
+    a.rel("e8", "!allocate")
+    a.bytes("4889d7f348a5c3") // mov rdi,rdx; rep movsq; ret
+
+    // rax holds the descriptor. r8 holds the already evaluated operand.
+    a.label("!push")
+    a.bytes("89c78b173b5704") // edx = length; compare with capacity
+    a.rel("0f82", "!append")
+    a.bytes("8d4c1204894f044d89e9") // capacity = length * 2 + 4
+    a.bytes("4d8d6ccd004939dd")
+    a.rel("0f87", "!memory")
+    a.bytes("488b77084c894f084c89cf89d1f348a589c7") // copy old words
+    a.label("!append")
+    a.bytes("488b77084c8904d68d42018907c3") // store r8; return ++length
+
+    a.label("!pop")
+    a.bytes("89c78b1785d2")
+    a.rel("0f84", "!empty")
+    a.bytes("ffca8917488b7708488b04d6c3")
+
+    // rdi = descriptor, rcx = i32 index. Unsigned check rejects negatives.
+    a.label("!address")
+    a.bytes("3b0f")
+    a.rel("0f83", "!index")
+    a.bytes("488b7708488d04cec3")
+}
+
+export fn arrayLiteral(a: Image, count: i32) {
+    a.bytes("b9")
+    a.word(count)
+    a.rel("e8", "!allocate")
+    if count > 0 {
+        a.bytes("488d3cca") // start one word past the last element
+        const fill = "!fill" + String(a.offset())
+        a.label(fill)
+        a.bytes("4883ef088f07ffc9") // sub rdi,8; pop [rdi]; dec ecx
+        a.rel("0f85", fill)
+    }
+    a.bytes("50")
+}

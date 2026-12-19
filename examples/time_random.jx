@@ -1,0 +1,8 @@
+import {formatUtc, unixMillis, monotonicNanos} from "std.time"
+import {RandomV1} from "std.random"
+
+print(formatUtc(unixMillis()))
+const start = monotonicNanos()
+const stream = RandomV1(42)
+for i in 0..3 { print(stream.nextI32()) }
+print("elapsed ns", monotonicNanos() - start)

@@ -21,7 +21,7 @@ fn take_expr(e: &mut Expr) -> Expr {
         e,
         Expr {
             pos: e.pos,
-            kind: E::Literal(Value::Undefined),
+            kind: E::Literal(Value::Null),
         },
     )
 }
@@ -230,7 +230,7 @@ impl Edits {
                             rhs,
                             Expr {
                                 pos: at,
-                                kind: E::Literal(Value::Undefined),
+                                kind: E::Literal(Value::Null),
                             },
                         );
                         stmt.kind = S::AssignProperty {
@@ -245,7 +245,7 @@ impl Edits {
                             rhs,
                             Expr {
                                 pos: at,
-                                kind: E::Literal(Value::Undefined),
+                                kind: E::Literal(Value::Null),
                             },
                         );
                         if let Some(op) = update {

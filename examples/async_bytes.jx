@@ -1,0 +1,24 @@
+// printf A | jx run examples/async_bytes.jx --coroutines reader compute
+fn readSample():i32 {
+    const byte = awaitStdinByte(1000)
+    if byte >= 0 {
+        if !awaitStdoutByte(byte, 1000) { return -3 }
+        print()
+    }
+    return byte
+}
+
+fn reader() {
+    defer print("reader done")
+    const sample = readSample()
+    print(sample)
+    return 0
+}
+
+fn compute() {
+    print(6 * 7)
+    sleepMs(0)
+    awaitTask(0)
+    print("joined")
+    return 0
+}

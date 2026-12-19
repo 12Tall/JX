@@ -188,3 +188,55 @@ fn user_functions_shadow_scheduler_names() {
         "4\n5\n6\n"
     );
 }
+
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    target_pointer_width = "64"
+))]
+#[path = "coroutine_io.rs"]
+mod io;
+
+#[test]
+fn timers_preserve_frames_and_yield_to_the_ready_queue() {
+    let source = r#"
+fn work(n:i32):i32 {
+    let sum = n
+    for i in 0..3 { if sleepMs(0) { sum += i } }
+    sleepMs(1)
+    return sum
+}
+fn first() { defer print("done"); print(work(39)); return 0 }
+fn other() { print(1); awaitTask(0); print(2); return 0 }
+"#;
+    assert_eq!(
+        success(tasks("co-timers", source, &["first", "other"])),
+        "1\n42\ndone\n2\n"
+    );
+}
+
+#[test]
+fn event_calls_check_arguments_and_respect_user_functions() {
+    for (expr, message) in [
+        ("sleepMs(-1)", "nonnegative i32"),
+        ("awaitStdinByte(true)", "nonnegative i32"),
+        ("awaitStdinByte()", "invalid arguments"),
+        ("awaitStdoutByte(256, 0)", "i32 byte"),
+        ("awaitStdoutByte(-1, 500)", "i32 byte"),
+        ("awaitStdoutByte(1, -1)", "nonnegative i32"),
+    ] {
+        let src = format!("fn work(){{defer print(7);{expr};return 0}}");
+        let out = tasks("co-event-args", &src, &["work"]);
+        assert_eq!(out.stdout, b"7\n");
+        failure(out, message);
+    }
+    let source = "fn sleepMs(){return 3} fn awaitStdinByte(){return 4} fn awaitStdoutByte(){return 5} fn a(){print(sleepMs(),awaitStdinByte(),awaitStdoutByte());return 0}";
+    assert_eq!(success(tasks("co-event-shadow", source, &["a"])), "3 4 5\n");
+    let out = isolated(
+        "co-io-owner",
+        "fn work(){sleepMs(1);return 0}",
+        "--isolated=1",
+        &["work"],
+    );
+    failure(out, "unsupported isolated call");
+}

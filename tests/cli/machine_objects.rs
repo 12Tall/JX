@@ -39,11 +39,11 @@ fn compound_write_captures_the_original_receiver_and_value_once() {
         target().fn[index()].value += rhs();
         obj.length *= 3;
         obj.added = { old: saved, empty: {} };
-        console.log(calls, saved.value, obj.length, obj.missing, obj.missing == undefined);
+        console.log(calls, saved.value, obj.length, obj.missing, obj.missing == null);
         console.log(obj, obj.added.old == saved, obj.added.old == { value: 6 });
     "#,
         concat!(
-            "111 6 3 undefined true\n",
+            "111 6 3 null true\n",
             "{fn: [{value: 100}], length: 3, added: {old: {value: 6}, empty: {}}} true false\n",
         ),
         None,
@@ -64,7 +64,7 @@ fn destructuring_reads_missing_keys_without_inserting_them() {
         ({x:a, y:b}=obj)
         print(old,label,missing,a,b,obj)
     "#,
-        "1 hi undefined 7 hi {x: 7, y: hi}\n",
+        "1 hi null 7 hi {x: 7, y: hi}\n",
         None,
     );
 }
@@ -83,19 +83,19 @@ fn shared_objects_keep_key_order_and_replacing_fields_preserves_snapshots() {
         alias.ok=true
         alias.answer=42
         alias.ok=false
-        item.extra=undefined
+        item.extra=null
         print(snap, holder)
-        print(alias==item,holder.second==alias,missing,holder.none==undefined,item.extra==missing)
+        print(alias==item,holder.second==alias,missing,holder.none==null,item.extra==missing)
         print(alias.v=="老师",alias.v!="老",alias.answer==42,alias.answer!=43)
         holder.first={v:9}
         print(holder, alias.v)
     "#,
         concat!(
             "{first: {v: 2}, second: {v: 2}} ",
-            "{first: {v: 老师, ok: false, answer: 42, extra: undefined}, ",
-            "second: {v: 老师, ok: false, answer: 42, extra: undefined}}\n",
-            "true true undefined true true\ntrue true true true\n",
-            "{first: {v: 9}, second: {v: 老师, ok: false, answer: 42, extra: undefined}} 老师\n",
+            "{first: {v: 老师, ok: false, answer: 42, extra: null}, ",
+            "second: {v: 老师, ok: false, answer: 42, extra: null}}\n",
+            "true true null true true\ntrue true true true\n",
+            "{first: {v: 9}, second: {v: 老师, ok: false, answer: 42, extra: null}} 老师\n",
         ),
         None,
     );
@@ -109,7 +109,7 @@ fn property_equality_uses_numeric_values_and_string_contents() {
         const o={x:1,s:"hello",b:true}
         print(o.x==1,1==o.x,o.x=="1",o.x==o.b,o.x==1.0)
         print(o.s=="hello","hello"==o.s,o.s=="hell"+"o",o.s==o.x)
-        print(o.x!=undefined,o.missing==undefined,undefined==o.missing,o.missing!=o.s)
+        print(o.x!=null,o.missing==null,null==o.missing,o.missing!=o.s)
         o.x=2.5
         print(o.x==2.5,o.x==2,o)
         const p={i:-1,l:i64(-1),f:-1.0,n:0/0,w:4294967295,z:-0.0}
@@ -137,9 +137,9 @@ fn deep_equal_matches_nested_keys_by_name_and_distinguishes_absent_fields() {
         print(deepEqual(a,b),deepEqual(b,a),deepEqual(a.rows,b.rows))
         leaf.x=2
         print(deepEqual(a,b),deepEqual(a.rows,b.rows))
-        const one={x:undefined}
-        const two={y:undefined}
-        print(deepEqual(one,{}),deepEqual(one,two),deepEqual(one,{x:undefined}),deepEqual(one.x,undefined))
+        const one={x:null}
+        const two={y:null}
+        print(deepEqual(one,{}),deepEqual(one,two),deepEqual(one,{x:null}),deepEqual(one.x,null))
     "#,
         "true true true\nfalse false\nfalse false true true\n",
         None,
@@ -638,5 +638,30 @@ obj.child={objects:[obj]}"#,
         "const o={}\nconst row=[o]\ndefer print(row)\nrow[0]={r:row}",
         "[{}]\n",
         Some("4:1: array assignment would create a cycle"),
+    );
+}
+
+#[test]
+fn empty_returns_and_absent_properties_share_null() {
+    compare(
+        "null-returns",
+        r#"
+        fn pick(b: bool) => b ? 42 : null
+        fn end() {}
+        fn early() { return; }
+        fn maybe(flag: bool) { if flag { return 42 } }
+        fn text(flag: bool) { if flag { return "ok" } return null }
+        fn array(flag: bool) { if flag { return; } return [1,2] }
+        class Log(n: i32 = 0) { tick() { n++ } }
+        const log = Log()
+        const value = log.tick()
+        const obj = {x: null}
+        print(pick(false), pick(true), false ? null : "s", false ? [1] : null)
+        print(end(), early(), obj.missing, value, log.n)
+        print(maybe(true), maybe(false), text(true), text(false))
+        print(array(true), array(false), obj.x == end(), obj.missing == early())
+        "#,
+        "null 42 s null\nnull null null null 1\n42 null ok null\nnull [1, 2] true true\n",
+        None,
     );
 }

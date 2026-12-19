@@ -2,17 +2,26 @@ mod call_graph;
 mod cli_error;
 mod diagnostic;
 mod formatter;
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    target_pointer_width = "64"
+))]
+mod host;
 mod inheritance;
 mod lexer;
+mod lsp;
 mod machine;
 mod module;
 mod native;
+mod proto;
 mod recover;
 mod repl;
 mod safety;
 mod scope;
 mod stdlib;
 mod syntax;
+mod tty;
 mod update;
 mod value;
 mod vm;
@@ -29,12 +38,15 @@ const USAGE: &str = "JX — Linux x86-64 MVP
   jx [repl]                       interactive JX, .exit to quit
   jx [run] FILE [-- ARG...]       run a .jx source file with program arguments
   jx --diagnostic=json run|check|build ...  JSON errors, including in the built program
+  jx check NEW.proto [--against OLD.proto]  check schema and field compatibility
   jx check FILE [--explain]      inspect container aliases without executing
   jx run FILE --check-safety [-- ARG...]  check before running; also available on build
   jx -e SOURCE                    evaluate JX source
   jx build FILE -o OUT [--check-safety]  default JX backend (Linux x86-64, no rustc or libc)
   jx build FILE -o OUT --backend=rust    strict Rust AOT (rustc + musl)
                                   --aot=strict selects Rust unless --backend is given
+  jx build FILE -o OUT --backend=llvm [--emit=llvm-ir | -O3]
+                                  Linux x86-64 scalar AOT (Python 3, libLLVM 19, cc) or textual IR
   jx build FILE -o OUT --backend=jx [--target=x86_64-linux|x86_64-windows|aarch64-linux|aarch64-none-virt]
                                   --target requires explicit --backend=jx (AArch64: scalar subset)
   jx run FILE --jit [--jit-stats]      compile supported scalar call graphs in memory
@@ -43,7 +55,8 @@ const USAGE: &str = "JX — Linux x86-64 MVP
   jx run FILE --isolated=N [--task-stats] FN...  isolated VM workers (experimental)
   jx fmt FILE [--write] [--interactive] [--fix] [--types] [--migrate] [--all]
                                   preview changes unless --write is given
-  jx update [--check]             update JX and Bash completion, or only check for updates
+  jx lsp [--stdio]                start the JX language server (also jx-lsp)
+  jx update [--check]             update JX, jx-lsp and Bash completion, or only check for updates
   jx completions bash             print the Bash completion script
   jx --version";
 
@@ -55,7 +68,7 @@ _jx() {
     COMPREPLY=()
 
     if (( COMP_CWORD == 1 )); then
-        words='repl run build check fmt update completions -e --help -h --version -V --diagnostic=json'
+        words='repl run build check fmt lsp update completions -e --help -h --version -V --diagnostic=json'
         files=source
     else
         case "${COMP_WORDS[1]}" in
@@ -68,12 +81,13 @@ _jx() {
                     if [[ $prev == = ]]; then option=${COMP_WORDS[COMP_CWORD-2]}; fi
                     case "$option" in
                         --aot) words=strict ;;
-                        --backend) words='jx rust' ;;
+                        --backend) words='jx rust llvm' ;;
+                        --emit) words=llvm-ir ;;
                         --target) words='x86_64-linux x86_64-windows aarch64-linux aarch64-none-virt' ;;
                     esac
                     cur=${cur#=}
                 else
-                    words='--aot=strict --backend=jx --backend=rust --target=x86_64-linux --target=x86_64-windows --target=aarch64-linux --target=aarch64-none-virt --check-safety -o'
+                    words='--aot=strict --backend=jx --backend=rust --backend=llvm --emit=llvm-ir -O3 --target=x86_64-linux --target=x86_64-windows --target=aarch64-linux --target=aarch64-none-virt --check-safety -o'
                     if (( COMP_CWORD == 2 )); then files=source; fi
                 fi
                 ;;
@@ -92,6 +106,9 @@ _jx() {
                 for arg in "${COMP_WORDS[@]:2:COMP_CWORD-2}"; do
                     if [[ $arg != -* ]]; then files=; break; fi
                 done
+                ;;
+            lsp)
+                if (( COMP_CWORD == 2 )); then words='--stdio --help --version'; fi
                 ;;
             update)
                 if (( COMP_CWORD == 2 )); then words=--check; fi
@@ -129,6 +146,7 @@ fn run(path: &str, json: bool) -> Result<(), CliError> {
 enum Backend {
     Jx,
     Rust,
+    Llvm,
 }
 
 impl Backend {
@@ -136,14 +154,17 @@ impl Backend {
         match self {
             Self::Jx => "jx-aot",
             Self::Rust => "rust-aot",
+            Self::Llvm => "llvm-aot",
         }
     }
 }
 
 struct BuildOptions<'a> {
     backend: Backend,
+    emit_ir: bool,
     output: Option<&'a str>,
     target_name: Option<&'a str>,
+    link: Option<&'a str>,
     check: bool,
     error: Option<String>,
 }
@@ -155,18 +176,23 @@ impl<'a> BuildOptions<'a> {
         let mut args = args.iter().skip(1).map(String::as_str);
         let mut explicit = None;
         let mut fallback = Backend::Jx;
+        let mut emit_ir = false;
+        let mut optimize = false;
         let mut output = None;
         let mut target_name = None;
+        let mut link = None;
         let mut check = false;
         let mut error = None;
         while let Some(arg) = args.next() {
             match arg {
                 "--aot=strict" => fallback = Backend::Rust,
-                "--backend=jx" | "--backend=rust" => {
-                    let backend = if arg == "--backend=jx" {
-                        Backend::Jx
-                    } else {
-                        Backend::Rust
+                "--emit=llvm-ir" if !emit_ir => emit_ir = true,
+                "-O3" if !optimize => optimize = true,
+                "--backend=jx" | "--backend=rust" | "--backend=llvm" => {
+                    let backend = match arg {
+                        "--backend=jx" => Backend::Jx,
+                        "--backend=llvm" => Backend::Llvm,
+                        _ => Backend::Rust,
                     };
                     match explicit {
                         None => explicit = Some(backend),
@@ -176,6 +202,23 @@ impl<'a> BuildOptions<'a> {
                         Some(_) => {
                             error.get_or_insert_with(|| "conflicting --backend options".into());
                         }
+                    }
+                }
+                option
+                    if option.starts_with("--link-static=")
+                        || option.starts_with("--link-shared=") =>
+                {
+                    if !cfg!(feature = "c-abi-probe") {
+                        error.get_or_insert_with(|| {
+                            "external linking requires the c-abi-probe feature".into()
+                        });
+                    } else if option
+                        .split_once('=')
+                        .is_some_and(|(_, path)| path.is_empty())
+                    {
+                        error.get_or_insert_with(|| "link option requires a library path".into());
+                    } else if link.replace(option).is_some() {
+                        error.get_or_insert_with(|| "specify only one link input".into());
                     }
                 }
                 "--target" | "--target=" => {
@@ -209,10 +252,18 @@ impl<'a> BuildOptions<'a> {
         if output.is_some() && target_name.is_some() && explicit != Some(Backend::Jx) {
             error.get_or_insert_with(|| "--target requires --backend=jx".into());
         }
+        if (emit_ir || optimize) && explicit != Some(Backend::Llvm) {
+            error.get_or_insert_with(|| "--emit=llvm-ir and -O3 require --backend=llvm".into());
+        }
+        if emit_ir && optimize {
+            error.get_or_insert_with(|| "textual LLVM IR is emitted before optimization".into());
+        }
         Self {
             backend: explicit.unwrap_or(fallback),
+            emit_ir,
             output,
             target_name,
+            link,
             check,
             error,
         }
@@ -223,8 +274,10 @@ fn build(args: &[String], json: bool) -> Result<(), CliError> {
     let path = args.first().ok_or(USAGE)?;
     let BuildOptions {
         backend,
+        emit_ir,
         output,
         target_name,
+        link,
         check,
         error,
     } = BuildOptions::parse(args);
@@ -233,7 +286,7 @@ fn build(args: &[String], json: bool) -> Result<(), CliError> {
     }
     let output = output.ok_or("build requires -o OUT")?;
     let target = match backend {
-        Backend::Rust => None,
+        Backend::Rust | Backend::Llvm => None,
         Backend::Jx => Some(
             target_name
                 .map(machine::Target::parse)
@@ -241,14 +294,20 @@ fn build(args: &[String], json: bool) -> Result<(), CliError> {
                 .unwrap_or_default(),
         ),
     };
+    if link.is_some() && !matches!(target, Some(machine::Target::LinuxX86_64)) {
+        return Err("external linking requires the JX backend and target x86_64-linux".into());
+    }
     let mut graph = ModuleGraph::from_file(Path::new(path))?;
     inheritance::link_graph(&mut graph)?;
     if check {
         safety::Analysis::new(false).analyze(&graph)?;
     }
-    let header = json.then(|| cli_error::artifact_header(path, backend, target_name, check));
+    let header = json.then(|| cli_error::artifact_header(path, backend, target_name, link, check));
+    if backend == Backend::Llvm {
+        return machine::llvm::build(&graph, output, header.as_deref(), emit_ir);
+    }
     if let Some(target) = target {
-        return machine::build(&graph, Path::new(output), header.as_deref(), target);
+        return machine::build(&graph, Path::new(output), header.as_deref(), target, link);
     }
     let code = native::generate_with_diagnostics(&graph, header.as_deref())?;
     native::build(&code, Path::new(output)).map_err(|e| format!("{output}: {e}"))?;
@@ -281,6 +340,10 @@ fn cli(args: &[String], json: bool) -> Result<(), CliError> {
         None | Some("repl") if args.len() <= 1 => repl::run().map_err(|e| e.to_string().into()),
         Some("--help" | "-h") => {
             println!("{USAGE}");
+            #[cfg(feature = "c-abi-probe")]
+            println!(
+                "  jx build FILE -o OUT [--link-static=OBJECT_OR_ARCHIVE | --link-shared=LIBRARY]  Linux x86-64 ABI probe"
+            );
             Ok(())
         }
         Some("--version" | "-V") => {
@@ -306,6 +369,9 @@ fn cli(args: &[String], json: bool) -> Result<(), CliError> {
                 );
             }
             Ok(())
+        }
+        Some("check") if args.get(1).is_some_and(|s| s.ends_with(".proto")) => {
+            proto::check(&args[1..])
         }
         Some("check") => safety::check(&args[1..]),
         Some("run")
@@ -357,6 +423,7 @@ fn cli(args: &[String], json: bool) -> Result<(), CliError> {
                 .map_err(Into::into)
         }
         Some("fmt") => formatter::run(&args[1..]).map_err(Into::into),
+        Some("lsp") => lsp::run(&args[1..]).map_err(Into::into),
         Some("update") => update::run(&args[1..]).map_err(Into::into),
         Some("completions") => completions(&args[1..]).map_err(Into::into),
         Some("-e") if args.len() == 2 => Vm::default()
@@ -370,9 +437,16 @@ fn cli(args: &[String], json: bool) -> Result<(), CliError> {
 }
 
 fn main() -> ExitCode {
-    let mut raw = env::args_os().skip(1).peekable();
+    let mut raw = env::args_os();
+    let server = raw
+        .next()
+        .is_some_and(|name| Path::new(&name).file_name().is_some_and(|n| n == "jx-lsp"));
+    let mut raw = raw.peekable();
     let json = raw.next_if(|s| s == cli_error::JSON).is_some();
     let mut args = Vec::<String>::new();
+    if server {
+        args.push("lsp".into());
+    }
     // Only ordinary file runs take a program argument tail. Keep it out of
     // both driver UTF-8 decoding and diagnostic reproduction instructions.
     let result = (|| {
@@ -395,6 +469,7 @@ fn main() -> ExitCode {
         stdlib::fs::set_args(raw.collect());
         cli(&args, json)
     })();
+    stdlib::tui::close();
     match result {
         Ok(()) => ExitCode::from(stdlib::fs::exit_code()),
         Err(message) => {

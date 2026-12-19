@@ -20,6 +20,19 @@ def image():
 
 
 class Aarch64ProbeTests(unittest.TestCase):
+    def test_optional_arena_is_zero_fill_and_separate_from_text(self):
+        data = bytearray(image())
+        data[176:176] = struct.pack("<II6Q", 1, 6, 0, 0x90000000, 0x90000000, 0, 8 << 20, 65536)
+        struct.pack_into("<H", data, 56, 3)
+        struct.pack_into("<Q", data, 24, 0x400000 + 232)
+        struct.pack_into("<QQ", data, 96, len(data), len(data))
+        self.assertEqual(probe.inspect_elf(data)["arena_bytes"], 8 << 20)
+        for offset in (180, 184, 192, 208, 216, 224):
+            bad = data.copy()
+            bad[offset] ^= 1
+            with self.subTest(offset=offset), self.assertRaises(ValueError):
+                probe.inspect_elf(bad)
+
     def test_elf_rejects_other_cpus_tables_invalid_loads_and_dynamic_dependencies(self):
         data = image()
         self.assertEqual(probe.inspect_elf(data)["entry"], 0x400000 + 176)

@@ -1,0 +1,52 @@
+// Compare interpreted scalar loops to VM calls including array snapshots.
+// All inputs and reference sums here are exactly representable in f64.
+import { monotonicNanos as tick } from "std.time"
+import { dot, trapezoid } from "std.numeric"
+
+fn scalarDot(x, y) {
+    let total = 0.0
+    for i in 0..x.length { total += x[i] * y[i] }
+    return total
+}
+
+fn scalarArea(x, y) {
+    let total = 0.0
+    for i in 1..x.length {
+        total += (x[i] - x[i - 1]) * (y[i] + y[i - 1]) * 0.5
+    }
+    return total
+}
+
+fn measure(x, y, area: bool, library: bool) {
+    const start = tick()
+    let check = 0.0
+    for i in 0..8 {
+        if area {
+            check += library ? trapezoid(x, y) : scalarArea(x, y)
+        } else {
+            check += library ? dot(x, y) : scalarDot(x, y)
+        }
+    }
+    return [tick() - start, check]
+}
+
+const x: f64[] = []
+const y: f64[] = []
+for i in 0..4096 {
+    x.push(i)
+    y.push(i % 17 - 8)
+}
+for area in [false, true] {
+    if area {
+        if trapezoid(x, y) != scalarArea(x, y) { print("area mismatch"); break }
+    } else {
+        if dot(x, y) != scalarDot(x, y) { print("dot mismatch"); break }
+    }
+    for round in 0..9 {
+        const first = round % 2 == 0
+        const a = measure(x, y, area, first)
+        const b = measure(x, y, area, !first)
+        if a[1] != b[1] { print("checksum mismatch"); break }
+        print(area ? "trapezoid" : "dot", first ? b[0] : a[0], first ? a[0] : b[0], a[1])
+    }
+}

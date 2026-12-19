@@ -88,6 +88,7 @@ impl<'a> Worker<'a> {
         }
         let mut undo = ArrayConstraintUndo::new(self.vm.next_run);
         let mut runtime = Runtime {
+            running_tasks: true,
             modules: &self.vm.modules,
             methods: &self.vm.methods,
             globals: &mut self.vm.globals,

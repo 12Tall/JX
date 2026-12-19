@@ -46,7 +46,7 @@ fn destructuring_dynamic_objects_and_arrays_preserves_assignment_order() {
     );
     success(
         project.jx(&["run", "main.jx"]),
-        "1 hi 9 undefined 1 1\n5\nworld 2\n2 hi 2\n8\n6 3\n",
+        "1 hi 9 null 1 1\n5\nworld 2\n2 hi 2\n8\n6 3\n",
     );
 }
 
@@ -266,7 +266,7 @@ print(kept, missing, obj.missing);
         .unwrap();
     let out = child.wait_with_output().unwrap();
     assert!(out.status.success());
-    assert_eq!(out.stdout, b"2 1\n2 1\n3 4\n3 undefined undefined\n");
+    assert_eq!(out.stdout, b"2 1\n2 1\n3 4\n3 null null\n");
     let stderr = String::from_utf8(out.stderr).unwrap();
     let errors: Vec<_> = stderr.lines().collect();
     let expected = [

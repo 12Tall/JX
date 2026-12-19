@@ -1,0 +1,130 @@
+// Every constructor gets a distinct tag above the primitive tags (0..4).
+// The low word is the address of its contiguous fields. Never derive a
+// displacement from a source name without checking the receiver's tag.
+import { Image } from "./elf"
+import { failure } from "./print64"
+import { arrayLiteral } from "./array64"
+
+class Shape(name: string, fields: string[]) {
+    field(key: string): i32 {
+        for label, i in fields { if key == label { return i } }
+        return -1
+    }
+}
+
+fn literal(a: Image, text: string) {
+    a.rel("8d05", a.stringLabel(text))
+    a.bytes("48ba00000000030000004809d050")
+}
+
+// Called with rax = receiver, edx = tag. Format the fields in declaration
+// order through the existing template path. Preserve nested display depth.
+fn display(a: Image, shape: Shape, id: i32) {
+    const next = "!showNext" + String(id)
+    a.bytes("81fa"); a.word(id)
+    a.rel("0f85", next)
+    a.bytes("41ffc24183fa40") // inc r10d; cmp r10d,64
+    a.rel("0f87", "!nesting")
+    a.bytes("4189c0") // r8d = fields base
+    const dot = shape.name.indexOf(".")
+    literal(a, shape.name.slice(dot + 1, shape.name.length) + " {")
+    for key, i in shape.fields {
+        literal(a, (i == 0 ? "" : ", ") + key + ": ")
+        a.bytes("498b80"); a.word(i * 8)
+        a.bytes("4883f8ff")
+        a.rel("0f84", "!fieldError")
+        a.bytes("50")
+    }
+    literal(a, "}")
+    arrayLiteral(a, shape.fields.length * 2 + 2)
+    a.bytes("58")
+    a.rel("e8", "!stringifyItems")
+    a.rel("8d0d", a.stringLabel(""))
+    a.rel("e8", "!combine")
+    a.bytes("41ffcac3") // dec r10d; ret
+    a.label(next)
+}
+
+export class Layout(shapes: Shape[], keys: string[]) {
+    active(): bool => shapes.length > 0
+
+    hasField(key: string): bool {
+        for item in keys { if key == item { return true } }
+        return false
+    }
+
+    tag(name: string): i32 {
+        for shape, i in shapes { if shape.name == name { return i + 5 } }
+        return -1
+    }
+
+    // Constructor code consists of new, field initialization, and self.
+    // Only put operations in that function declare storage.
+    declare(a: Image, name: string, fields: string[]) {
+        if tag(name) >= 0 { a.fail("duplicate class " + name); return }
+        const shape = Shape(name, [])
+        for key in fields {
+            if shape.field(key) >= 0 { a.fail("duplicate field " + key); return }
+            shape.fields.push(key)
+            let seen = false
+            for item in keys { if item == key { seen = true; break } }
+            if !seen { keys.push(key) }
+        }
+        shapes.push(shape)
+    }
+
+    create(a: Image, id: i32, local: i32) {
+        // Give even an empty object a unique address. Clear each field
+        // to the private missing sentinel, distinct from JX null.
+        const count = shapes[id - 5].fields.length
+        a.bytes("4c89ef4981c5") // mov rdi,r13; add r13,size
+        a.word(count == 0 ? 8 : 8 * count)
+        a.bytes("4939dd")
+        a.rel("0f87", "!memory")
+        a.bytes("ba"); a.word(id)
+        a.bytes("48c1e2204809fa488995"); a.word(local) // save tagged self in frame
+        a.bytes("b9"); a.word(count)
+        a.bytes("48c7c0fffffffff348ab") // mov rax,-1; rep stosq
+    }
+
+    access(a: Image, key: string, write: bool) {
+        if write { a.bytes("4158") } // value in r8
+        a.bytes("58")
+        if !hasField(key) { a.fail("unknown native field " + key); return }
+        a.rel("e8", "!field." + key)
+        if write { a.bytes("4c8900") }
+        else {
+            a.bytes("488b004883f8ff")
+            a.rel("0f84", "!fieldError")
+            a.bytes("50")
+        }
+    }
+
+    helpers(a: Image) {
+        failure(a, "!fieldError", "missing or uninitialized field")
+        failure(a, "!methodError", "unknown method or wrong argument count")
+        a.label("!printObject")
+        a.rel("e8", "!showObject")
+        a.bytes("bf01000000")
+        a.rel("e9", "!text")
+        a.label("!showObject")
+        for shape, i in shapes { display(a, shape, i + 5) }
+        a.rel("e9", "!type")
+
+        // Share a single checked address resolver per field spelling.
+        for key in keys {
+            a.label("!field." + key)
+            a.bytes("4889c248c1ea2089c0") // edx = tag; zero-extend eax
+            for shape, i in shapes {
+                const field = shape.field(key)
+                if field < 0 { continue }
+                a.bytes("81fa"); a.word(i + 5)
+                a.bytes("750605"); a.word(field * 8) // jne +6; add eax,disp32
+                a.bytes("c3")
+            }
+            a.rel("e9", "!fieldError")
+        }
+    }
+}
+
+export fn newLayout(): Layout => Layout([], [])

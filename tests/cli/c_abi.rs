@@ -169,3 +169,21 @@ fn main(input:i32, initial:i32, zero:i32):i32 {
         assert!(!p.0.join("app").exists());
     }
 }
+
+#[cfg(not(feature = "c-abi-probe"))]
+#[test]
+fn ordinary_build_cannot_enable_external_linking_with_a_path() {
+    let p = Project::new("abi-link-disabled");
+    p.write("main.jx", "print(42)");
+    for arg in ["--link-static=missing.a", "--link-shared=missing.so"] {
+        failure(
+            p.jx(&["build", "main.jx", arg, "-o", "app"]),
+            "requires the c-abi-probe feature",
+        );
+        assert!(!p.0.join("app").exists());
+    }
+}
+
+#[cfg(feature = "c-abi-probe")]
+#[path = "linking.rs"]
+mod linking;

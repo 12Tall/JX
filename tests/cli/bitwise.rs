@@ -114,13 +114,7 @@ fn bitwise_accepts_only_integers_and_equality_binds_tighter() {
             message
         });
     }
-    for expr in [
-        "~1.0",
-        "1 & 2.0",
-        "(4 / 2) >> 1",
-        "1 >>> 0.0",
-        "undefined | 0",
-    ] {
+    for expr in ["~1.0", "1 & 2.0", "(4 / 2) >> 1", "1 >>> 0.0", "null | 0"] {
         failure(p.run(&format!("print({expr});")), message);
     }
     assert_eq!(

@@ -1,0 +1,11 @@
+import { registerBank, exchange } from "std.device"
+import { readHoldingRequest, decodeHoldingResponse } from "std.modbus"
+import { logLine } from "std.log"
+
+// The entire exchange is in memory.
+const device = registerBank(17, 107, [555, 0, 100])
+const request = readHoldingRequest(42, 17, 107, 3)
+const reply = exchange(device, request)
+const values = decodeHoldingResponse(request, reply)
+print(values)
+print(logLine("info", "registers.read", 17, values.length))

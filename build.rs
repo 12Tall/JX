@@ -60,8 +60,8 @@ mod fixture {
                 "probe.o",
             ],
         );
-        // The direct ELF emitter accepts only complete, self-contained
-        // functions. It is not an object linker and cannot resolve relocations.
+        // Keep the bundled fixture stricter than external objects: each
+        // function must occupy its own complete, relocation-free section.
         assert!(
             run(dir, "readelf", &["-r", "probe.o"]).contains("There are no relocations"),
             "C probe requires relocation"

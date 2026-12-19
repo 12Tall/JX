@@ -41,15 +41,21 @@ mod defaults;
 mod destructuring;
 #[path = "cli/diagnostics.rs"]
 mod diagnostics;
+#[path = "cli/elementary.rs"]
+mod elementary;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #[path = "cli/file_tools.rs"]
 mod file_tools;
 #[path = "cli/formatter.rs"]
 mod formatter;
+#[path = "cli/frontend.rs"]
+mod frontend;
 #[path = "cli/generics.rs"]
 mod generics;
 #[path = "cli/handoff.rs"]
 mod handoff;
+#[path = "cli/industrial.rs"]
+mod industrial;
 #[path = "cli/inference.rs"]
 mod inference;
 #[path = "cli/inheritance.rs"]
@@ -64,12 +70,17 @@ mod interloan;
 mod iteration;
 #[path = "cli/json.rs"]
 mod json;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[path = "cli/jx_formatter.rs"]
+mod jx_formatter;
 #[path = "cli/kernels.rs"]
 mod kernels;
 #[path = "fixtures/lexer.rs"]
 mod lexer_fixtures;
 #[path = "cli/loans.rs"]
 mod loans;
+#[path = "cli/lsp.rs"]
+mod lsp;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #[path = "cli/machine.rs"]
 mod machine;
@@ -79,16 +90,33 @@ mod math;
 mod methods;
 #[path = "cli/moduleloan.rs"]
 mod moduleloan;
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    target_pointer_width = "64"
+))]
+#[path = "cli/network.rs"]
+mod network;
+#[path = "cli/numeric.rs"]
+mod numeric;
 #[path = "cli/operators.rs"]
 mod operators;
 #[path = "cli/ownership.rs"]
 mod ownership;
 #[path = "cli/parallel.rs"]
 mod parallel;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[path = "cli/platform.rs"]
+mod platform;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[path = "cli/protobuf.rs"]
+mod protobuf;
 #[path = "cli/rangeloan.rs"]
 mod rangeloan;
 #[path = "cli/read_text.rs"]
 mod read_text;
+#[path = "cli/regex.rs"]
+mod regex;
 #[path = "cli/resources.rs"]
 mod resources;
 #[path = "cli/safety.rs"]
@@ -100,6 +128,11 @@ mod source_stats;
 mod stdlib;
 #[path = "cli/text_bytes.rs"]
 mod text_bytes;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[path = "cli/time_random.rs"]
+mod time_random;
+#[path = "cli/tui.rs"]
+mod tui;
 #[path = "cli/unsigned.rs"]
 mod unsigned;
 #[path = "cli/vm_regression.rs"]
@@ -366,6 +399,8 @@ check --check-safety run source.jx --ch
 check --check-safety build source.jx --ch
 check source.jx build s
 check fmt fm
+check lsp ls
+check --stdio lsp --st
 check source.jx fmt sour
 check source.jx fmt --write sour
 check_none fmt some
@@ -385,6 +420,9 @@ check strict build source.jx --aot =
 check strict build source.jx --aot = str
 check --backend=jx build source.jx --backend=j
 check --backend=rust build source.jx --backend=ru
+check --backend=llvm build source.jx --backend=ll
+check llvm build source.jx --backend = l
+check llvm-ir build source.jx --emit = l
 check jx build source.jx --backend = j
 check rust build source.jx --backend = r
 check -o build source.jx -o
@@ -551,6 +589,7 @@ fn failed_update_preserves_the_existing_installation() {
     fs::copy(JX, dir.join("payload")).unwrap();
     manifest(&dir, "99.0.0", &payload_digest(&dir));
     failure(update(&dir, &[]), "version check");
+    assert!(!dir.join("jx-lsp").is_symlink());
     assert!(!dir.join(".jx-update").exists());
     fs::create_dir(dir.join(".jx-update")).unwrap();
     failure(update(&dir, &[]), "cannot create");
@@ -592,6 +631,10 @@ fn update_replaces_the_verified_binary_behind_a_symlink() {
     success(update(&dir, &["--check"]));
     assert!(fs::read_to_string(&path).unwrap().contains("old version"));
     assert!(success(update(&dir, &[])).contains("-> 99.0.0"));
+    assert_eq!(
+        fs::read_link(dir.join("jx-lsp")).unwrap(),
+        Path::new("installed")
+    );
     assert!(fs::read_to_string(path).unwrap().contains("new version"));
     // An unwritable completion destination must not undo a valid binary upgrade.
     let blocked = update_fixture("update-completion-blocked");
@@ -782,7 +825,7 @@ fn conditionals_and_early_return() {
         print(classify(-8), classify(0), classify(9), hits);
         if (false) { missing(); } else { print(hits); }
         function log(x) { if (x == 0) return; print(x); }
-        print(log(7) == undefined, log(0) == undefined);
+        print(log(7) == null, log(0) == null);
         if (true) if (false) print(1); else print(2);
     "#;
     assert_eq!(
@@ -844,7 +887,7 @@ fn native_and_vm_agree_on_control_flow() {
     let exe = dir.join("control");
     let input = path.to_str().unwrap();
     let build = ["build", input, "-o", exe.to_str().unwrap()];
-    // Rust diagnoses the unreachable undefined and uses Rust type names.
+    // Rust diagnoses the unreachable null and uses Rust type names.
     let rust = [
         "build",
         input,
@@ -860,7 +903,7 @@ fn native_and_vm_agree_on_control_flow() {
             "unknown function 'missing'",
             &build,
         ),
-        ("if (false) {print(undefined);}", "undefined", &rust),
+        ("if (false) {print(null);}", "null", &rust),
         (
             "function f(n: i32): i32 { if (n > 0) return false; return 0; }",
             "expected I32",
@@ -1161,7 +1204,7 @@ fn repl_help_is_unpaged_and_preserves_the_session() {
         "Syntax",
         "let n: i32",
         "struct Point",
-        "a missing property is undefined",
+        "a missing property is null",
         "import { name }",
         "loads .jx",
         "Keyboard shortcuts",
@@ -1700,7 +1743,7 @@ fn dynamic_object_literals_share_nested_references_and_allow_new_properties() {
         target().fn[index()].value += rhs();
         obj.length *= 3;
         obj.added = { old: saved, empty: {} };
-        console.log(calls, saved.value, obj.length, obj.missing, obj.missing == undefined);
+        console.log(calls, saved.value, obj.length, obj.missing, obj.missing == null);
         console.log(obj, obj.added.old == saved, obj.added.old == { value: 6 });
         "#,
     )
@@ -1708,21 +1751,21 @@ fn dynamic_object_literals_share_nested_references_and_allow_new_properties() {
     assert_eq!(
         success(jx(&["run", input])),
         concat!(
-            "111 6 3 undefined true\n",
+            "111 6 3 null true\n",
             "{fn: [{value: 100}], length: 3, added: {old: {value: 6}, empty: {}}} true false\n",
         )
     );
     let exe = dir.join("app");
     let source =
         "const x = 1; const obj = { x }; const {x: alias, missing} = obj; print(alias, missing);";
-    assert_eq!(success(jx(&["-e", source])), "1 undefined\n");
+    assert_eq!(success(jx(&["-e", source])), "1 null\n");
     fs::write(&path, source).unwrap();
     failure(
         jx(&["build", input, "--aot=strict", "-o", exe.to_str().unwrap()]),
         "strict AOT does not support dynamic object literals",
     );
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-    check_elf_only(&dir, "test.jx", "1 undefined\n", "object");
+    check_elf_only(&dir, "test.jx", "1 null\n", "object");
     assert!(!exe.exists());
     for (source, expected) in [
         ("const o = { x: 1, x: 2 };", "duplicate field 'x'"),
@@ -2830,10 +2873,10 @@ two`, ``.length);
     assert_eq!(success(vm), "2 1\n");
     fs::write(
         dir.join("test.jx"),
-        "print(`${{x: 7}.x} ${String(undefined)} ${1.5}`);",
+        "print(`${{x: 7}.x} ${String(null)} ${1.5}`);",
     )
     .unwrap();
-    assert_eq!(success(jx_in(&dir, &["test.jx"])), "7 undefined 1.5\n");
+    assert_eq!(success(jx_in(&dir, &["test.jx"])), "7 null 1.5\n");
     for (source, err) in [
         ("String();", "String expects one argument"),
         ("String(1,2);", "String expects one argument"),

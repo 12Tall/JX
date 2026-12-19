@@ -1,4 +1,4 @@
-"""Cross-build scalar Linux AArch64 programs and compare QEMU with the JX VM."""
+"""Cross-build Linux AArch64 programs and compare QEMU with the JX VM."""
 import argparse
 import json
 import os
@@ -19,6 +19,9 @@ class Case(NamedTuple):
     source: str
     stdout: bytes
     stderr: bytes = b""
+
+
+EXAMPLES = Path(__file__).resolve().parents[1] / "examples"
 
 
 CASES = (
@@ -45,19 +48,43 @@ CASES = (
          b"-2147483648\n", b"main.jx:1:19: i32 overflow\n"),
     Case("shift", "fn f(n:i32):i32=>4<<n\nprint(f(-1))\n",
          b"", b"main.jx:1:19: shift count must be in 0..31\n"),
+    Case("samples", (EXAMPLES / "cross_target.jx").read_text(encoding="utf-8"),
+         b"784 false 41 4 5 39\n39 40 true false 8\n4 2 -5 9 9 true true\ntrue true\n"),
+    Case("methods", (EXAMPLES / "methods.jx").read_text(encoding="utf-8"), b"true 42\n3\n"),
+    Case("borrow", (EXAMPLES / "borrow_calls.jx").read_text(encoding="utf-8"), b"22 15\n42\n"),
+    Case("dispatch", "interface Step { apply(n:i32):i32 }\n"
+         "class Add(delta:i32) : Step { apply(n:i32):i32 => n+delta }\n"
+         "class Mul(factor:i32) : Step { apply(n:i32):i32 => n*factor }\n"
+         "fn run(s:Step,n:i32):i32 => s.apply(n)\nprint(run(Add(2),5),run(Mul(3),5))\n",
+         b"7 15\n"),
+    Case("growth", "const xs:i32[]=[]; const alias=xs\n"
+         "for i in 0..4097 {xs.push(i*3)}\nxs[0]=-1; alias[2048]+=1\n"
+         "const flags:bool[]=[false]; flags.push(true); flags[0]=flags.pop()\n"
+         "print(alias.length,alias[0],xs[2048],alias.pop(),xs.length,flags[0])\n",
+         b"4097 -1 6145 12288 4096 true\n"),
+    Case("index", "const a:i32[]=[1,2]; print(a[0]); print(a[-1])\n",
+         b"1\n", b"main.jx:1:45: index out of bounds\n"),
+    Case("store", "const a:[i32;2]=[1,2]; a[2]=3\n",
+         b"", b"main.jx:1:24: index out of bounds\n"),
+    Case("empty", "const a:i32[]=[]; print(a.pop())\n",
+         b"", b"main.jx:1:27: cannot pop an empty array\n"),
+    Case("clamp", "import {clamp} from 'std.math'; print(clamp(1,3,2))\n",
+         b"", b"main.jx:1:39: invalid clamp bounds\n"),
+    Case("absolute", "import {abs} from 'std.math'; print(abs(-2147483648))\n",
+         b"", b"main.jx:1:37: i32 overflow\n"),
 )
 
 
 def inspect_elf(data):
-    # The current scalar format has exactly two program headers, no dynamic
-    # segment and no section table for symbols or link-time relocations.
-    start = 64 + 2 * 56
-    check(len(data) >= start + 4, "truncated ELF")
+    check(len(data) >= 64, "truncated ELF")
     ident, kind, cpu, version, entry, ph, sh, flags, *sizes = struct.unpack_from(
         "<16sHHIQQQI6H", data)
     check(ident == b"\x7fELF\x02\x01\x01" + bytes(9) and (kind, cpu, version, flags) == (2, 183, 1, 0),
           "expected little-endian AArch64 ELF64 ET_EXEC")
-    check((ph, sh) == (64, 0) and sizes == [64, 56, 2, 0, 0, 0], "unexpected ELF tables")
+    count = sizes[2]
+    start = 64 + count * 56
+    check(count in (2, 3) and len(data) >= start + 4 and (ph, sh) == (64, 0)
+          and sizes == [64, 56, count, 0, 0, 0], "unexpected ELF tables")
     segment, perms, offset, base, _, file_size, mem_size, align = struct.unpack_from("<II6Q", data, ph)
     check((segment, perms, offset) == (1, 5, 0) and file_size == mem_size == len(data)
           and align == 65536 and base > 0 and base % align == 0 and base + mem_size <= 1 << 64,
@@ -65,8 +92,15 @@ def inspect_elf(data):
     check(entry == base + start, "entry must point to the first instruction")
     stack = struct.unpack_from("<II6Q", data, ph + 56)
     check(stack[:2] == (0x6474e551, 6) and not any(stack[2:7]), "expected RW PT_GNU_STACK")
+    arena = 0
+    if count == 3:
+        rw = struct.unpack_from("<II6Q", data, ph + 112)
+        arena = 8 << 20
+        check(rw == (1, 6, 0, 0x90000000, 0x90000000, 0, arena, align)
+              and base + mem_size <= rw[3], "expected separate zero-fill aggregate arena")
     return dict(machine="AArch64", entry=entry, rx_base=base, alignment=align, stack="RW",
-                dynamic=False, symbols=0, relocations=0, bytes=len(data), sha256=digest(data))
+                dynamic=False, symbols=0, relocations=0, arena_bytes=arena,
+                bytes=len(data), sha256=digest(data))
 
 
 def run_case(jx, qemu, cwd, case):

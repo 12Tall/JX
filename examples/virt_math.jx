@@ -1,0 +1,9 @@
+// A raw UART byte is a sample. Limit the distance from the reset value.
+import { abs, clamp, min, max, isEven, isOdd } from "std.math"
+
+fn main(input:i32, initial:i32, zero:i32):i32 {
+    const delta = input - initial
+    const distance = clamp(abs(delta), zero, initial)
+    print(min(initial, input), max(initial, input), isEven(delta), isOdd(delta))
+    return distance
+}

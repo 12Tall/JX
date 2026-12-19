@@ -8,7 +8,7 @@ use std::process::{Command, Stdio};
 
 const RELEASES: &str = "https://github.com/12Tall/JX/releases";
 const CURRENT: &str = env!("CARGO_PKG_VERSION");
-const USAGE: &str = "jx update [--check]\n  Install the latest stable Linux x86-64 release and refresh Bash completion.\n  --check  Report availability without installing anything.";
+const USAGE: &str = "jx update [--check]\n  Install the latest stable Linux x86-64 release, jx-lsp and Bash completion.\n  --check  Report availability without installing anything.";
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 pub fn run(args: &[String]) -> std::result::Result<(), String> {
@@ -112,6 +112,7 @@ fn update(check_only: bool) -> Result<()> {
     if version(latest)? <= version(CURRENT)? {
         println!("jx {CURRENT} is up to date (latest stable: {latest})");
         if !check_only {
+            install_lsp(&env::current_exe()?);
             report_completion(write_completion(crate::BASH_COMPLETIONS.as_bytes()));
         }
     } else if check_only {
@@ -131,6 +132,23 @@ fn update(check_only: bool) -> Result<()> {
         result?;
     }
     Ok(())
+}
+
+// A relative link follows future atomic replacements. Never overwrite another
+// program, even if the destination changes while the update is running.
+fn install_lsp(target: &Path) {
+    let Some(name) = target.file_name() else {
+        return;
+    };
+    let link = target.with_file_name("jx-lsp");
+    match std::os::unix::fs::symlink(name, &link) {
+        Ok(()) => println!("Language server installed at {}", link.display()),
+        Err(_) if fs::read_link(&link).is_ok_and(|p| p == Path::new(name)) => {}
+        Err(err) => eprintln!(
+            "Notice: skipping {} ({err}). Use 'jx lsp' instead.",
+            link.display()
+        ),
+    }
 }
 
 fn report_completion(result: Result<Option<PathBuf>>) {
@@ -233,6 +251,7 @@ fn install(release: &Release<'_>, target: &Path, staged: &Path) -> Result<()> {
         return Err("installed executable changed during update".into());
     }
     fs::rename(staged, target)?;
+    install_lsp(target);
     println!(
         "Updated jx {CURRENT} -> {} at {}",
         release.version,

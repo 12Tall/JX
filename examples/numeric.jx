@@ -1,0 +1,17 @@
+import { mean, variance, dot, matmul, solve, fft, ifft, interpolate, trapezoid } from "std.numeric"
+
+const samples = [1, 3, 1, 3]
+print(mean(samples), variance(samples, 0), dot(samples, samples))
+
+// Solve A x = b, then reconstruct the right-hand side.
+const a = [0, 1, 1, 2]
+const x = solve(a, [2, 5])
+print(x, matmul(a, x, 2, 2, 1))
+
+const spectrum = fft(samples, [0, 0, 0, 0])
+print(spectrum.real, spectrum.imag)
+print(ifft(spectrum.real, spectrum.imag).real)
+
+const time = [0, 1, 3]
+const speed = [0, 2, 4]
+print(interpolate(time, speed, 2), trapezoid(time, speed))

@@ -1,0 +1,1038 @@
+// An arena keeps the tree acyclic. Children precede their parent. "at"
+// selects the diagnostic token. [start, end) includes delimiters.
+import { lex, Token } from "./lexer"
+
+export class Node(kind: string, at: i32, children: i32[], start: i32, end: i32, height: i32, pos: i32)
+export class Tree(tokens: Token[], nodes: Node[], root: i32, message: string, line: i32, col: i32, incomplete: bool)
+
+fn among(word: string, words: string): bool => words.indexOf(" " + word + " ") >= 0
+
+fn precedence(op: string): i32 {
+    if op == "|" { return 1 }
+    if op == "^" { return 2 }
+    if op == "&" { return 3 }
+    if among(op, " == != ") { return 4 }
+    if among(op, " > < >= <= ") { return 5 }
+    if among(op, " << >> >>> ") { return 6 }
+    if among(op, " + - ") { return 7 }
+    if among(op, " * / % ") { return 8 }
+    return -1
+}
+
+fn contains(names: string[], name: string): bool {
+    for item in names { if item == name { return true } }
+    return false
+}
+
+fn tooLarge(text: string, limit: string): bool {
+    let start = 0
+    for ch in text { if ch != "0" { break }; start++ }
+    if text.length - start != limit.length { return text.length - start > limit.length }
+    for k in 0..limit.length {
+        const a = "0123456789".indexOf(text[start + k])
+        const b = "0123456789".indexOf(limit[k])
+        if a != b { return a > b }
+    }
+    return false
+}
+
+class Parser(ts: Token[], nodes: Node[], generic: string[], i: i32 = 0, message: string = "",
+    line: i32 = 0, col: i32 = 0, incomplete: bool = false, depth: i32 = 0,
+    stmts: i32 = 0, loops: i32 = 0, switches: i32 = 0, result: string = "") {
+    token(offset: i32 = 0): Token => ts[i + offset < ts.length ? i + offset : ts.length - 1]
+
+    // Data tokens never behave like punctuation, even when their text matches.
+    key(offset: i32 = 0): string {
+        const t = token(offset)
+        if t.kind == "Word" { return t.value }
+        return t.kind == "Symbol" ? t.value : ""
+    }
+
+    done(): bool => i == ts.length - 1
+
+    bump(): i32 {
+        const at = i
+        if !done() { i++ }
+        return at
+    }
+
+    take(value: string): bool {
+        if key() != value { return false }
+        bump()
+        return true
+    }
+
+    // After the first error all loops see EOF. A private sentinel lets
+    // callers unwind normally. No partial arena escapes through parse().
+    fail(at: i32, reason: string, more: bool = false, offset: i32 = 0): i32 {
+        if message == "" {
+            message = reason
+            line = ts[at].line
+            col = ts[at].col + offset
+            incomplete = more
+            i = ts.length - 1
+            nodes.push(Node("Error", at, [], at, at, 0, at))
+        }
+        return nodes.length - 1
+    }
+
+    error(reason: string): i32 => fail(i, reason, done())
+
+    expect(value: string) {
+        if !take(value) { error(`expected '${value}'`) }
+    }
+
+    node(kind: string, at: i32, kids: i32[], expression: bool = false, limitAt: i32 = -1): i32 {
+        if message != "" { return nodes.length - 1 }
+        let start = at
+        let height = 0
+        for child in kids {
+            const n = nodes[child]
+            if n.start < start { start = n.start }
+            if n.height > height { height = n.height }
+        }
+        if expression {
+            height++
+            if height > 64 { return fail(limitAt < 0 ? at : limitAt, "expression nesting limit exceeded") }
+        }
+        return nodes.push(Node(kind, at, kids, start, i, height, at)) - 1
+    }
+
+    leaf(kind: string): i32 => node(kind, bump(), [])
+
+    identifier(): i32 {
+        if token().kind != "Word" { return error("expected identifier") }
+        const word = key()
+        if among(word, " const let function return true false print console if else while do for switch case default break continue undefined null var import export ") {
+            return error(`reserved name '${word}'`)
+        }
+        return bump()
+    }
+
+    name(): i32 => node("Name", identifier(), [])
+
+    // Distinguish optional terminators from ignored statements and the
+    // required semicolons of array types, loop headers and empty bodies.
+    skipEmpty(): bool {
+        if !take(";") { return false }
+        ts[i - 1].layout = "empty"
+        return true
+    }
+
+    finish() {
+        if take(";") { ts[i - 1].layout = "end"; return }
+        if done() { return }
+        if key() == "}" { return }
+        if ts[i - 1].endLine == token().line { error("expected ';' or newline") }
+    }
+
+    typeRef(level: i32 = 0): i32 {
+        if level >= 64 { return fail(i, "type nesting limit exceeded") }
+        const at = i
+        let ty = 0
+        if take("[") {
+            const elem = typeRef(level + 1)
+            expect(";")
+            const t = token()
+            if t.kind == "Number" {
+                if t.value.indexOf(".") >= 0 { return fail(i, "invalid array length") }
+                if t.value.indexOf("e") >= 0 { return fail(i, "invalid array length") }
+                if tooLarge(t.value, "18446744073709551615") { return fail(i, "invalid array length") }
+            } else if t.kind != "RadixInt" { return error("expected array length integer") }
+            const len = leaf(t.kind)
+            expect("]")
+            ty = node("FixedArray", at, [elem, len])
+        } else {
+            const parts: i32[] = [name()]
+            if key() == "<" { parts.push(typeArgs(level + 1)) }
+            ty = node("Type", at, parts)
+        }
+        let wraps = level + 1
+        while take("[") {
+            const bracket = i - 1
+            if wraps >= 64 { return fail(bracket, "type nesting limit exceeded") }
+            wraps++
+            expect("]")
+            ty = node("ArrayType", bracket, [ty])
+        }
+        return ty
+    }
+
+    typeArgs(level: i32): i32 {
+        const at = bump()
+        const args: i32[] = [typeRef(level)]
+        while take(",") { args.push(typeRef(level)) }
+        expect(">")
+        if message == "" {
+            ts[at].layout = "angle"
+            ts[i - 1].layout = "angle"
+        }
+        return node("TypeArgs", at, args)
+    }
+
+    fields(kind: string, at: i32, kids: i32[]): i32 {
+        const seen: string[] = []
+        expect("{")
+        while !take("}") {
+            const pos = i
+            if token().kind != "Word" { return error("expected property name") }
+            const label = key()
+            if contains(seen, label) { return fail(pos, `duplicate field '${label}'`) }
+            seen.push(label)
+            if kind != "Struct" ? among(key(1), " , } ") : false {
+                kids.push(node("Field", pos, [name()]))
+            } else {
+                bump()
+                expect(":")
+                kids.push(node("Field", pos, [kind == "Struct" ? typeRef() : expr()]))
+            }
+            if take("}") { break }
+            expect(",")
+            if done() { return error("expected property name") }
+        }
+        return node(kind, at, kids, kind != "Struct")
+    }
+
+    args(callee: string, kids: i32[]) {
+        const labels: string[] = []
+        expect("(")
+        if take(")") { return }
+        while message == "" {
+            const at = i
+            let named = false
+            if callee != "" {
+                if token().kind == "Word" {
+                    named = key(1) == ":"
+                    if labels.length > 0 { if token(1).kind == "End" { named = true } }
+                }
+            }
+            if named {
+                const label = key()
+                bump()
+                expect(":")
+                if contains(labels, label) { fail(at, `duplicate argument '${label}' for '${callee}'`); return }
+                labels.push(label)
+                kids.push(node("Named", at, [expr()]))
+            } else {
+                if labels.length > 0 {
+                    if !done() { if key() != ")" { fail(i, "positional argument cannot follow a named argument"); return } }
+                }
+                kids.push(expr())
+            }
+            if take(")") { return }
+            if done() { error("expected ')' to close argument list"); return }
+            expect(",")
+        }
+    }
+
+    template(): i32 {
+        const at = i
+        const parts: i32[] = []
+        while message == "" {
+            const t = token()
+            if t.kind != "Template" { return error("expected template continuation") }
+            if t.value == "" { bump() }
+            else { parts.push(leaf("Text")) }
+            if t.tail { break }
+            parts.push(expr())
+            expect("}")
+        }
+        return node("Template", at, parts, true)
+    }
+
+    legacy(at: i32, context: string): bool {
+        if among(context, " for bound ") { return false }
+        if key() != ".." { return false }
+        const t = ts[at]
+        if t.kind != "Number" { return false }
+        if t.value.indexOf(".") >= 0 { return false }
+        if t.value.indexOf("e") >= 0 { return false }
+        if t.endLine != token().line { return false }
+        return t.endCol == token().col
+    }
+
+    decimal(at: i32, context: string): i32 {
+        const lit = bump()
+        const text = ts[lit].value
+        if !legacy(lit, context) {
+            if text.indexOf(".") < 0 {
+                if text.indexOf("e") < 0 {
+                    if tooLarge(text, lit == at ? "9223372036854775807" : "9223372036854775808") {
+                        return fail(at, "integer literal outside i64 range")
+                    }
+                }
+            }
+        }
+        return node("Number", at, [], true)
+    }
+
+    primary(minimum: i32, context: string): i32 {
+        const at = i
+        const t = token()
+        const op = key()
+        if t.kind == "Number" { return decimal(at, context) }
+        if t.kind == "Template" { return template() }
+        if among(t.kind, " RadixInt Text ") { return node(t.kind, bump(), [], true) }
+        if op == "undefined" { return fail(at, "'undefined' was removed, use null") }
+        if among(op, " true false null ") { return node("Literal", bump(), [], true) }
+        if op == "fn" ? token(1).kind == "Word" : false {
+            bump()
+            const parts: i32[] = [name()]
+            if take("from") { parts.push(name()) }
+            else { functionTail(parts, "Closure") }
+            return node("Closure", at, parts, true)
+        }
+        if t.kind == "Word" {
+            if op == "raw" {
+                if token(1).line == t.line {
+                    if token(1).kind == "Word" {
+                        if key(2) == "[" { bump(); return node("Unary", at, [name()], true) }
+                    }
+                }
+            }
+            identifier()
+            const kids: i32[] = []
+            if key() == "<" {
+                if contains(generic, op) { kids.push(typeArgs(0)) }
+            }
+            if key() == "(" {
+                args(op, kids)
+                return node("Call", at, kids, true)
+            }
+            if kids.length > 0 { return error("expected '(' after collection type") }
+            if !among(context, " block for ") {
+                if token().line == t.line {
+                    if key() == "{" { return fields("Record", at, []) }
+                }
+            }
+            return node("Name", at, [], true)
+        }
+        if op == "{" { return fields("Object", at, []) }
+        if among(op, " ++ -- ") {
+            return fail(at, `prefix '${op}' is not allowed; use postfix '${op}' as a standalone statement or for step`)
+        }
+        if op == "&" ? minimum == 0 : among(op, " - ! ~ ") {
+            bump()
+            ts[at].layout = "unary"
+            if op == "-" { if token().kind == "Number" { return decimal(at, context) } }
+            return node("Unary", at, [expr(9, op == "&" ? "borrow" : context)], true)
+        }
+        if take("(") {
+            const inner = expr()
+            expect(")")
+            if message == "" {
+                nodes[inner].pos = at
+                nodes[inner].start = at
+                nodes[inner].end = i
+            }
+            return inner
+        }
+        if take("[") {
+            const items: i32[] = []
+            if !take("]") {
+                while message == "" {
+                    items.push(expr())
+                    if take("]") { break }
+                    expect(",")
+                }
+            }
+            return node("Array", at, items, true)
+        }
+        return error("expected expression")
+    }
+
+    expr(minimum: i32 = 0, context: string = "normal", update: bool = false): i32 {
+        if depth >= 64 { return fail(i, "expression nesting limit exceeded") }
+        depth++
+        const at = i
+        let left = primary(minimum, context)
+        while message == "" {
+            const suffix = i
+            if take("[") {
+                let index = expr(0, context == "borrow" ? "bound" : "normal")
+                if context == "borrow" {
+                    if take("..") { index = node("Range", i - 1, [index, expr(0, "bound")], true) }
+                }
+                expect("]")
+                left = node("Index", i - 1, [left, index], true, suffix)
+            } else if key() == "." ? true : legacy(i - 1, context) {
+                bump()
+                if token().kind != "Word" { error("expected property name"); break }
+                const member = bump()
+                const kids: i32[] = [left]
+                if key() == "(" {
+                    args(ts[member].value, kids)
+                    left = node("MethodCall", member, kids, true)
+                } else { left = node("Property", member, kids, true, suffix) }
+            } else {
+                if key() == ".." {
+                    if !among(context, " for bound ") { fail(i, "expected property name", false, 1) }
+                }
+                break
+            }
+        }
+        while message == "" {
+            const level = precedence(key())
+            if level < minimum { break }
+            if i - at > 512 { fail(at, "expression too long"); break }
+            const op = bump()
+            const right = expr(level + 1, context)
+            left = node("Binary", op, [left, right], true)
+        }
+        if minimum == 0 {
+            if take("?") {
+                const yes = expr(0, context)
+                expect(":")
+                if message == "" { ts[i - 1].spaceBefore = true }
+                left = node("Choose", at, [left, yes, expr(0, context)], true)
+            }
+        }
+        if !update {
+            if among(key(), " ++ -- ") { error("postfix '++' and '--' are only allowed as standalone statements or for steps") }
+        }
+        depth--
+        return left
+    }
+
+    pattern(): i32 {
+        const at = bump()
+        const close = ts[at].value == "[" ? "]" : "}"
+        const names: i32[] = []
+        while !take(close) {
+            if done() { return error("expected identifier") }
+            if close == "}" ? key(1) == ":" : false {
+                if token().kind != "Word" { return error("expected property name") }
+                const field = bump()
+                bump()
+                names.push(node("Alias", field, [name()]))
+            } else { names.push(name()) }
+            if take(close) { break }
+            expect(",")
+        }
+        return node("Pattern", at, names)
+    }
+
+    binding(): i32 => among(key(), " [ { ") ? pattern() : name()
+
+    parameters(owner: string): i32 {
+        const at = i
+        expect("(")
+        const params: i32[] = []
+        const seen: string[] = []
+        let optional = false
+        if !take(")") {
+            while message == "" {
+                const pos = i
+                const kids: i32[] = []
+                if owner == "Class" ? take("...") : false {
+                    const base = key()
+                    kids.push(name())
+                    if key() == "(" { args(base, kids) }
+                    if take("as") { kids.push(node("Alias", i - 1, [name()])) }
+                    params.push(node("Component", pos, kids))
+                } else {
+                    const label = key()
+                    if owner == "Signature" {
+                        if among(label, " [ { ") { return error("interface parameters cannot be destructured") }
+                        if label == "this" { return fail(pos, "cannot declare 'this' in an interface method") }
+                    }
+                    const id = binding()
+                    kids.push(id)
+                    if nodes[id].kind == "Name" {
+                        if contains(seen, label) { return fail(pos, `duplicate parameter '${label}'`) }
+                        seen.push(label)
+                    }
+                    if owner == "Signature" { expect(":"); kids.push(typeRef()) }
+                    else if take(":") { kids.push(typeRef()) }
+                    if take("=") {
+                        if owner == "Signature" { return fail(i - 1, "interface parameters cannot have defaults") }
+                        if nodes[id].kind == "Pattern" { return fail(i - 1, "destructured parameters must be required") }
+                        optional = true
+                        kids.push(expr())
+                    } else if optional { return fail(pos, "required parameter cannot follow a default parameter") }
+                    params.push(node("Param", pos, kids))
+                }
+                if take(")") { break }
+                expect(",")
+            }
+        }
+        return node("Params", at, params)
+    }
+
+    // Exit bits mirror the reference parser: next statement, break, continue.
+    // No bits means that every reachable path returned a value.
+    sequence(ids: i32[], start: i32): i32 {
+        let exits = 1
+        for k in start..ids.length {
+            if (exits & 1) == 0 { break }
+            exits = (exits & 6) | completion(ids[k])
+        }
+        return exits
+    }
+
+    completion(id: i32): i32 {
+        const item = nodes[id]
+        const kids = item.children
+        if item.kind == "Return" { return 0 }
+        if item.kind == "Break" { return 2 }
+        if item.kind == "Continue" { return 4 }
+        if item.kind == "If" { return completion(kids[1]) | (kids.length == 3 ? completion(kids[2]) : 1) }
+        if item.kind == "DoWhile" { return completion(kids[0]) == 0 ? 0 : 1 }
+        if among(item.kind, " Block Parallel ParallelAll ") { return sequence(kids, 0) }
+        if item.kind != "Switch" { return 1 }
+        let suffix = 1
+        let entries = 0
+        let fallback = false
+        let k = kids.length
+        while k > 1 {
+            k--
+            const arm = nodes[kids[k]]
+            const other = ts[arm.at].value == "default"
+            if other { fallback = true }
+            const exits = sequence(arm.children, other ? 0 : 1)
+            suffix = (exits & 6) | ((exits & 1) == 1 ? suffix : 0)
+            entries |= suffix
+        }
+        if !fallback ? true : (entries & 2) != 0 { entries |= 1 }
+        return entries & 5
+    }
+
+    functionTail(kids: i32[], owner: string, anchor: i32 = 0) {
+        const params = parameters(owner)
+        kids.push(params)
+        let returns = "dynamic"
+        if take(":") {
+            kids.push(typeRef())
+            returns = "typed"
+        }
+        if owner == "Signature" {
+            if returns == "dynamic" { error("expected ':'") }
+            if among(key(), " { => ") { error("interface methods cannot have implementations") }
+            finish()
+            return
+        }
+        if take("=>") {
+            kids.push(node("Return", i, [expr()]))
+            if owner != "Closure" { finish() }
+        } else if key() == "{" {
+            const saved = result
+            const outerLoops = loops
+            const outerSwitches = switches
+            result = returns
+            loops = 0
+            switches = 0
+            const suite = block(params)
+            kids.push(suite)
+            if message == "" {
+                if returns == "typed" ? owner != "Closure" : false {
+                    if completion(suite) != 0 { fail(anchor, "typed function must return on all paths") }
+                }
+            }
+            result = saved
+            loops = outerLoops
+            switches = outerSwitches
+        } else if owner == "Closure" { error("expected '{'") }
+        else { error("expected '{' or '=>'") }
+    }
+
+    definition(): i32 {
+        const word = key()
+        const at = bump()
+        const label = key()
+        const kids: i32[] = [name()]
+        if among(word, " fn function ") {
+            ts[at].layout = "function"
+            functionTail(kids, "Function", at)
+            return node("Function", at, kids)
+        }
+        if among(label, " i32 int32 i64 int64 f64 float64 bool string ") {
+            return fail(at + 1, `'${label}' is a built-in type`)
+        }
+        if word == "struct" { return fields("Struct", at, kids) }
+        const kind = word == "class" ? "Class" : "Interface"
+        let parent = false
+        const methods: string[] = []
+        if kind == "Class" {
+            if key() == "<" { generic.push(label); kids.push(typeArgs(0)) }
+            if key() == "(" { kids.push(parameters(kind)) }
+            if take(":") {
+                ts[i - 1].spaceBefore = true
+                parent = true
+                let first = true
+                while message == "" {
+                    const pos = i
+                    const base = key()
+                    const parts: i32[] = [name()]
+                    if key() == "(" {
+                        if !first { return fail(i, "only the first base may have constructor arguments") }
+                        args(base, parts)
+                    }
+                    kids.push(node("Base", pos, parts))
+                    if !take(",") { break }
+                    first = false
+                }
+            }
+            if key() != "{" ? true : token().line != ts[i - 1].endLine {
+                finish()
+                return node(kind, at, kids)
+            }
+        }
+        expect("{")
+        while !take("}") {
+            if done() { return error(kind == "Class" ? "expected identifier" : "expected '}'") }
+            if skipEmpty() { continue }
+            const start = i
+            const method: i32[] = []
+            if key() == "override" ? token(1).kind == "Word" : false {
+                if !parent { return fail(i, "'override' requires a parent class") }
+                method.push(leaf("Override"))
+            }
+            const pos = i
+            let methodName = key()
+            if key() == "operator" ? key(1) != "(" : false {
+                bump()
+                if !among(key(), " + - * / % ") { return error("expected one of + - * / % after 'operator'") }
+                methodName += " " + key()
+                ts[i].layout = "unary"
+                method.push(leaf("Operator"))
+            } else { method.push(name()) }
+            const role = kind == "Class" ? "Method" : "Signature"
+            if contains(methods, methodName) { return fail(pos, "duplicate method '" + methodName + "'") }
+            methods.push(methodName)
+            functionTail(method, role, pos)
+            kids.push(node(role, start, method))
+        }
+        return node(kind, at, kids)
+    }
+
+    imports(): i32 {
+        const at = bump()
+        const names: i32[] = []
+        const locals: string[] = []
+        expect("{")
+        while !take("}") {
+            if done() { return error("expected identifier") }
+            const pos = i
+            const pair: i32[] = [name()]
+            if take("as") { pair.push(name()) }
+            locals.push(ts[i - 1].value)
+            names.push(node("ImportName", pos, pair))
+            if take("}") { break }
+            expect(",")
+        }
+        expect("from")
+        if token().kind != "Text" { return error("expected a string import path") }
+        if token().value == "std.collections" {
+            for local in locals { generic.push(local) }
+        }
+        names.push(leaf("Text"))
+        finish()
+        return node("Import", at, names)
+    }
+
+    declaration(): i32 {
+        const at = bump()
+        const kids: i32[] = [binding()]
+        if take(":") { kids.push(typeRef()) }
+        if take(",") {
+            if ts[at].value != "const" ? true : kids.length != 1 {
+                return fail(at + 1, "use const value, err = readText(path, limit)")
+            }
+            kids.push(name())
+        }
+        expect("=")
+        if take("&") {
+            ts[i - 1].layout = "unary"
+            kids.push(node("Unary", i - 1, [expr(0, "borrow")], true))
+        }
+        else { kids.push(expr()) }
+        return node("Define", at, kids)
+    }
+
+    // Only commit to a pattern if the closing delimiter precedes '='.
+    assignmentPattern(): bool {
+        const wrapped = key() == "("
+        let offset = wrapped ? 1 : 0
+        if key(offset) != (wrapped ? "{" : "[") { return false }
+        offset++
+        while token(offset).kind == "Word" ? true : among(key(offset), " , : ") { offset++ }
+        if key(offset) != (wrapped ? "}" : "]") { return false }
+        return key(offset + 1) == "="
+    }
+
+    simple(header: string = ""): i32 {
+        const at = i
+        if among(key(), " let const ") { return declaration() }
+        if among(key(), " print console ") {
+            if take("console") { expect("."); expect("log") }
+            else { bump() }
+            const values: i32[] = []
+            args("", values)
+            if among(key(), " ++ -- ") { return error(`invalid update target for '${key()}'`) }
+            return node("Print", at, values)
+        }
+        if header == "" {
+            if key() == "[" ? token(1).kind == "End" : false { bump(); return error("expected identifier") }
+        }
+        if header == "" ? assignmentPattern() : false {
+            const wrapped = take("(")
+            const target = pattern()
+            const pos = bump()
+            const value = expr()
+            if wrapped { expect(")") }
+            const id = node("Destructure", pos, [target, value])
+            if message == "" { nodes[id].start = at }
+            return id
+        }
+        const left = expr(0, "normal", true)
+        const op = key()
+        if !among(op, " = += -= *= /= %= &= |= ^= <<= >>= >>>= ++ -- ") {
+            return node("Evaluate", at, [left])
+        }
+        const pos = bump()
+        const target = nodes[left]
+        const kids: i32[] = [left]
+        const postfix = among(op, " ++ -- ")
+        if postfix {
+            if ts[pos - 1].line != ts[pos].line { return fail(pos, `postfix '${op}' must be on the same line as its target`) }
+            let ends = done() ? true : among(key(), " ; } ")
+            if token().line != ts[pos].line { ends = true }
+            if header == "init" { ends = false }
+            if header == "step" { ends = done() ? true : key() == ")" }
+            if !ends { return fail(pos, "postfix '++' and '--' are only allowed as standalone statements or for steps") }
+        } else { kids.push(expr()) }
+        if !among(target.kind, " Name Index Property ") {
+            if postfix { return fail(target.pos, `invalid update target for '${op}'`) }
+            return fail(target.pos, "invalid assignment target")
+        }
+        return node("Assign", pos, kids)
+    }
+
+    bound(id: i32, names: string[]) {
+        const entry = nodes[id]
+        if entry.kind == "Pattern" {
+            for part in entry.children { bound(part, names) }
+        } else if entry.kind == "Alias" { bound(entry.children[0], names) }
+        else { names.push(ts[entry.at].value) }
+    }
+
+    // Import aliases bind locally. Recovery pairs alone allow repeated
+    // discard names. Validate one lexical block at a time.
+    checkNames(items: i32[], params: i32 = -1) {
+        const seen: string[] = []
+        const imported: string[] = []
+        const exported: string[] = []
+        if params >= 0 {
+            for param in nodes[params].children { bound(nodes[param].children[0], seen) }
+        }
+        for id in items {
+            const outer = nodes[id]
+            const public = outer.kind == "Export"
+            const decl = public ? nodes[outer.children[0]] : outer
+            const parts = decl.children
+            if decl.kind == "Import" {
+                for item in parts {
+                    const entry = nodes[item]
+                    if entry.kind != "ImportName" { continue }
+                    const local = nodes[entry.children[entry.children.length - 1]]
+                    const label = ts[local.at].value
+                    if contains(imported, label) { fail(entry.at, "duplicate import name '" + label + "'"); return }
+                    if contains(seen, label) { fail(entry.at, "'" + label + "' is already defined"); return }
+                    imported.push(label)
+                }
+                continue
+            }
+            if !among(decl.kind, " Define Class Struct Interface Function ") { continue }
+            const names: string[] = []
+            bound(parts[0], names)
+            let recovery = false
+            if decl.kind == "Define" ? parts.length == 3 : false {
+                if nodes[parts[1]].kind == "Name" {
+                    recovery = true
+                    bound(parts[1], names)
+                }
+            }
+            for label in names {
+                if recovery ? label == "_" : false { continue }
+                if public {
+                    if contains(exported, label) { fail(outer.at, "duplicate export name '" + label + "'"); return }
+                    exported.push(label)
+                }
+                if contains(seen, label) ? true : contains(imported, label) {
+                    const prefix = among(decl.kind, " Class Struct Interface ") ? ts[decl.at].value + " " : ""
+                    fail(decl.at, prefix + "'" + label + "' is already defined")
+                    return
+                }
+                seen.push(label)
+            }
+        }
+    }
+
+    block(params: i32 = -1): i32 {
+        const at = i
+        expect("{")
+        const kids: i32[] = []
+        while !take("}") {
+            if done() { return error("expected '}'") }
+            if !skipEmpty() { kids.push(statement()) }
+        }
+        if message == "" { checkNames(kids, params) }
+        return node("Block", at, kids)
+    }
+
+    body(): i32 {
+        if key() == "{" { return block() }
+        if take(";") { return node("Empty", i - 1, []) }
+        if among(key(), " let const ") { return error("use a block for a lexical declaration") }
+        ts[i].spaceBefore = true
+        return statement()
+    }
+
+    condition(): i32 {
+        expect("(")
+        const test = expr()
+        expect(")")
+        return test
+    }
+
+    branch(): i32 {
+        const kind = key() == "if" ? "If" : "While"
+        const at = bump()
+        const kids: i32[] = []
+        if kind == "While" { loops++ }
+        let parsed = false
+        let protect = false
+        if key() == "(" {
+            const start = i
+            const count = nodes.length
+            const test = condition()
+            const suffix = i
+            const op = key()
+            if precedence(op) < 0 ? !among(op, " . [ ? ") : false {
+                kids.push(test)
+                kids.push(body())
+                parsed = true
+            } else {
+                // '[' and '-' can start a complete legacy body. As in the
+                // reference parser, try it first and roll back on a hard error.
+                if among(op, " [ - ") {
+                    const single = body()
+                    if message == "" ? true : incomplete {
+                        kids.push(test)
+                        kids.push(single)
+                        parsed = true
+                    } else {
+                        message = ""
+                        line = 0
+                        col = 0
+                        ts[suffix].spaceBefore = false
+                        ts[suffix].layout = ""
+                        protect = true
+                    }
+                }
+                if !parsed {
+                    while nodes.length > count { nodes.pop() }
+                    i = start
+                }
+            }
+        }
+        if !parsed {
+            kids.push(expr(0, "block"))
+            const begin = i
+            kids.push(block())
+            if protect {
+                for j in begin..i {
+                    if ts[j].kind == "Symbol" {
+                        if ts[j].value == ";" { ts[j].layout = "keep" }
+                    }
+                }
+            }
+        }
+        if kind == "While" { loops-- }
+        else if take("else") { kids.push(body()) }
+        return node(kind, at, kids)
+    }
+
+    forLoop(): i32 {
+        const at = bump()
+        const parts: i32[] = []
+        const classic = take("(")
+        if classic {
+            parts.push(key() == ";" ? node("Empty", i, []) : simple("init"))
+            expect(";")
+            parts.push(key() == ";" ? node("Empty", i, []) : expr())
+            expect(";")
+            parts.push(key() == ")" ? node("Empty", i, []) : simple("step"))
+            expect(")")
+        } else {
+            const names: i32[] = [binding()]
+            if take(",") { names.push(name()) }
+            parts.push(node("Bindings", at + 1, names))
+            expect("in")
+            let source = expr(0, "for")
+            if take("..") { source = node("Range", i - 1, [source, expr(0, "for")]) }
+            parts.push(source)
+        }
+        loops++
+        parts.push(classic ? body() : block())
+        loops--
+        return node(classic ? "For" : "ForIn", at, parts)
+    }
+
+    selection(): i32 {
+        const at = bump()
+        const kids: i32[] = [condition()]
+        expect("{")
+        switches++
+        let fallback = false
+        while !take("}") {
+            const pos = i
+            const arm: i32[] = []
+            if take("case") { arm.push(expr()) }
+            else if take("default") {
+                if fallback { return fail(pos, "duplicate default in switch") }
+                fallback = true
+            } else { return error("expected 'case', 'default' or '}'") }
+            expect(":")
+            while !among(key(), " case default } ") {
+                if done() { return error("expected '}'") }
+                if !skipEmpty() { arm.push(statement()) }
+            }
+            kids.push(node("Arm", pos, arm))
+        }
+        switches--
+        return node("Switch", at, kids)
+    }
+
+    statement(): i32 {
+        if stmts >= 64 { return fail(i, "statement nesting limit exceeded") }
+        stmts++
+        const id = readStatement()
+        stmts--
+        return id
+    }
+
+    readStatement(): i32 {
+        const at = i
+        const word = key()
+        const nextName = token(1).kind == "Word"
+        const same = token().line == token(1).line
+        if among(word, " import export ") { return fail(at, "import and export are only allowed at the top level") }
+        if word == "function" ? true : nextName {
+            let what = ""
+            if among(word, " fn function ") { what = "functions" }
+            if word == "struct" { what = "structs" }
+            if same {
+                if word == "class" { what = "classes" }
+                if word == "interface" { what = "interfaces" }
+            }
+            if what != "" {
+                if stmts != 1 { return fail(at, what + " must be declared at the top level") }
+                return definition()
+            }
+        }
+        if word == "{" { return block() }
+        if among(word, " if while ") { return branch() }
+        if word == "for" { return forLoop() }
+        if word == "switch" { return selection() }
+        if word == "parallel" ? same : false {
+            if key(1) == "{" ? true : key(1) == "all" ? key(2) == "{" : false {
+                bump()
+                const all = take("all")
+                return node(all ? "ParallelAll" : "Parallel", at, [block()])
+            }
+        }
+        let id = 0
+        if take("do") {
+            loops++
+            const suite = block()
+            loops--
+            expect("while")
+            id = node("DoWhile", at, [suite, condition()])
+        } else if take("return") {
+            if result == "" { return fail(at, "return outside a function") }
+            const values: i32[] = []
+            let empty = among(key(), " ; } ")
+            if token().line != ts[at].line {
+                if among(key(), " case default ") { empty = true }
+                if !empty { return fail(at, "return needs an expression on the same line") }
+            }
+            if empty { if result == "typed" { return fail(at, "typed function must return a value") } }
+            else { values.push(expr()) }
+            id = node("Return", at, values)
+        } else if take("break") {
+            if loops + switches == 0 { return fail(at, "break outside a loop or switch") }
+            id = node("Break", at, [])
+        } else if take("continue") {
+            if loops == 0 { return fail(at, "continue outside a loop") }
+            id = node("Continue", at, [])
+        } else if among(word, " defer errdefer ") ? same ? nextName : false : false {
+            bump()
+            const call = simple()
+            let valid = nodes[call].kind == "Print"
+            if nodes[call].kind == "Evaluate" {
+                const target = nodes[nodes[call].children[0]]
+                valid = target.kind == "Call"
+                for arg in target.children { if nodes[arg].kind == "Named" { valid = false } }
+            }
+            if !valid { return fail(at + 1, "defer requires print or a direct function call with positional arguments") }
+            id = node("Defer", at, [call])
+        } else { id = simple() }
+        finish()
+        return id
+    }
+
+    // Resolve local interface names only after all declarations, so a
+    // closure can precede its interface. Keep the literal in the source AST.
+    checkCallbacks() {
+        const callbacks: string[] = []
+        for entry in nodes {
+            if entry.kind != "Interface" { continue }
+            if entry.children.length != 2 { continue }
+            const signature = nodes[entry.children[1]]
+            if ts[signature.at].value == "call" { callbacks.push(ts[nodes[entry.children[0]].at].value) }
+        }
+        for entry in nodes {
+            if entry.kind != "Closure" { continue }
+            if !contains(callbacks, ts[nodes[entry.children[0]].at].value) {
+                fail(entry.at, "closure requires a local interface with a single 'call' method")
+                return
+            }
+        }
+    }
+
+    program(): i32 {
+        const items: i32[] = []
+        while !done() {
+            if skipEmpty() { continue }
+            if key() == "import" { items.push(imports()); continue }
+            const at = i
+            if take("export") {
+                if !among(key(), " fn function let const struct class interface ") {
+                    return error("expected a function, variable, struct, class or interface declaration after 'export'")
+                }
+                if token(1).kind != "Word" { bump(); return error("expected identifier") }
+                if among(key(), " class interface ") {
+                    if token().line != token(1).line {
+                        const label = key()
+                        bump()
+                        return error(`expected ${label} name on the same line as '${label}'`)
+                    }
+                }
+                items.push(node("Export", at, [statement()]))
+            } else { items.push(statement()) }
+        }
+        if message == "" { checkNames(items) }
+        if message == "" { checkCallbacks() }
+        return node("Program", 0, items)
+    }
+}
+
+export fn parse(source: string, migrate: bool = false): Tree {
+    const scan = lex(source, migrate)
+    if scan.message != "" { return Tree([], [], -1, scan.message, scan.line, scan.col, scan.incomplete) }
+    const p = Parser(scan.tokens, [], [])
+    const root = p.program()
+    if p.message != "" { return Tree([], [], -1, p.message, p.line, p.col, p.incomplete) }
+    return Tree(p.ts, p.nodes, root, "", 0, 0, false)
+}

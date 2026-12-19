@@ -32,6 +32,21 @@ impl Target {
         }
     }
 
+    #[cfg(feature = "c-abi-probe")]
+    pub(super) fn linked_image(
+        self,
+        graph: &ModuleGraph,
+        header: Option<&str>,
+        option: &str,
+    ) -> Result<Vec<u8>, CliError> {
+        if !matches!(self, Self::LinuxX86_64) {
+            return Err("external linking requires x86_64-linux".into());
+        }
+        let mut target = LinuxX64::new();
+        target.link = Some(option.to_owned());
+        target.image(graph, header)
+    }
+
     pub(super) fn image(
         self,
         graph: &ModuleGraph,
@@ -46,7 +61,48 @@ impl Target {
     }
 }
 
+// Reject actual calls before a target's more general array or string limit
+// can obscure which platform service is missing. Imports alone are harmless.
+pub(super) fn check_platform(program: &ir::Program<'_>, target: &str) -> Result<(), CliError> {
+    use crate::stdlib::Builtin::*;
+    let bare = target == "aarch64-none-virt";
+    for (id, function) in program.functions.iter().enumerate() {
+        let mut source = id;
+        for (pos, op) in &function.ops {
+            let service = match op {
+                ir::Op::Source(module) => {
+                    source = module.unwrap_or(id);
+                    continue;
+                }
+                ir::Op::Builtin(_, b, _) | ir::Op::DeferBuiltin(_, b, _, _) => match b {
+                    MakeDir | RemoveDir | ReadDir | CurrentDir => "directory",
+                    GetEnv => "environment",
+                    UnixMillis => "wall clock",
+                    MonotonicNanos => "monotonic clock",
+                    SecureI32 => "system random",
+                    ReadText | WriteTextNew if bare => "file system",
+                    ReadStdin | WriteStdout | WriteStderr if bare => "standard streams",
+                    ProcessId | ArgCount | Arg | SetExitCode if bare => "process",
+                    RunProcess => "child process",
+                    _ => continue,
+                },
+                _ => continue,
+            };
+            return Err(ModuleError::new(
+                program.sources[source],
+                pos.error(format!(
+                    "JX backend: {target}: runtime service unavailable: {service}"
+                )),
+            )
+            .into());
+        }
+    }
+    Ok(())
+}
+
 struct LinuxX64 {
+    #[cfg(feature = "c-abi-probe")]
+    link: Option<String>,
     map: MemoryMap,
     runtime: x64::Runtime,
 }
@@ -62,6 +118,8 @@ pub(super) struct FrameArea {
 impl LinuxX64 {
     fn new() -> Self {
         Self {
+            #[cfg(feature = "c-abi-probe")]
+            link: None,
             map: MemoryMap::LINUX,
             runtime: x64::Runtime::linux(),
         }
@@ -97,6 +155,9 @@ impl X64<'_> {
         // Validate actual calls by linked declaration in IR lowering. Loading a
         // standard module does not imply calling every one of its exports.
         let program = ir::program(graph, x64::INTERNAL)?;
+        if matches!(self, Self::Windows) {
+            check_platform(&program, "x86_64-windows")?;
+        }
         let needs = runtime.check(&program)?;
         let cleanup = program.functions.iter().any(|f| {
             f.ops.iter().any(|(_, op)| {
@@ -209,6 +270,14 @@ impl X64<'_> {
         base.checked_add(u64::try_from(data_bytes).map_err(|_| overflow())?)
             .ok_or_else(overflow)?;
         Ok(match self {
+            #[cfg(feature = "c-abi-probe")]
+            Self::Linux(target) if !code.probe_calls.is_empty() => super::link::image(
+                target.map,
+                code,
+                data_bytes,
+                target.link.as_deref(),
+                &program,
+            )?,
             Self::Linux(target) => target.map.image(&code.bytes, data_bytes)?,
             Self::Windows => code.windows_image(data_bytes)?,
         })

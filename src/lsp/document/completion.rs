@@ -1,0 +1,184 @@
+use super::*;
+use crate::stdlib::{StandardModule, lookup};
+use std::collections::BTreeMap;
+
+#[derive(Default)]
+struct Items(BTreeMap<String, u8>);
+
+impl Items {
+    fn add(&mut self, name: &str, kind: u8) {
+        self.0.insert(name.to_owned(), kind);
+    }
+
+    fn list(self) -> String {
+        let items: Vec<_> = self
+            .0
+            .into_iter()
+            .map(|(name, kind)| format!(r#"{{"label":{},"kind":{kind}}}"#, quote(&name)))
+            .collect();
+        format!("[{}]", items.join(","))
+    }
+
+    fn standard(&mut self, module: &str) {
+        let builtins = match lookup(module) {
+            Some(StandardModule::Builtins(ops)) => ops,
+            Some(StandardModule::Source(source, ops)) => {
+                if let Ok(program) = crate::syntax::parse(source) {
+                    for name in program.exports {
+                        self.add(&name, 3);
+                    }
+                }
+                ops
+            }
+            Some(StandardModule::Collections) => {
+                for name in [
+                    "Map", "Set", "HashMap", "HashSet", "Stack", "Queue", "Vector",
+                ] {
+                    self.add(name, 7);
+                }
+                return;
+            }
+            None => return,
+        };
+        for op in builtins {
+            self.add(op.name(), 3);
+        }
+    }
+}
+
+// Import lists are useful precisely when they are incomplete, before the
+// parser can build a program. Use the compiler's registry for actual exports.
+fn imports(tokens: &[Token], pos: Pos, names: &mut Items) -> Option<String> {
+    let mut i = 0;
+    while i + 1 < tokens.len() {
+        if spelling(&tokens[i]) != "import" || spelling(&tokens[i + 1]) != "{" {
+            i += 1;
+            continue;
+        }
+        let start = i + 1;
+        i += 2;
+        while i < tokens.len() && spelling(&tokens[i]) != "}" {
+            if let Kind::Word(name) = &tokens[i].kind
+                && name != "as"
+                && tokens.get(i + 1).map(spelling) != Some("as")
+            {
+                names.add(name, 6);
+            }
+            i += 1;
+        }
+        if let Some(close) = tokens.get(i)
+            && pos >= end(&tokens[start])
+            && pos <= close.pos
+            && tokens.get(i + 1).map(spelling) == Some("from")
+            && let Some(Token {
+                kind: Kind::Text(module),
+                ..
+            }) = tokens.get(i + 2)
+            && module.starts_with("std.")
+        {
+            let mut exports = Items::default();
+            exports.standard(module);
+            return Some(exports.list());
+        }
+    }
+    None
+}
+
+pub(crate) fn complete(
+    source: &str,
+    line: usize,
+    character: usize,
+    members: impl FnOnce(usize) -> Vec<(String, u8)>,
+) -> Option<String> {
+    let pos = Cursor::new(source).locate(line, character)?;
+    let mut tokens = editor_tokens(source);
+    for token in &tokens {
+        if token.pos < pos
+            && pos < end(token)
+            && (is_comment(token) || matches!(token.kind, Kind::Text(_) | Kind::Template { .. }))
+        {
+            return Some("[]".into());
+        }
+    }
+    tokens.retain(|token| !is_comment(token));
+    let mut before = tokens.partition_point(|t| t.pos < pos);
+    if before > 0
+        && matches!(tokens[before - 1].kind, Kind::Word(_))
+        && pos <= end(&tokens[before - 1])
+    {
+        before -= 1;
+    }
+    let mut items = Items::default();
+    if before > 0 && spelling(&tokens[before - 1]) == "." {
+        if before > 1 && spelling(&tokens[before - 2]) == "JSON" {
+            items.standard("std.json");
+        } else if before > 1 {
+            items.0.extend(members(before - 2));
+        }
+        return Some(items.list());
+    }
+    if let Some(exports) = imports(&tokens, pos, &mut items) {
+        return Some(exports);
+    }
+    for word in KEYWORDS.split_whitespace() {
+        items.add(word, 14);
+    }
+    for name in TYPES.split_whitespace() {
+        items.add(name, 25);
+    }
+    items.add("JSON", 9);
+
+    // Keep declarations from enclosing braces only. At file scope include
+    // later declarations too, for forward references to functions and types.
+    let mut scopes = vec![items];
+    let mut params = Items::default();
+    let mut in_params = false;
+    for (i, token) in tokens.iter().enumerate() {
+        if token.pos >= pos {
+            break;
+        }
+        let word = spelling(token);
+        match word {
+            "(" if i >= 2 && matches!(spelling(&tokens[i - 2]), "fn" | "function") => {
+                in_params = true
+            }
+            ")" => in_params = false,
+            "{" => scopes.push(std::mem::take(&mut params)),
+            "}" if scopes.len() > 1 => {
+                scopes.pop();
+            }
+            "=>" => params = Items::default(),
+            _ => {}
+        }
+        if let Kind::Word(name) = &token.kind
+            && i > 0
+        {
+            let prev = spelling(&tokens[i - 1]);
+            if in_params && matches!(prev, "(" | ",") {
+                params.add(name, 6);
+            } else if let Some((_, kind)) = declaration(prev) {
+                scopes.last_mut().unwrap().add(name, kind);
+            }
+        }
+    }
+    let mut result = Items::default();
+    let mut depth = 0usize;
+    for pair in tokens.windows(2) {
+        match spelling(&pair[0]) {
+            "{" => depth += 1,
+            "}" => depth = depth.saturating_sub(1),
+            word if depth == 0 && pair[1].pos >= pos => {
+                if let Some((_, kind)) = declaration(word)
+                    && let Kind::Word(name) = &pair[1].kind
+                {
+                    result.add(name, kind);
+                }
+            }
+            _ => {}
+        }
+    }
+    for scope in scopes {
+        result.0.extend(scope.0);
+    }
+    Some(result.list())
+}

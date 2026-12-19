@@ -200,7 +200,7 @@ fn statement_methods_update_fields_without_fabricating_a_return_value() {
     assert_eq!(success(p.backends()), "18\n");
     assert_eq!(
         success(p.run(&format!("{class}\nprint(Log().tick(2))"))),
-        "undefined\n"
+        "null\n"
     );
     p.rejects_build("does not return a value");
 }
@@ -278,7 +278,7 @@ print(Log().write(this))
 "#;
     assert_eq!(
         success(jx(&["-e", source])),
-        "L:2-4\n5:4/2\ntrue:2-4\n3\nundefined\n"
+        "L:2-4\n5:4/2\ntrue:2-4\n3\nnull\n"
     );
 }
 

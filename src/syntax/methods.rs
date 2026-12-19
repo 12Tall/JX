@@ -199,7 +199,7 @@ impl Parser<'_> {
                 }
                 let mut empty = false;
                 super::visit_returns(&body, &mut |e| {
-                    empty |= matches!(e.kind, Expression::Literal(super::Value::Undefined));
+                    empty |= matches!(e.kind, Expression::Literal(super::Value::Null));
                 });
                 if empty || !super::returns_on_all_paths(&body) {
                     return Err(pos.error("operator must return a value on every path"));

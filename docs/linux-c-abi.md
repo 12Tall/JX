@@ -2,7 +2,53 @@
 
 04-F1 用同一份 [C 测试库](../tools/linux_abi/probe.c) 对照 [C 客户端](../tools/linux_abi/client.c) 和 [JX 客户端](../tools/linux_abi/client.jx)。两个入口都使用 Linux x86-64 的 System V 调用约定。
 
-验证开关 `c-abi-probe` 只开放两个固定符号。默认发行版没有 `std.abiProbe`。不接受用户提供的库路径、符号、回调、裸指针或对象布局。
+验证开关 `c-abi-probe` 只开放两个固定符号。默认发行版没有 `std.abiProbe`，也拒绝外部链接选项。验证版可指定一个库文件，不能自定义符号、回调、裸指针或对象布局。
+
+## 05-F1 静态和动态链接
+
+在 Linux x86-64 上，验证版的 `jx build` 可为自研后端选择链接输入。省略选项时使用内置对象。VM、JIT 和 Rust 参考后端仍使用内置实现。
+
+| 选项 | 构建时 | 运行时 |
+| --- | --- | --- |
+| `--link-static=probe.o` | 从 ELF64 目标文件按符号选取完整代码节，保留节内偏移和对齐 | 直接调用，运行时可移走原文件 |
+| `--link-static=probe.a` | 扫描普通 GNU 归档中的 ELF 成员。两个符号可来自不同成员。同一代码节只写入一次 | 与单个目标文件相同，无动态加载器依赖 |
+| `--link-shared=probe.so` | 核对共享库的动态符号和装载段，在 `DT_NEEDED` 中写入解析符号链接后的绝对路径 | 由 `/lib64/ld-linux-x86-64.so.2` 加载，依赖该路径的库及其依赖项 |
+
+路径相对编译器的工作目录解析。只允许一个链接选项。仅导入、没有生成调用时不读取库，也不写入动态依赖。显式指定的文件必须提供全部被调用的符号。
+
+**只使用可信库。** 编译器只读文件，不加载库。ELF 符号表不能证明 C 参数和返回类型符合下方接口。动态库的初始化代码会在程序启动时运行，原路径的库被替换后下次启动会使用新文件。
+
+### 用同一份代码对照三种产物
+
+在仓库根目录执行。需要 `cc`、GNU binutils 和上述加载器。每次使用新目录，避免覆盖已有产物。
+
+```sh
+out=$(mktemp -d)
+cargo build --locked --offline --features c-abi-probe --target-dir "$out/build"
+cc -O2 -fPIC -c tools/linux_abi/probe.c -o "$out/probe.o"
+ar rcs "$out/probe.a" "$out/probe.o"
+cc -shared "$out/probe.o" -o "$out/probe.so"
+cc tools/linux_abi/client.c "$out/probe.a" -o "$out/reference"
+"$out/reference" > "$out/expected"
+for ext in o a so; do
+    mode=static
+    if [ "$ext" = so ]; then mode=shared; fi
+    env -i PATH=/nonexistent "$out/build/debug/jx" build tools/linux_abi/client.jx \
+        "--link-$mode=$out/probe.$ext" -o "$out/app-$ext"
+    "$out/app-$ext" > "$out/actual-$ext"
+    cmp "$out/expected" "$out/actual-$ext"
+done
+readelf -lW -d -rD "$out/app-so"
+```
+
+三次 `cmp` 都应无输出。动态产物每个被调用的符号各有一项 `R_X86_64_GLOB_DAT`。加载器在入口运行前填充 GOT，随后通过 `GNU_RELRO` 将该页设为只读。JX 可写数据另占独立段。
+
+### 输入限制和诊断
+
+- 接受不超过 32 MiB 的普通文件。要求小端 Linux x86-64 ELF64、可读节表和符号表。仅绑定大小非零的全局函数，接受默认或受保护可见性。
+- 静态输入须为 `ET_REL` 或普通归档。被选中的代码节必须可执行、只读且无需重定位，对齐最多 4096 字节。不支持薄归档或依赖其他节的代码。
+- 动态输入须为有 `PT_DYNAMIC` 的 `ET_DYN` 共享库。拒绝 PIE 可执行文件和解析后路径含 `$` 的库。使用默认导出，不提供版本选择、运行时查找接口或卸载操作。
+- 缺少符号时报告调用所在文件、行列、符号名和输入路径。重复定义或不兼容输入会在发布前失败。已有输出保持不变。构建后缺少共享库时，由系统加载器在启动时报错。
 
 ## 本地复验
 
@@ -14,7 +60,7 @@ cargo test --locked --offline --target x86_64-unknown-linux-musl --features c-ab
 cargo test --locked --offline --test cli -- c_abi::
 ```
 
-前两条分别用本机默认宿主和 musl 宿主运行五项专项测试。最后一条检查关闭验证开关后，文件系统里的同名文件也无法代替被禁用的标准模块。
+前两条分别用本机默认宿主和 musl 宿主运行[固定接口测试](../tests/cli/c_abi.rs)和[链接测试](../tests/cli/linking.rs)。最后一条检查默认构建拒绝同名模块和外部链接选项。
 
 [构建脚本](../build.rs)只在启用开关时编译测试库。它检查对象没有重定位，并用 `nm` 核对每个符号从对应代码段的零偏移开始、大小等于整段。检查失败时停止构建。
 
@@ -50,7 +96,7 @@ int32_t jx_probe_sum(const uint8_t *bytes, size_t available, int32_t length, int
 
 大缓冲区用 4,194,304 个“梨”组成 12 MiB 的 UTF-8 数据。完整求和得到 2,348,810,240，超过有符号 32 位上限。多请求一个字节返回 -2。C 客户端自行分配和释放缓冲区。
 
-这份验证覆盖文本的原始 UTF-8 字节和调用者提供的整数输出槽。任意二进制缓冲区、由 C 分配的返回值、动态加载和通用 FFI 都留待后续设计。
+这份验证覆盖文本的原始 UTF-8 字节和调用者提供的整数输出槽。任意二进制缓冲区、由 C 分配的返回值和通用 FFI 都留待后续设计。
 
 ## 04 阶段综合示例
 

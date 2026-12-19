@@ -2,6 +2,7 @@
 
 import io
 import json
+import tarfile
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
@@ -116,6 +117,21 @@ class CandidateTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "contents"):
             self.lookup()
         self.assertFalse(self.folder.exists())
+
+    def test_language_server_must_link_to_the_bundled_program(self):
+        files = {p.name: p.read_bytes() for p in self.dist.iterdir() if p.name != "candidate.json"}
+        binary, archive, sums, _ = reuse.filenames(self.tag)
+        out = io.BytesIO()
+        with tarfile.open(fileobj=io.BytesIO(files[archive])) as src, \
+                tarfile.open(fileobj=out, mode="w:gz") as dst:
+            for entry in src:
+                if entry.name == "jx-lsp":
+                    entry.linkname = "../other"
+                dst.addfile(entry, src.extractfile(entry) if entry.isfile() else None)
+        files[archive] = out.getvalue()
+        files[sums] = "".join(f"{reuse.digest(files[n])}  {n}\n" for n in (binary, archive)).encode()
+        with self.assertRaisesRegex(ValueError, "bad jx-lsp link"):
+            reuse.validate(files, self.tag)
 
     def test_candidate_excludes_reports_and_archive_must_match_the_executable(self):
         files = {p.name: p.read_bytes() for p in self.dist.iterdir() if p.name != "candidate.json"}

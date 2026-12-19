@@ -2,9 +2,11 @@
 //! Internal calls keep the JX convention. Only imported functions use
 //! the Windows register order, shadow space and stack alignment.
 use super::{Code, Kind, Op, Program};
+use crate::machine::aggregate as storage;
 use crate::machine::pe::{self, Import};
 use crate::module::{ModuleError, ModuleResult};
 use crate::stdlib::Builtin;
+mod aggregate;
 
 #[derive(Default)]
 pub(super) struct Links {
@@ -18,6 +20,12 @@ pub(super) fn check(program: &Program<'_>, decimal: bool) -> ModuleResult<()> {
     for (id, f) in program.functions.iter().enumerate() {
         let mut source = id;
         for (pos, op) in &f.ops {
+            if let Err(reason) = storage::check(op) {
+                return Err(ModuleError::new(
+                    program.sources[source],
+                    pos.error(format!("JX backend: x86_64-windows: {reason}")),
+                ));
+            }
             let reason = match op {
                 Op::Source(origin) => {
                     source = origin.unwrap_or(id);
@@ -33,9 +41,23 @@ pub(super) fn check(program: &Program<'_>, decimal: bool) -> ModuleResult<()> {
                 | Op::DeferBuiltin(_, Builtin::ReadText, _, _) => {
                     "runtime service unavailable: file read"
                 }
+                Op::Builtin(_, Builtin::ProcessId, _) => continue,
+                Op::Builtin(_, b, _) if storage::math(*b) => continue,
                 Op::Group(_) | Op::Kernel(..) | Op::Builtin(..) | Op::DeferBuiltin(..) => {
                     "runtime service unavailable"
                 }
+                Op::Route(_)
+                | Op::Pack(..)
+                | Op::Record(..)
+                | Op::Field(..)
+                | Op::SetField(..)
+                | Op::Index(..)
+                | Op::Store(..)
+                | Op::Push(..)
+                | Op::Pop(..)
+                | Op::ConstrainArray(_)
+                | Op::View(..)
+                | Op::TailView(..) => continue,
                 _ if op.allocates() => "heap allocation unavailable",
                 Op::Imm(..)
                 | Op::Float(..)
@@ -68,12 +90,13 @@ pub(super) fn check(program: &Program<'_>, decimal: bool) -> ModuleResult<()> {
                 pos.error(format!("JX backend: x86_64-windows: {reason}")),
             ));
         }
-        if f.slots
-            .iter()
-            .copied()
-            .chain(f.result)
-            .any(|kind| !matches!(kind, Kind::Int | Kind::Bool | Kind::Float | Kind::Text))
-        {
+        if f.slots.iter().copied().chain(f.result).any(|kind| {
+            !storage::aggregate(kind)
+                && !matches!(
+                    kind,
+                    Kind::Int | Kind::Bool | Kind::Float | Kind::Text | Kind::Unit
+                )
+        }) {
             return Err(ModuleError::new(
                 program.sources[id],
                 f.ops
@@ -126,6 +149,19 @@ impl Code {
         self.emit(&[0xb9, status, 0, 0, 0]); // ecx = status
         self.import(Import::ExitProcess);
         self.emit(&[0x0f, 0x0b]); // no return
+    }
+
+    pub(super) fn windows_pid(&mut self) {
+        // Preserve the arena bound and all volatile JX locals. RBP is
+        // nonvolatile under Win64, so it can hold the pre-alignment stack.
+        self.emit(&[0x55, 0x41, 0x50, 0x41, 0x51, 0x41, 0x52, 0x41, 0x53]);
+        self.emit(&[
+            0x48, 0x89, 0xe5, 0x48, 0x83, 0xe4, 0xf0, 0x48, 0x83, 0xec, 32,
+        ]);
+        self.import(Import::GetCurrentProcessId);
+        self.emit(&[
+            0x48, 0x89, 0xec, 0x41, 0x5b, 0x41, 0x5a, 0x41, 0x59, 0x41, 0x58, 0x5d,
+        ]);
     }
 
     pub(super) fn call_windows_write(&mut self) -> usize {

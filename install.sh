@@ -152,6 +152,16 @@ cp "$TMP_DIR/jx" "$TEMP_TARGET"
 chmod 755 "$TEMP_TARGET"
 mv -f "$TEMP_TARGET" "$TARGET_BIN"
 
+# Older pinned releases do not include the language server.
+if [ -L "$TMP_DIR/jx-lsp" ] && [ "$(readlink "$TMP_DIR/jx-lsp")" = jx ]; then
+    LSP="$INSTALL_DIR/jx-lsp"
+    if ln -sT jx "$LSP" 2>/dev/null || [ "$(readlink "$LSP" 2>/dev/null || :)" = jx ]; then
+        echo "Language server installed to $LSP"
+    else
+        echo "Notice: skipping '$LSP'. Use 'jx lsp' instead." >&2
+    fi
+fi
+
 echo ""
 echo "=========================================================="
 echo "  ✓ $DETECTED_VER installed successfully to $TARGET_BIN"

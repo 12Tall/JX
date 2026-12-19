@@ -1,0 +1,22 @@
+import { registerBank, bankInfo, readRegisters, exchange } from "std.device"
+import { readHoldingRequest, decodeHoldingResponse } from "std.modbus"
+import { logLine } from "std.log"
+import { sqliteSnapshot, openSnapshot } from "std.db"
+import { gzip, gunzip } from "std.compress"
+import { sha256 } from "std.crypto"
+
+const source = registerBank(17, 106, [10, 555, 0, 100, 20])
+const request = readHoldingRequest(42, 17, 107, 3)
+const samples = decodeHoldingResponse(request, exchange(source, request))
+const db = sqliteSnapshot(registerBank(17, 107, samples))
+const digest = sha256(db)
+const compressed = gzip(db)
+const restored = gunzip(compressed, 262144)
+if sha256(restored) == digest {
+    const copy = openSnapshot(restored)
+    const info = bankInfo(copy)
+    print(readRegisters(copy, info.first, info.count))
+    print(logLine("info", "snapshot.checked", info.unit, info.count))
+} else {
+    print(logLine("error", "snapshot.mismatch", 17, 0))
+}

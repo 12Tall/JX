@@ -123,20 +123,20 @@ fn array_argument_length_errors_point_to_the_call_boundary() {
 }
 
 #[test]
-fn class_dynamic_fields_undefined_and_old_class_identifiers() {
+fn class_dynamic_fields_null_and_old_class_identifiers() {
     let p = Project::new("class-dynamic");
     let source = r#"
 class User(name, age = 18, active = true)
 let u = User("张三", active: false)
 print(u.name, u.age, u.active)
 u.age = "成年"
-print(u.age, User(active: undefined, name: "甲").active)
+print(u.age, User(active: null, name: "甲").active)
 fn info(名, 值 = 3) => `${名}:${值}`
 print(info(值: true ? 2 : 1, 名: "点"))
 "#;
     assert_eq!(
         success(jx(&["-e", source])),
-        "张三 18 false\n成年 undefined\n点:2\n"
+        "张三 18 false\n成年 null\n点:2\n"
     );
     p.write("main.jx", source);
     p.rejects_build("strict AOT requires explicit types");

@@ -9,6 +9,7 @@ use crate::{CliError, machine::ir, module::ModuleGraph};
 // x22 = result area, x23 = PL011. All remain live across internal calls.
 pub(in crate::machine) fn virt_image(graph: &ModuleGraph) -> Result<Vec<u8>, CliError> {
     let program = ir::program_with_entry(graph, ABI, Some("main"))?;
+    crate::machine::target::check_platform(&program, "aarch64-none-virt")?;
     let entry = program
         .entry
         .filter(|&id| {

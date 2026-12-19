@@ -1,0 +1,85 @@
+// TTY: Tab or click to focus, arrows or drag to rotate. Pipe for a plain snapshot.
+import { terminalInfo, openScreen, closeScreen, drawStyled, readEvent, panel, beside, chart, gauge, wireframe } from "std.tui"
+import { min } from "std.math"
+
+const samples = [12, 14, 19, 17, 25, 32, 27, 22, 24, 31, 36, 30, 33]
+const cube = [-1, -1, -1, 1, -1, -1, 1, 1, -1, -1, 1, -1, -1, -1, 1, 1, -1, 1, 1, 1, 1, -1, 1, 1]
+const edges = [0, 1, 1, 2, 2, 3, 3, 0, 4, 5, 5, 6, 6, 7, 7, 4, 0, 4, 1, 5, 2, 6, 3, 7]
+
+fn either(key, a, b) => key == a ? true : key == b
+
+fn dashboard(w, h, model, bars, yaw, pitch) {
+    if (w < 20 ? true : h < 7) { return "q quit | resize" }
+    const wide = w >= 60
+    const left = wide ? (w - 1) >> 1 : w
+    const right = wide ? w - 1 - left : w
+    const height = min(h - 3, 20)
+    const kind = bars ? "bar" : "line"
+    const curve = chart(samples, kind, left - 2, height - 2)
+    const graph = panel("RPM 3300 / " + kind, curve, left, height, !model)
+    const view = wireframe(cube, edges, yaw, pitch, right - 2, height - 2)
+    const scene = panel("3D / housing", view, right, height, model)
+    const body = wide ? beside(graph, scene, 1) : (model ? scene : graph)
+    const title = wide ? "JX   /   MOTOR 17           13 SAMPLES           LOCAL   /   SIM" : "JX / MOTOR 17"
+    const hint = wide ? "q quit   Tab focus   b bars   Arrows rotate   Click / drag / wheel" : "q quit  Tab  b  < >"
+    return title + "\n" + body + "\nLoad  " + gauge(0.72, w - 6) + "\n" + hint
+}
+
+fn run() {
+    const term = terminalInfo()
+    if !openScreen(true) {
+        print(dashboard(term.cols, term.rows, false, false, 0.56, 0.35))
+        return 0
+    }
+    defer closeScreen()
+    let w = term.cols
+    let h = term.rows
+    let model = false
+    let bars = false
+    let yaw = 0.56
+    let pitch = 0.35
+    let lastX = 0
+    let lastY = 0
+    let dirty = true
+    while true {
+        if dirty {
+            const height = min(h - 3, 20)
+            const colors: i32[] = [15, 16]
+            if height > 2 { for i in 0..(height - 2) { colors.push(7) } }
+            colors.push(16)
+            colors.push(11)
+            colors.push(8)
+            drawStyled(dashboard(w, h, model, bars, yaw, pitch), colors)
+        }
+        const e = readEvent(1000)
+        dirty = e.kind != "timeout"
+        w = e.cols
+        h = e.rows
+        const k = e.key
+        if e.kind == "eof" { break }
+        if either(k, "q", "escape") { break }
+        if either(k, "ctrlC", "ctrlD") { break }
+        if k == "tab" { model = !model }
+        if k == "b" { bars = !bars; model = false }
+        if e.kind == "key" {
+            if either(k, "left", "right") { yaw += k == "left" ? -0.15 : 0.15; model = true }
+            if either(k, "up", "down") { pitch += k == "up" ? -0.15 : 0.15; model = true }
+        }
+        if e.kind == "mouse" {
+            if k == "down" {
+                model = w < 60 ? !model : e.x > ((w - 1) >> 1) + 1
+                if !model { bars = !bars }
+            }
+            if (model ? k == "drag" : false) {
+                yaw += f64(e.x - lastX) * 0.08
+                pitch += f64(e.y - lastY) * 0.12
+            }
+            if either(k, "wheelUp", "wheelDown") { yaw += k == "wheelUp" ? 0.15 : -0.15; model = true }
+            lastX = e.x
+            lastY = e.y
+        }
+    }
+    return 0
+}
+
+run()

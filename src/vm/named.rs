@@ -1,5 +1,5 @@
 //! Named calls reuse the positional call stack and the function's default
-//! prologue. No sentinels: an explicit `undefined` is still a supplied value.
+//! prologue. No sentinels: an explicit `null` is still a supplied value.
 use super::{ArrayConstraintUndo, CallSite, Function, Pos, Result, Value};
 use crate::syntax::bind_named;
 use std::borrow::Cow;

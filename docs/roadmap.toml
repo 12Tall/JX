@@ -2,10 +2,43 @@
 # 键为 tests/cli.rs 中的验收测试名。发布时只计入本次 musl 测试通过的项；
 # 尚未实现的测试名是预留的验收目标。首个未完成阶段的剩余项成为下一步计划。
 
+["v0.5.0 · Linux AArch64 和 Windows x64"]
+"machine::cross_targets_allocate_only_for_aggregates_and_import_pid_on_demand" = "无外部工具链交叉生成数组和对象程序，检查零填充段、进程编号导入和可重复构建"
+"machine::cross_targets_reject_unsupported_layouts_without_publication" = "拒绝嵌套数组、浮点数组、动态对象和直接打印容器，保留已有文件"
+
+["v0.5.0 · C ABI 发布边界"]
+"c_abi::ordinary_build_cannot_enable_external_linking_with_a_path" = "默认发行版拒绝通过静态或动态链接选项引入外部库，失败时不生成产物"
+
+["v0.5.0 · 原生 Protobuf"]
+"protobuf::protoc_vectors_preserve_unicode_binary_and_integer_precision" = "三后端对照 protoc，保留 Unicode、零字节和精确整数"
+"protobuf::signed_extremes_fixed_width_and_max_field_number" = "核对有符号极值、定长数、重复字段和最大字段号"
+"protobuf::older_reader_retains_unknown_fields_and_accepts_packed_and_unpacked" = "旧版转发保留未知字段与分组，兼容混合打包"
+"protobuf::malformed_input_fails_at_field_start_without_partial_values" = "拒绝截断、溢出、跨界读取和无效 UTF-8，定位出错字段"
+"protobuf::invalid_schemas_are_positioned_and_cannot_publish_artifacts" = "非法定义按源文件定位，禁止生成产物"
+"protobuf::schema_evolution_checks_numbers_types_cardinality_and_reservations" = "比较新旧定义，拒绝改号、改类型、变更重复性和复用保留号"
+"protobuf::exact_message_limit_and_schema_names_do_not_shadow_locals" = "验证字节与分组深度上限，消息名与局部变量互不干扰"
+
+["v0.5.0 · 时间与随机数"]
+"time_random::unused_clock_and_random_imports_do_not_link_unrelated_code" = "未调用的系统函数不引入堆和浮点依赖，后续导入仍能找到纯计算定义"
+"time_random::utc_covers_negative_millis_leap_centuries_and_year_limits" = "按 UTC 格式化毫秒，覆盖纪元前、世纪闰年和四位年份边界"
+"time_random::version_one_interleaved_seed_vectors_and_fraction" = "三个种子交错取值，核对 V1 整数序列、浮点取值和重放"
+"time_random::runtime_wall_clock_monotonic_intervals_and_os_random" = "运行时读取系统随机数，分别核对 Unix 时间戳和单调时间差"
+
+["v0.5.0 · 目录、环境和子进程"]
+"platform::directory_edits_are_exclusive_and_never_recursive" = "按运行时工作目录创建单层目录，仅删除空目录，保留非空目录和链接"
+"platform::directory_listing_preserves_names_across_batches_and_checks_bytes" = "跨批次列举目录，按字节限制名称和分隔符，拒绝非法 UTF-8"
+"platform::environment_is_exact_runtime_only_and_validates_requested_value" = "运行时按完整名称读取环境，区分缺失、空值、编码错误"
+"platform::child_arguments_are_literal_and_exit_is_distinct_from_launch_failure" = "逐项传参，区分启动失败、信号终止、正常非零退出"
+"platform::child_argument_limits_and_repeated_waits" = "核对参数个数和字节上限，连续创建并回收子进程"
+"platform::unsupported_targets_reject_linked_calls_before_publication" = "三种交叉目标对未走到的调用给出具体服务缺失诊断"
+"platform::child_status_requires_its_own_guard" = "子进程退出码只接受同一次调用的成功检查"
+
 ["v0.4.0 · C ABI 发布边界"]
 "c_abi::ordinary_build_excludes_the_c_test_library" = "默认发行版拒绝测试库导入，同名本地文件不能启用固定签名验证入口"
 
 ["v0.4.0 · 原生 JSON"]
+"json::only_null_represents_an_absent_value" = "空返回和缺失属性统一为 null，通过 JSON.has 区分缺键与显式空值"
+"json::removed_literal_is_rejected_before_execution_or_publication" = "拒绝旧空值表达式，执行及发布前报告迁移提示"
 "json::route_binds_nested_structs_and_preserves_integer_ids" = "把线路数据绑定到嵌套结构体并保留大整数标识"
 "json::dynamic_keys_escapes_and_null_round_trip" = "按字符串键读写对象，区分空值与缺失字段，验证转义往返"
 "json::numeric_boundaries_keep_i64_and_finite_float_round_trips" = "验证有符号整数边界、负零、次正规数和浮点极值"
@@ -189,8 +222,9 @@ tail_calls_reuse_frames_but_non_tail_calls_are_bounded = "验证百万次相互�
 "machine::objects::compound_write_captures_the_original_receiver_and_value_once" = "复合写入只求值一次并保留原接收者和旧值"
 "machine::objects::destructuring_reads_missing_keys_without_inserting_them" = "解构读取缺失字段不插入键"
 "machine::objects::shared_objects_keep_key_order_and_replacing_fields_preserves_snapshots" = "共享引用保留键序，覆盖字段不影响旧快照"
+"machine::objects::empty_returns_and_absent_properties_share_null" = "对照 VM 与独立 ELF 的空返回、部分返回、方法调用与缺失属性"
 "machine::objects::property_equality_uses_numeric_values_and_string_contents" = "属性相等按数值与文本内容判断"
-"machine::objects::deep_equal_matches_nested_keys_by_name_and_distinguishes_absent_fields" = "深比较按键名查找并区分缺键和已有的 undefined"
+"machine::objects::deep_equal_matches_nested_keys_by_name_and_distinguishes_absent_fields" = "深比较按键名查找并区分缺键和已有的 null"
 "machine::objects::deep_equal_compares_boxed_numbers_and_visits_nan_even_in_shared_arrays" = "深比较检查装箱数值和共享浮点数组内的 NaN"
 "machine::objects::deep_equal_charges_one_visit_per_value_including_the_array_and_object" = "深比较预算按实际访问的值计数，超限执行清理"
 "machine::objects::compound_updates_use_the_current_numeric_type" = "连续复合赋值按实时数值类型计算"
@@ -601,6 +635,8 @@ import_aliases_preserve_live_bindings_types_and_read_only_access = "具名导入
 
 ["AArch64 virt 裸机交叉构建"]
 "machine::virt_reset_elf_has_symbols_and_static_storage_without_a_toolchain" = "无外部工具链时生成裸机静态 ELF，核对复位入口、向量表、调试符号与静态存储分区"
+"machine::virt_integer_math_links_without_host_services_or_a_heap" = "裸机整数数学样例使用固定数据区，检查指令中没有系统调用"
+"machine::virt_names_missing_services_in_dead_and_deferred_calls" = "在不可达分支和延迟调用中定位缺失的文件、标准流与进程服务，保留已有产物"
 "machine::virt_rejects_bad_entries_unbounded_stack_and_missing_services_before_publication" = "拒绝错误入口、无界调用栈和缺少运行时服务的程序，不留下产物或覆盖已有文件"
 
 ["VM 协作式协程"]
@@ -611,6 +647,24 @@ import_aliases_preserve_live_bindings_types_and_read_only_access = "具名导入
 "coroutines::required_cycles_report_the_closing_edge_and_stop_the_queue" = "识别自等与闭环，报告任务链并停止调度"
 "coroutines::unsafe_inputs_or_unknown_entries_fail_before_initializers" = "初始化前拒绝借用、导入和无效入口"
 "coroutines::user_functions_shadow_scheduler_names" = "用户函数优先于同名协程操作"
+"coroutines::timers_preserve_frames_and_yield_to_the_ready_queue" = "定时等待保留嵌套调用、迭代位置和清理记录，零毫秒也让出执行权"
+"coroutines::event_calls_check_arguments_and_respect_user_functions" = "检查时长、字节和参数数量，保留同名函数优先级与隔离模式边界"
+"coroutines::io::a_timer_and_computation_progress_before_the_parent_sends_input" = "父进程收到计算结果才发送数据，验证等待输入时计时器与计算均可推进"
+"coroutines::io::byte_streams_keep_binary_values_fifo_and_eof" = "管道与流式套接字保留原始字节、读取顺序及流结束状态"
+"coroutines::io::timed_out_reads_and_cancelled_tasks_unwind_once" = "短期限到期不影响其他读者，取消时只清理一次挂起的读取和计时任务"
+"coroutines::io::blocked_output_yields_and_times_out_without_writing" = "写满的标准输出让出执行权，超时后不追加字节"
+"coroutines::io::unsupported_streams_report_the_call_site_and_run_cleanup" = "拒绝将普通文件作为异步字节流，定位调用并完成清理"
+"coroutines::io::simultaneous_readers_preserve_order_and_finish_before_cleanup_waiters" = "等待同一输入流的协程按顺序消费字节，清理后唤醒依赖方"
+"coroutines::io::cancellation_drops_an_already_queued_byte_without_resuming" = "读完成后取消不再运行任务，下一字节保留在管道中"
+
+["VM 网络标准库"]
+"network::tcp_partial_reads_timeout_half_close_and_shared_identity" = "TCP 逐字节接收、等待超时、半关闭后反向写入和别名关闭"
+"network::udp_empty_datagram_has_a_peer_and_is_distinct_from_timeout" = "本机地址解析、UDP 空包、来源地址和二进制回复"
+"network::network_arguments_datagram_limits_and_closed_handles_fail_at_the_call" = "端口、字节、数据报长度与已关闭句柄错误定位到调用行"
+"network::coroutine_tcp_and_udp_share_the_event_loop_with_timers" = "TCP 和 UDP 与计时器共用事件循环，计算任务继续执行"
+"network::cancellation_unwinds_pending_accept_and_blocks_waits_in_cleanup" = "取消挂起的连接接收任务，清理时拒绝直接和间接网络等待"
+"network::synchronous_services_and_builds_reject_unsupported_modes" = "同步服务不能在协程内阻塞，隔离模式和原生构建拒绝网络模块"
+"network::http_and_websocket_interoperate_with_an_independent_peer" = "本机独立服务端核对 HTTP 消息边界与 WebSocket 握手、分片、控制帧和关闭"
 
 ["原生标量赋值与区间循环"]
 "machine::mutable_scalars_snapshot_aliases_and_respect_shadowing" = "局部绑定保存值快照，分支写回并遵守遮蔽和只读约束"
@@ -748,3 +802,68 @@ import_aliases_preserve_live_bindings_types_and_read_only_access = "具名导入
 "machine::data::cleanup_failure_unwinds_once_with_the_first_source_and_no_replay" = "嵌套清理失败仍保留首错位置且不重放"
 "machine::data::cleanup_depth_and_ordinary_depth_have_independent_budgets" = "普通递归和清理深度分别受限"
 "machine::data::cleanup_output_error_does_not_replace_an_earlier_fault" = "写入失败不掩盖之前的故障"
+
+["v0.7.0 · JX 编译器前端"]
+"frontend::parses_own_sources_and_language_examples" = "解析前端自身和包含泛型、闭包、借用、解构等语法的示例"
+"frontend::parses_without_loading_or_executing_input" = "只解析源码，不加载输入的依赖或执行语句，文件失败时可以继续处理下一项"
+"frontend::ordered_arena_has_one_parent_and_enclosing_spans" = "检查语法树的子节点顺序、单一父节点和源区间包含关系"
+"frontend::first_error_discards_partial_nodes_and_preserves_continuation" = "诊断保留首错位置和续行标志，失败不交付部分语法树"
+"frontend::unicode_properties_match_on_vm_and_rust_backend" = "对照 VM 和 Rust 后端的 Unicode 字符分类、空串和诊断转义"
+"frontend::utf8_bytes_and_scalar_indices_agree_across_backends" = "VM、Rust AOT 和自研原生后端对照 UTF-8 字节读取、字符长度和越界错误"
+
+["v0.7.0 · JX 格式化与文件处理"]
+"jx_formatter::preview_matches_reference_and_stabilizes" = "对照 Rust 默认排版，保留注释、模板、Unicode 换行和数字拼写，重复运行输出一致"
+"jx_formatter::fix_preserves_control_bodies_and_line_boundaries" = "清理空语句时保留循环头、空控制体和分支边界，避免合并独立的 CR 和 LF"
+"jx_formatter::migrate_changes_only_declarations_and_comparisons" = "仅迁移函数声明和旧比较运算符，覆盖嵌套插值，保留文本与注释"
+"jx_formatter::check_and_write_preserve_mode_and_skip_unchanged_files" = "检查报告首个差异，写回保留权限，重复写回保持文件标识"
+"jx_formatter::exclusive_output_and_failures_leave_inputs_intact" = "另存排他新建，编码、大小、参数和语法错误不发布部分结果"
+"jx_formatter::guarded_replacement_rejects_stale_content_links_and_read_only_files" = "拒绝覆盖内容变化的文件、链接和只读文件，失败清理临时文件"
+
+["标量三角、指数与对数"]
+"elementary::mpfr_edges_match_in_all_backends" = "三条执行路径对照 MPFR 边界向量，检查误差、非有限值与零符号"
+"elementary::example_preserves_tiny_changes" = "示例覆盖弧度、微小相对变化与以 2 为底的转换"
+"elementary::aliases_evaluate_arguments_once_in_order" = "别名、局部同名函数与延迟调用按顺序求值一次"
+"elementary::signatures_reject_implicit_wide_integers_and_wrong_arity" = "拒绝无显式转换的宽整数、错误参数个数和具名实参"
+"elementary::elf_links_one_copy_only_when_called" = "独立 ELF 按实际调用链接一份计算代码"
+
+["正则表达式"]
+"regex::example_reuses_compiled_patterns_with_scalar_spans" = "复用已编译模式，按 Unicode 标量定位并检查 VM 执行范围"
+"regex::alternation_captures_and_nonparticipation_preserve_priority" = "分支顺序、重复捕获与缺席分组语义一致"
+"regex::classes_anchors_and_escapes_observe_scalar_boundaries" = "字符类、锚点、转义和非 BMP 标量匹配"
+"regex::empty_matches_advance_without_losing_replacement_text" = "零宽前进、全局替换和捕获引用保留原文"
+"regex::invalid_patterns_and_references_are_distinct_from_misses" = "区分非法模式、错误参数、越界引用和正常未命中"
+"regex::compilation_and_output_budgets_fail_before_publication" = "限制模式规模、编译工作、输入、搜索和结果总量"
+"regex::long_overlapping_failures_terminate_and_leave_the_program_reusable" = "长输入的重叠分支失败后可继续复用模式"
+
+["专业计算 · 数值数组"]
+"numeric::example_solves_and_reconstructs_data_in_the_vm" = "示例验证 VM、JIT 回退和原生构建的支持范围"
+"numeric::compensated_statistics_preserve_small_residuals_and_degrees_of_freedom" = "对照补偿求和、点积、均值、自由度和极端尺度的标准差"
+"numeric::row_major_products_and_pivoting_leave_aliases_unchanged" = "核对行主序矩阵乘法、选主元求解、输入别名与结果独立性"
+"numeric::complex_spectra_use_negative_phase_and_normalized_inverse" = "复数频谱采用负相位，归一化逆变换覆盖非二次幂和素数长度"
+"numeric::nonuniform_samples_support_endpoints_and_large_intervals" = "非等距样本的梯形积分、插值端点和大跨度区间"
+"numeric::bad_shapes_domains_and_work_limits_stop_before_publication" = "维度、类型、非有限值、奇异矩阵与工作量错误不交付部分结果"
+
+["配套标准库与工业采样"]
+"industrial::acquisition_examples_keep_host_services_optional_and_vm_only" = "离线寄存器与完整快照示例，明确 VM 和原生构建边界"
+"industrial::holding_registers_use_network_order_and_isolated_snapshots" = "功能码 03、网络字节序、最大响应与不可变寄存器快照"
+"industrial::rejects_inconsistent_frames_and_distinguishes_device_exceptions" = "核对长度、事务号、单元号、地址范围与设备异常帧"
+"industrial::log_labels_reject_injection_and_omit_payloads" = "结构化日志只保留指定字段，拒绝换行和越界标签"
+"industrial::sha256_uses_standard_vectors_and_utf8_octets" = "SHA-256 标准向量与 UTF-8 字节对照"
+"industrial::gzip_checks_member_integrity_trailing_data_and_expansion_budget" = "单成员 gzip 校验、截断、尾随数据与解压上限"
+"industrial::sqlite_snapshot_preserves_maximum_bank_and_rejects_bad_images" = "SQLite 快照保存最大寄存器组，拒绝错误镜像"
+
+["终端界面 · 图表与三维线框"]
+"tui::dashboard_prints_one_plain_frame_and_declares_vm_boundary" = "仪表盘回退为无控制码的单帧文本，区分 VM 和原生构建"
+"tui::widgets_align_clip_and_neutralize_control_characters" = "验证中英文宽度、布局、选单焦点和控制字符过滤"
+"tui::charts_handle_signed_flat_and_dense_series" = "折线图和柱状图覆盖正负、常量与密集样本"
+"tui::perspective_rotates_user_geometry_without_mutation" = "透视投影随角度变化，保留原始顶点和边"
+"tui::malformed_views_and_closed_screens_fail_without_terminal_output" = "拒绝错误尺寸、索引、颜色和已关闭的终端操作"
+"tui::pseudo_terminal_handles_split_input_mouse_resize_and_cleanup" = "伪终端验证分段键鼠、增量绘制、缩放及异常恢复"
+
+["自举编译器 · JXB1 与原生 ELF"]
+"frontend::selfhost_rebuilds_and_runs_without_the_seed" = "原生 ELF 和 JXB1 各自连续三代一致，交叉重编相同源码，对照执行与诊断，修改编译逻辑后两类产物行为同步变化"
+
+["编辑器语言服务"]
+"lsp::stdio_checks_unsaved_imports_completions_highlights_and_utf16_edits" = "验证未保存的导入、对象补全、语义高亮、悬停、跨文件定义与引用、作用域重命名和 UTF-16 编辑"
+"lsp::rejects_invalid_frames_and_requires_shutdown_before_exit" = "拒绝无效协议帧，验证关闭顺序"
+"lsp::update_repairs_missing_launcher_without_overwriting_custom_files" = "自更新补装语言服务器，保留已有的自定义程序"

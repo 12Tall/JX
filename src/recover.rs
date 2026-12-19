@@ -75,7 +75,7 @@ pub(crate) fn checked_link<T>(
     };
     pass.declare(&module.body);
     // Inheritance caches and renames defaults. Check them exactly once in
-    // their defining module, before null or other names can become aliases.
+    // their defining module, before names can become aliases.
     for stmt in &mut module.body {
         if let S::Function(_, params, ..) = &mut stmt.kind {
             pass.defaults(params)
@@ -347,11 +347,6 @@ impl Pass {
 
     fn expr(&mut self, e: &mut Expr) -> Result<Option<Guard>> {
         match &mut e.kind {
-            E::Name(name) if name == "#null" => {
-                // Direct comparisons against a fallible binding are handled
-                // below. Everywhere else null is a distinct dynamic value.
-                e.kind = E::Literal(Value::Null);
-            }
             E::Name(name) => {
                 if let Role::Data(id, op) = self.role(name)
                     && !self.proven.active.contains(&id)
@@ -383,14 +378,14 @@ impl Pass {
                 self.arguments(&mut args.values)?;
             }
             E::Binary(op @ ("==" | "!="), a, b) => {
-                let (err, null) = if matches!(&a.kind, E::Name(n) if n == "#null") {
+                let (err, null) = if matches!(&a.kind, E::Literal(Value::Null)) {
                     (&**b, &mut **a)
                 } else {
                     (&**a, &mut **b)
                 };
                 if let E::Name(name) = &err.kind
                     && let Role::Error(pair) = self.role(name)
-                    && matches!(&null.kind, E::Name(n) if n == "#null")
+                    && matches!(&null.kind, E::Literal(Value::Null))
                 {
                     null.kind = E::Literal(Value::Text("".into()));
                     return Ok(Some(Guard {

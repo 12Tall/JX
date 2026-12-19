@@ -54,17 +54,105 @@ impl<'a> Program<'a> {
                     ProbeMix | ProbeSum => {
                         space.names.insert(builtin.name(), Symbol::Scalar);
                     }
-                    ReadText | WriteTextNew | JoinPath | ReadStdin | WriteStdout | WriteStderr
-                    | ArgCount | Arg | SetExitCode | DeepEqual | Min | Max | IsEven | IsOdd
-                    | Abs | AbsI64 | AbsF64 | Clamp | ClampI64 | ClampF64 | IsNaN | IsFinite
-                    | IsInfinite | IsNormal | IsSubnormal | IsNegativeZero | Floor | Ceil
-                    | Trunc | Round | Sqrt | IsAscii | HashString | ToUpper | ToLower | CodeAt
-                    | FromCode | Buffer | BorrowRead | BorrowWrite | Read | Write | Release
-                    | Close | TryClose | Transfer | TryTransfer | State | Slot | Submit
-                    | Pending | Receive | Cancel | Status | Shutdown | StartScan | StartMap
-                    | PlanScan | PlanReadScan | PlanRangeScan | PlanWriteMap | PlanMap | After
-                    | AfterEither | AfterBoth | RunPlan | RequestStop | Join | JoinFor
-                    | SetDeadline | CancelGroup | Joined | ResultBuffer => {
+                    Net(_)
+                    | Industrial(_)
+                    | Tui(_)
+                    | Numeric(_)
+                    | Regex(_)
+                    | MakeDir
+                    | RemoveDir
+                    | ReadDir
+                    | CurrentDir
+                    | GetEnv
+                    | RunProcess
+                    | ReadText
+                    | WriteTextNew
+                    | ReplaceTextIfUnchanged
+                    | JoinPath
+                    | ReadStdin
+                    | WriteStdout
+                    | WriteStderr
+                    | UnixMillis
+                    | MonotonicNanos
+                    | SecureI32
+                    | ProcessId
+                    | ArgCount
+                    | Arg
+                    | SetExitCode
+                    | DeepEqual
+                    | Min
+                    | Max
+                    | IsEven
+                    | IsOdd
+                    | Abs
+                    | AbsI64
+                    | AbsF64
+                    | Clamp
+                    | ClampI64
+                    | ClampF64
+                    | IsNaN
+                    | IsFinite
+                    | IsInfinite
+                    | IsNormal
+                    | IsSubnormal
+                    | IsNegativeZero
+                    | Floor
+                    | Ceil
+                    | Trunc
+                    | Round
+                    | Sqrt
+                    | Elementary(_)
+                    | IsAlphabetic
+                    | IsAlphanumeric
+                    | IsWhitespace
+                    | QuoteChar
+                    | Utf8Length
+                    | Utf8ByteAt
+                    | IsAscii
+                    | ByteLength
+                    | ByteAt
+                    | Utf8Char
+                    | HashString
+                    | ToUpper
+                    | ToLower
+                    | CodeAt
+                    | FromCode
+                    | Buffer
+                    | BorrowRead
+                    | BorrowWrite
+                    | Read
+                    | Write
+                    | Release
+                    | Close
+                    | TryClose
+                    | Transfer
+                    | TryTransfer
+                    | State
+                    | Slot
+                    | Submit
+                    | Pending
+                    | Receive
+                    | Cancel
+                    | Status
+                    | Shutdown
+                    | StartScan
+                    | StartMap
+                    | PlanScan
+                    | PlanReadScan
+                    | PlanRangeScan
+                    | PlanWriteMap
+                    | PlanMap
+                    | After
+                    | AfterEither
+                    | AfterBoth
+                    | RunPlan
+                    | RequestStop
+                    | Join
+                    | JoinFor
+                    | SetDeadline
+                    | CancelGroup
+                    | Joined
+                    | ResultBuffer => {
                         // Opaque handles and pending deliveries never hold JX
                         // containers or mutate their reference graph.
                         space.names.insert(builtin.name(), Symbol::Scalar);

@@ -12,7 +12,16 @@ pub(in crate::machine) fn linux_image(
     header: Option<&str>,
 ) -> Result<Vec<u8>, CliError> {
     let program = ir::program(graph, ABI)?;
+    crate::machine::target::check_platform(&program, "aarch64-linux")?;
     let mut code = Code::default();
+    let data_bytes = if crate::machine::aggregate::required(&program) {
+        code.imm(21, MemoryMap::LINUX.data as u32);
+        code.imm(0, 4);
+        code.emit(0xb90002a0); // str w0,[x21] (first free offset)
+        crate::machine::aggregate::BYTES as usize
+    } else {
+        0
+    };
     code.entry(program.initializers);
     code.functions(&program)?;
     code.diagnostics(&program, header)?;
@@ -27,10 +36,15 @@ pub(in crate::machine) fn linux_image(
         machine: Machine::Aarch64,
         ..MemoryMap::LINUX
     };
-    Ok(map.image(&bytes, 0)?)
+    Ok(map.image(&bytes, data_bytes)?)
 }
 
 impl Code {
+    pub(super) fn process_id(&mut self) {
+        self.imm(8, 172); // __NR_getpid
+        self.emit(0xd4000001);
+    }
+
     fn exit(&mut self, status: u32) {
         self.imm(0, status);
         self.imm(8, 93); // __NR_exit

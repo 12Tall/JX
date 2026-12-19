@@ -21,11 +21,11 @@ impl Code {
         // Selector and argument registers match read_text.S.
         use Builtin::*;
         let selector = match b {
-            ReadText => {
+            ReadText | ReadDir => {
                 self.load(7, args[0]);
                 self.text_address();
                 self.load(2, args[1]);
-                0
+                if b == ReadDir { 9 } else { 0 }
             }
             ReadStdin | Arg => {
                 self.load(2, args[0]);
@@ -39,6 +39,25 @@ impl Code {
                 self.text_address();
                 if b == JoinPath { 3 } else { 4 }
             }
+            CurrentDir => 10,
+            RunProcess => {
+                self.load(7, args[0]);
+                self.text_address();
+                self.load(2, args[1]);
+                self.emit(&[0xf7, 0xda]); // edx = string array descriptor
+                let pool = self.offset(&[0x4c, 0x8d, 0x0d]); // lea r9,[rip+pool]
+                self.pool.references.push(pool);
+                12
+            }
+            MakeDir | RemoveDir | GetEnv => {
+                self.load(7, args[0]);
+                self.text_address();
+                match b {
+                    MakeDir => 7,
+                    RemoveDir => 8,
+                    _ => 11,
+                }
+            }
             WriteStdout | WriteStderr => {
                 self.load(7, args[0]);
                 self.text_address();
@@ -46,15 +65,18 @@ impl Code {
             }
             _ => unreachable!(),
         };
-        if matches!(b, Arg | WriteStderr) {
+        if matches!(b, Arg | GetEnv | WriteStderr) {
             self.data_address(10, self.process_state.expect("process state"));
         }
         self.emit(&[0xbf, selector, 0, 0, 0]);
         let at = self.offset(&[0xe8]);
         self.read_text_calls.push(at);
-        if matches!(b, WriteTextNew | WriteStdout | WriteStderr) {
-            // Writes return the original text internally. Its byte length
-            // is extracted by the destructuring IR. Do not copy the payload.
+        if matches!(
+            b,
+            MakeDir | RemoveDir | WriteTextNew | WriteStdout | WriteStderr
+        ) {
+            // Retain the original path for directory edits, or the original
+            // payload for the write byte-count projection.
             self.load(0, *args.last().unwrap());
             self.retain_text();
         }
@@ -92,6 +114,10 @@ impl Code {
             fs::ARG_OUT_OF_RANGE,
             fs::WOULD_BLOCK,
             fs::BROKEN_PIPE,
+            fs::INVALID_NAME,
+            fs::NOT_EMPTY,
+            fs::INVALID_ARGUMENT,
+            fs::SIGNALED,
         ] {
             let offset = self.pool.intern(status)?;
             self.emit(&offset.to_le_bytes());

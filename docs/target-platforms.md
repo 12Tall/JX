@@ -87,6 +87,18 @@ P2-02 复用当前 ELF 主执行上下文的传参区。实参先留在各自的
 | 嵌套调用、循环搬移、方法覆写、尾递归、清理时再调用 | 不串值、不重复释放，保留首错。尾递归的控制空间有界 |
 | 仅供布局测试的 32 位、小容量或不同字节序配置 | 可在 64 位宿主核对精确偏移、对齐、端序、地址溢出和超限诊断。单测结果不计作平台运行支持 |
 
+### 05-C1 平台标准库
+
+[目录、环境与子进程](file-tools.md#05-c1-目录环境与子进程)在 Linux x86-64 可用。目录、环境、进程编号、子进程启动分别检查所需能力。
+
+Windows x64 和 Linux AArch64 支持进程编号，拒绝目录、环境和子进程服务。AArch64 virt 拒绝全部四项。拒绝时保留源码位置和服务名。未使用的导入不会启用这些服务。
+
+### 05-C2 时间与随机数
+
+Linux x86-64 分别检查实时时钟、单调时钟和系统随机源。[UTC 格式化与 RandomV1](manual.md#时间与随机数)只做计算，不读取这些服务。
+
+Windows x64、Linux AArch64 和 AArch64 virt 在生成产物前拒绝 `unixMillis()`、`monotonicNanos()` 和 `secureI32()`，指出缺失的服务。
+
 ### P2-03 的回归基线
 
 `jx build main.jx --backend=jx --target=x86_64-linux -o app` 与省略目标时走同一个[目标配置](../src/machine/target.rs)。普通构建的 ELF 应逐字节相同。使用 `--diagnostic=json` 时复现命令保留用户显式指定的目标，因此诊断文本可能不同。Rust 参考后端不接受此选项。
@@ -101,6 +113,23 @@ AOT 每次重新生成，不读取宿主 JIT 缓存。[配置回归测试](../sr
 2. 让同一程序分别面对完整、无时钟、无分配器和缺少运行时代码片段的配置。纯标量程序仍能运行。触发缺失能力的程序必须拒绝，不能遗留产物。
 3. 每次只改变一个目标字段，验证重定位、对齐和缓存选择。换宿主工作目录不应改变目标地址。换目标后不得复用旧机器码或链接到旧系统服务。
 
+### 05-T1 数组、对象和进程编号
+
+[采样程序](../examples/cross_target.jx)使用同一份源码和类型化 IR。[共用布局](../src/machine/aggregate.rs)约定用 32 位字节偏移表示引用，实际访存时才加上目标基址。
+
+| 目标 | 数据区 | 进程编号与调用约定 |
+| --- | --- | --- |
+| [Linux AArch64](../src/machine/aarch64/aggregate.rs) | 额外的 RW `PT_LOAD` 从 `0x90000000` 开始，文件长度为零。x21 保存基址 | `getpid` 系统调用。内部调用的 w0 至 w7 传递标量或引用，接口转发保留 x30 |
+| [Windows x64](../src/machine/x64/windows/aggregate.rs) | PE 的 `.bss` 中位于调用帧和模块单元之间，基址有 64 位 DIR64 重定位 | 按需导入 `GetCurrentProcessId`。保存 JX 易失寄存器，调用前对齐栈并留出 32 字节参数区 |
+
+只有用到这些类型时才预留 8 MiB。第一个字保存空闲位置。数组头含长度、容量和元素区偏移。容量用尽后分配原容量两倍加一的新区域，复制后仍使用原数组头。新增空间超限会在写入前报错。
+
+每个具名对象的首字是布局编号，字段按声明顺序排列。接口方法按编号跳转到对应实现。对象引用字段只允许在构造时初始化。程序退出时统一回收整个数据区，运行中不单独回收旧对象或旧数组空间。
+
+本轮用 QEMU 10.0.13 对照 22 项，Wine 10.0 对照相同的 22 项、7 项 Windows 专项和 2 个 C 客户端。程序脱离源码运行，核对退出状态、标准输出和错误输出。本轮新增能力尚未在原生 Windows 上复验。
+
+另测空 `i32[]` 连续追加 110 万次，两个目标均在扩容超过预算时报告 `aggregate storage exhausted`，并以状态 1 退出。使用范围和示例见[手册](manual.md#两个交叉目标共用的数组和对象开发版)。
+
 ### P2-04 执行环境
 
 在 Linux x86-64 上验证 `--target=aarch64-linux`。沿用同一个前端与类型化 IR，选择[独立的 A64 指令生成器](../src/machine/aarch64.rs)。[Linux 入口](../src/machine/aarch64/linux.rs)初始化模块区，使用目标的写入与退出系统调用。内部约定通过 w0 到 w7 传递参数，x19 保存模块区基址，w20 记录调用深度。尾调用恢复栈与返回地址后直接跳转。
@@ -111,7 +140,9 @@ AOT 每次重新生成，不读取宿主 JIT 缓存。[配置回归测试](../sr
 python3 -B tools/aarch64_probe.py --jx ./jx --qemu qemu-aarch64 --out arm-report.json
 ```
 
-指定新的报告路径。工具在临时目录里对照固定预期和 VM，清除源码后运行目标程序，核对输出、诊断和退出码。报告包括宿主、执行器版本、编译器及逐项产物摘要。P2-04 已用 QEMU 10.0.13 通过 12 项。详见[使用范围](manual.md#交叉生成-linux-aarch64-elf实验)。P2-05 另用全系统模拟器验证复位。
+指定新的报告路径。工具在临时目录里对照固定预期和 VM，清除源码后运行目标程序，核对输出、诊断和退出码。报告包括宿主、执行器版本、编译器及逐项产物摘要。
+
+原有的 12 项标量用例和 05-T1 新增的 10 项共同运行。详见[使用范围](manual.md#交叉生成-linux-aarch64-elf实验)。P2-05 另用全系统模拟器验证复位。
 
 ### T-02 Windows x64
 
@@ -119,11 +150,15 @@ python3 -B tools/aarch64_probe.py --jx ./jx --qemu qemu-aarch64 --out arm-report
 
 [PE 写入器](../src/machine/pe.rs)按 [PE/COFF 规范](https://learn.microsoft.com/en-us/windows/win32/debug/pe-format)分开可执行代码、只读导入数据、可写零值区与重定位表。模块变量、帧区和宽参数区用完整的 64 位地址，按 4 KiB 页分组生成 DIR64。导入调用相对 RIP 访问 IAT。Linux ELF 仍沿用原有地址布局。
 
-[系统调用适配代码](../src/machine/x64/windows.rs)在调用系统函数时遵守 [Win64 调用约定](https://learn.microsoft.com/en-us/cpp/build/x64-calling-convention?view=msvc-170)，对齐栈并预留 32 字节参数区。通过 [GetStdHandle](https://learn.microsoft.com/en-us/windows/console/getstdhandle) 选择标准流，使用 [WriteFile](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-writefile) 写出 UTF-8 字节并处理短写，最后调用 ExitProcess。只导入 KERNEL32.dll。堆分配、数组、对象和并发服务在生成前拒绝。
+[系统调用适配代码](../src/machine/x64/windows.rs)在调用系统函数时遵守 [Win64 调用约定](https://learn.microsoft.com/en-us/cpp/build/x64-calling-convention?view=msvc-170)，对齐栈并预留 32 字节参数区。
+
+通过 [GetStdHandle](https://learn.microsoft.com/en-us/windows/console/getstdhandle) 选择标准流，使用 [WriteFile](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-writefile) 写出 UTF-8 字节并处理短写，最后调用 ExitProcess。只导入 KERNEL32.dll。通用堆和并发服务在生成前拒绝。
+
+大帧用例覆盖 16385 个 i32 参数，以及大小帧交替递归的 1024/1025 层边界。
 
 #### 复验步骤
 
-1. 在 Linux 仓库根目录构建编译器并运行[探针](../tools/windows_probe.py)。完整验收需要 MinGW-w64 编译两个独立的 C 客户端。只验证 JX 生成的 19 个 PE 时可省略 `--cc` 和运行阶段的 `--require-abi`。其中大帧用例覆盖 16385 个 i32 参数，以及大小帧交替递归的 1024/1025 层边界。
+1. 在 Linux 仓库根目录构建编译器并运行[探针](../tools/windows_probe.py)。完整验收需要 MinGW-w64 编译两个独立的 C 客户端。只验证 JX 生成的 29 个 PE 时可省略 `--cc` 和运行阶段的 `--require-abi`。
 2. 将整个 `target/windows` 目录及 `tools/windows_probe.py` 复制到 Windows x64，保留相对路径。在 Windows 上只需 Python 3 标准库。每次使用新的输出目录和报告名。
 
 ```sh
@@ -200,6 +235,24 @@ Wine 前缀和 QEMU 镜像不得放在仓库内。Wine 用软链接把 `Z:` 映�
 [镜像生成器](../src/machine/aarch64/virt/image.rs)保留符号和节表。[提取工具](../tools/virt_image.py)检查段、符号、预算与重定位，按物理装载地址生成原始文件，输出包含地址与摘要的 JSON 报告。[全系统探针](../tools/virt_probe.py)只通过串口传输数据，使用 QMP 读取物理内存并请求原地复位。
 
 栈预算沿调用图从被调方回推。普通调用累加同时存活的帧，尾调用取较大值。纯尾调用环共用一个峰值，含普通调用的递归环拒绝构建。整数格式化另计 32 字节；清理在原帧中使用注册时捕获的标量。复位、异常处理和串口写入仅使用寄存器。
+
+### 05-T2 裸机整数数学与资源上限
+
+[数学样例](../examples/virt_math.jx)复用 [AArch64 整数指令](../src/machine/aarch64.rs)，不调用 Linux 服务。固件占用 5120 字节 Flash，栈峰值预算为 80 字节。全部 256 种串口输入的输出和返回值均与 VM 一致。
+
+QEMU 10.0.13 下，[全系统探针](../tools/virt_probe.py)默认运行 8 个镜像，共 8 次冷启动和 13 次原地复位。[全输入模式](manual.md#qemu-virt-裸机启动实验)共启动 274 次。
+
+每轮收取输入前检查初值、清零区和结果区的前九个字。探针另编译 3 个超限程序，要求编译失败且不产生 ELF。
+
+| 资源 | 恰好用满时的观测 | 超限时的请求 |
+| --- | --- | --- |
+| 栈 | 65536 字节。整数格式化将返回地址保存到栈底，探针回读并核对调用指令 | 65552 字节 |
+| Flash | 1048576 字节。末尾 16 字节存放初始化数据，复位后读到 40 | 1048608 字节 |
+| 模块单元 | 两个模块共 512 个单元。末单元的值和初始化标志在复位时同时清零 | 第 513 个单元 |
+
+数学错误用例先触发 `abs(-2147483648)` 溢出，复位后成功，再复位触发 `clamp` 上下界颠倒。依次核对错误码 1001、0、1，以及模块编号、位置和清理输出。1 表示未分类错误。
+
+仅导入宿主函数不会引入服务。若源码实际调用文件、标准流或进程接口，编译器会指出缺失的服务并标出调用位置。检查覆盖不可达分支和延迟调用。
 
 ### 启动与结果
 

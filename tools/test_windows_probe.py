@@ -53,7 +53,8 @@ class WindowsProbeTests(unittest.TestCase):
 
     def test_variable_frame_cases_are_in_the_native_bundle(self):
         cases = {case.name: case for case in probe.cases()}
-        self.assertEqual(len(probe.PROGRAMS), 19)
+        self.assertEqual(len(probe.PROGRAMS), 29)
+        self.assertEqual({name + '.exe' for name in cases}, probe.PROGRAMS)
         self.assertIn('a16384:i32', cases['large_frame'].source)
         self.assertEqual(cases['large_frame'].stdout, b'42\n')
         self.assertIn('print(big(1023,', cases['mixed_frames'].source)
@@ -87,7 +88,7 @@ class WindowsProbeTests(unittest.TestCase):
             status, out, err = 1, b'ok\n', b'error\n'
             report = probe.verify(self.root, self.wine)
             self.assertEqual(report['runner']['mode'], 'wine')
-            self.assertEqual(report['counts'], {'match': 19})
+            self.assertEqual(report['counts'], {'match': 29})
             for status, out, err in [(0, b'ok\n', b'error\n'), (1, b'ok\r\n', b'error\n'),
                                      (1, b'ok\n', b'')]:
                 with self.assertRaises(ValueError):

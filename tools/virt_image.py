@@ -10,6 +10,7 @@ FLASH_LIMIT = 1 << 20
 # Even one debug symbol per instruction fits within this file budget.
 ELF_LIMIT = 16 << 20
 RESULT, DATA, BSS = 0x40100000, 0x40101000, 0x40101010
+BSS_BYTES = 16 + 512 * 8
 STACK_BASE, STACK_TOP = 0x40200000, 0x40210000
 STACK_BYTES = STACK_TOP - STACK_BASE
 SECTION_NAMES = (".text", ".data", ".bss", ".result", ".stack", ".symtab", ".strtab", ".shstrtab")
@@ -43,7 +44,7 @@ def read_symbols(table, names, text_bytes, load):
     check(0 < required <= STACK_BYTES and required % 16 == 0, "invalid stack budget")
     fixed = {
         "_start": (1, 0), "vectors": (1, 0x800), "__data_start": (2, DATA),
-        "__bss_start": (3, BSS), "__bss_end": (3, BSS + 4112), "__result": (4, RESULT),
+        "__bss_start": (3, BSS), "__bss_end": (3, BSS + BSS_BYTES), "__result": (4, RESULT),
         "__stack_base": (5, STACK_BASE), "__stack_top": (5, STACK_TOP),
         "__data_load": (0xfff1, load), "__stack_required": (0xfff1, required),
     }
@@ -68,7 +69,7 @@ def firmware(elf: bytes) -> tuple[bytes, dict]:
     check(rx == (1, 5, 0x800, 0, 0, text, text, 0x800) and text > 0x800 and text % 4 == 0,
           "unexpected reset code segment")
     check(load + 16 <= FLASH_LIMIT, "flash budget exceeded")
-    check(rw == (1, 6, 0x800 + load, DATA, load, 16, 16 + 4112, 16),
+    check(rw == (1, 6, 0x800 + load, DATA, load, 16, 16 + BSS_BYTES, 16),
           "unexpected initialized data segment")
     symoff = rw[2] + rw[5]
     check(symoff <= sh and elf[rw[2]:symoff] == struct.pack("<I", 40) + bytes(12),
@@ -93,7 +94,7 @@ def firmware(elf: bytes) -> tuple[bytes, dict]:
     expected = [
         (1, 6, 0, rx[2], text, 0, 0, 0x800, 0),
         (1, 3, DATA, rw[2], 16, 0, 0, 16, 0),
-        (8, 3, BSS, symoff, 4112, 0, 0, 16, 0),
+        (8, 3, BSS, symoff, BSS_BYTES, 0, 0, 16, 0),
         (8, 3, RESULT, symoff, 64, 0, 0, 16, 0),
         (8, 3, STACK_BASE, symoff, STACK_BYTES, 0, 0, 16, 0),
         (2, 0, 0, symoff, symsize, 7, 1, 8, 24),
@@ -110,7 +111,7 @@ def firmware(elf: bytes) -> tuple[bytes, dict]:
         flash[address:address + size] = elf[offset:offset + size]
     report = dict(machine="AArch64", entry=entry, flash_base=0, flash_bytes=len(flash),
                   flash_limit=FLASH_LIMIT, text_bytes=text, data_load=load, data_base=DATA,
-                  data_bytes=16, bss_base=BSS, bss_bytes=4112, result_base=RESULT, result_bytes=64,
+                  data_bytes=16, bss_base=BSS, bss_bytes=BSS_BYTES, result_base=RESULT, result_bytes=64,
                   stack_base=STACK_BASE, stack_top=STACK_TOP, stack_bytes=STACK_BYTES,
                   stack_required=symbols["__stack_required"], symbols=symbols, relocations=0,
                   elf_sha256=hashlib.sha256(elf).hexdigest(), bios_sha256=hashlib.sha256(flash).hexdigest())

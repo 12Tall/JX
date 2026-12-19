@@ -1,0 +1,277 @@
+// Shared representation for immutable literals and computed strings:
+// u32 scalar count, u32 UTF-8 byte count, then the exact bytes (no NUL).
+// Only literals, scalar-boundary copies and ASCII conversions produce text.
+import { Image } from "./elf"
+import { failure } from "./print64"
+
+export fn comparisons(a: Image) {
+    // Check both tags without destroying the operands. ZF means two strings.
+    a.label("!bothText")
+    a.bytes("4889c248c1ea2083fa03") // mov rdx,rax; shr rdx,32; cmp edx,3
+    a.rel("0f85", "!notBoth")
+    a.bytes("4889ca48c1ea2083fa03") // mov rdx,rcx; shr rdx,32; cmp edx,3
+    a.label("!notBoth")
+    a.bytes("c3") // ret
+
+    // Equality ignores storage identity. A zero count retains ZF.
+    a.label("!compareText")
+    a.bytes("89c689cf8b4e04") // mov esi,eax; mov edi,ecx; mov ecx,[rsi+4]
+    a.bytes("3b4f04") // cmp ecx,[rdi+4]
+    a.rel("0f85", "!differentLength")
+    a.bytes("488d7608488d7f08f3a6") // lea rsi,[rsi+8]; lea rdi,[rdi+8]; repe cmpsb
+    a.label("!differentLength")
+    a.bytes("c3") // ret
+}
+
+export fn textStorage(a: Image) {
+    // ecx = bytes, edx = scalars. rax = tagged result, rdi = writable data.
+    // Keep r8, r9 and rsi intact. Round the arena cursor to a whole word.
+    a.label("!newText")
+    a.bytes("4489e84d8d6c0d0f4983e5f8") // mov eax,r13d; lea r13,[r13+rcx+15]; and r13,-8
+    a.bytes("4939dd") // cmp r13,rbx
+    a.rel("0f87", "!memory")
+    a.bytes("8910894804488d7808") // mov [rax],edx; mov [rax+4],ecx; lea rdi,[rax+8]
+    a.bytes("49bb00000000030000004c09d8c3") // mov r11,0x300000000; or rax,r11; ret
+    a.label("!copyText")
+    a.rel("e8", "!newText")
+    a.bytes("f3a4c3") // rep movsb; ret
+
+    a.label("!concat")
+    a.bytes("4189c04189c9418b4804") // mov r8d,eax; mov r9d,ecx; mov ecx,[r8+4]
+    a.bytes("41034904418b10410311") // add ecx,[r9+4]; mov edx,[r8]; add edx,[r9]
+    a.rel("e8", "!newText")
+    a.bytes("498d7008418b4804f3a4") // lea rsi,[r8+8]; mov ecx,[r8+4]; rep movsb
+    a.bytes("498d7108418b4904f3a4") // lea rsi,[r9+8]; mov ecx,[r9+4]; rep movsb
+    a.bytes("c3") // ret
+}
+
+export fn textAccess(a: Image) {
+    failure(a, "!bounds", "index out of bounds")
+    failure(a, "!sliceError", "slice bounds out of range")
+    // Advance rsi by one scalar. Callers check the range first.
+    a.label("!nextChar")
+    a.bytes("0fb60648ffc63c80") // movzx eax,byte ptr [rsi]; inc rsi; cmp al,128
+    a.rel("0f82", "!advanced")
+    a.bytes("48ffc63ce0") // inc rsi; cmp al,224
+    a.rel("0f82", "!advanced")
+    a.bytes("48ffc63cf0") // inc rsi; cmp al,240
+    a.rel("0f82", "!advanced")
+    a.bytes("48ffc6") // inc rsi
+    a.label("!advanced")
+    a.bytes("c3") // ret
+    a.label("!advance")
+    a.bytes("85c9") // test ecx,ecx
+    a.rel("0f84", "!advanced")
+    a.rel("e8", "!nextChar")
+    a.bytes("ffc9") // dec ecx
+    a.rel("e9", "!advance")
+
+    // eax = string, ecx = start, edx = exclusive end. Array and string
+    // indexing share the integer check but only arrays permit assignment.
+    a.label("!charAt")
+    a.bytes("89c03b08") // mov eax,eax; cmp ecx,[rax]
+    a.rel("0f83", "!bounds")
+    a.bytes("8d5101") // lea edx,[rcx+1]
+    a.label("!slice")
+    a.bytes("89c03b10") // mov eax,eax; cmp edx,[rax]
+    a.rel("0f87", "!sliceError")
+    a.bytes("39d1") // cmp ecx,edx
+    a.rel("0f87", "!sliceError")
+    a.bytes("29ca488d7008") // sub edx,ecx; lea rsi,[rax+8]
+    a.rel("e8", "!advance")
+    a.bytes("4989f089d1") // mov r8,rsi; mov ecx,edx
+    a.rel("e8", "!advance")
+    a.bytes("4889f14c29c14c89c6") // mov rcx,rsi; sub rcx,r8; mov rsi,r8
+    a.rel("e9", "!copyText")
+
+    // Scan scalar boundaries only. Return relative index in eax and
+    // address of the first match in rsi. An empty needle matches at zero.
+    a.label("!find")
+    a.bytes("498d7008") // lea rsi,[r8+8]
+    a.label("!findFrom")
+    a.bytes("418b5004498d54100831c0") // mov edx,[r8+4]; lea rdx,[r8+rdx+8]; xor eax,eax
+    a.label("!search")
+    a.bytes("418b4904488d3c0e4839d7") // mov ecx,[r9+4]; lea rdi,[rsi+rcx]; cmp rdi,rdx
+    a.rel("0f87", "!absent")
+    a.bytes("85c9") // test ecx,ecx
+    a.rel("0f84", "!found")
+    a.bytes("56498d7908f3a6") // push rsi; lea rdi,[r9+8]; repe cmpsb
+    a.bytes("5e") // pop rsi
+    a.rel("0f84", "!found")
+    a.bytes("50") // push rax
+    a.rel("e8", "!nextChar")
+    a.bytes("58ffc0") // pop rax; inc eax
+    a.rel("e9", "!search")
+    a.label("!absent")
+    a.bytes("b8ffffffff") // mov eax,-1
+    a.label("!found")
+    a.bytes("c3") // ret
+}
+
+export fn textArrays(a: Image) {
+    // Expand once into the ordinary array format for for-in and split(s,"").
+    a.label("!characters")
+    a.bytes("89c08b08488d7008") // mov eax,eax; mov ecx,[rax]; lea rsi,[rax+8]
+    a.rel("e8", "!allocate")
+    a.bytes("504989d185c9") // push rax; mov r9,rdx; test ecx,ecx
+    a.rel("0f84", "!charactersDone")
+    a.label("!character")
+    a.bytes("514989f0") // push rcx; mov r8,rsi
+    a.rel("e8", "!nextChar")
+    a.bytes("4889f14c29c14c89c6") // mov rcx,rsi; sub rcx,r8; mov rsi,r8
+    a.bytes("ba01000000") // mov edx,1
+    a.rel("e8", "!copyText")
+    a.bytes("4989014983c10859") // mov [r9],rax; add r9,8; pop rcx
+    a.bytes("ffc9") // dec ecx
+    a.rel("0f85", "!character")
+    a.label("!charactersDone")
+    a.bytes("58c3") // pop rax; ret
+
+    // Split on non-overlapping matches. Keep the remaining scalar count
+    // in r10d and the descriptor on the stack. Keep empty edge fields.
+    a.label("!split")
+    a.bytes("4489c041833900") // mov eax,r8d; cmp dword ptr [r9],0
+    a.rel("0f84", "!characters")
+    a.bytes("4152458b1031c9") // push r10; mov r10d,[r8]; xor ecx,ecx
+    a.rel("e8", "!allocate")
+    a.bytes("50498d7008") // push rax; lea rsi,[r8+8]
+    a.label("!splitPart")
+    a.bytes("56") // push rsi
+    a.rel("e8", "!findFrom")
+    a.bytes("5f85c0") // pop rdi; test eax,eax
+    a.rel("0f88", "!splitLast")
+    a.bytes("89c24129c2452b11") // mov edx,eax; sub r10d,eax; sub r10d,[r9]
+    a.bytes("4889f14829f94889fe") // mov rcx,rsi; sub rcx,rdi; mov rsi,rdi
+    a.rel("e8", "!copyText")
+    a.bytes("418b51044801d656") // mov edx,[r9+4]; add rsi,rdx; push rsi
+    a.bytes("415041514989c0") // push r8; push r9; mov r8,rax
+    a.bytes("488b442418") // mov rax,[rsp+24]
+    a.rel("e8", "!push")
+    a.bytes("415941585e") // pop r9; pop r8; pop rsi
+    a.rel("e9", "!splitPart")
+    a.label("!splitLast")
+    a.bytes("4489d2418b4804498d4c0808") // mov edx,r10d; mov ecx,[r8+4]; lea rcx,[r8+rcx+8]
+    a.bytes("4829f94889fe") // sub rcx,rdi; mov rsi,rdi
+    a.rel("e8", "!copyText")
+    a.bytes("4989c0488b0424") // mov r8,rax; mov rax,[rsp]
+    a.rel("e8", "!push")
+    a.bytes("58415ac3") // pop rax; pop r10; ret
+}
+
+// Use the same two-pass join for templates, array display and replaceAll.
+// rax = array of tagged strings, ecx = separator address. Account for
+// each piece before allocation so repeated replacements cannot wrap a size.
+export fn combine(a: Image) {
+    a.label("!combine")
+    a.bytes("89c04189c9448b18") // mov eax,eax; mov r9d,ecx; mov r11d,[rax]
+    a.bytes("4c8b400841534150") // mov r8,[rax+8]; push r11; push r8
+    a.bytes("31d231c94585db") // xor edx,edx; xor ecx,ecx; test r11d,r11d
+    a.rel("0f84", "!sized")
+    a.label("!sizePiece")
+    a.bytes("418b300316034e04") // mov esi,[r8]; add edx,[rsi]; add ecx,[rsi+4]
+    a.bytes("81f900000001") // cmp ecx,16777216
+    a.rel("0f87", "!memory")
+    a.bytes("41ffcb") // dec r11d
+    a.rel("0f84", "!sized")
+    a.bytes("4983c00841031141034904") // add r8,8; add edx,[r9]; add ecx,[r9+4]
+    a.bytes("81f900000001") // cmp ecx,16777216
+    a.rel("0f87", "!memory")
+    a.rel("e9", "!sizePiece")
+    a.label("!sized")
+    a.rel("e8", "!newText")
+    a.bytes("4158415b4585db") // pop r8; pop r11; test r11d,r11d
+    a.rel("0f84", "!combined")
+    a.label("!copyPiece")
+    a.bytes("418b308b4e044883c608") // mov esi,[r8]; mov ecx,[rsi+4]; add rsi,8
+    a.bytes("f3a441ffcb") // rep movsb; dec r11d
+    a.rel("0f84", "!combined")
+    a.bytes("4983c008498d7108418b4904") // add r8,8; lea rsi,[r9+8]; mov ecx,[r9+4]
+    a.bytes("f3a4") // rep movsb
+    a.rel("e9", "!copyPiece")
+    a.label("!combined")
+    a.bytes("c3") // ret
+}
+
+export fn replacement(a: Image) {
+    // r8 = source, r9 = needle, rax = tagged replacement. Empty needles
+    // insert at both ends too, except the empty input has one boundary.
+    a.label("!replace")
+    a.bytes("41833900") // cmp dword ptr [r9],0
+    a.rel("0f85", "!replaceNormal")
+    a.bytes("41833800") // cmp dword ptr [r8],0
+    a.rel("0f84", "!emptySource")
+    a.bytes("50") // push rax
+    a.rel("e8", "!split")
+    a.bytes("488b0c24") // mov rcx,[rsp]
+    a.rel("e8", "!combine")
+    a.bytes("488b0c24") // mov rcx,[rsp]
+    a.rel("e8", "!concat")
+    a.bytes("4889c158") // mov rcx,rax; pop rax
+    a.rel("e9", "!concat")
+    a.label("!replaceNormal")
+    a.bytes("50") // push rax
+    a.rel("e8", "!split")
+    a.bytes("59") // pop rcx
+    a.rel("e9", "!combine")
+    a.label("!emptySource")
+    a.bytes("c3") // ret
+}
+
+export fn conversion(a: Image, objects: bool) {
+    // Stringify in place only on a private template or a shallow snapshot.
+    a.label("!stringifyItems")
+    a.bytes("5089c08b08") // push rax; mov eax,eax; mov ecx,[rax]
+    a.bytes("488b780885c9") // mov rdi,[rax+8]; test ecx,ecx
+    a.rel("0f84", "!itemsDone")
+    a.label("!convertItem")
+    a.bytes("5157488b07") // push rcx; push rdi; mov rax,[rdi]
+    a.rel("e8", "!stringify")
+    a.bytes("5f59488907") // pop rdi; pop rcx; mov [rdi],rax
+    a.bytes("4883c708ffc9") // add rdi,8; dec ecx
+    a.rel("0f85", "!convertItem")
+    a.label("!itemsDone")
+    a.bytes("58c3") // pop rax; ret
+
+    a.label("!stringify")
+    a.bytes("4889c248c1ea2083fa03") // mov rdx,rax; shr rdx,32; cmp edx,3
+    a.rel("0f84", "!alreadyText")
+    a.bytes("83fa04") // cmp edx,4
+    a.rel("0f84", "!stringifyArray")
+    if objects { a.rel("0f87", "!showObject") }
+    a.bytes("83fa02") // cmp edx,2
+    a.rel("0f84", "!stringNull")
+    a.bytes("85d2") // test edx,edx
+    a.rel("0f84", "!stringNumber")
+    a.bytes("85c0") // test eax,eax
+    a.rel("0f84", "!stringFalse")
+    a.rel("8d05", a.stringLabel("true"))
+    a.rel("e9", "!tagText")
+    a.label("!stringFalse")
+    a.rel("8d05", a.stringLabel("false"))
+    a.rel("e9", "!tagText")
+    a.label("!stringNull")
+    a.rel("8d05", a.stringLabel("null"))
+    a.label("!tagText")
+    a.bytes("49bb00000000030000004c09d8") // mov r11,0x300000000; or rax,r11
+    a.label("!alreadyText")
+    a.bytes("c3") // ret
+    a.label("!stringNumber")
+    a.bytes("4883ec20488d742420") // sub rsp,32; lea rsi,[rsp+32]
+    a.rel("e8", "!format")
+    a.bytes("89d1") // mov ecx,edx
+    a.rel("e8", "!copyText")
+    a.bytes("4883c420c3") // add rsp,32; ret
+    a.label("!stringifyArray")
+    a.bytes("41ffc24183fa40") // inc r10d; cmp r10d,64
+    a.rel("0f87", "!nesting")
+    a.rel("e8", "!snapshot")
+    a.rel("e8", "!stringifyItems")
+    a.rel("8d0d", a.stringLabel(", "))
+    a.rel("e8", "!combine")
+    a.rel("8d0d", a.stringLabel("]"))
+    a.rel("e8", "!concat")
+    a.bytes("4889c1") // mov rcx,rax
+    a.rel("8d05", a.stringLabel("["))
+    a.bytes("41ffca") // dec r10d
+    a.rel("e9", "!concat")
+}

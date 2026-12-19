@@ -1,0 +1,198 @@
+// Symbols use discovery order, independent of the build directory.
+import { parse, Tree } from "./parser"
+import { readText } from "std.fs"
+import { split } from "std.string"
+import { utf8Length } from "std.unicode"
+
+export class Symbol(name: string, target: string, kind: string, visible: bool,
+    required: i32 = 0, total: i32 = 0)
+
+export fn find(table: Symbol[], key: string): i32 {
+    let index = table.length
+    while index > 0 {
+        index--
+        if table[index].name == key { return index }
+    }
+    return -1
+}
+
+export fn inSet(word: string, options: string): bool => options.indexOf(" " + word + " ") >= 0
+
+export class Unit(path: string, tag: string, tree: Tree, names: Symbol[], ready: bool = false, error: string = "") {
+    kind(id: i32): string => tree.nodes[id].kind
+    word(id: i32): string => tree.tokens[tree.nodes[id].at].value
+    kids(id: i32): i32[] => tree.nodes[id].children
+
+    fail(id: i32, reason: string) {
+        if error != "" { return }
+        const token = tree.tokens[tree.nodes[id].pos]
+        error = `${path}:${token.line}:${token.col}: ${reason}`
+    }
+
+    plain(id: i32): i32 => kind(id) == "Export" ? kids(id)[0] : id
+
+    optional(param: i32): bool {
+        const parts = kids(param)
+        if parts.length == 1 { return false }
+        return !inSet(kind(parts[parts.length - 1]), " Type ArrayType FixedArray ")
+    }
+
+    signature(id: i32, prefix: string, visible: bool): Symbol {
+        const parts = kids(id)
+        const label = word(parts[0])
+        const symbol = Symbol(label, prefix + "." + label, kind(id), visible)
+        if parts.length > 1 {
+            if kind(parts[1]) == "TypeArgs" { fail(id, "generic declaration outside bootstrap subset") }
+            if kind(parts[1]) == "Params" {
+                for p in kids(parts[1]) {
+                    if kind(p) != "Param" { fail(p, "unsupported parameter"); break }
+                    if kind(kids(p)[0]) != "Name" { fail(p, "unsupported parameter pattern"); break }
+                    if !optional(p) { symbol.required++ }
+                    symbol.total++
+                }
+            }
+        }
+        return symbol
+    }
+
+    collect() {
+        for wrapper in kids(tree.root) {
+            const id = plain(wrapper)
+            const k = kind(id)
+            const visible = wrapper != id
+            if inSet(k, " Class Function ") { names.push(signature(id, tag, visible)) }
+            if k == "Define" {
+                const parts = kids(id)
+                if kind(parts[0]) != "Name" { fail(id, "unsupported binding pattern"); return }
+                const pair = parts.length == 3 ? kind(parts[1]) == "Name" : false
+                for j in 0..(pair ? 2 : 1) {
+                    const label = word(parts[j])
+                    if pair ? label == "_" : false { continue }
+                    names.push(Symbol(label, tag + "." + label, word(id), visible))
+                }
+            }
+        }
+    }
+}
+
+fn builtin(module: string, name: string): i32 {
+    if module == "std.ascii" {
+        if inSet(name, " isAscii toLower toUpper fromCode ") { return 1 }
+        if name == "codeAt" { return 2 }
+    }
+    if module == "std.process" {
+        if name == "argCount" { return 0 }
+        if inSet(name, " arg setExitCode ") { return 1 }
+    }
+    if module == "std.unicode" {
+        if name == "utf8ByteAt" { return 2 }
+        if inSet(name, " isAlphabetic isAlphanumeric isWhitespace quoteChar utf8Length ") { return 1 }
+    }
+    if module == "std.string" {
+        if name == "split" { return 2 }
+        if name == "replaceAll" { return 3 }
+    }
+    if module == "std.io" {
+        if inSet(name, " writeStdout writeStderr readStdin ") { return 1 }
+    }
+    if module == "std.fs" {
+        if inSet(name, " readText writeTextNew ") { return 2 }
+        if name == "replaceTextIfUnchanged" { return 3 }
+    }
+    return -1
+}
+
+fn parent(path: string): string {
+    let stop = 0
+    for c, index in path { if c == "/" { stop = index + 1 } }
+    return path.slice(0, stop)
+}
+
+fn canonical(path: string): string {
+    const absolute = path.indexOf("/") == 0
+    const parts: string[] = []
+    for part in split(path, "/") {
+        if part == "" { continue }
+        if part == "." { continue }
+        if part == ".." {
+            if parts.length > 0 {
+                if parts[parts.length - 1] != ".." { parts.pop(); continue }
+            }
+            if absolute { continue }
+        }
+        parts.push(part)
+    }
+    let out = absolute ? "/" : ""
+    for part, index in parts { out += index == 0 ? part : "/" + part }
+    return out
+}
+
+export class Graph(units: Unit[], order: i32[], error: string = "", bytes: i32 = 0) {
+    load(path: string): i32 {
+        for item, number in units {
+            if item.path == path {
+                if !item.ready { error = path + ": cyclic import"; return -1 }
+                return number
+            }
+        }
+        if units.length >= 64 { error = path + ": module limit exceeded"; return -1 }
+        const source, problem = readText(path, 1048576)
+        if problem != null { error = path + ": " + problem; return -1 }
+        bytes += utf8Length(source)
+        if bytes > 4194304 { error = "source limit exceeded"; return -1 }
+        const tree = parse(source)
+        if tree.message != "" {
+            error = `${path}:${tree.line}:${tree.col}: ${tree.message}`
+            return -1
+        }
+        const index = units.length
+        const unit = Unit(path, "m" + String(index), tree, [])
+        units.push(unit)
+        unit.collect()
+        for id in unit.kids(tree.root) {
+            if unit.kind(id) == "Import" { link(unit, id) }
+            if error != "" { return -1 }
+            if unit.error != "" { error = unit.error; return -1 }
+        }
+        unit.ready = true
+        order.push(index)
+        return index
+    }
+
+    link(unit: Unit, id: i32) {
+        const parts = unit.kids(id)
+        const file = unit.word(parts[parts.length - 1])
+        const standard = file.indexOf("std.") == 0
+        let dep = -1
+        if !standard {
+            if file.indexOf("./") != 0 {
+                if file.indexOf("../") != 0 { unit.fail(id, "expected relative module path"); return }
+            }
+            let path = parent(unit.path) + file
+            if path.length < 3 ? true : path.slice(path.length - 3, path.length) != ".jx" { path += ".jx" }
+            dep = load(canonical(path))
+            if dep < 0 { return }
+        }
+        for j in 0..(parts.length - 1) {
+            const names = unit.kids(parts[j])
+            const name = unit.word(names[0])
+            const local = unit.word(names[names.length - 1])
+            if standard {
+                const count = builtin(file, name)
+                if count < 0 { unit.fail(parts[j], "unsupported import " + file + "." + name); return }
+                unit.names.push(Symbol(local, "@" + name, "Function", false, count, count))
+            } else {
+                const table = units[dep].names
+                const slot = find(table, name)
+                if slot < 0 ? true : !table[slot].visible {
+                    unit.fail(parts[j], file + " does not export " + name)
+                    return
+                }
+                const s = table[slot]
+                unit.names.push(Symbol(local, s.target, s.kind == "let" ? "const" : s.kind, false, s.required, s.total))
+            }
+        }
+    }
+
+    root(path: string): i32 => load(canonical(path))
+}

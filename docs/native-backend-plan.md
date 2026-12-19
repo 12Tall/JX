@@ -21,21 +21,25 @@
 | 路径 | 编译或启动时 | 运行时 |
 | --- | --- | --- |
 | VM 与标量 JIT | 已安装的 `jx` 加源码，进程内执行 | 共用 Rust 宿主及静态 musl。JIT 仍通过宿主进入和返回 |
+| [终端界面](tui.md) | VM 在 CPU 上生成字符画，共用 REPL 的终端设置 | 交互需要 Linux TTY 和支持控制序列的对端。普通文本组件可直接写入管道 |
+| [VM 的工业快照功能](industrial.md) | 按调用启动 `/usr/bin/python3` | SHA-256、gzip 和 SQLite 使用系统 Python 模块。模拟设备、帧编解码和日志在进程内完成 |
 | [Rust 参考 AOT](../src/native.rs) | `jx` 生成 Rust，启动 `rustc`，目标为 `x86_64-unknown-linux-musl` | 程序带 Rust 运行时和静态 musl。运行无需源码、`jx`、`rustc` |
 | 默认[独立 ELF](../src/machine.rs) | `jx build` 与 `jx build --backend=jx` 在宿主内完成指令选择、重定位与 ELF 布局 | 入口、指令和按需加入的 JX 运行时代码直接使用 Linux 接口。运行无需源码、`jx` 或工具链 |
 
 ### 系统接口和待替换部分
 
-[03-B1 宿主依赖与平台服务](host-services.md)分别列出编译器、VM、JIT 和两类产物的服务接口、预算、缺失诊断及文件同步故障基线。
+[宿主依赖与平台服务](host-services.md)分别列出编译器、VM、JIT 和两类产物的服务接口、预算、缺失诊断及文件同步故障基线。
 
 | 接口 | 独立 ELF | 宿主及 Rust 参考路径 |
 | --- | --- | --- |
-| 内存 | 可写数据段按需分配。[动态数组](../src/machine/x64/array.rs)使用 `mmap`、`mremap`、`munmap`。部分句柄用 `MAP_32BIT` | 编译器容器、VM 值和 Rust AOT 用 Rust 分配器。[JIT 代码页](../src/machine.rs)直接调用 Linux，先 RW，再 RX，丢弃时解除映射 |
-| 文件 | [限长文本读取](../src/machine/x64/read_text.S)使用 `openat`、`fstat`、`read`、`close`。输出与诊断使用 `write`，退出用 `exit`。 | [模块读取](../src/module.rs)和[产物发布](../src/machine/host.rs)用 `std::fs`。VM 与 Rust 参考产物共用[文件读取实现](../src/stdlib/fs.rs)。 |
-| 时间 | [截止时间](../src/machine/x64/worker.S)读取 `clock_gettime(CLOCK_MONOTONIC)` | VM 和 Rust AOT 共用 [`Instant`、`Duration`](../src/stdlib/worker.rs)。跟踪中没有时钟系统调用也不能推断未读时钟 |
-| 线程 | [调度器](../src/machine/x64/plan.S)用 `clone` 创建线程，`futex` 等待和唤醒，扩容前以 `sched_getaffinity` 查询可用 CPU | VM 和 Rust AOT 共用 Rust 线程、同步原语和 `available_parallelism`。本机观察到对 `/proc/self/cgroup` 和 `/sys/fs/cgroup` 的访问尝试 |
+| 内存 | 可写数据段按需分配。[动态数组](../src/machine/x64/array.rs)使用 `mmap`、`mremap`、`munmap`。部分句柄用 `MAP_32BIT` | [源码和线程栈](../src/host/memory.rs)独立映射。普通堆仍用 Rust 分配器。[JIT 代码页](../src/machine.rs)直接调用 Linux，先 RW，再 RX，丢弃时解除映射 |
+| 文件 | [限长文本读取](../src/machine/x64/read_text.S)使用 `openat`、`fstat`、`read`、`close`。输出与诊断使用 `write`，退出用 `exit`。 | 模块读取、产物发布及 VM 使用 [Linux 文件接口](../src/host/file.rs)。Rust 参考产物使用 [标准库接口](../src/stdlib/file_io.rs)。 |
+| 时间 | [截止时间](../src/machine/x64/worker.S)读取 `clock_gettime(CLOCK_MONOTONIC)` | VM 直接读取 [单调时钟](../src/host/task.rs)。Rust 参考路径使用 Instant。 |
+| 线程 | [调度器](../src/machine/x64/plan.S)用 `clone` 创建线程，`futex` 等待和唤醒，扩容前以 `sched_getaffinity` 查询可用 CPU | VM 使用[受保护栈和 pthread](../src/host/thread.rs)、futex 与 sched_getaffinity。参考路径保留 Rust 线程和条件变量。 |
 
-宿主独立化仍需处理分配器、文件操作、时钟和线程同步。先保持分配失败、发布不覆盖、单调截止时间和线程回收的行为，再逐项替换。Rust 参考路径保留作对照。自举及面向用户的 C ABI 互操作单独验收。
+[05-B1 复验记录](host-services.md#05-b1-宿主服务迁移)列出五类服务的故障行为、内存占用和剩余依赖。自举及面向用户的 C ABI 互操作单独验收。
+
+[NEXT-D1 自举复验](selfhost.md)记录了三代字节码编译器和 JX 实现的 Linux x86-64 后端。它可为标量、数组和字符串子集生成独立程序，编译器自身仍使用 Rust 字节码宿主。
 
 ### 复验依赖
 

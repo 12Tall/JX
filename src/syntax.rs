@@ -8,6 +8,8 @@ use std::{
 mod closures;
 mod collections;
 pub(crate) use collections::{Collection, Family as CollectionFamily};
+#[cfg(test)]
+mod frontend_tests;
 mod generic_scopes;
 #[cfg(test)]
 mod generic_tests;
@@ -206,7 +208,7 @@ pub struct PatternBinding {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum PairValue {
     Text,
-    Written,
+    ByteLength,
 }
 
 #[derive(Clone)]
@@ -1712,7 +1714,7 @@ impl<'a> Parser<'a> {
                 }
                 Expr {
                     pos,
-                    kind: Expression::Literal(Value::Undefined),
+                    kind: Expression::Literal(Value::Null),
                 }
             } else {
                 if pos.line != self.peek().pos.line {
@@ -2297,13 +2299,11 @@ impl<'a> Parser<'a> {
                 template
             }
             Kind::Word(s) if s == "undefined" => {
-                self.bump();
-                Expression::Literal(Value::Undefined)
+                return Err(pos.error("'undefined' was removed, use null"));
             }
             Kind::Word(s) if s == "null" => {
                 self.bump();
-                self.recovery_syntax = true;
-                Expression::Name("#null".into())
+                Expression::Literal(Value::Null)
             }
             Kind::Word(s) if s == "true" || s == "false" => {
                 self.bump();

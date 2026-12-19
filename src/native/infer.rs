@@ -490,10 +490,15 @@ impl Probe<'_, '_> {
         self.solver.check_override_inputs(id, &f, decl)?;
         let needs_result = f.inferred_result || f.result_bound.is_some();
         if !f.unit && !returns_on_all_paths(decl.body) {
-            return Err(decl.pos.error(format!(
-                "strict AOT requires a value on every return path of '{}'",
-                decl.name
-            )));
+            if self.solver.defs.machine && f.inferred_result {
+                // Falling through is an implicit return of null.
+                self.result = variant();
+            } else {
+                return Err(decl.pos.error(format!(
+                    "strict AOT requires a value on every return path of '{}'",
+                    decl.name
+                )));
+            }
         }
         let mut params = SlotScope::with_params(
             decl.params
@@ -584,7 +589,9 @@ impl Probe<'_, '_> {
                     }
                     field
                 }
-                None if i == 0 && pattern.fallible == Some(crate::syntax::PairValue::Written) => {
+                None if i == 0
+                    && pattern.fallible == Some(crate::syntax::PairValue::ByteLength) =>
+                {
                     Type::I32
                 }
                 None => element(ty),
@@ -646,7 +653,7 @@ impl Probe<'_, '_> {
                         _ => None,
                     };
                     let ty = self.expr_hint(e, vars, hint.as_ref(), false)?;
-                    self.result = self.join(self.result.clone(), ty, hint.as_ref());
+                    self.result = self.join_values(self.result.clone(), ty, hint.as_ref(), e.pos);
                 }
                 Defer {
                     call:
@@ -788,6 +795,19 @@ impl Probe<'_, '_> {
         self.expr_hint(e, vars, None, discard)
     }
 
+    // A value and null share a dynamic result slot. Record the concrete
+    // payload for printing and indexing, independent of branch order.
+    fn join_values(&mut self, a: Type, b: Type, hint: Option<&Type>, pos: Pos) -> Type {
+        if self.solver.defs.machine && (is_variant(&a) || is_variant(&b)) {
+            let other = if is_variant(&a) { b } else { a };
+            if other != Type::Dynamic {
+                self.dynamic_layout(other, pos);
+            }
+            return variant();
+        }
+        self.join(a, b, hint)
+    }
+
     fn join(&self, a: Type, b: Type, hint: Option<&Type>) -> Type {
         if a == Type::Dynamic {
             return b;
@@ -817,12 +837,13 @@ impl Probe<'_, '_> {
             Literal(Value::Kernel(_)) => Type::Kernel,
             Literal(Value::Bool(_)) => Type::Bool,
             Literal(Value::Text(_)) => Type::String,
-            Literal(Value::Undefined) if self.solver.defs.machine => variant(),
+            Literal(Value::Null) if self.solver.defs.machine => variant(),
             Literal(Value::Number(_)) => Type::Number,
-            Literal(Value::Null | Value::JsonNamespace) => {
+            Literal(Value::JsonNamespace) => {
                 return Err(pos.error("dynamic JSON values require the VM"));
             }
-            Literal(_) => return Err(pos.error("strict AOT does not support undefined")),
+            Literal(Value::Null) => return Err(pos.error("strict AOT does not support null")),
+            Literal(_) => return Err(pos.error("unsupported literal")),
             Name(name) => {
                 if let Some(v) = vars.resolve(name, pos)? {
                     v.ty
@@ -871,7 +892,7 @@ impl Probe<'_, '_> {
                 self.expr(test, vars)?;
                 let a = self.expr_hint(yes, vars, hint, false)?;
                 let b = self.expr_hint(no, vars, hint, false)?;
-                self.join(a, b, hint)
+                self.join_values(a, b, hint, pos)
             }
             Template(parts) => {
                 for p in parts {
@@ -1089,7 +1110,7 @@ impl Probe<'_, '_> {
         {
             let id = target.decl;
             let method = inherit::display_method(method);
-            if self.solver.defs.functions[id].unit && !discard {
+            if self.solver.defs.functions[id].unit && !discard && !self.solver.defs.machine {
                 return Err(unit_method_value(method, pos));
             }
             let mut values = Vec::with_capacity(args.values.len());
@@ -1154,7 +1175,7 @@ impl Probe<'_, '_> {
             .find_method(bound, name, pos)?
             .ok_or_else(|| pos.error(format!("unknown method '{name}'")))?;
         let mut sig = self.solver.defs.functions[base.decl].clone();
-        if sig.unit && !discard {
+        if sig.unit && !discard && !self.solver.defs.machine {
             return Err(unit_method_value(name, pos));
         }
         let slots = call_slots(name, args, &sig, pos)?;
@@ -1190,7 +1211,11 @@ impl Probe<'_, '_> {
                 }
             }
         }
-        let result = sig.result.clone();
+        let result = if sig.unit && self.solver.defs.machine {
+            variant()
+        } else {
+            sig.result.clone()
+        };
         let defs = &mut *self.solver.defs;
         let module = match self.owner {
             Owner::Module(i) => i,
@@ -1219,6 +1244,9 @@ impl Probe<'_, '_> {
 
     fn call_result(&mut self, id: usize, name: &str, pos: Pos) -> Type {
         let f = &self.solver.defs.functions[id];
+        if f.unit && self.solver.defs.machine {
+            return variant();
+        }
         let result = f.result.clone();
         // A forward call may later contribute a different subclass to a
         // conditional. Revisit the caller even if the other arm already gave

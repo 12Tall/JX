@@ -1,0 +1,107 @@
+// Linux write(2). The syscall clobbers rcx and r11. A caller passes the
+// fd in edi, the current pointer in rsi and the remaining length in edx.
+import { Image } from "./elf"
+
+export fn failure(a: Image, name: string, reason: string) {
+    a.label(name)
+    a.rel("488d35", a.stringLabel(reason + "\n"))
+    a.bytes("8b56044883c608bf02000000")
+    a.rel("e8", "!write")
+    a.rel("e9", "!exit1")
+}
+
+export fn helpers(a: Image, arrays: bool, objects: bool) {
+    a.label("!write")
+    a.bytes("4885d2") // test rdx, rdx
+    a.rel("0f84", "!done")
+    a.label("!retry")
+    a.bytes("b8010000000f054883f8fc") // write; cmp rax,-EINTR
+    a.rel("0f84", "!retry")
+    a.bytes("4885c0")
+    a.rel("0f8e", "!exit1")
+    a.bytes("4801c64829c2") // advance rsi and subtract bytes written
+    a.rel("0f85", "!retry")
+    a.label("!done")
+    a.bytes("c3")
+
+    a.label("!exit1")
+    a.bytes("bf01000000b83c0000000f05")
+    failure(a, "!type", "native scalar type mismatch")
+    failure(a, "!overflow", "i32 overflow")
+    failure(a, "!zero", "remainder by zero")
+    failure(a, "!shift", "shift count must be in 0..31")
+    failure(a, "!depth", "native stack limit")
+    failure(a, "!uninitialized", "uninitialized global")
+
+    // The high half of rax is the kind. For a string, eax holds the
+    // address of a length-prefixed literal in our low-address RX segment.
+    a.label("!print")
+    a.bytes("bf010000004889c248c1ea2085d2")
+    a.rel("0f84", "!decimal")
+    if arrays {
+        a.bytes("83fa04")
+        a.rel("0f84", "!printArray")
+        if objects { a.rel("0f87", "!printObject") }
+    }
+    a.bytes("83fa03")
+    a.rel("0f84", "!text")
+    a.bytes("83fa02")
+    a.rel("0f84", "!null")
+    a.bytes("85c0")
+    a.rel("0f84", "!false")
+    a.rel("8d05", a.stringLabel("true"))
+    a.rel("e9", "!text")
+    a.label("!false")
+    a.rel("8d05", a.stringLabel("false"))
+    a.rel("e9", "!text")
+    a.label("!null")
+    a.rel("8d05", a.stringLabel("null"))
+    a.label("!text")
+    a.bytes("89c68b56044883c608") // payload follows scalar count and byte count
+    a.rel("e9", "!write")
+
+    // Preserve the sign in r8d, then divide the unsigned magnitude by 10.
+    // This also prints INT_MIN without overflowing a signed division.
+    a.label("!decimal")
+    a.bytes("4883ec20488d742420")
+    a.rel("e8", "!format")
+    a.rel("e8", "!write")
+    a.bytes("4883c420c3")
+
+    // Both print and String(i32) pass one past the end of a scratch buffer.
+    // Return the first byte in rsi and the number of digits and sign in rdx.
+    a.label("!format")
+    a.bytes("4989f14189c085c0")
+    a.rel("0f89", "!positive")
+    a.bytes("f7d8")
+    a.label("!positive")
+    a.bytes("b90a000000")
+    a.label("!digit")
+    a.bytes("31d2f7f180c23048ffce881685c0")
+    a.rel("0f85", "!digit")
+    a.bytes("4585c0")
+    a.rel("0f89", "!unsigned")
+    a.bytes("48ffcec6062d")
+    a.label("!unsigned")
+    a.bytes("4c89ca4829f2c3")
+}
+
+export fn printValues(a: Image, count: i32) {
+    // All arguments have already run. The first is deepest on the stack.
+    for i in 0..count {
+        a.bytes("488b8424")
+        a.word(8 * (count - i - 1))
+        a.rel("e8", "!print")
+        a.bytes(i + 1 == count ? "6a0a" : "6a20")
+        a.bytes("4889e6ba01000000bf01000000")
+        a.rel("e8", "!write")
+        a.bytes("58")
+    }
+    if count == 0 {
+        a.bytes("6a0a4889e6ba01000000bf01000000")
+        a.rel("e8", "!write")
+        a.bytes("58")
+    }
+    a.bytes("4881c4")
+    a.word(8 * count)
+}

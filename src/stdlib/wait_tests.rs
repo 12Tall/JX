@@ -148,7 +148,7 @@ fn unlaunched_plan_deadline_wakes_without_any_parent_poll() {
     // Observe publication directly: join_for would release the batch.
     ctrl.lock()
         .unwrap()
-        .shorten(Instant::now() + Duration::from_millis(20));
+        .shorten(now().unwrap() + Duration::from_millis(20));
     {
         let mut job = w.0.borrow_mut();
         let observer = job.observer.as_mut().unwrap();

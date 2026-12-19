@@ -69,6 +69,8 @@ fn comparison(op: &str) -> Option<u8> {
 #[derive(Default)]
 pub(super) struct Code {
     pub bytes: Vec<u8>,
+    #[cfg(feature = "c-abi-probe")]
+    pub(super) probe_calls: Vec<(usize, super::link::Symbol)>,
     pub errors: Vec<(Pos, std::borrow::Cow<'static, str>)>,
     pub(super) error_functions: Vec<usize>,
     homes: Vec<Home>,
@@ -81,6 +83,7 @@ pub(super) struct Code {
     calls: Vec<(usize, usize)>,
     prints: Vec<usize>,
     decimal_calls: Vec<usize>,
+    elementary_calls: Vec<usize>,
     text_prints: Vec<usize>,
     record_prints: Vec<usize>,
     box_kinds: Vec<Kind>,
@@ -449,13 +452,23 @@ impl Code {
             // Tail branch without a prologue: the caller already owns the
             // depth check, return address and argument references. The set of
             // tags is closed and verified by the module linker.
-            self.emit(&[0x89, 0xf8, 0xf7, 0xd8]); // eax = -edi
+            if self.windows.is_some() {
+                self.data_address(0, self.array_base as u32);
+                self.emit(&[0x8b, 0x04, 0x38]); // eax = layout at [arena+rdi]
+            } else {
+                self.emit(&[0x89, 0xf8, 0xf7, 0xd8]); // eax = -edi
+            }
             for (i, (layout, target)) in arms.iter().enumerate() {
                 let at = if i + 1 == arms.len() {
                     self.offset(&[0xe9])
                 } else {
-                    self.emit(&[0x81, 0x78, 8]);
-                    self.emit(&(!(layout.0 as u32)).to_le_bytes());
+                    if self.windows.is_some() {
+                        self.emit(&[0x3d]);
+                        self.emit(&(layout.0 as u32).to_le_bytes());
+                    } else {
+                        self.emit(&[0x81, 0x78, 8]);
+                        self.emit(&(!(layout.0 as u32)).to_le_bytes());
+                    }
                     self.offset(&[0x0f, 0x84])
                 };
                 self.calls.push((at, *target));
@@ -512,6 +525,10 @@ impl Code {
         for (index, (pos, op)) in f.ops.iter().enumerate() {
             labels.push(self.bytes.len());
             let errors_before = self.errors.len();
+            if self.windows.is_some() && self.windows_aggregate(op, *pos)? {
+                debug_assert!(self.errors.len() == errors_before || op.effects().may_fail);
+                continue;
+            }
             match op {
                 Op::Imm(dst, n) => {
                     if matches!(self.homes[dst.0], Home::Literal(_)) {
@@ -994,7 +1011,8 @@ impl Code {
             frames,
             0,
         )?;
-        if !code.decimal_calls.is_empty()
+        if !code.elementary_calls.is_empty()
+            || !code.decimal_calls.is_empty()
             || !code.prints.is_empty()
             || !code.text_prints.is_empty()
             || !code.record_prints.is_empty()
@@ -1132,6 +1150,14 @@ impl Code {
             array_base: area.cells,
             ..Self::default()
         };
+        if runtime.windows && super::aggregate::required(program) {
+            // Reserve the beginning of .bss after the call frames, before
+            // module cells or the wide argument transfer area are assigned.
+            c.arrays = super::aggregate::BYTES as usize / super::ARRAY_RECORD;
+            c.addressed_arrays = c.arrays;
+            c.data_address(6, c.array_base as u32);
+            c.emit(&[0xc7, 0x06, 4, 0, 0, 0]); // first free byte offset
+        }
         if needs.process_state {
             // Snapshot the kernel's initial stack before any generated calls.
             // The remaining zero-initialized words hold exit status and the
@@ -1214,6 +1240,12 @@ impl Code {
                 c.here(at)?;
             }
             c.print_text()?;
+        }
+        if !c.elementary_calls.is_empty() {
+            for at in std::mem::take(&mut c.elementary_calls) {
+                c.here(at)?;
+            }
+            c.emit(Runtime::helper(runtime.elementary, "elementary math")?);
         }
         c.emit_decimal(runtime)?;
         if !c.stdout_writes.is_empty() {

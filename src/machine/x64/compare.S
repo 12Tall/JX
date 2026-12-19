@@ -34,7 +34,7 @@ jx_compare:
     movzx eax, dx
     mov ecx, edx
     shr ecx, 16
-    // A variant box contributes no extra visit. Undefined stays a zero
+    // A variant box contributes no extra visit. Null stays a zero
     // with descriptor 12. The upper bound of the tags precedes the record
     // table, with u16 payload descriptors immediately before that bound.
     cmp eax, 12
@@ -297,7 +297,7 @@ jx_compare:
     mov esi, eax
     jmp .Lcmp_found
 .Lcmp_find:
-    // A missing key differs from a present undefined value.
+    // A missing key differs from a present null value.
     neg esi
     jz .Lcmp_no
     cmp ecx, [rsi+20]

@@ -1,0 +1,16 @@
+import {Route, encodeRoute, decodeRoute} from "./route.proto"
+
+const route = Route(id: 150, name: "海岸线", stops: [-1, 0, 7], marker: [0, 255])
+const encoded = encodeRoute(route)
+if encoded.ok {
+    print(encoded.bytes)
+    const result = decodeRoute(encoded.bytes)
+    if result.ok {
+        const row = result.value
+        print(row.id, row.name, row.stops, row.marker)
+    } else {
+        print("Invalid field at byte", result.offset)
+    }
+} else {
+    print("Cannot encode route")
+}

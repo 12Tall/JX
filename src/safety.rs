@@ -21,7 +21,7 @@ use std::fmt::Write;
 use std::path::Path;
 use std::rc::Rc;
 
-const USAGE: &str = "usage: jx check FILE.jx [--explain]\nInspect aliases and container cycles without running module initializers.\nUse --check-safety on run or build to apply the same optional check.";
+const USAGE: &str = "usage: jx check FILE.jx [--explain]\n       jx check NEW.proto [--against OLD.proto]\nInspect aliases and container cycles without running module initializers.\nUse --check-safety on run or build to apply the same optional check.";
 
 pub(crate) fn check(args: &[String]) -> std::result::Result<(), crate::CliError> {
     let (path, explain) = match args {
@@ -34,13 +34,7 @@ pub(crate) fn check(args: &[String]) -> std::result::Result<(), crate::CliError>
         _ => return Err(USAGE.into()),
     };
     let graph = ModuleGraph::from_file(Path::new(path))?;
-    let mut pass = Analysis::new(explain);
-    crate::Vm::default().process_graph(
-        graph,
-        false,
-        None::<&mut std::io::Sink>,
-        Some(&mut pass),
-    )?;
+    let pass = check_graph(graph, explain)?;
     if explain {
         println!("Direct reads are per binding and control-flow path, not storage release points.");
         print!("{}", pass.details);
@@ -55,6 +49,17 @@ pub(crate) fn check(args: &[String]) -> std::result::Result<(), crate::CliError>
         if pass.nodes == 1 { "node" } else { "nodes" }
     );
     Ok(())
+}
+
+pub(crate) fn check_graph(graph: ModuleGraph, explain: bool) -> ModuleResult<Analysis> {
+    let mut pass = Analysis::new(explain);
+    crate::Vm::default().process_graph(
+        graph,
+        false,
+        None::<&mut std::io::Sink>,
+        Some(&mut pass),
+    )?;
+    Ok(pass)
 }
 
 pub(crate) struct Analysis {

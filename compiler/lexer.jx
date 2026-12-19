@@ -1,0 +1,288 @@
+// Source locations count Unicode scalars, with exclusive ends.
+import { split } from "std.string"
+import { isAlphabetic, isAlphanumeric, isWhitespace, quoteChar } from "std.unicode"
+
+export class Token(kind: string, value: string, line: i32, col: i32, endLine: i32, endCol: i32,
+    tail: bool = false, start: i32 = 0, end: i32 = 0,
+    layout: string = "", spaceBefore: bool = false)
+export class Scan(tokens: Token[], message: string, line: i32, col: i32, incomplete: bool)
+
+fn member(ch: string, set: string): bool => ch == "" ? false : set.indexOf(ch) >= 0
+export fn lineBreak(ch: string): bool => member(ch, "\r\n  ")
+
+// Consume a private scratch array without repeatedly copying growing prefixes.
+export fn join(parts: string[]): string {
+    let size = parts.length
+    if size == 0 { return "" }
+    while size > 1 {
+        let dst = 0
+        let src = 0
+        while src < size {
+            const left = parts[src]
+            parts[dst] = src + 1 == size ? left : left + parts[src + 1]
+            src += 2
+            dst++
+        }
+        size = dst
+    }
+    return parts[0]
+}
+
+fn digit(ch: string): i32 {
+    if ch == "" { return 16 }
+    let n = "0123456789abcdef".indexOf(ch)
+    if n >= 0 { return n }
+    n = "ABCDEF".indexOf(ch)
+    return n < 0 ? 16 : n + 10
+}
+
+class Cursor(chars: string[], tokens: Token[], migrate: bool, i: i32 = 0, start: i32 = 0, line: i32 = 1, col: i32 = 1,
+    row: i32 = 1, column: i32 = 1, message: string = "", incomplete: bool = false) {
+    peek(offset: i32 = 0): string => i + offset < chars.length ? chars[i + offset] : ""
+
+    mark() {
+        start = i
+        row = line
+        column = col
+    }
+
+    bump(): string {
+        const ch = peek()
+        if ch == "" { return "" }
+        i++
+        col++
+        if ch == "\r" { if peek() == "\n" { return ch } }
+        if lineBreak(ch) {
+            line++
+            col = 1
+        }
+        return ch
+    }
+
+    take(ch: string): bool {
+        if peek() != ch { return false }
+        bump()
+        return true
+    }
+
+    emit(kind: string, value: string, tail: bool = false) {
+        tokens.push(Token(kind, value, row, column, line, col, tail, start, i))
+    }
+
+    digits(out: string[], base: i32, seen: bool): bool {
+        while true {
+            if digit(peek()) < base {
+                out.push(bump())
+                seen = true
+            } else if peek() == "_" {
+                if seen ? digit(peek(1)) >= base : true {
+                    mark()
+                    message = "numeric separator must be between digits"
+                    return false
+                }
+                bump()
+            } else { break }
+        }
+        return seen
+    }
+
+    number(first: string) {
+        let base = 10
+        if first == "0" {
+            if member(peek(), "bB") { base = 2 }
+            if member(peek(), "oO") { base = 8 }
+            if member(peek(), "xX") { base = 16 }
+        }
+        const parts: string[] = []
+        if base != 10 {
+            bump()
+            const found = digits(parts, base, false)
+            if message != "" { return }
+            if peek() == "$" ? true : isAlphanumeric(peek()) {
+                mark()
+                message = `invalid digit ${quoteChar(peek())} in base-${base} integer literal`
+                return
+            }
+            if !found {
+                message = `expected digits after base-${base} prefix`
+                return
+            }
+            // Two decimal limbs keep every step within signed i32 even
+            // for base 16. Preserve the unsigned spelling used by JXB1.
+            let hi = 0
+            let lo = 0
+            for part in parts {
+                hi *= base
+                lo = lo * base + digit(part)
+                while lo >= 100000000 { lo -= 100000000; hi++ }
+                if hi > 42 ? true : (hi == 42 ? lo > 94967295 : false) {
+                    message = "integer literal outside unsigned 32-bit range"
+                    return
+                }
+            }
+            const value = hi == 0 ? String(lo) : String(hi) + String(lo + 100000000).slice(1, 9)
+            emit("RadixInt", value)
+            return
+        }
+        parts.push(first)
+        digits(parts, 10, true)
+        if message != "" { return }
+        if peek() == "." {
+            if peek(1) != "." {
+                parts.push(bump())
+                digits(parts, 10, false)
+                if message != "" { return }
+            }
+        }
+        if member(peek(), "eE") {
+            bump()
+            parts.push("e")
+            if take("-") { parts.push("-") }
+            else { take("+") }
+            if !digits(parts, 10, false) {
+                if message == "" { message = "invalid number: expected exponent digits" }
+                return
+            }
+        }
+        emit("Number", join(parts))
+    }
+
+    quoted(quote: string): bool {
+        const template = quote == "`"
+        const parts: string[] = []
+        while peek() != "" {
+            const ch = bump()
+            if ch == quote {
+                emit(template ? "Template" : "Text", join(parts), template)
+                return false
+            }
+            if template {
+                if ch == "$" {
+                    if take("{") {
+                        emit("Template", join(parts))
+                        return true
+                    }
+                }
+            } else if member(ch, "\r\n") { break }
+            if ch == "\\" {
+                const esc = bump()
+                if esc == "n" { parts.push("\n") }
+                else if esc == "r" { parts.push("\r") }
+                else if esc == "t" { parts.push("\t") }
+                else if member(esc, template ? "\\'\"`$" : "\\'\"") { parts.push(esc) }
+                else {
+                    if template { if esc == "" { break } }
+                    message = template ? "invalid template escape" : "invalid string escape"
+                    return false
+                }
+            } else { parts.push(ch) }
+        }
+        incomplete = template
+        message = template ? "unterminated template literal" : "unterminated string"
+        return false
+    }
+
+    symbol(ch: string) {
+        let op = ch
+        if ch == "." {
+            if take(".") { op = take(".") ? "..." : ".." }
+        } else if member(ch, "+-") ? take(ch) : false {
+            op += ch
+        } else if ch == "=" ? take(">") : false {
+            op = "=>"
+        } else if member(ch, "+-*/%&|^<>=!") {
+            if member(ch, "<>") {
+                if take(ch) {
+                    op += ch
+                    if ch == ">" { if take(">") { op += ">" } }
+                }
+            }
+            if take("=") {
+                op += "="
+                if member(ch, "=!") {
+                    if take("=") ? !migrate : false { message = `unsupported operator '${op}='; use '${op}'` }
+                }
+            }
+        } else if !member(ch, "(){}[];,:?~") {
+            message = "unexpected character " + quoteChar(ch)
+        }
+        emit("Symbol", op)
+    }
+
+    scan() {
+        // Each pending interpolation owns its brace depth and opening position.
+        const pending: Token[] = []
+        const depth: i32[] = []
+        while message == "" {
+            mark()
+            const ch = bump()
+            if ch == "" {
+                if pending.length == 0 { emit("End", "") }
+                else {
+                    const t = pending.pop()
+                    row = t.line
+                    column = t.col
+                    message = "unterminated template literal"
+                    incomplete = true
+                }
+                return
+            }
+            if isWhitespace(ch) { continue }
+            if ch == "/" {
+                if take("/") {
+                    while peek() != "" { if lineBreak(bump()) { break } }
+                    continue
+                }
+                if take("*") {
+                    while true {
+                        if peek() == "" {
+                            message = "unterminated block comment"
+                            incomplete = true
+                            return
+                        }
+                        if bump() == "*" { if take("/") { break } }
+                    }
+                    continue
+                }
+            }
+            if isAlphabetic(ch) ? true : member(ch, "_$") {
+                const word: string[] = [ch]
+                while isAlphanumeric(peek()) ? true : member(peek(), "_$") { word.push(bump()) }
+                emit("Word", join(word))
+            } else if digit(ch) < 10 {
+                number(ch)
+            } else if member(ch, "'\"`") {
+                if quoted(ch) {
+                    pending.push(tokens[tokens.length - 1])
+                    depth.push(0)
+                }
+            } else {
+                symbol(ch)
+                const top = depth.length - 1
+                if top < 0 { continue }
+                if ch == "{" { depth[top]++ }
+                if ch == "}" {
+                    if depth[top] > 0 { depth[top]-- }
+                    else {
+                        depth.pop()
+                        pending.pop()
+                        mark()
+                        if quoted("`") {
+                            pending.push(tokens[tokens.length - 1])
+                            depth.push(0)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Migration is explicit. The normalized token still spans the original
+// three scalars, so diagnostics always refer to the unedited input.
+export fn lex(source: string, migrate: bool = false): Scan {
+    const c = Cursor(split(source, ""), [], migrate)
+    c.scan()
+    if c.message != "" { return Scan([], c.message, c.row, c.column, c.incomplete) }
+    return Scan(c.tokens, "", 0, 0, false)
+}

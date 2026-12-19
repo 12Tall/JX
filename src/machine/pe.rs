@@ -16,6 +16,7 @@ pub(super) enum Import {
     GetStdHandle,
     WriteFile,
     ExitProcess,
+    GetCurrentProcessId,
 }
 
 #[derive(Default)]
@@ -41,22 +42,23 @@ fn put64(bytes: &mut [u8], at: usize, n: u64) {
 // initially contain identical hint/name RVAs and a trailing null entry.
 const DESCRIPTORS: usize = 40;
 const LOOKUP: usize = DESCRIPTORS;
-const KERNEL32: [(Import, &str); 3] = [
+const KERNEL32: [(Import, &str); 4] = [
     (Import::GetStdHandle, "GetStdHandle"),
     (Import::WriteFile, "WriteFile"),
     (Import::ExitProcess, "ExitProcess"),
+    (Import::GetCurrentProcessId, "GetCurrentProcessId"),
 ];
 const TABLE_SIZE: usize = (KERNEL32.len() + 1) * 8;
 const IAT: usize = LOOKUP + TABLE_SIZE;
 const DLL: usize = IAT + TABLE_SIZE;
 
-fn imports(rva: u32) -> Vec<u8> {
+fn imports(rva: u32, count: usize) -> Vec<u8> {
     let mut data = vec![0; DLL];
     put32(&mut data, 0, rva + LOOKUP as u32);
     put32(&mut data, 12, rva + DLL as u32);
     put32(&mut data, 16, rva + IAT as u32);
     data.extend(b"KERNEL32.dll\0");
-    for (import, name) in KERNEL32 {
+    for &(import, name) in &KERNEL32[..count] {
         data.resize(data.len().next_multiple_of(2), 0);
         let hint = u64::from(rva) + data.len() as u64;
         for table in [LOOKUP, IAT] {
@@ -152,7 +154,13 @@ pub(super) fn image(mut code: Code, data_bytes: usize) -> Result<Vec<u8>, String
         return Err("JX backend: missing PE code, arena or base relocations".into());
     }
     let rdata = next_page(PAGE, code.bytes.len())?;
-    let imports = imports(rdata);
+    // Leave the last slot zero for programs without processId calls.
+    let count = 3 + usize::from(
+        code.imports
+            .iter()
+            .any(|&(_, i)| matches!(i, Import::GetCurrentProcessId)),
+    );
+    let imports = imports(rdata, count);
     let arena = next_page(rdata, imports.len())?;
     let reloc = next_page(arena, data_bytes)?;
     let fixups = code.patch(rdata, arena, data_bytes as u32)?;
@@ -199,7 +207,7 @@ pub(super) fn image(mut code: Code, data_bytes: usize) -> Result<Vec<u8>, String
     for (index, address, size) in [
         (1, rdata, DESCRIPTORS as u32),
         (5, reloc, reloc_size),
-        (12, rdata + IAT as u32, TABLE_SIZE as u32),
+        (12, rdata + IAT as u32, (count as u32 + 1) * 8),
     ] {
         put32(opt, 112 + 8 * index, address);
         put32(opt, 116 + 8 * index, size);

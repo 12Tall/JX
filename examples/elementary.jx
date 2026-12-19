@@ -1,0 +1,10 @@
+import { atan2, sin, cos, expm1, log1p, log2, exp2 } from "std.math"
+
+// Direction of the positive y-axis, in radians.
+const angle = atan2(1, 0)
+print(angle, sin(angle), cos(0))
+
+// A tiny relative change survives the conversion to log space and back.
+const change = f64(1e-20)
+print(expm1(log1p(change)))
+print(log2(1024), exp2(10))

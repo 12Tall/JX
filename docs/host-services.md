@@ -2,11 +2,15 @@
 
 [v0.3.0 路线图](v0.3.0-plan.md) · [原生后端](native-backend-plan.md#复验依赖) · [目标平台](target-platforms.md#运行时按能力选择)
 
-03-B1 与 [03-B2](#03-b2-宿主发布的文件同步)，2026-12-18。审计范围为 Linux x86-64 上的静态 musl 发行配置，包含 A1 的文件读取和 A2 的检查转换。跨目标部分只核对构建时的能力检查。
+[05-B1 宿主服务迁移](#05-b1-宿主服务迁移)于 2026-12-19 复验。以下保留 03-B1 和 03-B2 的对照记录。
+
+审计范围为 Linux x86-64 上的静态 musl 发行配置，包含 A1 的文件读取和 A2 的检查转换。跨目标部分只核对构建时的能力检查。
 
 **构建依赖与运行依赖分开核对。** 默认构建在 `jx` 进程内生成独立 ELF。宿主仍使用 Rust 标准库和静态 musl。Rust 参考构建另需 `rustc`。静态 ELF 没有动态依赖，单凭这一点无法判断是否包含 libc。
 
 ## 编译器宿主
+
+此表记录 03-B1 基线。05-B1 变动见[迁移记录](#05-b1-宿主服务迁移)。
 
 下表区分普通构建与在同一进程中运行用户代码的 VM、JIT。制作发行版所用的 Cargo、Rust 目标库与链接工具不随默认构建调用。
 
@@ -23,9 +27,9 @@
 | 服务 | 默认 JX 与显式 `--backend=jx` 的 Linux x86-64 ELF | 显式 `--backend=rust` 的参考产物 |
 | --- | --- | --- |
 | 分配 | 数据区按需置零，受管句柄使用低地址。[数组](../src/machine/x64/array.rs)使用 `mmap`、`mremap`、`munmap`。 | Rust 分配器与静态 musl，独立于编译器进程。 |
-| 文件 | [文件工具](../src/machine/x64/read_text.S)直接执行 `openat`、`fstat`、`read`、`write`、`close`、`renameat2` 和 `unlinkat`。 | 编入与 VM 共用的 [fs.rs](../src/stdlib/fs.rs)。Linux x86-64 直接检查内核关闭结果，避免 musl 忽略中断。 |
+| 文件 | [文件工具](../src/machine/x64/read_text.S)直接执行 `openat`、`fstat`、`read`、`write`、`close`、`renameat2` 和 `unlinkat`。 | 与 VM 共用 [fs.rs](../src/stdlib/fs.rs) 的错误策略。参考路径用 [Rust 文件接口](../src/stdlib/file_io.rs)，显式检查关闭错误。 |
 | 进程 | 启动栈提供参数。按需分配一个 16 字节状态槽，保存栈指针、退出码和标准错误换行标记。 | 从 `args_os` 保留参数原始字节，结束时返回 `ExitCode`。 |
-| 时钟 | [线程运行时](../src/machine/x64/worker.S)调用 `clock_gettime(CLOCK_MONOTONIC)`。 | 与 VM 共用单调时钟和等待逻辑。 |
+| 时钟 | [线程运行时](../src/machine/x64/worker.S)调用 `clock_gettime(CLOCK_MONOTONIC)`。 | 与 VM 共用期限策略。参考路径用 [Instant 和 Condvar](../src/stdlib/scheduling.rs)。 |
 | 线程 | [计划调度](../src/machine/x64/plan.S)使用 `clone`、`sched_getaffinity`，线程用 `exit` 退出。 | Rust 线程与 CPU 并行度查询，运行无须再启动编译器。 |
 | 同步 | 原子操作保护状态提交，`futex` 等待和唤醒，退出前等待线程结束。 | 使用 Rust 锁、原子、通道及线程回收。实际系统调用次数受调度影响。 |
 
@@ -54,7 +58,8 @@
 | Linux 模拟禁用文件读取，导入模块在初始化时读取 | `lib.jx:2:14: JX backend: x86_64-linux requires file read` |
 | Linux 模拟禁用同步，未走到的分支登记了 `errdefer cancelGroup()` | `main.jx:3:10: JX backend: x86_64-linux requires synchronization` |
 | Windows x64 交叉构建使用 `readText` | `x86_64-windows: runtime service unavailable: file read` |
-| Linux AArch64 交叉构建同一文件样例 | 先在字符串参数处报告 `only i32 and bool values are supported`。无产物。 |
+| Linux AArch64 交叉构建同一文件样例 | 字符串参数触发 `unsupported value type`。无产物。 |
+| QEMU virt 裸机程序在不可达分支中调用 `readText` | `aarch64-none-virt: runtime service unavailable: file system` |
 
 ## 资源预算
 
@@ -98,7 +103,7 @@ Linux x86-64、64 位指针宿主在 [JX 产物发布](../src/machine/host.rs)�
 
 发布器持有文件，`sync_file` 只借用描述符。写完后同步，成功才关闭并以硬链接发布。中断时重试，其他错误保留系统错误码。失败仍清理自建临时名，不能删除事先存在的同名文件。
 
-创建、写入、关闭、链接、删除仍使用 Rust 文件接口。此次没有增加目录同步或整机掉电后的持久性承诺。
+03-B2 的创建、写入、关闭、链接、删除仍使用 Rust 文件接口。05-B1 迁移了这些操作。两版都不承诺目录同步或整机掉电后的持久性。
 
 [格式化保存](../src/formatter/save.rs)与[自更新](../src/update.rs)仍调用 `sync_all`，宿主仍包含 musl。
 
@@ -145,7 +150,7 @@ objdump -Cd --disassemble=jx::machine::host::sync_file "$jx"
 
 ## 后续宿主迁移与内存预算
 
-以下是后续工作顺序。现阶段没有启用全局自研分配器或统一进程配额。
+以下是 03-B2 制定的工作顺序。05-B1 已覆盖前四项的核心路径，保留全局 Rust 分配器。
 
 | 次序 | 服务 | 交付和验收 |
 | --- | --- | --- |
@@ -177,3 +182,83 @@ objdump -Cd --disassemble=jx::machine::host::sync_file "$jx"
 | `const a:i32[]=[…]`，顺序列出 0 至 65,535，再打印长度与末项，382,147 字节 | 15,524 | 15,540 |
 
 这两组数值只描述采样时的进程峰值。后续按区域分别记录请求字节、映射字节和峰值，核对释放后的存活量。统一限额应在覆盖真实项目、深层模块和长会话后确定。
+
+## 05-B1 宿主服务迁移
+
+Linux x86-64、64 位指针，Rust 1.93.0。宿主指运行编译器、VM 和 JIT 的进程。独立 ELF 的运行时代码未改。生成的 Rust 继续走标准库参考路径。
+
+| 服务 | 新路径 | 所有权和失败行为 |
+| --- | --- | --- |
+| 分配 | [独立页区](../src/host/memory.rs)用于源码快照及线程栈。私有匿名映射按 4096 字节对齐。 | 拒绝空区及大小溢出。源码从一页开始，读到额外字节才倍增。新映射成功后才替换旧区。 |
+| 源码 | [文件接口](../src/host/file.rs)非阻塞打开，以同一描述符校验普通文件、读取并关闭。 | 使用私有副本并验证 UTF-8。文件被截断或替换后，其他 VM 仍可读取原快照。 |
+| 发布 | [发布器](../src/machine/host.rs)用 openat、完整写入、fsync、close、linkat、unlinkat。 | 排他创建后才负责清理。关闭只调用一次。写入、同步或关闭失败均不链接，清理失败保留原始错误。 |
+| VM 文件与流 | [文件工具](../src/stdlib/fs.rs)使用同一套 Linux 接口。写新文件时固定父目录，以 renameat2 禁止覆盖。 | 只借用标准流。文件读取保留上限加一个字节的判断，写新文件失败时清理自建临时名。 |
+| 时钟 | [调度服务](../src/host/task.rs)直接读 CLOCK_MONOTONIC。父子组共享绝对截止时间。 | 取时失败报错。限时观察拿不到完成时间时保留结果，普通 join 仍可回收。 |
+| 同步 | 计划线程在组锁内读取通知序号，解锁后按该序号执行 FUTEX_WAIT_BITSET_PRIVATE。 | 绝对期限不随重试延后。唤醒、被中断、序号变化或等待到期后，重新加锁检查任务状态。 |
+| 线程 | [glibc 与 musl 线程适配](../src/host/thread.rs)为每条线程映射 2 MiB 栈和一页低地址保护区。 | pthread_create 失败时归还栈，保留输入。pthread_join 确认线程局部析构结束后才解除映射。 |
+
+扩容取当前线程的 CPU 亲和性掩码，最多 8 条计划线程。查询失败保留两条基础线程。该查询不解析 cgroup CPU 时间配额。
+
+**仍由 Rust 提供的服务**包括全局堆、长期可达的 VM 值、互斥锁、结果通道和路径规范化。格式化、自更新及显式 Rust 编译仍使用标准库。没有全进程内存配额。
+
+线程创建和回收保留 pthread，确保 Rust 闭包获得独立 TLS。若底层 join 无法确认线程已退出，宿主终止进程，避免在可能仍活动的栈上继续回收。其他 libc 配置沿用 Rust 线程。
+
+### 故障和内存复验
+
+| 场景 | 观察 |
+| --- | --- |
+| 第一次扩容返回 ENOMEM，首次读取返回 EINTR | 分别验证旧映射和描述符释放、重试后正确输出 42。 |
+| 产物写入或关闭返回 EIO | 未链接，临时名已删除，关闭未重试。旧版与新版的同步中断、同步失败、已有输出和正常发布四种结果一致。 |
+| 首次读单调时钟返回 EIO | 报 monotonic clock unavailable。没有返回超时或成功。 |
+| 第二次创建线程返回 EAGAIN | 任务票据及邮箱仍显示 queued true。两个栈区都已释放，包括第一个已启动的线程。 |
+| 正常运行 [runtime.jx](../examples/runtime.jx) | VM 观察到 3 次创建、3 次线程退出、1 次亲和性查询，无系统目录访问尝试。线程数受机器配置影响。 |
+
+新旧两份静态 musl CLI 交替构建各五次。以 `/usr/bin/time -f '%M'` 采集峰值常驻集，列出中位数。每对产物字节相同。单机采样不能推断所有程序的内存变化。
+
+| 输入 | 迁移前 KiB | 迁移后 KiB |
+| --- | ---: | ---: |
+| runtime.jx，661 字节 | 3,504 | 3,616 |
+| 上述 65,536 个 i32 的数组，382,147 字节 | 15,956 | 15,632 |
+
+[故障探针](../tools/host_probe.py)需要允许 strace 跟踪本地子进程。使用新报告路径。另运行 [发布探针](#如何复验) 和 [运行时探针](native-backend-plan.md#复验依赖)。
+
+```sh
+cargo test --locked --offline --bin jx -- host:: stdlib::worker::
+cargo test --locked --offline --target x86_64-unknown-linux-musl --bin jx -- host:: stdlib::worker::
+cargo build --locked --offline --release --target x86_64-unknown-linux-musl
+jx=target/x86_64-unknown-linux-musl/release/jx
+python3 -B tools/host_probe.py --jx "$jx" --out target/host-services.json
+python3 -B -m unittest discover -s tools -p test_host_probe.py
+```
+
+## 06-B1 协程事件循环
+
+[使用方式](manual.md#定时等待与非阻塞字节流开发版) · [示例](../examples/async_bytes.jx) · [调度器](../src/vm/coroutines.rs) · [事件循环](../src/vm/coroutines/events.rs) · [Linux 标准流](../src/host/stream.rs)
+
+单线程 VM 独占各任务的调用帧、迭代游标、值栈和清理记录。每个任务至多登记一次等待。挂起时调用指令已经执行，恢复时调度器只把结果压回值栈并将任务加入就绪队尾。
+
+| 时机 | 处理方式 |
+| --- | --- |
+| 进入下一轮调度 | 按登记顺序检查计时器与非阻塞读写。某方向暂不可用时，本轮后续同方向请求不会抢先消费数据。 |
+| 有就绪任务 | 运行队首任务，直到它让出、结束或报错。持续计算的任务需要主动让出。 |
+| 仅剩事件等待 | 对仍有等待者的流调用 `poll`，等待时间取最近期限向上取整的毫秒数。只有计时器时不监听流。 |
+| 收到中断或就绪提示 | 重新比较单调时钟与原期限，重试非阻塞操作。每次读写只传输一个原始字节。 |
+| 取消或出错 | 丢弃等待记录，释放私有描述符，再按原顺序清理未完成的任务。保留首错，已完成的读写仍然生效。 |
+
+管道、终端和 `/dev/null` 通过 `/proc/self/fd` 打开独立的非阻塞描述符。流式套接字使用单次调用的 `MSG_DONTWAIT`。两条路径均保留调用方的文件状态标志。普通磁盘文件和数据报套接字不在支持范围内。
+
+### 复验协程调度
+
+[CLI 测试](../tests/cli/coroutine_io.rs)让父进程等到计算结果出现后再写入数据，验证计时器和计算能在输入为空时推进。其他用例覆盖多个读者、输出写满、流结束、取消和一次性清理。
+
+[宿主探针](../tools/host_probe.py)保持输入管道为空，检查计算输出先于等待。注入 `EINTR` 后按剩余期限等待。注入 `EIO` 后检查调用位置、私有描述符关闭顺序和清理输出。需允许跟踪本地子进程。
+
+```sh
+cargo test --locked --offline --test cli -- coroutines::
+cargo build --locked --offline --release --target x86_64-unknown-linux-musl
+python3 -B tools/host_probe.py --jx target/x86_64-unknown-linux-musl/release/jx --out target/host-async.json
+```
+
+本地调试版和 musl 发布版还分别跑了 32 轮满管道读写。输出管道填满 65536 字节后，由另一个任务消费输入，父进程再排空管道。两个写者依次输出 0 和 255，父进程持有的流标志保持不变。
+
+两种构建还分别通过 4096 字节往返、1024 个计时器到期和 1023 个挂起读者被同组任务取消的检查。网络标准库见 [06-C1](network.md)。

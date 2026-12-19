@@ -1,0 +1,105 @@
+// Native strings are validated UTF-8. A predicate walks the bytes once,
+// without allocating a substring for each scalar.
+import { Image } from "./elf"
+import { failure } from "./print64"
+import { unicodeTable, unicodeRuns } from "./tables"
+
+export fn predicate(call: string): i32 {
+    if call == "@isAlphabetic 1" { return 1 }
+    if call == "@isAlphanumeric 1" { return 2 }
+    if call == "@isWhitespace 1" { return 4 }
+    return 0
+}
+
+export fn unicodeHelpers(a: Image, quote: bool) {
+    a.label("!ucd")
+    unicodeTable(a)
+
+    // RSI advances by one scalar. Return its code point in EAX and flags
+    // in the low nibble of EDX. R8/R9 belong to the outer string loop.
+    a.label("!scalar")
+    a.bytes("0fb60648ffc63c80")
+    a.rel("0f82", "!lookup")
+    a.bytes("b9010000003ce0") // one continuation for C2..DF
+    a.rel("0f82", "!lead")
+    a.bytes("ffc13cf0")
+    a.rel("0f82", "!lead")
+    a.bytes("ffc1")
+    a.label("!lead")
+    a.bytes("ba3f000000d3ea21d0") // eax &= 63 >> cl
+    a.label("!trail")
+    a.bytes("0fb61648ffc683e23fc1e00609d0ffc9")
+    a.rel("0f85", "!trail")
+
+    // Find the last entry <= (code point << 4) | 15. The first run
+    // begins at U+0000, so the final insertion point is always positive.
+    a.label("!lookup")
+    a.bytes("c1e00483c80f31c9ba"); a.word(unicodeRuns)
+    a.rel("8d3d", "!ucd")
+    a.label("!bisect")
+    a.bytes("448d1c1141d1eb423b049f") // r11d = (lo+hi)/2; cmp eax,[rdi+r11*4]
+    a.rel("0f82", "!left")
+    a.bytes("418d4b01") // lo = mid+1
+    a.rel("e9", "!bisectTest")
+    a.label("!left")
+    a.bytes("4489da") // hi = mid
+    a.label("!bisectTest")
+    a.bytes("39d1")
+    a.rel("0f82", "!bisect")
+    a.bytes("8b548ffcc1e804c3") // edx = table[lo-1]; eax >>= 4
+
+    a.label("!predicate")
+    a.bytes("89c0448b004585c0") // r8d = scalar count; empty strings fail
+    a.rel("0f84", "!predicateFalse")
+    a.bytes("488d7008")
+    a.label("!all")
+    a.rel("e8", "!scalar")
+    a.bytes("4485ca") // test edx,r9d
+    a.rel("0f84", "!predicateFalse")
+    a.bytes("41ffc8")
+    a.rel("0f85", "!all")
+    a.bytes("498d442401c3") // bool tag + 1
+    a.label("!predicateFalse")
+    a.bytes("4c89e0c3")
+    if quote { quotes(a) }
+}
+
+fn shortEscape(a: Image, code: i32, escaped: string) {
+    const next = "!otherEscape" + String(code)
+    a.bytes("83f8"); a.data.push(code)
+    a.rel("0f85", next)
+    a.rel("8d05", a.stringLabel("'\\" + escaped + "'"))
+    a.bytes("48ba00000000030000004809d0c3")
+    a.label(next)
+}
+
+fn quotes(a: Image) {
+    failure(a, "!notScalar", "expected a single Unicode scalar")
+    a.label("!quote")
+    a.bytes("89c0833801")
+    a.rel("0f85", "!notScalar")
+    a.bytes("488d70084989f0") // r8 = start
+    a.rel("e8", "!scalar")
+    shortEscape(a, 0, "0")
+    shortEscape(a, 9, "t")
+    shortEscape(a, 10, "n")
+    shortEscape(a, 13, "r")
+    shortEscape(a, 39, "'")
+    shortEscape(a, 92, "\\")
+    a.bytes("f6c208")
+    a.rel("0f85", "!hexEscape")
+    a.bytes("4889f14c29c183c102ba030000004c89c6") // two quotes and one scalar
+    a.rel("e8", "!newText")
+    a.bytes("c6072748ffc783e902f3a4c60727c3") // copy exact UTF-8 bytes
+
+    // Format '\u{...}' backwards in 16 bytes, without leading zeroes.
+    a.label("!hexEscape")
+    a.rel("8d3d", a.stringLabel("0123456789abcdef"))
+    a.bytes("4883ec10488d74240e66c7067d27")
+    a.label("!hexDigit")
+    a.bytes("89c183e10f8a540f0848ffce8816c1e804")
+    a.rel("0f85", "!hexDigit")
+    a.bytes("4883ee04c706275c757b488d4c24104829f189ca")
+    a.rel("e8", "!copyText")
+    a.bytes("4883c410c3")
+}

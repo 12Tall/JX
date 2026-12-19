@@ -1,0 +1,25 @@
+import { abs, clamp, isEven, isOdd, min, max } from "std.math"
+import { processId } from "std.os"
+
+struct Samples { values: i32[], total: i32, active: bool }
+
+fn start(n: i32): Samples => Samples { active: true, total: n, values: [n, n + 1] }
+
+fn add(s: Samples, n: i32): i32 {
+    s.total += n
+    s.active = false
+    return s.values.push(n)
+}
+
+const samples = start(4)
+const values = samples.values
+const other = start(8)
+for i in 1..40 { add(samples, i) }
+print(samples.total, samples.active, values.length, values[0], values[1], values[40])
+print(values.pop(), values.length, values == samples.values, samples == other, other.values[0])
+
+const weights: [i32; 3] = [1, 2, 3]
+weights[0] += weights[2]
+print(weights[0], min(2, 3), max(-5, -9), clamp(70, -5, 9), abs(-9), isEven(-8), isOdd(-3))
+const pid = processId()
+print(pid > 0, pid == processId())

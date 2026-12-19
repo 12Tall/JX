@@ -73,12 +73,12 @@ impl Code {
     pub(super) fn is_kind(&mut self, dst: Slot, value: Slot, ty: Kind) -> Result<(), String> {
         let tag = self.box_tag(ty)?;
         self.load(0, value);
-        self.emit(&[0xf7, 0xd8]); // neg eax, undefined already gives false
-        let undefined = self.offset(&[0x0f, 0x84]);
+        self.emit(&[0xf7, 0xd8]); // neg eax, null already gives false
+        let null = self.offset(&[0x0f, 0x84]);
         self.emit(&[0x81, 0x78, 8]);
         self.emit(&tag.to_le_bytes());
         self.emit(&[0x0f, 0x94, 0xc0, 0x0f, 0xb6, 0xc0]);
-        self.here(undefined)?;
+        self.here(null)?;
         self.save(0, dst);
         Ok(())
     }
@@ -87,7 +87,7 @@ impl Code {
         let tag = self.box_tag(dst.1)?;
         self.load(0, value);
         self.emit(&[0xf7, 0xd8]);
-        self.guard(0x75, pos, "unexpected undefined property");
+        self.guard(0x75, pos, "unexpected null property");
         self.emit(&[0x81, 0x78, 8]);
         self.emit(&tag.to_le_bytes());
         self.guard(0x74, pos, "unexpected property type");

@@ -7,7 +7,7 @@ const JSON: &str = "--diagnostic=json";
 
 // No input fixtures exist at check/build time. Each backend gets its own
 // working directory, distinct from the source and executable directory.
-fn compare(case: &str, source: &str, json: bool, test: impl Fn(&Path, Command)) {
+pub(super) fn compare(case: &str, source: &str, json: bool, test: impl Fn(&Path, Command)) {
     let p = Project::new(case);
     p.write("main.jx", source);
     success(p.jx(&["check", "main.jx"]));
@@ -42,7 +42,7 @@ fn compare(case: &str, source: &str, json: bool, test: impl Fn(&Path, Command)) 
     }
 }
 
-fn expect(out: Output, status: i32, stdout: &str, stderr: &str) {
+pub(super) fn expect(out: Output, status: i32, stdout: &str, stderr: &str) {
     assert_eq!(out.status.code(), Some(status), "{out:?}");
     assert_eq!(out.stdout, stdout.as_bytes(), "{out:?}");
     assert_eq!(out.stderr, stderr.as_bytes(), "{out:?}");

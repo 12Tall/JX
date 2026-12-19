@@ -24,6 +24,9 @@ pub enum Type {
     TaskSlot,
     Ticket,
     Work,
+    Socket,
+    Regex,
+    Device,
     Kernel, // compiler-only argument of startMap
     Array(Box<Type>, usize),
     DynArray(Box<Type>),
@@ -316,7 +319,6 @@ impl BinaryOp {
 
 #[derive(Clone, Debug)]
 pub enum Value {
-    Undefined,
     Null,
     JsonNamespace,
     Int(i32),
@@ -329,6 +331,9 @@ pub enum Value {
     TaskSlot(crate::stdlib::task::Slot),
     Ticket(crate::stdlib::task::Ticket),
     Work(crate::stdlib::worker::Work),
+    Socket(crate::stdlib::net::Socket),
+    Regex(Rc<crate::stdlib::regex::Program>),
+    Device(Rc<crate::stdlib::industrial::Bank>),
     Kernel(crate::safety::functions::Kernel),
     Array(ArrayRef),
     Object(ObjectRef),
@@ -501,7 +506,6 @@ impl Drop for ObjectData {
 impl PartialEq for Value {
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {
-            (Self::Undefined, Self::Undefined) => true,
             (Self::Null, Self::Null) | (Self::JsonNamespace, Self::JsonNamespace) => true,
             (Self::Int(a), Self::Int(b)) => a == b,
             (Self::Long(a), Self::Long(b)) => a == b,
@@ -512,6 +516,9 @@ impl PartialEq for Value {
             (Self::Lease(a), Self::Lease(b)) => a == b,
             (Self::TaskSlot(a), Self::TaskSlot(b)) => a == b,
             (Self::Ticket(a), Self::Ticket(b)) => a == b,
+            (Self::Socket(a), Self::Socket(b)) => a == b,
+            (Self::Regex(a), Self::Regex(b)) => Rc::ptr_eq(a, b),
+            (Self::Device(a), Self::Device(b)) => Rc::ptr_eq(a, b),
             (Self::Work(a), Self::Work(b)) => a == b,
             (Self::Array(a), Self::Array(b)) => Rc::ptr_eq(a, b),
             (Self::Object(a), Self::Object(b)) => Rc::ptr_eq(a, b),
@@ -523,7 +530,6 @@ impl PartialEq for Value {
 impl fmt::Display for Value {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Undefined => f.write_str("undefined"),
             Self::Null => f.write_str("null"),
             Self::JsonNamespace => f.write_str("JSON"),
             Self::Int(n) => write!(f, "{n}"),
@@ -539,6 +545,9 @@ impl fmt::Display for Value {
             Self::Lease(l) => l.fmt(f),
             Self::TaskSlot(s) => s.fmt(f),
             Self::Ticket(t) => t.fmt(f),
+            Self::Socket(_) => f.write_str("<socket>"),
+            Self::Regex(_) => f.write_str("<regex>"),
+            Self::Device(_) => f.write_str("<register bank>"),
             Self::Work(w) => w.fmt(f),
             Self::Kernel(_) => f.write_str("<scalar function>"),
             Self::Array(_) | Self::Object(_) => fmt_container(ContainerRef::of(self).unwrap(), f),
@@ -739,6 +748,9 @@ impl CastPlan {
             | (Type::Lease, v @ Value::Lease(_))
             | (Type::TaskSlot, v @ Value::TaskSlot(_))
             | (Type::Ticket, v @ Value::Ticket(_))
+            | (Type::Socket, v @ Value::Socket(_))
+            | (Type::Regex, v @ Value::Regex(_))
+            | (Type::Device, v @ Value::Device(_))
             | (Type::Work, v @ Value::Work(_))
             | (Type::Kernel, v @ Value::Kernel(_))
             | (Type::String, v @ Value::Text(_)) => Ok(v),
@@ -767,6 +779,9 @@ impl CastPlan {
             (Type::Lease, _) => Err(pos.error("expected buffer lease")),
             (Type::TaskSlot, _) => Err(pos.error("expected task slot")),
             (Type::Ticket, _) => Err(pos.error("expected task ticket")),
+            (Type::Socket, _) => Err(pos.error("expected socket")),
+            (Type::Regex, _) => Err(pos.error("expected regex")),
+            (Type::Device, _) => Err(pos.error("expected register bank")),
             (Type::Work, _) => Err(pos.error("expected worker handle")),
             (Type::Kernel, _) => Err(pos.error("expected scalar function")),
         }
@@ -905,7 +920,7 @@ impl Value {
         mut fields: impl Iterator<Item = (usize, Pos, Self)>,
         undo: &mut ArrayConstraintUndo,
     ) -> Result<Self> {
-        let mut values = vec![Self::Undefined; def.types.len()];
+        let mut values = vec![Self::Null; def.types.len()];
         for (slot, pos, value) in fields.by_ref() {
             if value.cast_is_noop(&def.types[slot]) {
                 values[slot] = value;
@@ -938,6 +953,9 @@ impl Value {
             | (Self::Lease(_), Type::Lease)
             | (Self::TaskSlot(_), Type::TaskSlot)
             | (Self::Ticket(_), Type::Ticket)
+            | (Self::Socket(_), Type::Socket)
+            | (Self::Regex(_), Type::Regex)
+            | (Self::Device(_), Type::Device)
             | (Self::Work(_), Type::Work)
             | (Self::Kernel(_), Type::Kernel)
             | (Self::Text(_), Type::String) => true,
@@ -1040,6 +1058,46 @@ impl Value {
             Self::Text(_) => self,
             _ => Self::Text(self.to_string().into()),
         }
+    }
+
+    pub(crate) fn array_elements(&self) -> Option<Ref<'_, [Value]>> {
+        let Self::Array(array) = self else {
+            return None;
+        };
+        Some(Ref::map(array.borrow(), |data| data.elements.as_slice()))
+    }
+
+    pub(crate) fn network_bytes(&self, limit: usize) -> std::io::Result<Vec<u8>> {
+        use std::io::Error;
+        let Self::Array(array) = self else {
+            return Err(Error::other("expected a byte array"));
+        };
+        let data = array.borrow();
+        if data.elements.len() > limit {
+            return Err(Error::other("network payload too large"));
+        }
+        data.elements
+            .iter()
+            .map(|v| match v {
+                Self::Int(b @ 0..=255) => Ok(*b as u8),
+                _ => Err(Error::other("expected i32 bytes in 0..255")),
+            })
+            .collect()
+    }
+
+    pub(crate) fn text_array_prefix(&self, count: usize) -> Option<Vec<Rc<str>>> {
+        let Self::Array(array) = self else {
+            return None;
+        };
+        let data = array.borrow();
+        data.elements
+            .iter()
+            .take(count)
+            .map(|v| match v {
+                Self::Text(s) => Some(s.clone()),
+                _ => None,
+            })
+            .collect()
     }
 
     // Check metadata only: admission may still fail because a different
@@ -1160,7 +1218,7 @@ impl Value {
         let data = object.borrow();
         match data.fields().slot(prop) {
             Some(slot) => Ok(data.values[slot].clone()),
-            None if !matches!(data.layout, ObjectLayout::Struct(_)) => Ok(Self::Undefined),
+            None if !matches!(data.layout, ObjectLayout::Struct(_)) => Ok(Self::Null),
             None => Err(Self::missing_property(prop, pos)),
         }
     }
@@ -1471,7 +1529,7 @@ mod tests {
         let object = Value::object(Vec::new(), Vec::new());
         let alias = object.clone();
         for (i, name) in names.iter().enumerate() {
-            assert_eq!(object.property(name, POS).unwrap(), Value::Undefined);
+            assert_eq!(object.property(name, POS).unwrap(), Value::Null);
             object
                 .set_property(name, values[i].clone(), POS, &mut undo)
                 .unwrap();
@@ -1490,7 +1548,7 @@ mod tests {
                 .set_property("self", object.clone(), POS, &mut undo)
                 .is_err()
         );
-        assert_eq!(object.property("self", POS).unwrap(), Value::Undefined);
+        assert_eq!(object.property("self", POS).unwrap(), Value::Null);
 
         let def = StructDef::new(
             StructId(1),
@@ -1552,7 +1610,7 @@ mod tests {
         let object = node(&def, Value::array(vec![]));
         let original = [
             array,
-            Value::Undefined,
+            Value::Null,
             Value::Int(1),
             Value::Number(-0.0),
             Value::Bool(true),
@@ -1853,7 +1911,7 @@ mod tests {
     #[test]
     fn set_index_accepts_shared_acyclic_arrays() {
         let leaf = Value::array(vec![Value::Int(7)]);
-        let target = Value::array(vec![Value::Undefined, leaf.clone()]);
+        let target = Value::array(vec![Value::Null, leaf.clone()]);
         let shared = Value::array(vec![leaf.clone(), leaf.clone()]);
         let mut undo = ArrayConstraintUndo::default();
         target

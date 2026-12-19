@@ -11,6 +11,7 @@ import tempfile
 
 PROGRAMS = frozenset(name + '.exe' for name in (
     'arithmetic branch calls remainder overflow globals output loop tail depth '
+    'samples methods borrow dispatch growth index store empty clamp absolute '
     'multiply shift decimal utf8 wide large_frame mixed_frames cleanup cells'
 ).split())
 CLIENTS = ('abi-static.exe', 'abi-dynamic.exe')

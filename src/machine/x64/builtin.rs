@@ -1,6 +1,8 @@
 //! Linked standard-module calls, selected by declaration identity, not spelling.
 #[path = "math.rs"]
 mod math;
+#[path = "system.rs"]
+mod system;
 
 use super::{Code, Pos, Slot};
 use crate::stdlib::Builtin;
@@ -17,9 +19,14 @@ impl Code {
         match b {
             #[cfg(feature = "c-abi-probe")]
             ProbeMix | ProbeSum => return self.probe_call(dst, b, args),
-            ReadText | ReadStdin | JoinPath | WriteTextNew | WriteStdout | WriteStderr | Arg => {
+            MakeDir | RemoveDir | ReadDir | CurrentDir | GetEnv | RunProcess | ReadText
+            | ReadStdin | JoinPath | WriteTextNew | WriteStdout | WriteStderr | Arg => {
                 return self.file_tools(dst, b, args, pos);
             }
+            UnixMillis | MonotonicNanos => self.clock_value(b, pos),
+            SecureI32 => self.secure_int(pos)?,
+            ProcessId if self.windows.is_some() => self.windows_pid(),
+            ProcessId => self.emit(&[0xb8, 39, 0, 0, 0, 0x0f, 0x05]), // getpid
             ArgCount => {
                 self.data_address(0, self.process_state.expect("process state"));
                 // Exclude argv[0], saturating for an empty argument vector.
@@ -36,6 +43,16 @@ impl Code {
             Abs | AbsI64 | AbsF64 | Clamp | ClampI64 | ClampF64 | IsNaN | IsFinite | IsInfinite
             | IsNormal | IsSubnormal | IsNegativeZero | Floor | Ceil | Trunc | Round | Sqrt => {
                 self.scalar_math(b, args, pos)?
+            }
+            Elementary(op) => {
+                self.load(6, args[0]); // rsi = first argument bits
+                if args.len() == 2 {
+                    self.load(2, args[1]); // rdx = second argument bits
+                }
+                self.emit(&[0xbf]); // mov edi, command
+                self.emit(&(op as u32).to_le_bytes());
+                let at = self.offset(&[0xe8]);
+                self.elementary_calls.push(at);
             }
             Min | Max => {
                 self.load(0, args[0]);
@@ -59,6 +76,32 @@ impl Code {
                 self.emit(&[0x89, 0x48, 8, 0x88, 0x50, 12]);
                 self.finish_text(dst);
                 return Ok(());
+            }
+            // Private to generated protobuf code. $readText checks the whole
+            // UTF-8 payload before packing each scalar into a little-endian word.
+            Utf8Char => {
+                self.load(2, args[0]);
+                self.load(1, args[1]);
+                self.emit(&[0x8d, 0x41, 0xff, 0x83, 0xf8, 3]); // size - 1 <= 3
+                self.guard(0x76, pos, "invalid UTF-8 character");
+                self.alloc_text();
+                self.check_text(pos);
+                self.emit(&[0xc7, 0x40, 8, 1, 0, 0, 0]); // one scalar
+                self.emit(&[0x89, 0x50, 12]); // small text records occupy a page
+                self.finish_text(dst);
+                return Ok(());
+            }
+            ByteLength | ByteAt | Utf8Length | Utf8ByteAt => {
+                self.load(7, args[0]);
+                self.text_address();
+                if matches!(b, ByteLength | Utf8Length) {
+                    self.emit(&[0x8b, 0x06]);
+                } else {
+                    self.load(0, args[1]);
+                    self.emit(&[0x3b, 0x06]);
+                    self.guard(0x72, pos, "byte index out of bounds");
+                    self.emit(&[0x0f, 0xb6, 0x44, 0x06, 8]);
+                }
             }
             HashString => {
                 // FNV-1a over the byte count, including embedded NULs.
@@ -114,11 +157,12 @@ impl Code {
         // and holds our exact stack pointer across the aligned C call.
         self.emit(&[0x53, 0x41, 0x50, 0x41, 0x51, 0x41, 0x52, 0x41, 0x53]);
         self.emit(&[0x48, 0x89, 0xe3, 0x48, 0x83, 0xe4, 0xf0]);
-        let leaf: &[u8] = if builtin == Builtin::ProbeMix {
+        use crate::machine::link::Symbol;
+        let symbol = if builtin == Builtin::ProbeMix {
             self.load(7, args[0]); // edi
             self.load(6, args[1]); // rsi, full i64
             self.load(2, args[2]); // edx
-            include_bytes!(concat!(env!("OUT_DIR"), "/jx_probe_mix.bin"))
+            Symbol::Mix
         } else {
             self.load(7, args[0]);
             self.text_address(); // rsi -> byte count, scalar count, bytes
@@ -126,15 +170,12 @@ impl Code {
             self.emit(&[0x85, 0xf6, 0x75, 2, 0x31, 0xff]); // NULL for empty text
             self.load(2, args[1]); // edx = requested prefix
             self.emit(&[0x48, 0x83, 0xec, 16, 0x48, 0x89, 0xe1]); // rcx = caller-owned out
-            include_bytes!(concat!(env!("OUT_DIR"), "/jx_probe_sum.bin"))
+            Symbol::Sum
         };
-        // The fixture build verifies each leaf starts at zero, has no
-        // relocations and occupies its entire input section.
-        let call = self.offset(&[0xe8]);
-        let resume = self.offset(&[0xe9]);
-        self.here(call)?;
-        self.emit(leaf);
-        self.here(resume)?;
+        // Reserve a RIP-relative GOT call. The static linker changes this
+        // to NOP + CALL rel32 without moving any following code.
+        let displacement = self.offset(&[0xff, 0x15]);
+        self.probe_calls.push((displacement, symbol));
         if builtin == Builtin::ProbeSum {
             self.emit(&[0x48, 0x63, 0xc0, 0x85, 0xc0, 0x75, 4]); // sign-extend status
             self.emit(&[0x48, 0x8b, 4, 0x24]); // read out only on success

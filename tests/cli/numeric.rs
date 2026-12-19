@@ -1,0 +1,172 @@
+//! VM-facing numerical contracts. No calls to internal kernel functions.
+use super::*;
+
+const IMPORT: &str = "import {sum,dot,mean,variance,stddev,matmul,solve,fft,ifft,interpolate,trapezoid} from 'std.numeric'\n";
+
+#[test]
+fn example_solves_and_reconstructs_data_in_the_vm() {
+    let p = Project::new("numeric-example");
+    p.write("main.jx", include_str!("../../examples/numeric.jx"));
+    success(p.jx(&["check", "main.jx"]));
+    success(p.jx(&["fmt", "main.jx", "--write"]));
+    let expected = "2 1 20\n[1, 2] [2, 5]\n[8, 0, -4, 0] [0, 0, 0, 0]\n[1, 3, 1, 3]\n3 7\n";
+    for flag in [None, Some("--jit"), Some("--jit-hot=2")] {
+        let mut args = vec!["run", "main.jx"];
+        args.extend(flag);
+        assert_eq!(success(p.jx(&args)), expected);
+    }
+    for backend in ["--backend=jx", "--backend=rust"] {
+        failure(
+            p.jx(&["build", "main.jx", backend, "-o", "app"]),
+            "std.numeric requires the VM",
+        );
+        assert!(!p.0.join("app").exists());
+    }
+}
+
+#[test]
+fn compensated_statistics_preserve_small_residuals_and_degrees_of_freedom() {
+    let p = Project::new("numeric-statistics");
+    let source = r#"
+const large = [1e16, 1, -1e16]
+print(sum(large),dot(large,[1,1,1]),sum([]),dot([],[]))
+const values = [2,4,4,4,5,5,7,9]
+print(mean(values),variance(values,0),stddev(values,0),variance([1,2,3],1))
+print(variance([1e16,10000000000000002.0],0),variance([1e16,10000000000000002.0],1))
+print(mean([1e308,1e308]) == 1e308, stddev([1e308,-1e308],0) == 1e308)
+print(stddev([1e-300,-1e-300],0) == 1e-300, sum([f64(i64(5))]))
+"#;
+    assert_eq!(
+        success(p.run(&format!("{IMPORT}{source}"))),
+        "1 1 0 0\n5 4 2 1\n1 2\ntrue true\ntrue 5\n"
+    );
+}
+
+#[test]
+fn row_major_products_and_pivoting_leave_aliases_unchanged() {
+    let p = Project::new("numeric-matrix");
+    let source = r#"
+const a = [1, 2, 3, 4, 5, 6]
+const b = [7, 8, 9, 10, 11, 12]
+print(matmul(a,b,2,3,2))
+const square: i32[] = [0,1,1,2]
+const copy = square
+const rhs = [2,5]
+const x = solve(square,rhs)
+const c = matmul(square,copy,2,2,2)
+print(x, c, matmul(copy,x,2,2,1))
+c[0] = 42
+x[1] = 9
+print(square,copy,rhs)
+"#;
+    assert_eq!(
+        success(p.run(&format!("{IMPORT}{source}"))),
+        "[58, 64, 139, 154]\n[1, 2] [1, 2, 2, 5] [2, 5]\n[0, 1, 1, 2] [0, 1, 1, 2] [2, 5]\n"
+    );
+}
+
+#[test]
+fn complex_spectra_use_negative_phase_and_normalized_inverse() {
+    let p = Project::new("numeric-spectrum");
+    let source = r#"
+const x = fft([0,1,0,0],[0,0,0,0])
+print(x.real,x.imag)
+print(ifft(x.real,x.imag).real)
+const s = fft([2],[3])
+print(s.real,s.imag)
+for n in [3,31,64,97,127] {
+    const a: f64[] = []
+    const b: f64[] = []
+    for i in 0..n { a.push(i==1 ? 1 : 0); b.push(i==1 ? 2 : 0) }
+    const f = fft(a,b)
+    const y = ifft(f.real,f.imag)
+    print(f.real.length,f.imag.length,y.real[1],y.imag[1],dot(y.real,y.real),dot(y.imag,y.imag))
+}
+"#;
+    let output = success(p.run(&format!("{IMPORT}{source}")));
+    let mut lines = output.lines();
+    assert_eq!(lines.next(), Some("[1, 0, -1, 0] [0, -1, 0, 1]"));
+    assert_eq!(lines.next(), Some("[0, 1, 0, 0]"));
+    assert_eq!(lines.next(), Some("[2] [3]"));
+    for n in [3., 31., 64., 97., 127.] {
+        let values: Vec<f64> = lines
+            .next()
+            .unwrap()
+            .split_whitespace()
+            .map(|v| v.parse().unwrap())
+            .collect();
+        assert_eq!(values.len(), 6);
+        for (v, w) in values.into_iter().zip([n, n, 1., 2., 1., 4.]) {
+            assert!((v - w).abs() < 5e-12, "{n} {v} {w}");
+        }
+    }
+    assert!(lines.next().is_none());
+}
+
+#[test]
+fn nonuniform_samples_support_endpoints_and_large_intervals() {
+    let p = Project::new("numeric-grid");
+    let source = r#"
+const x = [-1,0,2,5]
+const y = [-1,1,5,11]
+print(trapezoid(x,y),interpolate(x,y,-1),interpolate(x,y,5),interpolate(x,y,0.5))
+print(interpolate([-1e308,1e308],[-1e308,1e308],0),trapezoid([0,1],[1e308,1e308]) == 1e308)
+"#;
+    assert_eq!(
+        success(p.run(&format!("{IMPORT}{source}"))),
+        "30 -1 11 2\n0 true\n"
+    );
+}
+
+#[test]
+fn bad_shapes_domains_and_work_limits_stop_before_publication() {
+    let p = Project::new("numeric-errors");
+    for (expr, reason) in [
+        ("mean([])", "nonempty sample"),
+        ("dot([1],[])", "equal array lengths"),
+        ("variance([],0)", "ddof"),
+        ("variance([1],1)", "ddof"),
+        ("stddev([2],-1)", "ddof"),
+        ("stddev([2],0.0)", "ddof must be an i32"),
+        ("sum([i64(2)])", "explicit f64 conversion"),
+        ("sum([[1]])", "finite f64 or i32"),
+        ("mean([0.0/0.0])", "finite f64 or i32"),
+        ("sum([1e308,1e308])", "non-finite numeric result"),
+        ("dot([1e308],[1e308])", "non-finite numeric result"),
+        ("matmul([],[],0,1,1)", "positive i32"),
+        (
+            "matmul([],[],2147483647,2147483647,1)",
+            "matrix size exceeds",
+        ),
+        ("matmul([],[],513,513,513)", "work limit"),
+        ("matmul([1],[1],2,1,1)", "array lengths"),
+        ("solve([1,2,2,4],[3,6])", "singular matrix"),
+        ("solve([1,2],[1,2])", "n by n"),
+        (
+            "solve([1e308,1e308,1e308,-1e308],[1,2])",
+            "non-finite matrix elimination",
+        ),
+        ("fft([],[])", "1..65536"),
+        ("ifft([0],[0,1])", "equal real and imaginary"),
+        ("interpolate([1,2],[4,5],3)", "outside the grid"),
+        ("interpolate([0,0],[0,1],0)", "strictly increasing"),
+        ("trapezoid([2,1],[0,1])", "strictly increasing"),
+        ("sum(1)", "flat numeric array"),
+        ("matmul([])", "expects five arguments"),
+        ("sum(x: [1])", "does not accept named arguments"),
+    ] {
+        let out = p.run(&format!("{IMPORT}defer print(7)\nprint({expr})"));
+        assert_eq!(out.stdout, b"7\n", "{expr}: {out:?}");
+        assert!(
+            String::from_utf8_lossy(&out.stderr).starts_with("main.jx:3:7:"),
+            "{expr}: {out:?}"
+        );
+        failure(out, reason);
+    }
+    failure(
+        p.run(&format!(
+            "{IMPORT}const x:i32[]=[]\nfor i in 0..65537 {{x.push(i)}}\nfft(x,x)"
+        )),
+        "1..65536",
+    );
+}

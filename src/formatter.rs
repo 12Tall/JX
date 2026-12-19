@@ -2,6 +2,7 @@
 //! subset again. Nothing here executes the user's program or invokes rustc.
 mod layout;
 mod save;
+pub(crate) use save::replace as replace_text;
 
 use crate::module::{ModuleError, ModuleGraph, diagnostic_text};
 use crate::{inheritance, native};
@@ -27,6 +28,43 @@ struct Options {
     types: bool,
     interactive: bool,
     write: bool,
+}
+
+fn checked_plan(parsed: &Parsed, source: &str, opt: &Options, file: &str) -> Result<Plan, String> {
+    let plan = parsed.render(source, opt);
+    validate(parsed, &plan.text, file, Some(opt))?;
+    Ok(plan)
+}
+
+fn validate(
+    parsed: &Parsed,
+    text: &str,
+    file: &str,
+    stable: Option<&Options>,
+) -> Result<(), String> {
+    let new = Parsed::new(text)
+        .map_err(|e| format!("{}; no changes written", ModuleError::new(file, e)))?;
+    if !parsed.equivalent(&new) {
+        return Err(format!(
+            "{}: formatting would change parsing; no changes written",
+            diagnostic_text(file)
+        ));
+    }
+    if let Some(opt) = stable
+        && new.render(text, opt).text != text
+    {
+        return Err(format!(
+            "{}: formatting did not stabilize; no changes written",
+            diagnostic_text(file)
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn format_document(source: &str) -> Option<String> {
+    let parsed = Parsed::new(source).ok()?;
+    let plan = checked_plan(&parsed, source, &Options::default(), "buffer").ok()?;
+    (plan.text != source).then_some(plan.text)
 }
 
 pub fn run(args: &[String]) -> Result<(), String> {
@@ -111,27 +149,13 @@ pub fn run(args: &[String]) -> Result<(), String> {
             return out.flush().map_err(io_error);
         }
     }
-    let mut plan = parsed.render(source, &opt);
+    let mut plan = checked_plan(&parsed, source, &opt, file)?;
     for pos in positions {
         let reasons = plan.reasons.entry(pos.line).or_default();
         let reason = "migrate: use == or != for strict comparison";
         if !reasons.contains(&reason) {
             reasons.push(reason);
         }
-    }
-    let check = |text: &str| {
-        let new = Parsed::new(text)
-            .map_err(|e| format!("{}; no changes written", ModuleError::new(file, e)))?;
-        parsed
-            .equivalent(&new)
-            .then_some(new)
-            .ok_or_else(|| format!("{label}: formatting would change parsing; no changes written"))
-    };
-    let after = check(&plan.text)?;
-    if after.render(&plan.text, &opt).text != plan.text {
-        return Err(format!(
-            "{label}: formatting did not stabilize; no changes written"
-        ));
     }
     for (pos, hint) in &plan.suggestions {
         writeln!(out, "{label}:{pos}: suggestion only: {hint}").map_err(io_error)?;
@@ -152,7 +176,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
         writeln!(out, "{label}: no changes").map_err(io_error)?;
     } else if opt.write {
         if text != plan.text {
-            check(&text)?;
+            validate(&parsed, &text, file, None)?;
         }
         out.flush().map_err(io_error)?;
         save::replace(path, &original, &text).map_err(io_error)?;

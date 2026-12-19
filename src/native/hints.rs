@@ -83,6 +83,9 @@ fn jx_type(ty: &Type, names: &TypeNames<'_>) -> Option<String> {
         | Type::Lease
         | Type::TaskSlot
         | Type::Ticket
+        | Type::Socket
+        | Type::Regex
+        | Type::Device
         | Type::Work
         | Type::Kernel
         | Type::Named(_) => return None,

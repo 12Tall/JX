@@ -55,8 +55,8 @@ struct Signature {
     // narrowing to the incoming layout. Shadowed names are conservative here.
     rebound: HashSet<usize>,
     inferred_result: bool,
-    // A statement-only method has no JX value type. In particular it cannot
-    // contribute a type to inference just because Rust represents it with ().
+    // Methods without a payload use the unit calling convention. The JX
+    // backend materializes null at value uses. Rust AOT only allows discard.
     unit: bool,
     params: Vec<Type>,
     param_names: Vec<String>,
@@ -367,6 +367,9 @@ fn rust_type(ty: &Type) -> String {
         Type::Lease => "resource::Lease".into(),
         Type::TaskSlot => "task::Slot".into(),
         Type::Ticket => "task::Ticket".into(),
+        Type::Socket => unreachable!("VM-only socket"),
+        Type::Regex => unreachable!("VM-only regex"),
+        Type::Device => unreachable!("VM-only register bank"),
         Type::Work => "worker::Work".into(),
         Type::Kernel => "simd::Map<fn(i32) -> Result<i32, &'static str>>".into(),
         Type::Array(elem, len) => format!("Array<{}, {len}>", rust_type(elem)),
@@ -392,6 +395,9 @@ fn type_label(ty: &Type) -> String {
         Type::Lease => "buffer lease".into(),
         Type::TaskSlot => "task slot".into(),
         Type::Ticket => "task ticket".into(),
+        Type::Socket => "socket".into(),
+        Type::Regex => "regex".into(),
+        Type::Device => "register bank".into(),
         Type::Work => "worker handle".into(),
         Type::Kernel => "scalar function".into(),
         Type::Array(elem, len) => format!("Array({}, {len})", type_label(elem)),
@@ -703,7 +709,7 @@ fn lower_pattern(
         } else {
             lower_index(target, &format!("{i}i32"), rhs.pos, binding.pos, ctx)?
         };
-        if i == 0 && pattern.fallible == Some(crate::syntax::PairValue::Written) {
+        if i == 0 && pattern.fallible == Some(crate::syntax::PairValue::ByteLength) {
             types.push(Type::I32);
             write!(text, "({read}).len() as i32,").unwrap();
         } else {
@@ -1165,14 +1171,17 @@ fn lower_with_context(
     let sub = |e: &Expr| lower(e, vars, ctx);
     Ok(match &expr.kind {
         Expression::Literal(v) => match v {
-            Value::Null | Value::JsonNamespace => {
+            Value::JsonNamespace => {
                 return Err(pos.error("dynamic JSON values require the VM"));
             }
-            Value::Undefined => return Err(pos.error("strict AOT does not support undefined")),
+            Value::Null => return Err(pos.error("strict AOT does not support null")),
             Value::Buffer(_)
             | Value::Lease(_)
             | Value::TaskSlot(_)
             | Value::Ticket(_)
+            | Value::Socket(_)
+            | Value::Regex(_)
+            | Value::Device(_)
             | Value::Work(_) => {
                 return Err(pos.error("resource handles cannot be literals"));
             }
@@ -2293,6 +2302,27 @@ pub(crate) fn prepare_machine(graph: &ModuleGraph) -> ModuleResult<Prepared<'_>>
 }
 
 fn prepare_for(graph: &ModuleGraph, machine: bool) -> ModuleResult<Prepared<'_>> {
+    for module in &graph.modules {
+        if let Some(import) = module.imports.iter().find(|item| {
+            matches!(
+                item.target.to_str(),
+                Some("std.net" | "std.regex" | "std.numeric" | "std.tui")
+            ) || item
+                .target
+                .to_str()
+                .and_then(crate::stdlib::industrial::lookup)
+                .is_some()
+        }) {
+            return Err(ModuleError::new(
+                &module.source,
+                import
+                    .names
+                    .first()
+                    .map_or(Pos { line: 1, col: 1 }, |n| n.pos)
+                    .error(format!("{} requires the VM", import.target.display())),
+            ));
+        }
+    }
     let includes = |builtin| graph.modules.iter().any(|m| m.builtins.contains(&builtin));
     let tasks = includes(crate::stdlib::Builtin::Slot);
     let mut defs = Definitions {
@@ -2706,6 +2736,27 @@ fn report(pos: &str, message: &str) -> String {
 "#,
         );
     }
+    if prepared
+        .modules
+        .iter()
+        .flat_map(|m| m.symbols.values())
+        .any(|binding| {
+            binding.imported
+                && matches!(
+                    binding.symbol,
+                    Symbol::Builtin(crate::stdlib::Builtin::Elementary(_))
+                )
+        })
+    {
+        writeln!(
+            code,
+            "mod jx_elementary {{ core::arch::global_asm!({:?}, options(raw));",
+            include_str!("stdlib/elementary.S")
+        )
+        .unwrap();
+        code.push_str(include_str!("stdlib/elementary_call.rs"));
+        code.push_str("}\n");
+    }
     if graph.modules.iter().any(|m| !m.builtins.is_empty()) {
         code.push_str("mod jx_std {\n");
         code.push_str(include_str!("stdlib/ops.rs"));
@@ -2721,11 +2772,24 @@ fn report(pos: &str, message: &str) -> String {
         code.push_str(include_str!("stdlib/abi_probe.rs"));
         code.push_str("}\n");
     }
+    if graph.modules.iter().flat_map(|m| m.builtins).any(|b| {
+        use crate::stdlib::Builtin::*;
+        matches!(b, UnixMillis | MonotonicNanos | SecureI32)
+    }) {
+        code.push_str("mod system_io {\n");
+        code.push_str(include_str!("stdlib/system_io.rs"));
+        code.push_str("\n}\nmod jx_system {\n");
+        code.push_str(include_str!("stdlib/system.rs"));
+        code.push_str("\n}\n");
+    }
     let file_tools = graph.modules.iter().flat_map(|m| m.builtins).any(|b| {
         use crate::stdlib::Builtin;
         b.pair().is_some() || matches!(b, Builtin::ArgCount | Builtin::SetExitCode)
     });
     if file_tools {
+        code.push_str("mod file_io {\n");
+        code.push_str(include_str!("stdlib/file_io.rs"));
+        code.push_str("\n}\n");
         code.push_str("#[allow(dead_code)] mod jx_fs {\n");
         code.push_str(include_str!("stdlib/fs.rs"));
         code.push_str("\n}\n");
@@ -2762,6 +2826,12 @@ fn report(pos: &str, message: &str) -> String {
             "task",
             include_str!("stdlib/task.rs"),
             &["Slot", "Ticket"][..],
+        ),
+        (
+            defs.tasks,
+            "scheduling",
+            include_str!("stdlib/scheduling.rs"),
+            &[][..],
         ),
         (
             defs.tasks,
@@ -3438,9 +3508,9 @@ fn emit_function(
 }
 
 fn empty_return(expr: &Expr) -> bool {
-    // `return;` and a literal `undefined` both reach this backend as the
+    // `return;` and a literal `null` both reach this backend as the
     // same operand. Only an entirely statement-only method can discard it.
-    matches!(expr.kind, Expression::Literal(Value::Undefined))
+    matches!(expr.kind, Expression::Literal(Value::Null))
 }
 
 // Produce a typed continuation only in tail position. In particular, calls
@@ -3542,7 +3612,7 @@ fn for_in_scope<'a>(
     let lower_operand = |expr: &Expr| match &expr.kind {
         // These have no native representation, but their type is already
         // known to be wrong here. Other expression errors still propagate.
-        Expression::Literal(Value::Number(_) | Value::Undefined | Value::Object(_))
+        Expression::Literal(Value::Number(_) | Value::Null | Value::Object(_))
         | Expression::Record(RecordKind::Object, _) => Err(type_error()),
         Expression::Array(_) if end.is_some() => Err(type_error()),
         _ => lower(expr, vars, ctx),
@@ -4533,12 +4603,12 @@ mod tests {
                 "does not return a value",
             ),
             (
-                "class C { run() => undefined }\nconst x = C().run()",
+                "class C { run() => null }\nconst x = C().run()",
                 "does not return a value",
             ),
             (
-                "class C { run(b: bool) { if b { return 1 } return undefined } }\nC().run(true)",
-                "does not support undefined",
+                "class C { run(b: bool) { if b { return 1 } return null } }\nC().run(true)",
+                "does not support null",
             ),
             (
                 "fn run() {}\nrun()",

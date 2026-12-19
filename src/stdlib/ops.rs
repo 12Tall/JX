@@ -59,6 +59,27 @@ pub fn is_negative_zero(x: f64) -> bool {
     x.to_bits() == (-0.0f64).to_bits()
 }
 
+// Use the same Unicode tables as the compiler, including in Rust AOT.
+pub fn is_alphabetic(s: &str) -> bool {
+    !s.is_empty() && s.chars().all(char::is_alphabetic)
+}
+
+pub fn is_alphanumeric(s: &str) -> bool {
+    !s.is_empty() && s.chars().all(char::is_alphanumeric)
+}
+
+pub fn is_whitespace(s: &str) -> bool {
+    !s.is_empty() && s.chars().all(char::is_whitespace)
+}
+
+pub fn quote_char(s: &str) -> Result<String, &'static str> {
+    let mut chars = s.chars();
+    match (chars.next(), chars.next()) {
+        (Some(c), None) => Ok(format!("{c:?}")),
+        _ => Err("expected a single Unicode scalar"),
+    }
+}
+
 pub fn is_ascii(s: &str) -> bool {
     s.is_ascii()
 }
@@ -97,4 +118,21 @@ pub fn from_code(code: i32) -> Result<String, &'static str> {
         return Err("ASCII code must be in 0..127");
     }
     Ok((code as u8 as char).to_string())
+}
+
+pub fn byte_at(s: &str, i: i32) -> Result<i32, &'static str> {
+    s.as_bytes()
+        .get(i as usize)
+        .copied()
+        .map(i32::from)
+        .ok_or("byte index out of bounds")
+}
+
+pub fn utf8_char(word: i32, size: i32) -> Result<String, &'static str> {
+    word.to_le_bytes()
+        .get(..size as usize)
+        .and_then(|bytes| std::str::from_utf8(bytes).ok())
+        .filter(|s| s.chars().count() == 1)
+        .map(str::to_owned)
+        .ok_or("invalid UTF-8 character")
 }

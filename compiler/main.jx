@@ -1,0 +1,34 @@
+// jx run compiler/main.jx -- FILE ...   (parse only, no import resolution)
+import { argCount, arg, setExitCode } from "std.process"
+import { readText } from "std.fs"
+import { writeStderr } from "std.io"
+import { parse } from "./parser"
+
+fn problem(text: string): i32 {
+    const _, _ = writeStderr(text + "\n")
+    return 1
+}
+
+fn inspect(path: string): i32 {
+    const source, err = readText(path, 1048576)
+    if err != null { return problem(path + " " + err) }
+    const tree = parse(source)
+    if tree.message != "" {
+        return problem(`${path}:${tree.line}:${tree.col}: ${tree.message}`)
+    }
+    print(path, tree.tokens.length - 1, "tokens", tree.nodes.length, "nodes")
+    return 0
+}
+
+fn main(): i32 {
+    if argCount() == 0 { return problem("usage: jx run compiler/main.jx -- FILE ...") }
+    let status = 0
+    for index in 0..argCount() {
+        const path, err = arg(index)
+        if err != null { return problem(err) }
+        if inspect(path) != 0 { status = 1 }
+    }
+    return status
+}
+
+setExitCode(main())

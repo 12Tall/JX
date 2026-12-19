@@ -179,8 +179,8 @@ fn standard_modules_reject_bad_names_writes_labels_and_arguments() {
             "unknown standard module",
         ),
         (
-            "import {sin} from 'std.math'",
-            "module 'std.math' does not export 'sin'",
+            "import {missing} from 'std.math'",
+            "module 'std.math' does not export 'missing'",
         ),
         (
             "import {max as f} from 'std.ascii'",

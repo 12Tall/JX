@@ -1,5 +1,6 @@
 //! Structured workers. The parent alone owns join handles and results.
 //! Children only see owned or immutable cells, scalar code and the stop protocol.
+use super::scheduling::{self, Instant, JoinHandle, now};
 use super::{
     resource::{Buffer, Lease, RangePermit, Recycle, Scratch},
     simd::{Block, prefix},
@@ -16,8 +17,7 @@ use std::sync::{
     mpsc::{self, RecvTimeoutError},
 };
 use std::task::Poll;
-use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 #[cfg(test)]
 #[path = "worker_tests.rs"]
@@ -33,10 +33,12 @@ const COMMITTED: u8 = 2;
 const SIBLING_FAILED: u8 = 3;
 const EXPIRED: u8 = 4;
 const GROUP_STOP: u8 = 5;
+const SERVICE_FAILED: u8 = 6;
 const DEADLINE_ERROR: &str = "task group deadline exceeded";
 const CANCEL_ERROR: &str = "task group cancelled";
 
 type Failure = &'static str;
+type Notification = (Result<Instant, Failure>, Outcome);
 
 // Closed scalar instruction set. VM formulas and AOT expressions share
 // checked operations. Boolean intermediates cannot escape the type checker.
@@ -120,11 +122,18 @@ struct Watch {
 
 impl Watch {
     fn checkpoint(&mut self, control: &Control) {
-        if self.seen != usize::MAX
-            && self.seen == self.revision.load(Ordering::Acquire)
-            && self.deadline.is_none_or(|d| Instant::now() < d)
-        {
-            return;
+        if self.seen != usize::MAX && self.seen == self.revision.load(Ordering::Acquire) {
+            let Some(deadline) = self.deadline else {
+                return;
+            };
+            match now() {
+                Ok(t) if t < deadline => return,
+                Ok(_) => {}
+                Err(e) => {
+                    control.lock().unwrap().service_failed(e);
+                    return;
+                }
+            }
         }
         let mut latch = control.lock().unwrap();
         latch.poll();
@@ -143,12 +152,25 @@ impl Latch {
         if let Some((_, cause)) = self.first {
             return Some(cause);
         }
-        if self.stopped.is_none() && self.deadline.is_some_and(|d| Instant::now() >= d) {
-            self.stopped = Some(DEADLINE_ERROR);
-            self.broadcast(EXPIRED);
+        if let (None, Some(deadline)) = (self.stopped, self.deadline) {
+            match now() {
+                Ok(t) if t >= deadline => {
+                    self.stopped = Some(DEADLINE_ERROR);
+                    self.broadcast(EXPIRED);
+                }
+                Err(e) => self.service_failed(e),
+                _ => {}
+            }
         }
         self.stopped
             .or(self.unwinding.then_some("task group is unwinding"))
+    }
+
+    fn service_failed(&mut self, error: Failure) {
+        if self.first.is_none() && self.stopped.is_none() {
+            self.stopped = Some(error);
+            self.broadcast(SERVICE_FAILED);
+        }
     }
 
     fn abort(&mut self) {
@@ -216,14 +238,14 @@ impl Latch {
 #[derive(Debug)]
 struct Observer {
     thread: Option<JoinHandle<()>>,
-    done: mpsc::Receiver<(Instant, Outcome)>,
-    pending: Option<(Instant, Outcome)>,
+    done: mpsc::Receiver<Notification>,
+    pending: Option<Notification>,
 }
 
 impl Observer {
     // Scheduled jobs publish directly after dropping the continuation. Only
     // dedicated threads need a helper to confirm thread-local destruction.
-    fn channel() -> (mpsc::SyncSender<(Instant, Outcome)>, Self) {
+    fn channel() -> (mpsc::SyncSender<Notification>, Self) {
         let (publish, done) = mpsc::sync_channel(1);
         (
             publish,
@@ -239,15 +261,13 @@ impl Observer {
         let (send, receive) = mpsc::sync_channel::<JoinHandle<Outcome>>(1);
         let (publish, mut observer) = Self::channel();
         let error = "cannot start timed wait observer";
-        let thread = thread::Builder::new()
-            .name("jx-wait".into())
-            .spawn(move || {
-                if let Ok(handle) = receive.recv() {
-                    let result = handle.join().unwrap_or(Outcome::Failed("worker panicked"));
-                    let _ = publish.send((Instant::now(), result));
-                }
-            })
-            .map_err(|_| error)?;
+        let thread = scheduling::spawn("jx-wait", move || {
+            if let Ok(handle) = receive.recv() {
+                let result = handle.join().unwrap_or(Outcome::Failed("worker panicked"));
+                let _ = publish.send((now(), result));
+            }
+        })
+        .map_err(|_| error)?;
         observer.thread = Some(thread);
         // A failed spawn or handoff leaves ordinary joining available.
         if let Err(e) = send.send(worker.take().unwrap()) {
@@ -257,24 +277,23 @@ impl Observer {
         Ok(observer)
     }
 
-    fn observe(&mut self, until: Instant) -> Option<Outcome> {
+    fn observe(&mut self, until: Instant) -> Result<Option<Outcome>, Failure> {
         if self.pending.is_none() {
-            let remaining = until.saturating_duration_since(Instant::now());
+            let remaining = until - now()?.min(until);
             self.pending = Some(match self.done.recv_timeout(remaining) {
                 Ok(result) => result,
-                Err(RecvTimeoutError::Timeout) => return None,
-                Err(RecvTimeoutError::Disconnected) => (
-                    Instant::now(),
-                    Outcome::Failed("timed wait observer failed"),
-                ),
+                Err(RecvTimeoutError::Timeout) => return Ok(None),
+                Err(RecvTimeoutError::Disconnected) => {
+                    (now(), Outcome::Failed("timed wait observer failed"))
+                }
             });
         }
-        // An oversleep must not consume an outcome published after the
-        // budget. Keep it for the next wait, including an ordinary join.
-        if self.pending.as_ref().unwrap().0 > until {
-            return None;
+        // Preserve the result for an ordinary join on clock failure or a
+        // late notification. Neither case can confirm completion in time.
+        if self.pending.as_ref().unwrap().0? > until {
+            return Ok(None);
         }
-        self.pending.take().map(|(_, outcome)| outcome)
+        Ok(self.pending.take().map(|(_, outcome)| outcome))
     }
 
     fn wait(&mut self) -> Outcome {
@@ -415,6 +434,7 @@ fn commit(signal: &AtomicU8, control: Option<&Control>, id: usize, outcome: Outc
         match signal.compare_exchange(RUNNING, COMMITTED, Ordering::AcqRel, Ordering::Acquire) {
             Err(SIBLING_FAILED) => Outcome::Interrupted(latch.as_ref().unwrap().first.unwrap().1),
             Err(EXPIRED) => Outcome::Expired,
+            Err(SERVICE_FAILED) => Outcome::Failed(latch.as_ref().unwrap().stopped.unwrap()),
             Err(GROUP_STOP) => Outcome::Interrupted(CANCEL_ERROR),
             Err(_) => Outcome::Cancelled,
             Ok(_) => {
@@ -481,9 +501,7 @@ const LARGE_JOB: usize = 16 * QUANTUM;
 impl Latch {
     fn add_lane(&mut self, control: &Control) -> Result<(), Failure> {
         let control = control.clone();
-        let lane = thread::Builder::new()
-            .name("jx-plan".into())
-            .spawn(move || drive(control))
+        let lane = scheduling::spawn("jx-plan", move || drive(control))
             .map_err(|_| "cannot start worker thread")?;
         self.lanes.push(lane);
         Ok(())
@@ -507,7 +525,9 @@ impl Latch {
         }
         // Only query the OS for a real burst, not for every short batch.
         let limit = *self.lane_limit.get_or_insert_with(|| {
-            thread::available_parallelism().map_or(BASE_LANES, |n| n.get().min(MAX_LANES))
+            scheduling::parallelism()
+                .unwrap_or(BASE_LANES)
+                .min(MAX_LANES)
         });
         while self.lanes.len() < demand.min(limit) {
             if self.add_lane(control).is_err() {
@@ -524,7 +544,7 @@ struct Frame {
     id: usize,
     signal: Arc<AtomicU8>,
     resume: Box<Resume>,
-    publish: mpsc::SyncSender<(Instant, Outcome)>,
+    publish: mpsc::SyncSender<Notification>,
 }
 
 fn next_frame(control: &Control, yielded: Option<Frame>) -> Option<Frame> {
@@ -552,15 +572,13 @@ fn next_frame(control: &Control, yielded: Option<Frame>) -> Option<Frame> {
             return None;
         }
         let changed = latch.waits.changed.clone();
-        latch = match deadline {
-            Some(until) => {
-                changed
-                    .wait_timeout(latch, until.saturating_duration_since(Instant::now()))
-                    .unwrap()
-                    .0
-            }
-            None => changed.wait(latch).unwrap(),
-        };
+        let (guard, status) = changed.wait(control, latch, deadline);
+        latch = guard;
+        if let Err(error) = status {
+            latch.service_failed(error);
+            // Drain stopped frames, then retire the lane on permanent failure.
+            return latch.queue.pop_front();
+        }
     }
 }
 
@@ -580,7 +598,7 @@ fn drive(control: Control) {
         };
         drop(frame.resume);
         let outcome = commit(&frame.signal, Some(&control), frame.id, outcome);
-        let _ = frame.publish.send((Instant::now(), outcome));
+        let _ = frame.publish.send((now(), outcome));
     }
 }
 
@@ -603,19 +621,17 @@ impl Work {
         let child_gate = gate.clone();
         let child_signal = signal.clone();
         let parent_latch = control.as_ref().map(Arc::downgrade).unwrap_or_default();
-        let thread = thread::Builder::new()
-            .name("jx-worker".into())
-            .spawn(move || {
-                run(child_signal, control.clone(), id, |signal| {
-                    let data = std::mem::take(&mut *child_gate.lock().unwrap());
-                    transform(data, signal, scalar, || {
-                        if let (Some(watch), Some(group)) = (&mut watch, &control) {
-                            watch.checkpoint(group);
-                        }
-                    })
+        let thread = scheduling::spawn("jx-worker", move || {
+            run(child_signal, control.clone(), id, |signal| {
+                let data = std::mem::take(&mut *child_gate.lock().unwrap());
+                transform(data, signal, scalar, || {
+                    if let (Some(watch), Some(group)) = (&mut watch, &control) {
+                        watch.checkpoint(group);
+                    }
                 })
             })
-            .map_err(|_| "cannot start worker thread")?;
+        })
+        .map_err(|_| "cannot start worker thread")?;
         *input = std::mem::take(data);
         Ok(Self(Rc::new(RefCell::new(Job {
             signal,
@@ -638,8 +654,9 @@ impl Work {
 
     // A timeout never releases an unjoined slot or requests cancellation.
     pub fn join_for(&self, ms: i32) -> Result<&'static str, Failure> {
-        let until = Instant::now()
-            .checked_add(duration(ms)?)
+        let timeout = duration(ms)?;
+        let until = now()?
+            .checked_add(timeout)
             .ok_or("wait deadline out of range")?;
         let mut job = self.0.borrow_mut();
         if let Some(result) = &job.outcome {
@@ -652,7 +669,7 @@ impl Work {
             }
             job.observer = Some(Observer::launch(&mut job.thread)?);
         }
-        let Some(result) = job.observer.as_mut().unwrap().observe(until) else {
+        let Some(result) = job.observer.as_mut().unwrap().observe(until)? else {
             return Ok("timeout");
         };
         job.outcome = Some(result);
@@ -812,8 +829,9 @@ fn current() -> Result<Control, Failure> {
 }
 
 pub fn set_deadline(ms: i32) -> Result<bool, Failure> {
-    let until = Instant::now()
-        .checked_add(duration(ms)?)
+    let timeout = duration(ms)?;
+    let until = now()?
+        .checked_add(timeout)
         .ok_or("task group deadline out of range")?;
     Ok(current()?.lock().unwrap().shorten(until))
 }

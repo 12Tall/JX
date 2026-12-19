@@ -1,10 +1,11 @@
 use super::*;
 use std::sync::{Barrier, atomic::AtomicBool};
+use std::thread;
 
 fn controlled(task: impl FnOnce(&AtomicU8) -> Outcome + Send + 'static) -> Work {
     let signal = Arc::new(AtomicU8::new(RUNNING));
     let flag = signal.clone();
-    let thread = thread::spawn(move || run(flag, None, 1, task));
+    let thread = scheduling::spawn("controlled", move || run(flag, None, 1, task)).unwrap();
     Work(Rc::new(RefCell::new(Job {
         signal,
         control: Weak::new(),
@@ -53,13 +54,14 @@ fn poll_does_not_join_a_worker_still_running_thread_local_destructors() {
 
 #[test]
 fn observer_rejects_a_late_notification_even_if_it_is_already_buffered() {
-    let before = Instant::now() - Duration::from_secs(1);
-    let mut worker = Some(thread::spawn(|| Outcome::Completed(Some(vec![7]))));
+    let before = now().unwrap() - Duration::from_secs(1);
+    let mut worker =
+        Some(scheduling::spawn("observer", || Outcome::Completed(Some(vec![7]))).unwrap());
     let mut observer = Observer::launch(&mut worker).unwrap();
     observer.thread.take().unwrap().join().unwrap();
-    assert!(observer.observe(before).is_none());
+    assert!(observer.observe(before).unwrap().is_none());
     assert!(matches!(
-        observer.observe(Instant::now()),
+        observer.observe(now().unwrap()).unwrap(),
         Some(Outcome::Completed(_))
     ));
 }
@@ -193,7 +195,7 @@ fn inherited_deadline_is_absolute_and_applies_even_at_final_commit() {
         gate.wait();
         // Force the clock boundary after the last chunk poll, without
         // notifying the thread. Final commit must recheck the deadline.
-        control.lock().unwrap().deadline = Some(Instant::now());
+        control.lock().unwrap().deadline = Some(now().unwrap());
         gate.wait();
         assert_eq!(work.join(), Ok("expired"));
         assert_eq!(inner.finish(false).unwrap_err(), DEADLINE_ERROR);
@@ -511,12 +513,16 @@ fn revised_deadline_at_chunk_boundary_stops_both_workers_before_cell_257() {
             workers.push((w, release, calls));
         }
         let control = current().unwrap();
-        let until = Instant::now() + Duration::from_millis(20);
+        let until = now().unwrap() + Duration::from_millis(20);
         assert!(control.lock().unwrap().shorten(until));
         // No parent poll after the deadline. First checkpoint must notice
         // the new budget before cell 257 and wake the other worker too.
-        while let Some(remaining) = until.checked_duration_since(Instant::now()) {
-            thread::sleep(remaining);
+        loop {
+            let t = now().unwrap();
+            if t >= until {
+                break;
+            }
+            thread::sleep(until - t);
         }
         workers[0].1.send(()).unwrap();
         assert_eq!(workers[0].0.join(), Ok("expired"));
@@ -540,10 +546,10 @@ fn saturated_deadline_revision_cannot_validate_a_stale_snapshot() {
     let mut watch = {
         let mut latch = control.lock().unwrap();
         latch.revision.store(usize::MAX - 1, Ordering::Relaxed);
-        latch.shorten(Instant::now() + Duration::from_secs(60));
+        latch.shorten(now().unwrap() + Duration::from_secs(60));
         latch.register(&signal).unwrap()
     };
-    let earlier = Instant::now() + Duration::from_secs(30);
+    let earlier = now().unwrap() + Duration::from_secs(30);
     control.lock().unwrap().shorten(earlier);
     watch.checkpoint(&control);
     assert_eq!(watch.seen, usize::MAX);
@@ -631,4 +637,39 @@ fn concurrent_start_receive_cancel_shutdown_have_one_claimant() {
         assert_eq!((launched, got, cancelled), expected);
         assert!(!q.pending() && !ticket.cancel());
     }
+}
+
+#[test]
+fn failed_completion_timestamp_does_not_consume_a_result_or_report_timeout() {
+    let (send, mut observer) = Observer::channel();
+    send.send((Err("clock failed"), Outcome::Completed(Some(vec![19]))))
+        .unwrap();
+    assert_eq!(
+        observer.observe(now().unwrap()).unwrap_err(),
+        "clock failed"
+    );
+    assert!(matches!(observer.wait(), Outcome::Completed(Some(v)) if v == [19]));
+}
+
+#[test]
+fn failed_service_stops_drafts_and_preserves_the_first_cause_through_join() {
+    let mut group = Group::enter(false);
+    let q = Slot::default();
+    q.submit(&Buffer::new(1).unwrap());
+    let work = plan_map(&q, |_| panic!("draft ran")).unwrap();
+    let control = current().unwrap();
+    {
+        let mut latch = control.lock().unwrap();
+        latch.service_failed("clock unavailable");
+        latch.service_failed("second failure");
+        assert!(!latch.cancel());
+    }
+    assert_eq!(work.join(), Err("clock unavailable"));
+    assert!(work.joined());
+    assert!(
+        group
+            .finish(false)
+            .unwrap_err()
+            .contains("clock unavailable")
+    );
 }

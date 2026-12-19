@@ -1,0 +1,11 @@
+import { compile, find, findAll, replaceAll, test } from "std.regex"
+
+const ticket = compile("([A-Z]+)-([0-9]+)")
+const line = "发车🚆 JX-42 和 RX-7"
+const first = find(ticket, line)
+if first != null {
+    print(first.start, first.end, first.text)
+    print(first.groups[1], first.groups[2], first.spans[2])
+}
+print(test(ticket, "JX-9"), findAll(ticket, line).length)
+print(replaceAll(ticket, line, "$1#$2"))

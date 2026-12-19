@@ -23,7 +23,7 @@ fn default_matches_explicit_jx_without_rustc() {
     let p = Project::new("default-image");
     for (source, expected) in [
         ("fn twice(n:i32):i32=>n+n\nprint(twice(21))", "42\n"),
-        ("if false { print(undefined) }\nprint(2.5)", "2.5\n"),
+        ("if false { print(null) }\nprint(2.5)", "2.5\n"),
     ] {
         p.write("main.jx", source);
         assert_eq!(success(p.jx(&["run", "main.jx"])), expected);
@@ -213,4 +213,81 @@ fn safety_rejection_precedes_compilation() {
         assert_eq!(out.stderr, expected, "{args:?}");
         assert!(!p.0.join("app").exists());
     }
+}
+
+#[test]
+fn llvm_ir_uses_shared_lowering_without_external_tools() {
+    let p = Project::new("llvm-export");
+    p.write("math.jx", "export fn affine(x:f64):f64 => x * 2.0 + 1.0");
+    p.write(
+        "main.jx",
+        r#"
+import { affine as transform } from "./math"
+fn add(x:i32,y:i32):i32 => x+y
+for i in 0..4 { print("甲", transform(i / 8), add(i, 1)) }
+"#,
+    );
+    let args = [
+        "build",
+        "main.jx",
+        "--backend=llvm",
+        "--emit=llvm-ir",
+        "-o",
+        "a.ll",
+    ];
+    success(without_tools(&p, &args));
+    let ir = fs::read_to_string(p.0.join("a.ll")).unwrap();
+    for expected in [
+        "fmul double",
+        "fadd double",
+        "call { i32, i1 } @llvm.sadd.with.overflow",
+        "br i1",
+        "define i32 @main()",
+        r"\E7\94\B2",
+    ] {
+        assert!(ir.contains(expected), "missing {expected}");
+    }
+    let mut other = args;
+    other[5] = "b.ll";
+    success(without_tools(&p, &other));
+    assert_eq!(ir, fs::read_to_string(p.0.join("b.ll")).unwrap());
+    p.write("main.jx", "print(7)");
+    failure(without_tools(&p, &args), "a.ll");
+    assert_eq!(ir, fs::read_to_string(p.0.join("a.ll")).unwrap());
+}
+
+#[test]
+fn llvm_missing_tools_unsupported_types_and_invalid_options_do_not_fall_back() {
+    let p = Project::new("llvm-errors");
+    p.write("main.jx", "print(42)");
+    for (opts, expected) in [
+        (&["--backend=llvm", "-O3"][..], "cannot launch python3"),
+        (&["--backend=llvm", RUST], "conflicting --backend"),
+        (&["--backend=llvm", LINUX], "--target requires"),
+        (
+            &["--backend=llvm", "--emit=llvm-ir", "-O3"],
+            "before optimization",
+        ),
+        (&["--emit=llvm-ir"], "require --backend=llvm"),
+        (&[JX_FLAG, "-O3"], "require --backend=llvm"),
+    ] {
+        let mut args = vec!["build", "main.jx", "-o", "app"];
+        args.extend_from_slice(opts);
+        failure(without_tools(&p, &args), expected);
+        assert!(!p.0.join("app").exists());
+    }
+    p.write("main.jx", "print([1,2])");
+    let line = report(
+        without_tools(
+            &p,
+            &[JSON, "build", "main.jx", "--backend=llvm", "-o", "app"],
+        ),
+        b"",
+    );
+    assert!(
+        line.contains(r#""mode":"llvm-aot","phase":"compile""#),
+        "{line}"
+    );
+    assert!(line.contains("LLVM backend: unsupported type"), "{line}");
+    assert!(!p.0.join("app").exists());
 }

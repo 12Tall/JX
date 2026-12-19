@@ -18,6 +18,8 @@ jx_read_text:
     push rcx
     sub rsp, {max_path} + 1
     mov rbx, rax
+    cmp edi, 7
+    jae .Lplatform
     cmp edi, 2
     je .Lfs_arg
     cmp edi, 3
@@ -131,7 +133,8 @@ jx_read_text:
     cmp rax, [rsi]
     jae .Lfs_error
     mov r13, [rsi + rax*8 + 8]
-    xor ebp, ebp                  // argv is borrowed; never munmap
+.Lfs_borrowed:
+    xor ebp, ebp                  // argv and envp are borrowed; never munmap
     mov rdi, r13
     mov rcx, -1
     xor eax, eax
@@ -566,6 +569,3 @@ jx_read_text:
     test eax, eax
     jnz .Lfs_digit
     ret
-.Lfs_end:
-.org jx_read_text + 4096
-.popsection

@@ -2,9 +2,13 @@
 //! The ordinary VM and Rust AOT stay independent.
 mod aarch64;
 mod abi;
+mod aggregate;
 mod elf;
 mod host;
 mod ir;
+#[cfg(feature = "c-abi-probe")]
+mod link;
+pub(crate) mod llvm;
 mod pe;
 mod target;
 pub use target::Target;
@@ -34,8 +38,15 @@ pub fn build(
     output: &Path,
     header: Option<&str>,
     target: Target,
+    link: Option<&str>,
 ) -> Result<(), crate::CliError> {
-    let image = target.image(graph, header)?;
+    let image = match link {
+        None => target.image(graph, header)?,
+        #[cfg(feature = "c-abi-probe")]
+        Some(option) => target.linked_image(graph, header, option)?,
+        #[cfg(not(feature = "c-abi-probe"))]
+        Some(_) => return Err("external linking requires the c-abi-probe feature".into()),
+    };
     host::publish(output, &image).map_err(|e| format!("{}: {e}", output.display()))?;
     Ok(())
 }

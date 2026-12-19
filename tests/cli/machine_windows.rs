@@ -145,7 +145,7 @@ fn unsupported_services_fail_before_pe_publication() {
     p.write("existing.exe", "keep");
     for source in [
         "fn join(x:string):string => x+x; print(join('a'))",
-        "fn first():i32 {const xs:i32[]=[1,2]; return xs[0]} print(first())",
+        "fn first():f64 {const xs:f64[]=[1.5,2.5]; return xs[0]} print(first())",
         "import {setDeadline} from 'std.task'; parallel all {setDeadline(500)}",
     ] {
         p.write("main.jx", source);

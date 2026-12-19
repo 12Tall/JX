@@ -1,0 +1,249 @@
+//! Single-threaded stdio server. Only framed JSON-RPC goes to stdout.
+mod document;
+mod wire;
+
+use crate::diagnostic::quote;
+use crate::module::{ModuleError, ModuleGraph};
+use crate::value::Value;
+use std::collections::{BTreeMap, HashSet};
+use std::io::{self, Write};
+use std::path::PathBuf;
+use std::rc::Rc;
+use wire::{Message, error, field, send, text};
+
+const USAGE: &str =
+    "usage: jx-lsp [--stdio]  (or jx lsp [--stdio])\nStart the JX language server on stdin/stdout.";
+
+pub fn run(args: &[String]) -> Result<(), String> {
+    match args {
+        [flag] if flag == "--version" || flag == "-V" => {
+            println!("jx-lsp {}", env!("CARGO_PKG_VERSION"))
+        }
+        [flag] if flag == "--help" || flag == "-h" => println!("{USAGE}"),
+        [] | [_] if args.is_empty() || args[0] == "--stdio" => {
+            serve().map_err(|e| format!("jx-lsp: {e}"))?;
+        }
+        _ => return Err(USAGE.into()),
+    }
+    Ok(())
+}
+
+#[derive(Default, PartialEq)]
+enum State {
+    #[default]
+    Starting,
+    Ready,
+    Shutdown,
+}
+
+struct Document {
+    path: Option<PathBuf>,
+    version: i32,
+    source: Rc<str>,
+    imports: HashSet<PathBuf>,
+}
+
+#[derive(Default)]
+struct Server {
+    state: State,
+    docs: BTreeMap<Rc<str>, Document>,
+}
+
+fn serve() -> io::Result<()> {
+    let mut input = io::stdin().lock();
+    let mut out = io::stdout().lock();
+    let mut server = Server::default();
+    while let Some(bytes) = wire::read(&mut input)? {
+        let message = match Message::parse(&bytes) {
+            Ok(message) => message,
+            Err(code) => {
+                error(&mut out, "null", code)?;
+                continue;
+            }
+        };
+        let Message { id, method, params } = message;
+        if let Some(id) = id {
+            match server.request(&method, &params) {
+                Ok(result) => send(
+                    &mut out,
+                    &format!(r#"{{"jsonrpc":"2.0","id":{id},"result":{result}}}"#),
+                )?,
+                Err(code) => error(&mut out, &id, code)?,
+            }
+        } else if &*method == "exit" {
+            if server.state != State::Shutdown {
+                return Err(io::Error::other("exit before shutdown"));
+            }
+            break;
+        } else if server.state == State::Ready {
+            server.notify(&method, &params, &mut out)?;
+        }
+    }
+    Ok(())
+}
+
+impl Server {
+    fn request(&mut self, method: &str, params: &Value) -> Result<String, i32> {
+        if self.state == State::Starting {
+            if method != "initialize" {
+                return Err(-32002);
+            }
+            self.state = State::Ready;
+            let legend = document::LEGEND;
+            let version = env!("CARGO_PKG_VERSION");
+            return Ok(format!(
+                concat!(
+                    r#"{{"capabilities":{{"positionEncoding":"utf-16","textDocumentSync":1,"#,
+                    r#""documentFormattingProvider":true,"documentSymbolProvider":true,"#,
+                    r#""completionProvider":{{"triggerCharacters":["."]}},"#,
+                    r#""hoverProvider":true,"definitionProvider":true,"referencesProvider":true,"#,
+                    r#""renameProvider":{{"prepareProvider":true}},"#,
+                    r#""semanticTokensProvider":{{"legend":{{"tokenTypes":{},"tokenModifiers":[]}},"full":true}}}},"#,
+                    r#""serverInfo":{{"name":"jx-lsp","version":"{}"}}}}"#
+                ),
+                legend, version
+            ));
+        }
+        if self.state == State::Shutdown || method == "initialize" {
+            return Err(-32600);
+        }
+        match method {
+            "shutdown" => {
+                self.state = State::Shutdown;
+                Ok("null".into())
+            }
+            "textDocument/formatting"
+            | "textDocument/completion"
+            | "textDocument/hover"
+            | "textDocument/definition"
+            | "textDocument/references"
+            | "textDocument/rename"
+            | "textDocument/prepareRename"
+            | "textDocument/documentSymbol"
+            | "textDocument/semanticTokens/full" => {
+                let uri = text(&field(params, "textDocument"), "uri").ok_or(-32602)?;
+                let doc = self.docs.get(&uri).ok_or(-32602)?;
+                match method {
+                    "textDocument/formatting" => Ok(document::formatting(&doc.source)),
+                    "textDocument/documentSymbol" => Ok(document::symbols(&uri, &doc.source)),
+                    "textDocument/semanticTokens/full" => Ok(document::highlight(&doc.source)),
+                    _ => {
+                        let position = field(params, "position");
+                        let coordinate = |key| match field(&position, key) {
+                            Value::Int(n) if n >= 0 => Ok(n as usize),
+                            _ => Err(-32602),
+                        };
+                        let (line, column) = (coordinate("line")?, coordinate("character")?);
+                        if method == "textDocument/completion" {
+                            document::complete(&doc.source, line, column, |receiver| {
+                                document::members(self, &uri, receiver)
+                            })
+                            .ok_or(-32602)
+                        } else {
+                            document::query(self, &uri, method, params, line, column)
+                        }
+                    }
+                }
+            }
+            _ => Err(-32601),
+        }
+    }
+
+    fn notify(&mut self, method: &str, params: &Value, out: &mut impl Write) -> io::Result<()> {
+        let info = field(params, "textDocument");
+        let Some(uri) = text(&info, "uri") else {
+            return Ok(());
+        };
+        let path = if method == "textDocument/didClose" {
+            let Some(doc) = self.docs.remove(&uri) else {
+                return Ok(());
+            };
+            publish(out, &uri, None, "")?;
+            doc.path
+        } else {
+            let Value::Int(version) = field(&info, "version") else {
+                return Ok(());
+            };
+            let source = match method {
+                "textDocument/didOpen" => text(&info, "text"),
+                "textDocument/didChange"
+                    if self.docs.get(&uri).is_some_and(|old| version > old.version) =>
+                {
+                    wire::replacement(params)
+                }
+                _ => None,
+            };
+            let Some(source) = source else { return Ok(()) };
+            let path = document::file_path(&uri);
+            self.docs.insert(
+                uri.clone(),
+                Document {
+                    path: path.clone(),
+                    version,
+                    source,
+                    imports: HashSet::new(),
+                },
+            );
+            self.check(&uri, out)?;
+            path
+        };
+        // Each graph records transitive imports, including a failing dependency.
+        if let Some(path) = path {
+            let affected: Vec<_> = self
+                .docs
+                .iter()
+                .filter(|(key, doc)| **key != uri && doc.imports.contains(&path))
+                .map(|(key, _)| key.clone())
+                .collect();
+            for other in affected {
+                self.check(&other, out)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn check(&mut self, uri: &str, out: &mut impl Write) -> io::Result<()> {
+        let doc = &self.docs[uri];
+        let mut imports = HashSet::new();
+        let result = if let Some(path) = &doc.path {
+            ModuleGraph::from_buffer(path, uri, &doc.source, &mut |dep| {
+                imports.insert(dep.to_owned());
+                self.docs
+                    .values()
+                    .find(|d| d.path.as_deref() == Some(dep))
+                    .map(|d| d.source.clone())
+            })
+            .and_then(|graph| crate::safety::check_graph(graph, false).map(|_| ()))
+        } else {
+            // An untitled buffer has no base directory for relative imports.
+            crate::syntax::parse(&doc.source)
+                .map(|_| ())
+                .map_err(|e| ModuleError::new(uri, e))
+        };
+        let diagnostic = result
+            .err()
+            .map(|e| document::diagnostic(uri, &doc.source, e))
+            .unwrap_or_default();
+        publish(out, uri, Some(doc.version), &diagnostic)?;
+        self.docs.get_mut(uri).unwrap().imports = imports;
+        Ok(())
+    }
+}
+
+fn publish(
+    out: &mut impl Write,
+    uri: &str,
+    version: Option<i32>,
+    diagnostic: &str,
+) -> io::Result<()> {
+    let version = version
+        .map(|n| format!(r#","version":{n}"#))
+        .unwrap_or_default();
+    send(
+        out,
+        &format!(
+            r#"{{"jsonrpc":"2.0","method":"textDocument/publishDiagnostics","params":{{"uri":{}{version},"diagnostics":[{diagnostic}]}}}}"#,
+            quote(uri)
+        ),
+    )
+}

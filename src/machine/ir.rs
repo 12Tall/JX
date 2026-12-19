@@ -55,7 +55,7 @@ pub(super) enum Kind {
     FixedText(usize),
     Record(crate::value::StructId),
     Object,               // shared mutable dictionary
-    Variant,              // immutable boxed payload; zero denotes undefined
+    Variant,              // immutable boxed payload; zero denotes null
     Seq(arrays::ArrayId), // arbitrary fixed/dynamic nested container layout
 }
 
@@ -236,6 +236,9 @@ fn kind(t: &Type, pos: Pos) -> Result<Kind> {
         Type::Lease => Ok(Kind::Lease),
         Type::TaskSlot => Ok(Kind::Endpoint),
         Type::Ticket => Ok(Kind::Ticket),
+        Type::Socket => Err(pos.error("std.net requires the VM")),
+        Type::Regex => Err(pos.error("std.regex requires the VM")),
+        Type::Device => Err(pos.error("std.device requires the VM")),
         Type::Work => Ok(Kind::Work),
         Type::Kernel => Ok(Kind::Kernel),
         Type::Struct(id) => Ok(Kind::Record(*id)),
@@ -316,6 +319,16 @@ pub(super) fn supported_builtin(b: Builtin) -> bool {
     matches!(
         b,
         DeepEqual
+            | MakeDir
+            | RemoveDir
+            | ReadDir
+            | CurrentDir
+            | GetEnv
+            | UnixMillis
+            | MonotonicNanos
+            | SecureI32
+            | ProcessId
+            | RunProcess
             | ReadText
             | WriteTextNew
             | JoinPath
@@ -346,7 +359,13 @@ pub(super) fn supported_builtin(b: Builtin) -> bool {
             | Trunc
             | Round
             | Sqrt
+            | Elementary(_)
             | IsAscii
+            | ByteLength
+            | ByteAt
+            | Utf8Length
+            | Utf8ByteAt
+            | Utf8Char
             | HashString
             | ToUpper
             | ToLower
@@ -1491,6 +1510,11 @@ impl<'a> Lower<'a> {
         }
     }
     fn result_value(&mut self, e: &Expr, sig: &Signature, pos: Pos) -> Result<Slot> {
+        if sig.result == Kind::Variant {
+            let tail = (self.pending == self.drops.len()).then_some(sig.result);
+            let value = self.expr_with_tail(e, tail, false)?;
+            return self.box_value(value, pos);
+        }
         let value = if sig.result.record_choice(e) {
             // A pending defer keeps both arms in this frame until cleanup.
             self.typed_expr(e, sig.result)?
@@ -1711,16 +1735,18 @@ impl<'a> Lower<'a> {
     ) -> Result<Slot> {
         let mark = self.pending;
         let value = self.expression(e, tail, long_literals)?;
-        if value.1 == Kind::Unit {
-            return Err(e.pos.error("statement method does not return a value"));
-        }
         self.leave(e.pos, mark, true);
+        // Keep the statement-only calling convention. Materialize null only
+        // when a caller actually consumes the result of a method.
+        if value.1 == Kind::Unit {
+            return self.imm(e.pos, Kind::Variant, 0);
+        }
         Ok(value)
     }
     fn expression(&mut self, e: &Expr, tail: Option<Kind>, long_literals: bool) -> Result<Slot> {
         let p = e.pos;
         match &e.kind {
-            E::Literal(Value::Undefined) if self.module.is_some() => self.imm(p, Kind::Variant, 0),
+            E::Literal(Value::Null) if self.module.is_some() => self.imm(p, Kind::Variant, 0),
             E::Literal(Value::Int(i)) if long_literals => self.long(p, i64::from(*i)),
             E::Literal(Value::Int(i)) => self.imm(p, Kind::Int, *i),
             E::Literal(Value::Long(i)) => self.long(p, *i),
@@ -1918,13 +1944,28 @@ impl<'a> Lower<'a> {
                 let no = self.emit(p, Op::Unless(test, 0));
                 let mark = self.pending;
                 let yes = self.expr(a)?;
-                let dst = self.slot(yes.1, p)?;
-                self.emit(p, Op::Copy(dst, yes));
+                // Select the merge slot after both branches are known. Each
+                // branch boxes only its own value, before leaving its scope.
+                let store_yes = self.emit(p, Op::Jump(0));
                 self.leave(p, mark, true);
                 let end = self.emit(p, Op::Jump(0));
                 self.bind(no);
-                let other = self.expr(b)?.expect(yes.1, b.pos)?;
-                self.emit(p, Op::Copy(dst, other));
+                let other = self.expr(b)?;
+                let ty = if yes.1 == Kind::Variant || other.1 == Kind::Variant {
+                    Kind::Variant
+                } else {
+                    yes.1
+                };
+                let dst = self.slot(ty, p)?;
+                let store = |value: Slot, pos| -> Result<Op> {
+                    if ty == Kind::Variant && value.1 != ty && value.1.reusable() {
+                        Ok(Op::BoxValue(dst, value))
+                    } else {
+                        Ok(Op::Copy(dst, value.expect(ty, pos)?))
+                    }
+                };
+                self.f.ops[store_yes].1 = store(yes, a.pos)?;
+                self.emit(p, store(other, b.pos)?);
                 self.leave(p, mark, true);
                 self.bind(end);
                 Ok(dst)
@@ -2657,7 +2698,7 @@ impl<'a> Lower<'a> {
                 }
                 S::Return(e)
                     if self.f.result == Some(Kind::Unit)
-                        && matches!(e.kind, E::Literal(Value::Undefined)) =>
+                        && matches!(e.kind, E::Literal(Value::Null)) =>
                 {
                     self.leave(p, 0, false);
                     let unit = self.imm(p, Kind::Unit, 0)?;
@@ -2715,9 +2756,10 @@ fn lower<'a>(
     lower.parameters(params, sig, pos)?;
     lower.f.result = Some(sig.result);
     lower.block(body)?;
-    if sig.result == Kind::Unit {
-        let unit = lower.imm(pos, Kind::Unit, 0)?;
-        lower.emit(pos, Op::Return(unit));
+    if sig.result == Kind::Unit || sig.result == Kind::Variant && crate::syntax::falls_through(body)
+    {
+        let empty = lower.imm(pos, sig.result, 0)?;
+        lower.emit(pos, Op::Return(empty));
         return Ok(lower.f);
     }
     // Self tail calls become jumps to the entry, with no Return instruction.

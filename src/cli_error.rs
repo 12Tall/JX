@@ -53,18 +53,28 @@ fn header(mode: &str, phase: &str, args: &[String], artifact: bool) -> String {
     )
 }
 
-pub fn artifact_header(path: &str, backend: Backend, target: Option<&str>, check: bool) -> String {
+pub fn artifact_header(
+    path: &str,
+    backend: Backend,
+    target: Option<&str>,
+    link: Option<&str>,
+    check: bool,
+) -> String {
     let mut args = vec![
         "build".into(),
         path.into(),
         match backend {
             Backend::Jx => "--backend=jx",
             Backend::Rust => "--aot=strict",
+            Backend::Llvm => "--backend=llvm",
         }
         .into(),
     ];
     if let Some(name) = target {
         args.push(format!("--target={name}"));
+    }
+    if let Some(link) = link {
+        args.push(link.to_owned());
     }
     if check {
         args.push("--check-safety".into());
@@ -105,12 +115,13 @@ impl CliError {
             }
             Self::Driver(msg) => ("driver", None, None, msg),
         };
-        let replay =
-            if mode == "driver" || (phase == "driver" && !matches!(mode, "rust-aot" | "jx-aot")) {
-                &[][..]
-            } else {
-                args
-            };
+        let replay = if mode == "driver"
+            || (phase == "driver" && !matches!(mode, "rust-aot" | "jx-aot" | "llvm-aot"))
+        {
+            &[][..]
+        } else {
+            args
+        };
         header(mode, phase, replay, false) + &source(file) + &detail(pos, message)
     }
 }

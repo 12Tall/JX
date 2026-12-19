@@ -1,0 +1,71 @@
+// The selector is part of the read_text.S ABI. The adapter converts byte
+// and scalar counts without writing into the read-only literal pool.
+import { Image } from "./elf"
+import { fileServices } from "./tables"
+import { failure } from "./print64"
+
+export fn selector(key: string): i32 {
+    if key == "@readText 2" { return 0 }
+    if key == "@readStdin 1" { return 1 }
+    if key == "@arg 1" { return 2 }
+    if key == "@writeTextNew 2" { return 4 }
+    if key == "@writeStdout 1" { return 5 }
+    if key == "@writeStderr 1" { return 6 }
+    return -1
+}
+
+// The initial stack pointer and exit code live just above the global slots.
+export fn processStart(a: Image) {
+    a.bytes("4889e06a0050") // mov rax,rsp; push 0; push rax
+}
+
+export fn processCall(a: Image, key: string, offset: i32) {
+    if key == "@argCount 0" {
+        a.bytes("498b87"); a.word(offset)
+        a.bytes("8b00ffc850") // argc excludes argv[0] in JX
+    } else {
+        a.bytes("3dff000000")
+        a.rel("0f87", "!badExit")
+        a.bytes("418987"); a.word(offset + 8)
+        a.bytes("6a00")
+    }
+}
+
+export fn services(a: Image) {
+    a.label("!fileService")
+    fileServices(a)
+
+    // EDI still holds the selector. Turn the shared ABI result into
+    // a pair of tagged values, with null in the unused position.
+    a.label("!fileResult")
+    a.bytes("4531d285d2") // restore display depth; test edx,edx
+    a.rel("0f85", "!fileError")
+    a.bytes("83ff04")
+    a.rel("0f83", "!writeCount")
+    a.bytes("85c0")
+    a.rel("0f85", "!readValue")
+    a.rel("8d05", a.stringLabel(""))
+    a.label("!readValue")
+    a.bytes("48ba00000000030000004809d0")
+    a.label("!writeCount")
+    a.bytes("48ba0000000002000000c3")
+
+    a.label("!fileError")
+    const errors = ["InvalidLimit", "InvalidPath", "NotFound", "PermissionDenied", "IoError",
+        "TooLarge", "InvalidUtf8", "AlreadyExists", "ArgOutOfRange", "WouldBlock", "BrokenPipe"]
+    for status, i in errors {
+        a.bytes("83fa"); a.data.push(i + 1)
+        const next = "!status" + String(i)
+        a.rel("0f85", next)
+        a.rel("8d15", a.stringLabel(status))
+        a.rel("e9", "!errorValue")
+        a.label(next)
+    }
+    a.rel("8d15", a.stringLabel("IoError"))
+    a.label("!errorValue")
+    a.bytes("48b800000000030000004809c248b80000000002000000c3")
+}
+
+export fn exitError(a: Image) {
+    failure(a, "!badExit", "exit code must be in 0..255")
+}

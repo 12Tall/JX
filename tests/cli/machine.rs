@@ -161,6 +161,89 @@ fn virt_reset_elf_has_symbols_and_static_storage_without_a_toolchain() {
 }
 
 #[test]
+fn virt_integer_math_links_without_host_services_or_a_heap() {
+    let p = Project::new("jx-virt-math");
+    p.write(
+        "boot.jx",
+        &format!(
+            "import {{readText}} from 'std.fs'\nimport {{argCount}} from 'std.process'\n{}",
+            include_str!("../../examples/virt_math.jx")
+        ),
+    );
+    success(isolated(
+        &p,
+        &["build", "boot.jx", "--backend=jx", VIRT, "-o", "app"],
+    ));
+    let elf = fs::read(p.0.join("app")).unwrap();
+    // The two PT_LOAD segments contain only firmware and fixed data/BSS.
+    let word = |at| u64::from_le_bytes(elf[at..at + 8].try_into().unwrap()) as usize;
+    assert_eq!(&elf[56..58], &[2, 0]);
+    assert_eq!(word(120 + 40), 16 + 4112);
+    let text = &elf[word(64 + 8)..][..word(64 + 32)];
+    for instruction in text.chunks_exact(4) {
+        let opcode = u32::from_le_bytes(instruction.try_into().unwrap());
+        assert_ne!(opcode & 0xffe0001f, 0xd4000001, "unexpected SVC");
+    }
+}
+
+#[test]
+fn virt_names_missing_services_in_dead_and_deferred_calls() {
+    let p = Project::new("jx-virt-services");
+    p.write("existing", "keep");
+    for (module, name, body, service) in [
+        (
+            "fs",
+            "readText",
+            "const _, e = call('unused', 8)",
+            "file system",
+        ),
+        (
+            "fs",
+            "writeTextNew",
+            "const _, e = call('unused', 'x')",
+            "file system",
+        ),
+        (
+            "io",
+            "readStdin",
+            "const _, e = call(8)",
+            "standard streams",
+        ),
+        (
+            "io",
+            "writeStdout",
+            "const _, e = call('x')",
+            "standard streams",
+        ),
+        (
+            "io",
+            "writeStderr",
+            "const _, e = call('x')",
+            "standard streams",
+        ),
+        ("process", "argCount", "call()", "process"),
+        ("process", "arg", "const _, e = call(0)", "process"),
+        ("process", "setExitCode", "defer call(a)", "process"),
+    ] {
+        p.write("boot.jx", &format!(
+            "import {{{name} as call}} from 'std.{module}'\nfn main(a:i32,b:i32,c:i32):i32 {{\nif false {{ {body} }}\nreturn b}}"
+        ));
+        for path in ["new", "existing"] {
+            let output = isolated(&p, &["build", "boot.jx", "--backend=jx", VIRT, "-o", path]);
+            let error = String::from_utf8_lossy(&output.stderr);
+            assert!(error.contains("boot.jx:3:"), "{error}");
+            failure(
+                output,
+                &format!("aarch64-none-virt: runtime service unavailable: {service}"),
+            );
+            assert!(!p.0.join("new").exists());
+            assert_eq!(fs::read(p.0.join("existing")).unwrap(), b"keep");
+            assert!(!p.0.join("unused").exists());
+        }
+    }
+}
+
+#[test]
 fn virt_rejects_bad_entries_unbounded_stack_and_missing_services_before_publication() {
     let p = Project::new("jx-virt-rejections");
     p.write("existing", "keep");
@@ -175,7 +258,7 @@ fn virt_rejects_bad_entries_unbounded_stack_and_missing_services_before_publicat
         ),
         (
             "const xs:i32[]=[1];fn main(a:i32,b:i32,c:i32):i32 => xs[0]",
-            "",
+            "no heap allocator",
         ),
         (
             "fn main(a:i32,b:i32,c:i32):i32 {if a==0 {errdefer print(String(b))} return c}",
@@ -183,7 +266,7 @@ fn virt_rejects_bad_entries_unbounded_stack_and_missing_services_before_publicat
         ),
         (
             "import {setDeadline} from 'std.task'\nfn main(a:i32,b:i32,c:i32):i32 {parallel all {setDeadline(500)} return c}",
-            "",
+            "no thread runtime",
         ),
     ] {
         p.write("boot.jx", source);
@@ -796,4 +879,69 @@ fn strict_backend_refuses_unsupported_sources_and_never_replaces_output() {
     p.write("app", "keep me");
     failure(compile(&p), "app:");
     assert_eq!(fs::read_to_string(p.0.join("app")).unwrap(), "keep me");
+}
+
+#[test]
+fn cross_targets_allocate_only_for_aggregates_and_import_pid_on_demand() {
+    let p = Project::new("jx-cross-aggregate");
+    let sample = include_str!("../../examples/cross_target.jx");
+    assert_eq!(
+        success(p.run(sample)),
+        "784 false 41 4 5 39\n39 40 true false 8\n4 2 -5 9 9 true true\ntrue true\n"
+    );
+    for (target, name) in [(AARCH64, "arm"), ("--target=x86_64-windows", "win")] {
+        let compile = |output: &str| successful_image(&p, target, output);
+        p.write("main.jx", "print(42)");
+        let tiny = compile(&format!("scalar-{name}"));
+        p.write("main.jx", sample);
+        let image = compile(name);
+        assert_eq!(image, compile(&format!("again-{name}")));
+        assert!(image.len() < 64 * 1024);
+        if target == AARCH64 {
+            assert_eq!(tiny[56], 2);
+            assert_eq!(image[56], 3);
+            let segment = &image[64 + 2 * 56..];
+            assert_eq!(&segment[..8], &[1, 0, 0, 0, 6, 0, 0, 0]);
+            assert_eq!(&segment[32..40], &[0; 8]);
+            assert_eq!(&segment[40..48], &(8u64 << 20).to_le_bytes());
+        } else {
+            let pid = b"GetCurrentProcessId\0";
+            assert!(!tiny.windows(pid.len()).any(|w| w == pid));
+            assert!(image.windows(pid.len()).any(|w| w == pid));
+        }
+    }
+}
+
+fn successful_image(p: &Project, target: &str, output: &str) -> Vec<u8> {
+    success(isolated(
+        p,
+        &["build", "main.jx", "--backend=jx", target, "-o", output],
+    ));
+    fs::read(p.0.join(output)).unwrap()
+}
+
+#[test]
+fn cross_targets_reject_unsupported_layouts_without_publication() {
+    let p = Project::new("jx-cross-layout");
+    p.write("existing", "keep");
+    for source in [
+        "const xs:f64[]=[1.5]; print(xs[0])",
+        "const xs:i32[][]=[[4]]; print(xs[0][0])",
+        "const xs:i32[]=[1]; print(xs)",
+        "const obj={n:42}; print(obj.n)",
+    ] {
+        p.write("main.jx", source);
+        success(p.jx(&["run", "main.jx"]));
+        for target in [AARCH64, "--target=x86_64-windows"] {
+            for output in ["existing", "new"] {
+                let out = isolated(
+                    &p,
+                    &["build", "main.jx", "--backend=jx", target, "-o", output],
+                );
+                failure(out, target.strip_prefix("--target=").unwrap());
+                assert!(!p.0.join("new").exists());
+                assert_eq!(fs::read(p.0.join("existing")).unwrap(), b"keep");
+            }
+        }
+    }
 }

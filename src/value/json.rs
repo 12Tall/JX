@@ -6,7 +6,7 @@ use super::{
 use crate::lexer::{Error, Pos, Result};
 use std::{cell::RefCell, collections::HashMap, rc::Rc};
 
-const MAX_BYTES: usize = 16 * 1024 * 1024;
+pub(crate) const MAX_BYTES: usize = 16 * 1024 * 1024;
 const MAX_DEPTH: usize = 64;
 const MAX_VALUES: usize = 262_144;
 type Layouts = HashMap<StructId, Rc<StructDef>>;
@@ -34,6 +34,16 @@ pub(crate) fn call(
             Ok(value)
         }
         ("parse", _) => Err(pos.error("JSON.parse expects one string")),
+        ("has", [Value::Object(obj), Value::Text(key)]) => {
+            let data = obj.borrow();
+            if let ObjectLayout::Struct(def) = &data.layout
+                && (super::closure_interface(&def.name).is_some() || super::private_field(key))
+            {
+                return Ok(Value::Bool(false));
+            }
+            Ok(Value::Bool(data.fields().slot(key).is_some()))
+        }
+        ("has", _) => Err(pos.error("JSON.has expects an object and a string key")),
         ("stringify", [value]) => stringify(value, pos),
         ("stringify", _) => Err(pos.error("JSON.stringify expects one value")),
         _ => Err(pos.error(format!("unknown JSON method '{name}'"))),
@@ -81,7 +91,7 @@ fn bind(
     Ok(())
 }
 
-fn parse(input: &str, pos: Pos, undo: &ArrayConstraintUndo) -> Result<Value> {
+pub(crate) fn parse(input: &str, pos: Pos, undo: &ArrayConstraintUndo) -> Result<Value> {
     if input.len() > MAX_BYTES {
         return Err(pos.error("JSON input exceeds 16 MiB"));
     }

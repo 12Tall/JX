@@ -14,7 +14,7 @@ fn failure(out: &Output, expected: &str) {
 }
 
 #[test]
-fn omission_is_not_undefined_and_dynamic_objects_keep_identity() {
+fn omission_is_not_null_and_dynamic_objects_keep_identity() {
     let f = Fixture::new("dynamic-defaults");
     f.write(
         "main.jx",
@@ -22,7 +22,7 @@ fn omission_is_not_undefined_and_dynamic_objects_keep_identity() {
         let count = 0;
         function side() { count += 1; return 10; }
         function pair(a = side(), b = a) { return [a, b]; }
-        print(pair(), pair(undefined), pair(9, undefined), count);
+        print(pair(), pair(null), pair(9, null), count);
         const shared = {value: 0};
         function fresh(obj = {value: 0}, alias = obj) {
             alias.value += 1;
@@ -34,7 +34,7 @@ fn omission_is_not_undefined_and_dynamic_objects_keep_identity() {
     );
     assert_eq!(
         success(f.jx(&["main.jx"])),
-        "[10, 10] [undefined, undefined] [9, undefined] 1\nfalse 1\ntrue 2 2\n"
+        "[10, 10] [null, null] [9, null] 1\nfalse 1\ntrue 2 2\n"
     );
 }
 
@@ -256,9 +256,9 @@ fn invalid_defaults_and_calls_are_rejected_at_the_relevant_location() {
             "2:3: expected an in-range i32 integer",
         ),
         (
-            "fn f(x: i32 = 8): i32 { return x; }\nf(undefined);",
+            "fn f(x: i32 = 8): i32 { return x; }\nf(null);",
             "2:1: expected an in-range i32 integer",
-            "2:3: strict AOT does not support undefined",
+            "2:3: strict AOT does not support null",
         ),
     ] {
         f.write("main.jx", source);

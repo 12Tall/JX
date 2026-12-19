@@ -75,6 +75,9 @@ impl State {
     fn report(&mut self, id: usize, pause: Option<(Request, Pos)>) -> Result<()> {
         match pause {
             Some((Request::Yield, _)) => self.wake(id),
+            Some((Request::Event(..), pos)) => {
+                return Err(pos.error("event waits require --coroutines"));
+            }
             Some((Request::Wait(target), pos)) => {
                 check_wait(id, target, &self.waiting, pos)?;
                 if self.done[target] {
@@ -148,6 +151,7 @@ impl Pool {
         }
         let mut undo = ArrayConstraintUndo::new(vm.next_run);
         let mut runtime = Runtime {
+            running_tasks: true,
             modules: &vm.modules,
             methods: &vm.methods,
             globals: &mut vm.globals,

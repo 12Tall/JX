@@ -1,7 +1,8 @@
 //! Bounded, group-local dependencies between real workers. Only the parent
 //! edits the open batch. Worker IDs are never reused within a group.
+use super::scheduling::Event;
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::{Arc, Condvar};
+use std::sync::Arc;
 
 struct Rule {
     targets: [usize; 2], // a single dependency repeats the same target
@@ -34,7 +35,7 @@ pub(super) struct Waits {
     // Absence denotes a terminal commit, not a join. No job, thread handle,
     // user buffer or borrowed memory is retained by a dependency.
     live: BTreeMap<usize, Gate>,
-    pub changed: Arc<Condvar>,
+    pub changed: Arc<Event>,
 }
 
 impl Waits {

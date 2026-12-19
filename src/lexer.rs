@@ -2,7 +2,7 @@ use std::fmt;
 use std::iter::Peekable;
 use std::str::Chars;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Pos {
     pub line: usize,
     pub col: usize,
@@ -203,7 +203,7 @@ impl Lexer<'_> {
         }
     }
 
-    fn token(&mut self) -> Result<Token> {
+    fn token<const EDITOR: bool>(&mut self) -> Result<Token> {
         loop {
             let pos = self.pos;
             let Some(c) = self.bump() else {
@@ -218,12 +218,16 @@ impl Lexer<'_> {
                 c if c.is_whitespace() => continue,
                 '/' if self.take('/') => {
                     while self.bump().is_some_and(|c| !is_line_break(c)) {}
-                    continue;
+                    if !EDITOR {
+                        continue;
+                    }
+                    Kind::Symbol("//")
                 }
                 '/' if self.take('*') => {
                     loop {
                         match self.bump() {
                             Some('*') if self.take('/') => break,
+                            None if EDITOR => break,
                             None => {
                                 return Err(Error {
                                     incomplete: true,
@@ -233,7 +237,10 @@ impl Lexer<'_> {
                             _ => {}
                         }
                     }
-                    continue;
+                    if !EDITOR {
+                        continue;
+                    }
+                    Kind::Symbol("/*")
                 }
                 '\'' | '"' => self.string(c, pos)?,
                 '`' => return self.template_part(pos),
@@ -333,19 +340,37 @@ pub fn lex(source: &str) -> Result<Vec<Token>> {
 // strings and template text are data, but ${...} contains ordinary code.
 pub(crate) fn lex_with_migration(
     source: &str,
-    mut legacy: Option<&mut Vec<Pos>>,
+    legacy: Option<&mut Vec<Pos>>,
 ) -> Result<Vec<Token>> {
+    let mut tokens = Vec::new();
+    lex_into::<false>(source, legacy, &mut tokens)?;
+    Ok(tokens)
+}
+
+// Only the editor receives comment delimiters as symbols. Preserve the
+// successful prefix even when the user has not finished typing a literal.
+pub(crate) fn editor_tokens(source: &str) -> Vec<Token> {
+    let mut tokens = Vec::new();
+    let _ = lex_into::<true>(source, None, &mut tokens);
+    tokens
+}
+
+fn lex_into<const EDITOR: bool>(
+    source: &str,
+    mut legacy: Option<&mut Vec<Pos>>,
+    tokens: &mut Vec<Token>,
+) -> Result<()> {
     let mut lexer = Lexer {
         chars: source.chars().peekable(),
         pos: Pos { line: 1, col: 1 },
     };
-    let mut tokens = Vec::new();
     // Count braces in the token stream, not raw text: strings, comments and
     // nested templates can each contain braces of their own.
     let mut interpolations: Vec<(Pos, usize)> = Vec::new();
     loop {
-        let mut tok = lexer.token()?;
+        let mut tok = lexer.token::<EDITOR>()?;
         if let Kind::Symbol(op @ ("==" | "!=")) = tok.kind
+            && !EDITOR
             && lexer.take('=')
         {
             let Some(positions) = &mut legacy else {
@@ -373,7 +398,7 @@ pub(crate) fn lex_with_migration(
             (Kind::End, Some((pos, _))) => return Err(Lexer::unfinished_template(*pos)),
             (Kind::End, None) => {
                 tokens.push(tok);
-                return Ok(tokens);
+                return Ok(());
             }
             _ => {}
         }

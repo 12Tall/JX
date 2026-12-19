@@ -28,11 +28,11 @@ fn dynamic_keys_escapes_and_null_round_trip() {
     let p = Project::new("json-round-trip");
     let source = r#"
 import { deepEqual } from "std.compare"
-import { parse as read, stringify as write } from "std.json"
+import { parse as read, stringify as write, has } from "std.json"
 const doc = read('{"a b":1,"":false,"中文":"\\uD83C\\uDFAF","n":null,"items":[1,2,3]}')
 doc["a b"] += 1
 doc["new-key"] = [doc.n, doc.items[2]]
-print(doc.n == null, doc.n == undefined, doc.missing == undefined, null == undefined)
+print(doc.n == null, JSON.has(doc, "missing"), doc.missing == null, !has(doc, "n"))
 print(doc[""], doc.中文, JSON.stringify(doc))
 const escaped = JSON.parse('"\\b\\f\\n\\r\\t\\u0000\\u005c\\u0022\\/"')
 print(escaped.length, deepEqual(read(write(escaped)), escaped))
@@ -162,7 +162,12 @@ fn stringify_rejects_unsupported_values_and_cycle_writes() {
     for (body, reason) in [
         ("JSON.parse(1)", "expects one string"),
         ("JSON.stringify()", "expects one value"),
-        ("JSON.stringify({a:undefined})", "unsupported value"),
+        ("JSON.has({})", "expects an object and a string key"),
+        ("JSON.has({}, 1)", "expects an object and a string key"),
+        (
+            r#"JSON.has(null, "x")"#,
+            "expects an object and a string key",
+        ),
         ("JSON.stringify(1 / 0)", "finite numbers"),
         ("JSON.stringify(0.0 / 0.0)", "finite numbers"),
         (
@@ -206,4 +211,43 @@ fn depth_limits_apply_to_input_and_shared_output() {
         p.run("let a = [1]; for i in 0..18 { a = [a, a] }; JSON.stringify(a)"),
         "JSON.stringify value limit exceeded",
     );
+}
+
+#[test]
+fn only_null_represents_an_absent_value() {
+    let p = Project::new("null-only");
+    let source = r#"
+fn end() {}
+fn early() { return; }
+const obj = {present: null}
+print(end(), early(), obj.absent, JSON.has(obj, "absent"), JSON.has(obj, "present"))
+print(JSON.stringify(obj))
+obj.absent = end()
+print(JSON.has(obj, "absent"), JSON.stringify(obj))
+const data = JSON.parse('{"undefined":null,"":false}')
+print(data.undefined, JSON.has(data, "undefined"), JSON.has(data, ""), data["missing"])
+"#;
+    let expected = concat!(
+        "null null null false true\n",
+        "{\"present\":null}\n",
+        "true {\"present\":null,\"absent\":null}\n",
+        "null true true null\n"
+    );
+    assert_eq!(success(p.run(source)), expected);
+    assert_eq!(success(p.jx(&["run", "main.jx", "--jit"])), expected);
+}
+
+#[test]
+fn removed_literal_is_rejected_before_execution_or_publication() {
+    let p = Project::new("removed-literal");
+    let message = "'undefined' was removed, use null";
+    let out = p.run("print(1)\nif false { print(undefined) }");
+    assert!(out.stdout.is_empty());
+    failure(out, message);
+    failure(p.jx(&["check", "main.jx"]), message);
+    failure(p.build(), message);
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    failure(machine::compile(&p), message);
+    assert!(!p.0.join("app").exists());
+    failure(p.run("let undefined = 1"), "reserved name");
 }

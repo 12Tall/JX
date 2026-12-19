@@ -64,7 +64,9 @@ class ReleaseTests(unittest.TestCase):
         name = 'jx-v1.2.3-linux-x86_64-musl'
         self.assertEqual({p.name for p in out.iterdir()}, {name, name + '.tar.gz', 'SHA256SUMS', 'notes.md'})
         with tarfile.open(out / f'{name}.tar.gz') as archive:
-            self.assertEqual(archive.getnames(), ['jx', 'MANUAL.md'])
+            self.assertEqual(archive.getnames(), ['jx', 'jx-lsp', 'MANUAL.md'])
+            self.assertTrue(archive.getmember('jx-lsp').issym())
+            self.assertEqual(archive.getmember('jx-lsp').linkname, 'jx')
             self.assertEqual(archive.extractfile('jx').read(), binary.read_bytes())
             self.assertEqual(archive.getmember('jx').mode, 0o755)
             self.assertEqual(archive.getmember('MANUAL.md').mode, 0o644)

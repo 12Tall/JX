@@ -1,0 +1,226 @@
+// Reconstruct gaps from source offsets. The lexer normalizes number text
+// and decodes strings, so those values are never used to print literals.
+import { split } from "std.string"
+import { Token, join, lineBreak } from "./lexer"
+import { parse, Tree } from "./parser"
+
+export class Formatted(text: string, message: string, line: i32, col: i32, incomplete: bool)
+
+fn oneOf(word: string, options: string): bool => options.indexOf(" " + word + " ") >= 0
+
+fn omit(ts: Token[], index: i32, fix: bool): bool {
+    const role = ts[index].layout
+    if role == "empty" { return fix }
+    if role != "end" { return false }
+    const before = ts[index - 1]
+    let j = index + 1
+    if fix { while ts[j].layout == "empty" { j++ } }
+    const next = ts[j]
+    if next.kind == "End" { return true }
+    if next.kind == "Symbol" { return next.value == "}" }
+    if next.line == before.endLine { return false }
+    if before.kind == "Word" { return !oneOf(before.value, " return fn struct ") }
+    return true
+}
+
+// An interpolated template is a single opaque unit for spacing. Continuation
+// tokens close one interpolation and may also start the next.
+fn templateEnd(ts: Token[], start: i32): i32 {
+    let open = 0
+    for j in start..ts.length {
+        const t = ts[j]
+        if t.kind == "Template" {
+            if t.tail {
+                if open == 0 { return j }
+            } else { open++ }
+        } else if t.kind == "Symbol" {
+            if t.value == "{" { open++ }
+            if t.value == "}" { open-- }
+        }
+    }
+    return start
+}
+
+class Printer(chars: string[], out: string[], depth: i32 = 0, prev: string = "",
+    attach: bool = false, tight: bool = false, decimal: bool = false) {
+    // Prefix each nonempty line once, including lines beginning with comments.
+    prefix(space: bool) {
+        if prev == "" {
+            for k in 0..depth { out.push("    ") }
+        } else if space { out.push(" ") }
+    }
+
+    copy(start: i32, end: i32) {
+        for j in start..end { out.push(chars[j]) }
+    }
+
+    trivia(start: i32, end: i32) {
+        let j = start
+        while j < end {
+            const ch = chars[j]
+            if ch == "/" {
+                const begin = j
+                j += 2
+                if chars[begin + 1] == "/" {
+                    while j < end { if lineBreak(chars[j]) { break }; j++ }
+                } else {
+                    // The scanner has already validated the comment.
+                    while j < end {
+                        if chars[j] == "*" {
+                            if chars[j + 1] == "/" { j += 2; break }
+                        }
+                        j++
+                    }
+                }
+                prefix(true)
+                copy(begin, j)
+                prev = "comment"
+                tight = false
+                attach = false
+                decimal = false
+                continue
+            }
+            j++
+            if !lineBreak(ch) { continue }
+            prev = ""
+            if ch == "\r" ? j < end ? chars[j] == "\n" : false : false {
+                out.push("\r\n")
+                j++
+            } else {
+                // Deleting the last space on a blank line must not fuse CR and LF.
+                if ch == "\n" ? out.length > 0 : false {
+                    if out[out.length - 1] == "\r" { out.push(" ") }
+                }
+                out.push(ch)
+            }
+        }
+    }
+
+    space(t: Token, word: string): bool {
+        if t.spaceBefore { return true }
+        if t.layout == "angle" { return false }
+        if prev == "{" {
+            if word == ";" { return true }
+            if word == "}" { return false }
+        }
+        if word == ":" { return false }
+        if word == "." ? decimal : false { return true }
+        if oneOf(word, " . .. ") ? prev == "#decimal-dot" : false { return true }
+        if oneOf(word, " , ; ) ] . .. ++ -- ") { return false }
+        if oneOf(prev, " ( [ . .. ... ") { return false }
+        if prev == "-" ? word == "-" : false { return true }
+        if tight { return false }
+        if oneOf(word, " ( [ ") {
+            if oneOf(prev, " let const if for switch while case return in else ") { return true }
+            if attach { return false }
+        }
+        return true
+    }
+
+    token(t: Token, end: i32, migrate: bool) {
+        // Only words and symbols can participate in spacing rules.
+        let word = "#literal"
+        if oneOf(t.kind, " Word Symbol ") { word = t.value }
+        if oneOf(word, " } ) ] ") { depth-- }
+        prefix(space(t, word))
+        if migrate ? t.layout == "function" : false {
+            out.push("fn")
+        } else { copy(t.start, end) }
+        prev = word
+        tight = t.layout == "unary" ? true : t.layout == "angle" ? word == "<" : false
+        attach = t.kind != "Symbol" ? true : oneOf(word, " ) ] } ")
+        if t.layout == "angle" ? word == ">" : false { attach = true }
+        decimal = false
+        if t.kind == "Number" {
+            decimal = t.value.indexOf(".") < 0 ? t.value.indexOf("e") < 0 : false
+            if chars[end - 1] == "." { prev = "#decimal-dot" }
+        }
+        if oneOf(word, " { ( [ ") { depth++ }
+    }
+}
+
+fn render(source: string, tree: Tree, fix: bool, migrate: bool): string {
+    const ts = tree.tokens
+    const p = Printer(split(source, ""), [])
+    if migrate {
+        // Drop the final '=' only at lexer-confirmed operators, including
+        // those inside otherwise verbatim template interpolations.
+        for t in ts {
+            if t.kind == "Symbol" ? t.end - t.start == 3 : false {
+                if oneOf(t.value, " == != ") { p.chars[t.end - 1] = "" }
+            }
+        }
+    }
+    let offset = 0
+    let j = 0
+    while j < ts.length {
+        const t = ts[j]
+        p.trivia(offset, t.start)
+        if t.kind == "End" { break }
+        const last = t.kind == "Template" ? templateEnd(ts, j) : j
+        offset = ts[last].end
+        if !omit(ts, j, fix) { p.token(t, offset, migrate) }
+        j = last + 1
+    }
+    return join(p.out)
+}
+
+// Check lexical values, line boundaries, contextual roles, and the ordered
+// child edges. Renumber anchors to account for omitted semicolons.
+fn equivalent(before: Tree, after: Tree, fix: bool, migrate: bool): bool {
+    if before.nodes.length != after.nodes.length { return false }
+    const mapped: i32[] = []
+    let opaqueEnd = -1
+    let j = 0
+    for a, i in before.tokens {
+        mapped.push(j)
+        if i > opaqueEnd {
+            if a.kind == "Template" { opaqueEnd = templateEnd(before.tokens, i) }
+            if omit(before.tokens, i, fix) { continue }
+        }
+        if j >= after.tokens.length { return false }
+        const b = after.tokens[j]
+        if a.kind != b.kind { return false }
+        if a.line != b.line { return false }
+        if a.endLine != b.endLine { return false }
+        if a.tail != b.tail { return false }
+        if a.layout != b.layout { return false }
+        if a.spaceBefore != b.spaceBefore { return false }
+        const value = migrate ? a.layout == "function" ? "fn" : a.value : a.value
+        if value != b.value { return false }
+        j++
+    }
+    if j != after.tokens.length { return false }
+    for n, id in before.nodes {
+        const other = after.nodes[id]
+        if n.kind != other.kind { return false }
+        if n.kind != "Program" {
+            if mapped[n.at] != other.at { return false }
+            if mapped[n.pos] != other.pos { return false }
+        }
+        if n.children.length != other.children.length { return false }
+        for child, k in n.children {
+            if child != other.children[k] { return false }
+        }
+    }
+    return true
+}
+
+export fn format(source: string, fix: bool = false, migrate: bool = false): Formatted {
+    const tree = parse(source, migrate)
+    if tree.message != "" { return Formatted("", tree.message, tree.line, tree.col, tree.incomplete) }
+    const text = render(source, tree, fix, migrate)
+    if text != source {
+        const after = parse(text)
+        if after.message != "" {
+            return Formatted("", "formatted output: " + after.message, after.line, after.col, after.incomplete)
+        }
+        if !equivalent(tree, after, fix, migrate) {
+            return Formatted("", "formatting would change parsing", 0, 0, false)
+        }
+        if render(text, after, fix, migrate) != text {
+            return Formatted("", "formatting did not stabilize", 0, 0, false)
+        }
+    }
+    return Formatted(text, "", 0, 0, false)
+}

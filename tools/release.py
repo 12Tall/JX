@@ -56,7 +56,9 @@ def progress(roadmap, passed):
 
 
 def release_notes(tag, roadmap, passed):
-    return f"**JX {tag} · Linux x86-64 musl**\n\n{progress(roadmap, passed)}"
+    changes = ROOT / "docs/releases" / f"{tag}.md"
+    summary = changes.read_text(encoding="utf-8").strip() + "\n\n" if changes.is_file() else ""
+    return f"**JX {tag} · Linux x86-64 musl**\n\n{summary}{progress(roadmap, passed)}"
 
 
 def package(out, tag, binary, notes):
@@ -78,6 +80,11 @@ def package(out, tag, binary, notes):
         entry.size = executable.stat().st_size
         entry.mode = 0o755
         tar.addfile(entry, data)
+        entry = tarfile.TarInfo("jx-lsp")
+        entry.type = tarfile.SYMTYPE
+        entry.linkname = "jx"
+        entry.mode = 0o777
+        tar.addfile(entry)
         entry = tarfile.TarInfo("MANUAL.md")
         entry.size = len(manual)
         entry.mode = 0o644

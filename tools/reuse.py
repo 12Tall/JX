@@ -41,8 +41,9 @@ def validate(files, tag):
     check(files[checksums] == expected.encode(), "release checksum mismatch")
     check(files[notes].startswith(f"**JX {tag} · Linux x86-64 musl**\n".encode()), "wrong notes")
     with tarfile.open(fileobj=io.BytesIO(files[archive]), mode="r:gz") as bundle:
-        check(bundle.getnames() == ["jx", "MANUAL.md"], "unexpected archive layout")
-        program, manual = bundle.getmembers()
+        check(bundle.getnames() == ["jx", "jx-lsp", "MANUAL.md"], "unexpected archive layout")
+        program, server, manual = bundle.getmembers()
+        check(server.issym() and server.linkname == "jx" and server.size == 0, "bad jx-lsp link")
         check(program.isfile() and program.mode == 0o755 and manual.isfile(), "bad archive mode")
         check(program.size == len(files[binary]) and manual.size <= LIMIT, "bad archive size")
         check(bundle.extractfile(program).read() == files[binary], "archive binary mismatch")

@@ -1,5 +1,6 @@
 //! Interactive input and paged output for the JX REPL.
 use crate::module::ModuleError;
+use crate::tty::{self, Size};
 use crate::vm::Vm;
 use std::io::{self, BufRead, IsTerminal, Write};
 
@@ -37,15 +38,28 @@ const HELP: &str = concat!(
     "  struct Point { x: i32 }  fn point(x: i32 = 0): Point { return Point { x }; }\n",
     "  Dynamic objects: const obj = { label, n };  obj.extra = point();\n",
     "  const { x: value } = point();  let [a, b] = [1, 2];  [a, b] = [b, a];\n",
-    "  Objects: const obj = { n }; obj.extra = 1; a missing property is undefined.\n",
+    "  Objects: const obj = { n }; obj.extra = 1; a missing property is null.\n",
     "  import { name } from \"./module\"; loads .jx relative to the starting directory.\n",
     "  import { min, max, isEven, isOdd } from \"std.math\"  // isOdd(-3) is true\n",
     "  import { abs, clamp, floor, ceil, trunc, round, sqrt } from \"std.math\"\n",
+    "  import { sin, cos, tan, asin, acos, atan, atan2 } from \"std.math\"\n",
+    "  import { exp, exp2, expm1, log, ln, log2, log10, log1p } from \"std.math\"\n",
     "  import { isNaN, isFinite, isInfinite, isNormal, isSubnormal, isNegativeZero } from \"std.math\"\n",
+    "  import { sum, dot, mean, variance, stddev, matmul, solve } from \"std.numeric\"  // VM\n",
+    "  import { panel, beside, menu, gauge, chart, wireframe } from \"std.tui\"  // VM\n",
+    "  import { terminalInfo, openScreen, drawFrame, drawStyled, readEvent, closeScreen } from \"std.tui\"\n",
+    "  import { fft, ifft, trapezoid, interpolate } from \"std.numeric\"\n",
     "  import { isAscii, toUpper, toLower, codeAt, fromCode } from \"std.ascii\"\n",
     "  isAscii('JX') is true. ASCII codes: 0..127 inclusive. codeAt('JX', 0) is 74.\n",
-    "  JSON.parse(text), JSON.stringify(value)  // dynamic JSON in the VM\n",
+    "  JSON.parse(text), JSON.has(obj, key), JSON.stringify(value)  // dynamic JSON in the VM\n",
     "  import { find, split, replaceAll } from \"std.string\"  // find('甲乙', '乙') is 1\n",
+    "  import { compile, test, find, findAll, replace, replaceAll } from \"std.regex\"  // VM, scalar offsets\n",
+    "  import { registerBank, readRegisters, bankInfo, exchange } from \"std.device\"  // VM, local only\n",
+    "  import { readHoldingRequest, decodeHoldingResponse } from \"std.modbus\"\n",
+    "  import { logLine } from \"std.log\"\n",
+    "  import { sqliteSnapshot, openSnapshot } from \"std.db\"  // optional Python 3.11+ provider\n",
+    "  import { gzip, gunzip } from \"std.compress\"\n",
+    "  import { sha256 } from \"std.crypto\"\n",
     "  import { Map, Set, Queue, Stack, Vector } from \"std.collections\"  // const v = Vector<i32>()\n",
     "  HashMap and HashSet are aliases for Map and Set. Both preserve insertion order.\n",
     "  import { isValidUtf8, readU16BE, toU32LE } from \"std.bytes\"  // readU16BE([1, 2], 0) is 258\n",
@@ -96,12 +110,6 @@ const HELP: &str = concat!(
     "  PageUp/PageDown move a page; Space moves forward a page.\n",
     "  Up/Down scroll one row; q (or Ctrl+C) returns to the prompt.\n",
 );
-
-#[derive(Clone, Copy)]
-struct Size {
-    rows: usize,
-    cols: usize,
-}
 
 impl Size {
     fn page_height(self) -> usize {
@@ -588,6 +596,7 @@ pub(crate) fn run() -> io::Result<()> {
                 // VM output is UTF-8: it writes formatted JX values via writeln!.
                 let mut text = Vec::new();
                 let result = vm.execute_submission(program, "<repl>", &base, true, &mut text);
+                crate::stdlib::tui::close();
                 let text = std::str::from_utf8(&text).map_err(io::Error::other)?;
                 Pager::show(text, terminal.as_ref(), &mut input, &mut output)?;
                 result
@@ -603,178 +612,6 @@ pub(crate) fn run() -> io::Result<()> {
         source.clear();
     }
     Ok(())
-}
-
-mod tty {
-    use super::Size;
-    use std::io::{self, StdinLock, StdoutLock};
-
-    // The layouts and constants below are for the Linux x86-64 libc ABI.
-    #[cfg(all(
-        target_os = "linux",
-        target_arch = "x86_64",
-        target_pointer_width = "64"
-    ))]
-    mod linux {
-        use super::*;
-        use std::ffi::{c_int, c_ulong};
-        use std::io::IsTerminal;
-        use std::os::fd::{AsRawFd, RawFd};
-
-        #[repr(C)]
-        #[derive(Clone, Copy, Default)]
-        struct Termios {
-            iflag: u32,
-            oflag: u32,
-            cflag: u32,
-            lflag: u32,
-            line: u8,
-            cc: [u8; 32],
-            ispeed: u32,
-            ospeed: u32,
-        }
-
-        #[repr(C)]
-        #[derive(Default)]
-        struct Winsize {
-            row: u16,
-            col: u16,
-            xpixel: u16,
-            ypixel: u16,
-        }
-
-        const TCSANOW: c_int = 0;
-        const TIOCGWINSZ: c_ulong = 0x5413;
-        const VTIME: usize = 5;
-        const VMIN: usize = 6;
-
-        unsafe extern "C" {
-            fn tcgetattr(fd: c_int, settings: *mut Termios) -> c_int;
-            fn tcsetattr(fd: c_int, action: c_int, settings: *const Termios) -> c_int;
-            fn ioctl(fd: c_int, request: c_ulong, ...) -> c_int;
-        }
-
-        pub(crate) struct RawMode {
-            fd: RawFd,
-            original: Termios,
-        }
-
-        impl RawMode {
-            fn set(&self, settings: &Termios) -> io::Result<()> {
-                loop {
-                    // SAFETY: settings points to a live libc-layout termios. The REPL
-                    // holds stdin's lock for the lifetime of the guard and its fd.
-                    if unsafe { tcsetattr(self.fd, TCSANOW, settings) } == 0 {
-                        return Ok(());
-                    }
-                    let err = io::Error::last_os_error();
-                    if err.kind() != io::ErrorKind::Interrupted {
-                        return Err(err);
-                    }
-                }
-            }
-        }
-
-        impl Drop for RawMode {
-            fn drop(&mut self) {
-                let _ = self.set(&self.original);
-            }
-        }
-
-        pub(crate) struct Terminal {
-            input: RawFd,
-            output: RawFd,
-        }
-
-        impl Terminal {
-            pub(crate) fn detect(input: &StdinLock<'_>, output: &StdoutLock<'_>) -> Option<Self> {
-                (input.is_terminal() && output.is_terminal()).then(|| Self {
-                    input: input.as_raw_fd(),
-                    output: output.as_raw_fd(),
-                })
-            }
-
-            pub(crate) fn raw(&self) -> io::Result<RawMode> {
-                let mut original = Termios::default();
-                loop {
-                    // SAFETY: original is a writable libc-layout termios; tcgetattr
-                    // returns an error if the REPL's stdin fd is no longer a tty.
-                    if unsafe { tcgetattr(self.input, &mut original) } == 0 {
-                        break;
-                    }
-                    let err = io::Error::last_os_error();
-                    if err.kind() != io::ErrorKind::Interrupted {
-                        return Err(err);
-                    }
-                }
-                // Linux cfmakeraw flags. Handle Ctrl+C/Ctrl+D in the editor rather
-                // than letting the line discipline signal/consume those bytes.
-                let mut raw = original;
-                raw.iflag &= !0o2753; // IGNBRK | BRKINT | PARMRK | ISTRIP | INLCR | IGNCR | ICRNL | IXON
-                raw.oflag &= !0o1; // OPOST
-                raw.lflag &= !0o100113; // ECHO | ECHONL | ICANON | ISIG | IEXTEN
-                raw.cflag = (raw.cflag & !0o460) | 0o60; // Clear CSIZE | PARENB, set CS8.
-                raw.cc[VMIN] = 1;
-                raw.cc[VTIME] = 0;
-                let guard = RawMode {
-                    fd: self.input,
-                    original,
-                };
-                guard.set(&raw)?;
-                Ok(guard)
-            }
-
-            pub(crate) fn size(&self) -> Size {
-                let mut size = Winsize::default();
-                // SAFETY: TIOCGWINSZ takes a pointer to a writable winsize, and
-                // output is the fd of the REPL's locked stdout.
-                if unsafe { ioctl(self.output, TIOCGWINSZ, &mut size as *mut Winsize) } == 0
-                    && size.row != 0
-                    && size.col != 0
-                {
-                    Size {
-                        rows: size.row.into(),
-                        cols: size.col.into(),
-                    }
-                } else {
-                    Size { rows: 24, cols: 80 }
-                }
-            }
-        }
-    }
-
-    #[cfg(all(
-        target_os = "linux",
-        target_arch = "x86_64",
-        target_pointer_width = "64"
-    ))]
-    pub(super) use linux::Terminal;
-
-    #[cfg(not(all(
-        target_os = "linux",
-        target_arch = "x86_64",
-        target_pointer_width = "64"
-    )))]
-    pub(super) enum Terminal {}
-
-    #[cfg(not(all(
-        target_os = "linux",
-        target_arch = "x86_64",
-        target_pointer_width = "64"
-    )))]
-    impl Terminal {
-        pub(super) fn detect(_: &StdinLock<'_>, _: &StdoutLock<'_>) -> Option<Self> {
-            None
-        }
-
-        pub(super) fn raw(&self) -> io::Result<Self> {
-            match *self {}
-        }
-
-        pub(super) fn size(&self) -> Size {
-            match *self {}
-        }
-    }
 }
 
 #[cfg(test)]

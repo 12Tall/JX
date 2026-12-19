@@ -1,0 +1,429 @@
+// One stack program per function. Branches target instruction offsets inside
+// that function. The runtime sees resolved slots and symbols, never an AST.
+import { Symbol, Unit, find, inSet } from "./link"
+import { replaceAll } from "std.string"
+
+fn escape(value: string): string {
+    let s = value
+    if s.indexOf("\\") >= 0 { s = replaceAll(s, "\\", "\\\\") }
+    if s.indexOf("\n") >= 0 { s = replaceAll(s, "\n", "\\n") }
+    if s.indexOf("\r") >= 0 { s = replaceAll(s, "\r", "\\r") }
+    return s
+}
+
+class Code(u: Unit, out: string[], locals: Symbol[], members: Symbol[],
+    exits: i32[], steps: i32[], base: i32 = 0, owner: string = "") {
+    here(): i32 => out.length - base
+    emit(op: string): i32 => out.push(op + "\n") - 1
+
+    patch(index: i32) {
+        const op = out[index]
+        out[index] = op.slice(0, op.length - 1) + " " + String(here()) + "\n"
+    }
+
+    fix(list: i32[], mark: i32) {
+        while list.length > mark { patch(list.pop()) }
+    }
+
+    unwind(mark: i32) {
+        while locals.length > mark { locals.pop() }
+    }
+
+    bind(label: string, k: string): string {
+        const slot = String(locals.length)
+        locals.push(Symbol(label, slot, k, false))
+        return slot
+    }
+
+    resolve(id: i32): Symbol {
+        const label = u.word(id)
+        const local = find(locals, label)
+        if local >= 0 { return locals[local] }
+        const member = find(members, label)
+        if member >= 0 { return members[member] }
+        const index = find(u.names, label)
+        if index >= 0 { return u.names[index] }
+        if label == "this" ? owner != "" : false { return Symbol(label, "", "Self", false) }
+        if inSet(label, " String i32 i64 f64 ") { return Symbol(label, "@" + label, "Function", false, 1, 1) }
+        u.fail(id, "unknown name '" + label + "'")
+        return Symbol("", "", "Error", false)
+    }
+
+    read(id: i32, s: Symbol) {
+        if s.kind == "Field" { emit("self"); emit("get " + s.name) }
+        else if s.kind == "Self" { emit("self") }
+        else if inSet(s.kind, " const let ") { emit("global " + s.target) }
+        else if inSet(s.kind, " Local Mutable ") { emit("local " + s.target) }
+        else { u.fail(id, "expected a value") }
+    }
+
+    invoke(id: i32) {
+        const parts = u.kids(id)
+        const s = resolve(id)
+        if !inSet(s.kind, " Method Function Class ") { u.fail(id, "expected a callable"); return }
+        if parts.length < s.required ? true : parts.length > s.total {
+            u.fail(id, "wrong argument count for '" + s.name + "'")
+            return
+        }
+        if s.kind == "Method" { emit("self") }
+        for arg in parts { expression(arg) }
+        if s.kind == "Method" { emit("method " + s.name + " " + String(parts.length)) }
+        else { emit("call " + s.target + " " + String(parts.length)) }
+    }
+
+    expression(id: i32) {
+        if u.error != "" { return }
+        const k = u.kind(id)
+        const parts = u.kids(id)
+        const op = u.word(id)
+        if k == "Name" { read(id, resolve(id)) }
+        else if k == "Text" { emit("text " + escape(op)) }
+        else if k == "Number" {
+            const at = u.tree.nodes[id].at
+            emit("number " + (op == "-" ? "-" + u.tree.tokens[at + 1].value : op))
+        } else if k == "RadixInt" { emit("bits " + op) }
+        else if k == "Literal" { emit(op) }
+        else if k == "Call" { invoke(id) }
+        else if k == "Choose" {
+            expression(parts[0])
+            const no = emit("unless")
+            expression(parts[1])
+            const end = emit("jump")
+            patch(no)
+            expression(parts[2])
+            patch(end)
+        } else {
+            for item in parts { expression(item) }
+            if k == "Array" { emit("array " + String(parts.length)) }
+            else if k == "Template" { emit("join " + String(parts.length)) }
+            else if k == "Binary" { emit("bin " + op) }
+            else if k == "Unary" {
+                if !inSet(op, " - ! ~ ") { u.fail(id, "unsupported unary operator"); return }
+                emit("un " + op)
+            } else if k == "Property" { emit("get " + op) }
+            else if k == "Index" { emit("at") }
+            else if k == "MethodCall" { emit("method " + op + " " + String(parts.length - 1)) }
+            else { u.fail(id, "unsupported expression " + k) }
+        }
+    }
+
+    // Keep a property receiver or array and index on the stack. Compound
+    // assignment evaluates the target once, before its right operand.
+    assign(id: i32) {
+        const parts = u.kids(id)
+        const op = u.word(id)
+        const changed = op != "="
+        const left = parts[0]
+        const target = u.kids(left)
+        let store = ""
+        if u.kind(left) == "Name" {
+            const s = resolve(left)
+            if s.kind == "Field" { emit("self"); store = "put " + s.name }
+            else if s.kind == "Mutable" { store = "store " + s.target }
+            else if s.kind == "let" { store = "publish " + s.target }
+            else { u.fail(left, "cannot assign to '" + s.name + "'"); return }
+            if changed { read(left, s) }
+        } else if u.kind(left) == "Property" {
+            expression(target[0])
+            if changed { emit("dup"); emit("get " + u.word(left)) }
+            store = "put " + u.word(left)
+        } else {
+            expression(target[0])
+            expression(target[1])
+            if changed { emit("dup2"); emit("at") }
+            store = "set"
+        }
+        if parts.length == 1 { emit("number 1") }
+        else { expression(parts[1]) }
+        if changed { emit("bin " + op.slice(0, op.length - 1)) }
+        emit(store)
+    }
+
+    define(id: i32, top: bool) {
+        const parts = u.kids(id)
+        const pair = parts.length == 3 ? u.kind(parts[1]) == "Name" : false
+        expression(parts[parts.length - 1])
+        if !pair ? parts.length == 3 : false { emit("guard " + typeName(parts[1])) }
+        if pair { emit("unpack") }
+        for j in 0..(pair ? 2 : 1) {
+            const name = u.word(parts[j])
+            if u.kind(parts[j]) != "Name" { u.fail(id, "unsupported binding pattern"); return }
+            if pair ? name == "_" : false { emit("drop"); continue }
+            if top { emit("publish " + u.tag + "." + name) }
+            else { emit("store " + bind(name, u.word(id) == "let" ? "Mutable" : "Local")) }
+        }
+    }
+
+    // Each branch, including a single-statement body, owns its locals.
+    scoped(id: i32) {
+        const mark = locals.length
+        statement(id, false)
+        unwind(mark)
+    }
+
+    // Labels run in source order until a match. Arms then fall through
+    // without re-evaluating labels. A continue still belongs to the loop.
+    selection(id: i32) {
+        const parts = u.kids(id)
+        const mark = locals.length
+        const exitMark = exits.length
+        const subject = bind("", "Local")
+        expression(parts[0])
+        emit("store " + subject)
+        let fallback = -1
+        const targets: i32[] = [-1]
+        for j in 1..parts.length {
+            const arm = parts[j]
+            if u.word(arm) == "default" {
+                fallback = j
+                targets.push(-1)
+                continue
+            }
+            emit("local " + subject)
+            expression(u.kids(arm)[0])
+            emit("bin ==")
+            const next = emit("unless")
+            targets.push(emit("jump"))
+            patch(next)
+        }
+        const miss = emit("jump")
+        if fallback < 0 { exits.push(miss) }
+        else { targets[fallback] = miss }
+        for j in 1..parts.length {
+            patch(targets[j])
+            const body = u.kids(parts[j])
+            for n in (j == fallback ? 0 : 1)..body.length { statement(body[n], false) }
+            unwind(mark + 1)
+        }
+        fix(exits, exitMark)
+        unwind(mark)
+    }
+
+    // Ranges evaluate both bounds once. Collection iteration snapshots the
+    // elements, including the Unicode scalars of a string.
+    loopBody(id: i32) {
+        const mark = locals.length
+        const exitMark = exits.length
+        const stepMark = steps.length
+        const parts = u.kids(id)
+        let start = here()
+        let counter = ""
+        const kind = u.kind(id)
+        if kind == "While" {
+            expression(parts[0])
+            exits.push(emit("unless"))
+        } else if kind == "For" {
+            statement(parts[0], false)
+            start = here()
+            if u.kind(parts[1]) != "Empty" {
+                expression(parts[1])
+                exits.push(emit("unless"))
+            }
+        } else if kind == "ForIn" {
+            const names = u.kids(parts[0])
+            if u.kind(names[0]) != "Name" { u.fail(id, "unsupported loop pattern"); return }
+            const source = parts[1]
+            const range = u.kind(source) == "Range"
+            const limit = bind("", "Local")
+            counter = bind("", "Mutable")
+            if range {
+                expression(u.kids(source)[0])
+                emit("guard i32")
+                emit("store " + counter)
+                expression(u.kids(source)[1])
+                emit("guard i32")
+            } else {
+                emit("number 0")
+                emit("store " + counter)
+                expression(source)
+                emit("items")
+            }
+            emit("store " + limit)
+            let origin = ""
+            if range ? names.length == 2 : false {
+                origin = bind("", "Local")
+                emit("local " + counter)
+                emit("store " + origin)
+            }
+            start = here()
+            emit("local " + counter)
+            emit("local " + limit)
+            if !range { emit("get length") }
+            emit("bin <")
+            exits.push(emit("unless"))
+            if !range { emit("local " + limit) }
+            emit("local " + counter)
+            if !range { emit("at") }
+            emit("store " + bind(u.word(names[0]), "Local"))
+            if names.length == 2 {
+                emit("local " + counter)
+                if range { emit("local " + origin); emit("bin -") }
+                emit("store " + bind(u.word(names[1]), "Local"))
+            }
+        }
+        scoped(kind == "DoWhile" ? parts[0] : parts[parts.length - 1])
+        fix(steps, stepMark)
+        if kind == "DoWhile" {
+            expression(parts[1])
+            exits.push(emit("unless"))
+        } else if kind == "For" { statement(parts[2], false) }
+        else if counter != "" {
+            emit("local " + counter)
+            emit("number 1")
+            emit("bin +")
+            emit("store " + counter)
+        }
+        emit("jump " + String(start))
+        fix(exits, exitMark)
+        unwind(mark)
+    }
+
+    // Both arms are tail positions. Avoid a jump between a final call and ret.
+    returned(id: i32) {
+        if u.kind(id) == "Choose" {
+            const parts = u.kids(id)
+            expression(parts[0])
+            const no = emit("unless")
+            returned(parts[1])
+            patch(no)
+            returned(parts[2])
+        } else { expression(id); emit("ret") }
+    }
+
+    statement(id: i32, top: bool) {
+        if u.error != "" { return }
+        const k = u.kind(id)
+        const parts = u.kids(id)
+        if k == "Block" {
+            const mark = locals.length
+            for child in parts { statement(child, false) }
+            unwind(mark)
+        } else if k == "Define" { define(id, top) }
+        else if k == "Assign" { assign(id) }
+        else if k == "Print" {
+            for child in parts { expression(child) }
+            emit("print " + String(parts.length))
+        } else if k == "Return" {
+            if parts.length == 0 { emit("null"); emit("ret") }
+            else { returned(parts[0]) }
+        } else if k == "Evaluate" { expression(parts[0]); emit("drop") }
+        else if k == "If" {
+            expression(parts[0])
+            const no = emit("unless")
+            scoped(parts[1])
+            if parts.length == 2 { patch(no) }
+            else {
+                const end = emit("jump")
+                patch(no)
+                scoped(parts[2])
+                patch(end)
+            }
+        } else if inSet(k, " While ForIn For DoWhile ") { loopBody(id) }
+        else if k == "Switch" { selection(id) }
+        else if k == "Break" { exits.push(emit("jump")) }
+        else if k == "Continue" { steps.push(emit("jump")) }
+        else if k != "Empty" { u.fail(id, "unsupported statement " + k) }
+    }
+
+    typeName(id: i32): string {
+        if u.kind(id) == "ArrayType" {
+            typeName(u.kids(id)[0])
+            return "array"
+        }
+        if u.kind(id) != "Type" ? true : u.kids(id).length != 1 {
+            u.fail(id, "unsupported type annotation")
+            return ""
+        }
+        const label = u.word(id)
+        if inSet(label, " i32 bool string i64 f64 ") { return label }
+        if label == "int32" { return "i32" }
+        if label == "int64" { return "i64" }
+        if label == "float64" { return "f64" }
+        const index = find(u.names, label)
+        if index < 0 ? true : u.names[index].kind != "Class" {
+            u.fail(id, "unknown type '" + label + "'")
+            return ""
+        }
+        return u.names[index].target
+    }
+
+    begin(name: string, required: i32, total: i32, result: string = "") {
+        unwind(0)
+        emit("fn " + name + " " + String(required) + " " + String(total) + result)
+        base = out.length
+    }
+
+    routine(id: i32, s: Symbol) {
+        const parts = u.kids(id)
+        const ctor = s.kind == "Class"
+        let result = ""
+        if !ctor ? parts.length == 4 : false { result = " " + typeName(parts[2]) }
+        begin(s.target, s.required, s.total, result)
+        if ctor { emit("new " + s.target) }
+        if parts.length > 1 ? u.kind(parts[1]) == "Params" : false {
+            for p, index in u.kids(parts[1]) {
+                const param = u.kids(p)
+                const label = u.word(param[0])
+                if ctor { emit("self") }
+                if u.optional(p) {
+                    emit("has " + String(index))
+                    const useDefault = emit("unless")
+                    emit("arg " + String(index))
+                    const after = emit("jump")
+                    patch(useDefault)
+                    expression(param[param.length - 1])
+                    patch(after)
+                } else { emit("arg " + String(index)) }
+                if param.length > (u.optional(p) ? 2 : 1) { emit("guard " + typeName(param[1])) }
+                if ctor { emit("put " + label) }
+                else { emit("store " + bind(label, "Mutable")) }
+            }
+        } else if !ctor { u.fail(id, "unsupported function signature"); return }
+        if ctor { emit("self") }
+        else { statement(parts[parts.length - 1], false); emit("null") }
+        emit("ret")
+    }
+
+    classBody(id: i32, s: Symbol) {
+        owner = s.target
+        const parts = u.kids(id)
+        for j in 1..parts.length {
+            const item = parts[j]
+            if u.kind(item) == "Params" {
+                for p in u.kids(item) {
+                    const label = u.word(u.kids(p)[0])
+                    members.push(Symbol(label, label, "Field", false))
+                }
+            } else if u.kind(item) == "Method" { members.push(u.signature(item, owner, false)) }
+            else { u.fail(item, "unsupported class member"); return }
+        }
+        routine(id, s)
+        for item in parts {
+            if u.kind(item) == "Method" { routine(item, u.signature(item, owner, false)) }
+        }
+        owner = ""
+        while members.length > 0 { members.pop() }
+    }
+
+    compile() {
+        const items = u.kids(u.tree.root)
+        for wrapper in items {
+            const id = u.plain(wrapper)
+            if u.kind(id) == "Function" { routine(id, u.signature(id, u.tag, false)) }
+            if u.kind(id) == "Class" { classBody(id, u.signature(id, u.tag, false)) }
+            if u.error != "" { return }
+        }
+        begin(u.tag, 0, 0)
+        for wrapper in items {
+            const id = u.plain(wrapper)
+            if !inSet(u.kind(id), " Import Function Class ") { statement(id, true) }
+        }
+        emit("null")
+        emit("ret")
+    }
+}
+
+export fn generate(unit: Unit, output: string[]) {
+    const code = Code(unit, output, [], [], [], [])
+    code.compile()
+}

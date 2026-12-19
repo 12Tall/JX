@@ -1,0 +1,32 @@
+// Count immediate directory entries, including hidden files.
+import { readDir } from "std.fs"
+import { getEnv, currentDir } from "std.os"
+import { setExitCode } from "std.process"
+import { split } from "std.string"
+import { fromCode } from "std.ascii"
+
+fn count(path: string): i32 {
+    const names, err = readDir(path, 65536)
+    if err != null {
+        print("readDir", err)
+        return 1
+    }
+    if names == "" { print(0) }
+    else { print(split(names, fromCode(0)).length) }
+    return 0
+}
+
+fn run(): i32 {
+    const path, err = getEnv("JX_LIST_DIR")
+    if err == null { return count(path) }
+    if err != "NotFound" {
+        print("getEnv", err)
+        return 1
+    }
+    const cwd, failure = currentDir()
+    if failure == null { return count(cwd) }
+    print("currentDir", failure)
+    return 1
+}
+
+setExitCode(run())

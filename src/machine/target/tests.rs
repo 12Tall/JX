@@ -295,3 +295,72 @@ fn elf_checks_alignment_overlap_and_exact_end_without_allocating_bss() {
     map.text = u64::MAX - 4095;
     assert!(map.image(&[0; 4096], 0).is_err());
 }
+
+#[test]
+fn directory_environment_and_child_capabilities_are_independent() {
+    let dir = Fixture::new();
+    let mut target = LinuxX64::new();
+    let dirs = load(
+        &dir,
+        "import {readDir} from 'std.fs'\nconst _, e = readDir('.',32)",
+    );
+    let env = load(
+        &dir,
+        "import {getEnv} from 'std.os'\nconst _, e = getEnv('JX_TEST')",
+    );
+    let child = load(
+        &dir,
+        "import {runProcess} from 'std.os'\nconst _, e = runProcess('./child',[])",
+    );
+    let pid = load(&dir, "import {processId} from 'std.os'\nprint(processId())");
+    target.runtime.directories = false;
+    rejects(&target, &dirs, "requires directory");
+    image(&target, &env);
+    target.runtime.environment = false;
+    rejects(&target, &env, "requires environment");
+    image(&target, &child);
+    target.runtime.child_process = false;
+    rejects(&target, &child, "requires child process");
+    image(&target, &pid);
+    target.runtime.process = false;
+    rejects(&target, &pid, "requires process");
+    target.runtime.read_text = None;
+    target.runtime.heap = false;
+    let unused = load(
+        &dir,
+        "import {getEnv,runProcess} from 'std.os'\nimport {makeDir} from 'std.fs'\nprint(42)",
+    );
+    image(&target, &unused);
+    target.runtime.heap = true;
+    target.runtime.directories = true;
+    rejects(&target, &dirs, "file tools runtime");
+}
+
+#[test]
+fn time_and_entropy_services_are_independent() {
+    let dir = Fixture::new();
+    let wall = load(
+        &dir,
+        "import {unixMillis} from 'std.time'\nprint(unixMillis())",
+    );
+    let mono = load(
+        &dir,
+        "import {monotonicNanos} from 'std.time'\nprint(monotonicNanos())",
+    );
+    let entropy = load(&dir, "import {secureI32} from 'std.random'\nsecureI32()");
+    let pure = load(
+        &dir,
+        "import {RandomV1} from 'std.random'\nimport {formatUtc} from 'std.time'\nprint(RandomV1(0).nextI32(), formatUtc(0))",
+    );
+    let mut target = LinuxX64::new();
+    let baseline = image(&target, &pure);
+    target.runtime.wall_clock = false;
+    rejects(&target, &wall, "requires wall clock");
+    image(&target, &mono);
+    target.runtime.clock = false;
+    rejects(&target, &mono, "requires monotonic clock");
+    image(&target, &entropy);
+    target.runtime.system_random = false;
+    rejects(&target, &entropy, "requires system random");
+    assert_eq!(image(&target, &pure), baseline);
+}

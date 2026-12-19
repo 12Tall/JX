@@ -56,7 +56,7 @@ fn stale() -> io::Error {
     io::Error::other("source changed; refusing to overwrite it")
 }
 
-pub(super) fn replace(path: &Path, original: &str, formatted: &str) -> io::Result<()> {
+pub(crate) fn replace(path: &Path, original: &str, formatted: &str) -> io::Result<()> {
     let before = fs::symlink_metadata(path)?;
     if !before.is_file() || before.nlink() != 1 || before.mode() & 0o7000 != 0 {
         return Err(io::Error::new(

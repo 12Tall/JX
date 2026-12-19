@@ -58,14 +58,14 @@ impl Lower<'_> {
         };
         let mut actuals = Vec::new();
         for (arg, index) in args.values.iter().zip(order) {
-            // Explicit undefined is a supplied value, never an omission.
+            // Explicit null is a supplied value, never an omission.
             if sig.annotated[index]
                 && sig.args[index] != Kind::Variant
-                && matches!(arg.kind, E::Literal(crate::value::Value::Undefined))
+                && matches!(arg.kind, E::Literal(crate::value::Value::Null))
             {
                 return Err(arg
                     .pos
-                    .error("strict AOT does not support undefined for a typed parameter"));
+                    .error("strict AOT does not support null for a typed parameter"));
             }
             let project = index == 0 && sig.instance.is_some() && sig.names[0] == "#this";
             let mut value = if sig.args[index].array()

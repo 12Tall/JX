@@ -1,0 +1,50 @@
+// Stage zero: jx run compiler/compile.jx -- ENTRY.jx NEW.jxb
+import { argCount, arg, setExitCode } from "std.process"
+import { writeTextNew } from "std.fs"
+import { writeStderr } from "std.io"
+import { join } from "./lexer"
+import { Graph } from "./link"
+import { generate } from "./emit"
+import { nativeImage } from "./x64"
+
+fn problem(text: string): i32 {
+    const _, _ = writeStderr(text + "\n")
+    return 1
+}
+
+fn main(): i32 {
+    const usage = "usage: jxc ENTRY.jx NEW.jxb | jxc ENTRY.jx NEW.jxe --native"
+    if argCount() == 3 {
+        const flag, err = arg(2)
+        if err != null { return problem(err) }
+        if flag != "--native" { return problem(usage) }
+    } else if argCount() != 2 { return problem(usage) }
+    const entry, missing = arg(0)
+    if missing != null { return problem(missing) }
+    const dest, invalid = arg(1)
+    if invalid != null { return problem(invalid) }
+    const modules = Graph([], [])
+    if modules.root(entry) < 0 { return problem(modules.error) }
+    const lines: string[] = ["JXB1\n"]
+    for index in modules.order {
+        const unit = modules.units[index]
+        generate(unit, lines)
+        if unit.error != "" { return problem(unit.error) }
+    }
+    lines.push("fn entry 0 0\n")
+    for index in modules.order {
+        lines.push("call " + modules.units[index].tag + " 0\ndrop\n")
+    }
+    lines.push("null\nret\n")
+    let output = join(lines)
+    if argCount() == 3 {
+        const product = nativeImage(output)
+        if product.error != "" { return problem(product.error) }
+        output = product.text
+    }
+    const _, err = writeTextNew(dest, output)
+    if err != null { return problem(dest + ": " + err) }
+    return 0
+}
+
+setExitCode(main())

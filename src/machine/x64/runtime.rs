@@ -10,12 +10,18 @@ pub(in crate::machine) struct Runtime {
     pub heap: bool,
     pub file_read: bool,
     pub file_create: bool,
+    pub directories: bool,
+    pub environment: bool,
+    pub child_process: bool,
     pub stdin: bool,
     pub process: bool,
     pub clock: bool,
+    pub wall_clock: bool,
+    pub system_random: bool,
     pub threads: bool,
     pub synchronization: bool,
     pub write: bool,
+    pub elementary: Option<&'static [u8]>,
     pub decimal: Option<&'static [u8]>,
     pub compare: Option<&'static [u8]>,
     pub read_text: Option<&'static [u8]>,
@@ -44,13 +50,19 @@ impl Runtime {
             heap: !windows,
             file_read: !windows,
             file_create: !windows,
+            directories: !windows,
+            environment: !windows,
+            child_process: !windows,
             stdin: !windows,
             process: !windows,
             clock: !windows,
+            wall_clock: !windows,
+            system_random: !windows,
             threads: !windows,
             synchronization: !windows,
             write: true,
             decimal: None,
+            elementary: None,
             compare: None,
             read_text: None,
             workers: None,
@@ -81,11 +93,8 @@ impl Runtime {
                 use Builtin::*;
                 let workers = matches!(op, Op::Group(_)) || builtin.is_some_and(worker_builtin);
                 let process = matches!(builtin, Some(Arg | ArgCount | SetExitCode));
-                needs.process_state |= process || builtin == Some(WriteStderr);
-                let file_tools = matches!(
-                    builtin,
-                    Some(JoinPath | WriteTextNew | ReadStdin | WriteStdout | WriteStderr | Arg)
-                );
+                needs.process_state |= process || matches!(builtin, Some(WriteStderr | GetEnv));
+                let file_tools = builtin.is_some_and(|b| b.pair().is_some() && b != ReadText);
                 let managed = op.allocates();
                 needs.managed |= managed;
                 needs.workers |= workers;
@@ -93,7 +102,11 @@ impl Runtime {
                 // addition to thread creation and the monotonic clock.
                 let missing = if (managed || workers) && !self.heap {
                     "allocator"
-                } else if workers && !self.clock {
+                } else if builtin == Some(UnixMillis) && !self.wall_clock {
+                    "wall clock"
+                } else if builtin == Some(SecureI32) && !self.system_random {
+                    "system random"
+                } else if (workers || builtin == Some(MonotonicNanos)) && !self.clock {
                     "monotonic clock"
                 } else if workers && !self.threads {
                     "threads"
@@ -109,7 +122,17 @@ impl Runtime {
                     "file create"
                 } else if builtin == Some(ReadStdin) && !self.stdin {
                     "standard input"
-                } else if process && !self.process {
+                } else if matches!(builtin, Some(ReadDir | MakeDir | RemoveDir | CurrentDir))
+                    && !self.directories
+                {
+                    "directory"
+                } else if builtin == Some(GetEnv) && !self.environment {
+                    "environment"
+                } else if builtin == Some(RunProcess) && !self.child_process {
+                    "child process"
+                } else if (process || matches!(builtin, Some(ProcessId | RunProcess)))
+                    && !self.process
+                {
                     "process"
                 } else if file_tools && self.read_text.is_none() {
                     "file tools runtime"
@@ -132,7 +155,7 @@ impl Runtime {
 
     // Decimal conversion and structural comparison can be requested implicitly
     // during code generation. Resolve only helpers with actual call sites.
-    pub(super) fn helper(
+    pub(in crate::machine) fn helper(
         bytes: Option<&'static [u8]>,
         name: &str,
     ) -> Result<&'static [u8], String> {
@@ -159,6 +182,9 @@ mod bundled {
     core::arch::global_asm!(include_str!("decimal.S"), options(raw));
     core::arch::global_asm!(
         include_str!("read_text.S"),
+        include_str!("platform.S"),
+        max_args = const crate::stdlib::fs::MAX_ARGS,
+        max_arg_bytes = const crate::stdlib::fs::MAX_ARG_BYTES,
         max_limit = const crate::stdlib::fs::MAX_LIMIT,
         max_path = const crate::stdlib::fs::MAX_PATH_BYTES,
     );
@@ -176,6 +202,7 @@ mod bundled {
 
     pub(super) fn install(runtime: &mut super::Runtime) {
         unsafe extern "C" {
+            static jx_elementary: [u8; 2048];
             static jx_decimal: [u8; 1024];
             static jx_compare: [u8; 1024];
             static jx_read_text: [u8; 4096];
@@ -187,6 +214,7 @@ mod bundled {
             // The decimal formatter is freestanding x86-64 integer code.
             runtime.decimal = Some(&jx_decimal);
             if !runtime.windows {
+                runtime.elementary = Some(&jx_elementary);
                 runtime.compare = Some(&jx_compare);
                 runtime.read_text = Some(&jx_read_text);
                 runtime.workers = Some(&jx_workers);

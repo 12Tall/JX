@@ -1,5 +1,6 @@
-//! A64 scalar instruction selection. All code and fixup positions are word
+//! A64 instruction selection. All code and fixup positions are word
 //! indices, relative to this image. Only linux.rs emits system calls.
+mod aggregate;
 mod linux;
 mod output;
 mod virt;
@@ -7,6 +8,7 @@ pub(super) use linux::linux_image;
 pub(super) use virt::virt_image;
 
 use super::abi::Convention;
+use super::aggregate::{self as storage, Storage};
 use super::ir::{Function, Kind, Op, Program, Slot};
 use crate::CliError;
 use crate::lexer::Pos;
@@ -117,6 +119,37 @@ impl Code {
         self.emit(0xb90003e0 | ((slot as u32 + 2) << 10) | reg);
     }
 
+    fn math(&mut self, b: crate::stdlib::Builtin, args: &[Slot], pos: Pos) {
+        use crate::stdlib::Builtin::*;
+        for (reg, &arg) in args.iter().enumerate() {
+            self.load(reg as u32, arg);
+        }
+        match b {
+            Min | Max => {
+                self.emit(0x6b01001f); // cmp w0,w1
+                self.emit(if b == Min { 0x1a81b000 } else { 0x1a81c000 }); // csel lt/gt
+            }
+            IsEven | IsOdd => {
+                self.emit(0x7200001f); // tst w0,1
+                self.emit(if b == IsEven { 0x1a9f17e0 } else { 0x1a9f07e0 });
+            }
+            Abs => {
+                self.emit(0x6b0003e1); // negs w1,w0
+                self.guard(VC, pos, "i32 overflow");
+                self.emit(0x1a80c020); // csel w0,w1,w0,gt
+            }
+            Clamp => {
+                self.emit(0x6b02003f); // cmp w1,w2
+                self.guard(LE, pos, "invalid clamp bounds");
+                self.emit(0x6b01001f); // cmp w0,w1
+                self.emit(0x1a81c000); // csel w0,w0,w1,gt
+                self.emit(0x6b02001f); // cmp w0,w2
+                self.emit(0x1a82b000); // csel w0,w0,w2,lt
+            }
+            _ => unreachable!(),
+        }
+    }
+
     fn binary(&mut self, op: &str, pos: Pos) -> Result<(), String> {
         match op {
             "+" | "-" | "#range_index" => {
@@ -209,12 +242,35 @@ impl Code {
 
     fn function(&mut self, id: usize, f: &Function, pos: &mut Pos) -> Result<(), String> {
         self.source = id;
-        let scalar = |kind: &Kind| matches!(kind, Kind::Int | Kind::Bool);
-        if !f.slots.iter().all(scalar) || f.result.as_ref().is_some_and(|k| !scalar(k)) {
-            return Err("only i32 and bool values are supported".into());
+        let supported = |k: Kind| {
+            matches!(k, Kind::Int | Kind::Bool)
+                || (!self.bare && (storage::aggregate(k) || k == Kind::Unit))
+        };
+        if !f.slots.iter().copied().chain(f.result).all(supported) {
+            return Err(if self.bare {
+                "only i32 and bool values are supported"
+            } else {
+                "unsupported value type"
+            }
+            .into());
         }
         if f.params > ABI.registers.len() || f.slots.len() > (ABI.frame_limit as usize - 8) / 4 {
             return Err("scalar frame or argument limit exceeded".into());
+        }
+        if !self.bare
+            && let [(_, Op::Route(arms))] = f.ops.as_slice()
+        {
+            // Forward the incoming arguments and x30 intact, without a frame.
+            self.emit(0xb8604aa9); // ldr w9,[x21,w0,uxtw]
+            for (i, (layout, target)) in arms.iter().enumerate() {
+                if i + 1 < arms.len() {
+                    self.imm(10, layout.0 as u32);
+                    self.emit(0x6b0a013f); // cmp w9,w10
+                    self.skip(NE);
+                }
+                self.call(*target, false);
+            }
+            return Ok(());
         }
         let frame = frame_bytes(f) as u32;
         self.emit(0xd10003ff | (frame << 10)); // sub sp,sp,frame
@@ -229,6 +285,8 @@ impl Code {
             *pos = *location;
             if self.bare {
                 self.check_flash()?;
+            } else {
+                storage::check(op)?;
             }
             labels.push(self.words.len());
             let mut propagate = None;
@@ -238,10 +296,57 @@ impl Code {
                     self.imm(0, *n as u32);
                     self.save(0, dst.0);
                 }
-                Op::Copy(dst, src) => {
+                Op::Copy(dst, src) | Op::View(dst, src) => {
                     self.load(0, *src);
                     self.save(0, dst.0);
                 }
+                Op::Builtin(dst, b, args) if storage::math(*b) => {
+                    self.math(*b, args, *pos);
+                    self.save(0, dst.0);
+                }
+                Op::Builtin(dst, crate::stdlib::Builtin::ProcessId, _) if !self.bare => {
+                    self.process_id();
+                    self.save(0, dst.0);
+                }
+                Op::Record(..) | Op::Pack(..) if !self.bare => self.construct(op, *pos)?,
+                Op::Field(dst, base, word) => {
+                    self.field(*base, *word);
+                    self.emit(0xb9400060); // ldr w0,[x3]
+                    self.save(0, dst.0);
+                }
+                Op::SetField(base, word, value) => {
+                    self.field(*base, *word);
+                    self.load(0, *value);
+                    self.emit(0xb9000060); // str w0,[x3]
+                }
+                Op::Length(dst, base) => {
+                    self.address(*base);
+                    self.emit(0xb9400060);
+                    self.save(0, dst.0);
+                }
+                Op::Index(dst, base, index) => {
+                    self.element(*base, *index, *pos);
+                    self.emit(0xb9400060);
+                    self.save(0, dst.0);
+                }
+                Op::Store(base, index, value) => {
+                    self.element(*base, *index, *pos);
+                    self.load(0, *value);
+                    self.emit(0xb9000060);
+                }
+                Op::Push(dst, base, value) => {
+                    self.push_element(*base, *value, *pos)?;
+                    self.save(0, dst.0);
+                }
+                Op::Pop(dst, base) => {
+                    self.pop_element(*base, *pos);
+                    self.save(0, dst.0);
+                }
+                Op::Omitted(dst) if !self.bare => self.save(31, dst.0),
+                // Linux aggregate offsets remain valid until process exit.
+                // Explicit defer operations are still rejected on this target.
+                Op::ConstrainArray(_) | Op::Temporary(_) | Op::Drop(_) | Op::Leave { .. }
+                    if !self.bare => {}
                 Op::Global(dst, index, name) => {
                     let offset = self.global(*index, Some(name), *pos)?;
                     self.emit(0xb9400260 | offset); // ldr w0,[x19,#8*i]
@@ -273,7 +378,11 @@ impl Code {
                 }
                 Op::Jump(to) => jumps.push((self.branch(false), *to)),
                 Op::CheckDepth => self.check_depth(*pos),
-                Op::Call(dst, callee, args) => {
+                Op::Call(_, callee, args) | Op::TailView(_, _, callee, args) => {
+                    let dst = match op {
+                        Op::Call(dst, ..) => *dst,
+                        _ => None,
+                    };
                     if dst.is_some() {
                         self.check_depth(*pos);
                     }

@@ -60,9 +60,9 @@ impl Walk {
     // A box is transparent to the traversal. Only the enclosing object,
     // array or record owns a continuation. A top-level leaf has no parent.
     fn variant(&mut self, c: &mut Code, boxed: &HashSet<Kind>) -> Result<(), String> {
-        c.emit(&[0x85, 0xff]); // undefined has no backing storage
+        c.emit(&[0x85, 0xff]); // null has no backing storage
         let defined = c.offset(&[0x0f, 0x85]);
-        self.literal(c, "undefined", 0)?;
+        self.literal(c, "null", 0)?;
         self.leaves.push(c.offset(&[0xe9]));
         c.here(defined)?;
         c.emit(&[0xf7, 0xdf, 0x8b, 0x47, 8]); // untag, read layout

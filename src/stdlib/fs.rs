@@ -1,7 +1,7 @@
 // Shared by the VM and generated Rust. Keep the public error strings in
 // sync with the standalone backend, which imports these same constants.
+use super::file_io;
 use std::ffi::OsString;
-use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::rc::Rc;
 use std::sync::OnceLock;
@@ -62,35 +62,6 @@ fn open_error(error: io::Error) -> &'static str {
     }
 }
 
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-unsafe extern "C" {
-    fn syscall(n: std::ffi::c_long, ...) -> std::ffi::c_long;
-}
-
-#[cfg(unix)]
-fn close_file(file: File) -> Result<(), &'static str> {
-    use std::os::fd::IntoRawFd;
-    // SAFETY: into_raw_fd transfers sole ownership to this call. File::drop
-    // discards errors and musl close() masks EINTR. Inspect the kernel result
-    // directly on Linux x86-64. Retrying could close a reused descriptor.
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-    let status = unsafe { syscall(3, file.into_raw_fd()) };
-    #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
-    let status = {
-        unsafe extern "C" {
-            fn close(fd: i32) -> i32;
-        }
-        unsafe { close(file.into_raw_fd()) }
-    };
-    if status == 0 { Ok(()) } else { Err(IO_ERROR) }
-}
-
-#[cfg(not(unix))]
-fn close_file(file: File) -> Result<(), &'static str> {
-    drop(file);
-    Ok(())
-}
-
 fn stream_error(error: io::Error) -> &'static str {
     match error.kind() {
         io::ErrorKind::WouldBlock => WOULD_BLOCK,
@@ -137,22 +108,13 @@ fn read_file(path: &str, limit: i32) -> ResultOf<String> {
         return Err(INVALID_LIMIT);
     }
     validate_path(path)?;
-    let mut options = OpenOptions::new();
-    options.read(true);
-    #[cfg(target_os = "linux")]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        // A FIFO without a writer must not block before the metadata check.
-        const O_NONBLOCK: i32 = 0o4000;
-        options.custom_flags(O_NONBLOCK);
-    }
-    let file = options.open(path).map_err(open_error)?;
-    let bytes = if retry(|| file.metadata()).is_ok_and(|m| m.is_file()) {
+    let file = file_io::open_read(path.as_ref()).map_err(open_error)?;
+    let bytes = if retry(|| file_io::regular(&file)).unwrap_or(false) {
         read_bytes(&file, limit).map_err(|_| IO_ERROR)
     } else {
         Err(IO_ERROR)
     };
-    close_file(file)?;
+    file_io::close(file).map_err(|_| IO_ERROR)?;
     decode(bytes?, limit)
 }
 
@@ -164,13 +126,7 @@ struct StandardInput;
 
 impl Read for StandardInput {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        unsafe extern "C" {
-            fn read(fd: i32, buf: *mut u8, count: usize) -> isize;
-        }
-        // SAFETY: buf is writable for the entire requested length. The
-        // process owns descriptor 0, so this wrapper must not close it.
-        let n = unsafe { read(0, buf.as_mut_ptr(), buf.len()) };
-        usize::try_from(n).map_err(|_| io::Error::last_os_error())
+        file_io::read(0, buf)
     }
 }
 
@@ -213,28 +169,8 @@ pub fn write_text_new(path: &str, text: &Rc<str>) -> Pair {
 // renameat2 wrapper. Never fall back to a check followed by ordinary rename.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn publish(parent: &str, name: &str, bytes: &[u8]) -> ResultOf<()> {
-    use std::ffi::{CString, c_char, c_long};
-    use std::os::fd::{AsRawFd, FromRawFd};
-    use std::os::unix::fs::OpenOptionsExt;
-
-    unsafe extern "C" {
-        fn openat(dir: i32, path: *const c_char, flags: i32, ...) -> i32;
-        fn unlinkat(dir: i32, path: *const c_char, flags: i32) -> i32;
-    }
-    const O_PATH: i32 = 0o10000000;
-    const O_DIRECTORY: i32 = 0o200000;
-    const O_EXCL_CREATE_WRONLY_CLOEXEC: i32 = 0o2000301;
-    const SYS_RENAMEAT2: c_long = 316;
-    const RENAME_NOREPLACE: u32 = 1;
-
-    // Resolve the directory once, including through parent symlinks. O_PATH
-    // allows creation with search and write permissions but no read permission.
-    let dir = OpenOptions::new()
-        .read(true)
-        .custom_flags(O_PATH | O_DIRECTORY)
-        .open(parent)
-        .map_err(open_error)?;
-    let fd = dir.as_raw_fd();
+    use std::ffi::CString;
+    let dir = file_io::directory(parent).map_err(open_error)?;
     let result = (|| {
         let dest = CString::new(name).map_err(|_| INVALID_PATH)?;
         for attempt in 0..64 {
@@ -243,45 +179,15 @@ fn publish(parent: &str, name: &str, bytes: &[u8]) -> ResultOf<()> {
                 continue;
             }
             let tmp = CString::new(tmp).unwrap();
-            let opened = retry(|| {
-                // SAFETY: dir is live, tmp is a valid C string and O_CREAT
-                // receives a mode_t. Only success transfers a new descriptor.
-                let raw =
-                    unsafe { openat(fd, tmp.as_ptr(), O_EXCL_CREATE_WRONLY_CLOEXEC, 0o600u32) };
-                if raw < 0 {
-                    Err(io::Error::last_os_error())
-                } else {
-                    // SAFETY: the new descriptor is exclusively owned here.
-                    Ok(unsafe { File::from_raw_fd(raw) })
-                }
-            });
-            let mut file = match opened {
+            let mut file = match retry(|| file_io::create(&dir, &tmp)) {
                 Ok(file) => file,
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
                 Err(e) => return Err(open_error(e)),
             };
             let written = file.write_all(bytes).map_err(|_| IO_ERROR);
-            let rename = || {
-                // SAFETY: both names remain valid relative to the pinned
-                // directory. Flags and syscall number are Linux x86-64 ABI.
-                let status = unsafe {
-                    syscall(
-                        SYS_RENAMEAT2,
-                        fd,
-                        tmp.as_ptr(),
-                        fd,
-                        dest.as_ptr(),
-                        RENAME_NOREPLACE,
-                    )
-                };
-                if status == 0 {
-                    Ok(())
-                } else {
-                    Err(io::Error::last_os_error())
-                }
-            };
-            let result = written.and(close_file(file)).and_then(|()| {
-                retry(rename).map_err(|e| {
+            let closed = file_io::close(file).map_err(|_| IO_ERROR);
+            let result = written.and(closed).and_then(|()| {
+                retry(|| file_io::rename_new(&dir, &tmp, &dest)).map_err(|e| {
                     if e.kind() == io::ErrorKind::AlreadyExists {
                         ALREADY_EXISTS
                     } else {
@@ -290,19 +196,13 @@ fn publish(parent: &str, name: &str, bytes: &[u8]) -> ResultOf<()> {
                 })
             });
             if result.is_err() {
-                // SAFETY: unlink only the name we successfully created.
-                // A cleanup failure must not obscure the primary failure.
-                while unsafe { unlinkat(fd, tmp.as_ptr(), 0) } != 0 {
-                    if io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
-                        break;
-                    }
-                }
+                let _ = retry(|| file_io::unlink(&dir, &tmp));
             }
             return result;
         }
         Err(IO_ERROR)
     })();
-    result.and(close_file(dir))
+    result.and(file_io::close(dir).map_err(|_| IO_ERROR))
 }
 
 #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
@@ -313,9 +213,6 @@ fn publish(_: &str, _: &str, _: &[u8]) -> ResultOf<()> {
 static STDERR_NEEDS_LF: AtomicBool = AtomicBool::new(false);
 
 fn write_stream(fd: i32, text: &Rc<str>) -> ResultOf<Rc<str>> {
-    unsafe extern "C" {
-        fn write(fd: i32, buf: *const u8, count: usize) -> isize;
-    }
     check_size(text)?;
     if fd == 1 {
         // Keep earlier print calls in order. Do not leave a failed user
@@ -324,13 +221,7 @@ fn write_stream(fd: i32, text: &Rc<str>) -> ResultOf<Rc<str>> {
     }
     let mut rest = text.as_bytes();
     while !rest.is_empty() {
-        let n = retry(|| {
-            // SAFETY: rest remains readable for this call. The stream is
-            // borrowed, and Rust's Unix startup already ignores SIGPIPE.
-            let n = unsafe { write(fd, rest.as_ptr(), rest.len()) };
-            usize::try_from(n).map_err(|_| io::Error::last_os_error())
-        })
-        .map_err(stream_error)?;
+        let n = retry(|| file_io::write(fd, rest)).map_err(stream_error)?;
         if n == 0 {
             return Err(IO_ERROR);
         }
@@ -391,4 +282,162 @@ pub fn set_exit_code(code: i32) -> ResultOf<i32> {
 
 pub fn exit_code() -> u8 {
     EXIT_CODE.load(Ordering::Relaxed)
+}
+
+// Platform tools shared by the VM and generated Rust. Each directory entry
+// is a single UTF-8 component. NUL cannot occur in a Linux file name.
+pub const INVALID_NAME: &str = "InvalidName";
+pub const NOT_EMPTY: &str = "NotEmpty";
+pub const INVALID_ARGUMENT: &str = "InvalidArgument";
+pub const SIGNALED: &str = "Signaled";
+pub const MAX_ARGS: usize = 128;
+pub const MAX_ARG_BYTES: usize = 65536;
+
+pub fn edit_dir(path: &Rc<str>, create: bool) -> Pair {
+    pair((|| {
+        validate_path(path)?;
+        let result = if create {
+            use std::os::unix::fs::DirBuilderExt;
+            std::fs::DirBuilder::new().mode(0o700).create(path.as_ref())
+        } else {
+            std::fs::remove_dir(path.as_ref())
+        };
+        result.map_err(|e| match e.kind() {
+            io::ErrorKind::AlreadyExists if create => ALREADY_EXISTS,
+            io::ErrorKind::DirectoryNotEmpty => NOT_EMPTY,
+            _ => open_error(e),
+        })?;
+        Ok(path.clone())
+    })())
+}
+
+pub fn read_dir(path: &str, limit: i32) -> Pair {
+    pair((|| {
+        if !(0..=MAX_LIMIT).contains(&limit) {
+            return Err(INVALID_LIMIT);
+        }
+        validate_path(path)?;
+        let mut bytes = Vec::new();
+        for entry in std::fs::read_dir(path).map_err(open_error)? {
+            let name = entry.map_err(|_| IO_ERROR)?.file_name();
+            let name = name.as_encoded_bytes();
+            if !bytes.is_empty() {
+                bytes.push(0);
+            }
+            if bytes.len() + name.len() > limit as usize {
+                return Err(TOO_LARGE);
+            }
+            bytes.extend_from_slice(name);
+        }
+        decode(bytes, limit)
+    })())
+}
+
+pub fn current_dir() -> Pair {
+    pair((|| {
+        let path = std::env::current_dir().map_err(open_error)?;
+        if path.as_os_str().len() > MAX_PATH_BYTES {
+            return Err(TOO_LARGE);
+        }
+        path.into_os_string()
+            .into_string()
+            .map_err(|_| INVALID_UTF8)
+    })())
+}
+
+pub fn get_env(name: &str) -> Pair {
+    pair((|| {
+        if name.is_empty() || name.len() > MAX_PATH_BYTES || name.contains(['=', '\0']) {
+            return Err(INVALID_NAME);
+        }
+        std::env::var_os(name)
+            .ok_or(NOT_FOUND)?
+            .into_string()
+            .map_err(|_| INVALID_UTF8)
+    })())
+}
+
+// The internal pair is two text handles. Reuse the byte-count projection
+// for the bounded (0..255) exit status. No padding bytes escape the binding.
+pub fn run_process(path: &str, args: &[Rc<str>]) -> Pair {
+    pair((|| {
+        validate_path(path)?;
+        if !path.contains('/') {
+            return Err(INVALID_PATH);
+        }
+        if args.len() > MAX_ARGS {
+            return Err(TOO_LARGE);
+        }
+        let mut size = 0;
+        for arg in args {
+            size += arg.len() + 1;
+            if size > MAX_ARG_BYTES {
+                return Err(TOO_LARGE);
+            }
+            if arg.contains('\0') {
+                return Err(INVALID_ARGUMENT);
+            }
+        }
+        io::stdout().flush().map_err(stream_error)?;
+        let code = spawn_wait(path, args)?;
+        Ok("\0".repeat(code as usize))
+    })())
+}
+
+#[cfg(target_os = "linux")]
+fn spawn_wait(path: &str, args: &[Rc<str>]) -> ResultOf<u8> {
+    use std::ffi::{CString, c_char, c_void};
+    use std::ptr::null;
+    unsafe extern "C" {
+        fn posix_spawn(
+            pid: *mut i32,
+            path: *const c_char,
+            actions: *const c_void,
+            attr: *const c_void,
+            argv: *const *const c_char,
+            envp: *const *const c_char,
+        ) -> i32;
+        fn waitpid(pid: i32, status: *mut i32, options: i32) -> i32;
+    }
+    // Call the named executable directly, without PATH search or a shell.
+    let strings: Vec<_> = std::iter::once(path)
+        .chain(args.iter().map(AsRef::as_ref))
+        .map(|s| CString::new(s).unwrap())
+        .collect();
+    let argv: Vec<_> = strings.iter().map(|s| s.as_ptr()).chain([null()]).collect();
+    let mut pid = 0;
+    // SAFETY: all strings remain live, argv and the empty environment are
+    // null-terminated. A successful call writes the new child PID.
+    let error = unsafe {
+        posix_spawn(
+            &mut pid,
+            argv[0],
+            null(),
+            null(),
+            argv.as_ptr(),
+            [null()].as_ptr(),
+        )
+    };
+    if error != 0 {
+        return Err(open_error(io::Error::from_raw_os_error(error)));
+    }
+    let mut status = 0;
+    retry(|| {
+        // SAFETY: wait only on the child just started, with writable status.
+        if unsafe { waitpid(pid, &mut status, 0) } == pid {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    })
+    .map_err(|_| IO_ERROR)?;
+    if status & 127 != 0 {
+        return Err(SIGNALED);
+    }
+    Ok((status >> 8) as u8)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn spawn_wait(_: &str, _: &[Rc<str>]) -> ResultOf<u8> {
+    Err("Unsupported")
 }

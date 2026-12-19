@@ -1,5 +1,7 @@
 # JX 语法说明与操作手册
 
+> **v0.4.0 新增**　安装包附带 [jx-lsp](#jx-lsp)。旧源码中的 `undefined` 请改为 `null`。判断动态对象的键是否存在请用 `JSON.has`。
+
 > **v0.3.0 新增**　同步文件操作、程序参数、标准流、文本与字节处理、无符号范围检查和基础数学。文件操作可返回错误类别，写入新文件时保留已有目标。
 >
 > 用 `const data, err = readText(path, limit)` 读取文本。先判断 `err == null` 再使用 `data`。详见[限长文本读取](#stdfs-限长文本读取)。
@@ -31,6 +33,8 @@
 | 命令 | 用途 |
 | --- | --- |
 | `jx` 或 `jx repl` | 启动使用 JX 语义的 REPL。 |
+| `jx-lsp --stdio` 或 `jx lsp --stdio` | 启动[编辑器语言服务](#jx-lsp)，通过标准输入输出通信。 |
+| `jx check 新版.proto [--against 旧版.proto]` | 检查 [Protobuf 定义](#protobuf开发版)，可同时核对新旧字段兼容性。 |
 | `jx run 文件.jx` | 执行 UTF-8 源文件；也可省略 `run`，如 `jx 文件.jx`。不接受 `.js`。 |
 | `jx run 文件.jx [--check-safety] -- 参数...` | 将分隔符后的原始参数交给程序。也支持 `jx 文件.jx -- 参数...`。独立程序直接接收参数。 |
 | `jx -e 'print(6 * 7)'` | 按 JX 语义执行一段命令行源码，输出 `42`。裸表达式不自动打印。 |
@@ -39,8 +43,10 @@
 | `jx build 文件.jx --backend=rust -o 输出路径` | 选择 Rust 参考后端，调用 `rustc` 生成静态 musl 程序。 |
 | `jx build 文件.jx --aot=strict -o 输出路径` | 兼容旧脚本。未指定 `--backend` 时选择 Rust。 |
 | `jx build 文件.jx --backend=jx --target=x86_64-linux -o 输出路径` | 显式选择默认目标 Linux x86-64。`--target=名称` 仅适用于 `--backend=jx`，只接受一次。 |
+| `jx build 文件.jx --link-static=文件 -o 输出路径` | 仅限 Linux x86-64 [C ABI 验证版](linux-c-abi.md#05-f1-静态和动态链接)自研后端，从一个目标文件或归档链接固定函数。 |
+| `jx build 文件.jx --link-shared=文件 -o 输出路径` | 同一验证版可指定一个可信共享库。运行时依赖构建时解析的绝对路径及系统加载器。与静态选项互斥。 |
 | `jx build 文件.jx --backend=jx --target=x86_64-windows -o 输出.exe` | 在 Linux x86-64 上交叉生成实验性 Windows x64 控制台程序。 |
-| `jx build 文件.jx --backend=jx --target=aarch64-linux -o 输出路径` | 在 Linux x86-64 上交叉生成实验性 Linux AArch64 静态 ELF，限下述标量子集。 |
+| `jx build 文件.jx --backend=jx --target=aarch64-linux -o 输出路径` | 在 Linux x86-64 上交叉生成实验性 Linux AArch64 静态 ELF，支持下述整数、数组和具名对象。 |
 | `jx build 文件.jx --backend=jx --target=aarch64-none-virt -o 固件.elf` | 从 Linux x86-64 生成带符号的 QEMU virt 裸机 ELF。使用下述工具提取复位镜像。 |
 | `jx run 文件.jx --jit [--jit-stats]` | 在准备模块时为可处理的函数生成本机代码，可将编译和实际调用次数写入标准错误。 |
 | `jx run 文件.jx --jit-hot=N [--jit-stats]` | 按函数定义计数，第 N 次合格调用时尝试生成并执行机器码。N 为正整数。 |
@@ -87,6 +93,35 @@ jx --diagnostic=json build main.jx --backend=jx -o ./app
 
 诊断不保存源码快照、环境变量、输入数据或调度顺序，不能保证并发错误必现。`-e` 不回显整段源码用于复现。分享前检查文件路径、标识符和命令参数。JSON 模式下 JIT 失败时不另打印统计行。
 
+### 两个交叉目标共用的数组和对象（开发版）
+
+在 Linux x86-64 上使用[采样示例](../examples/cross_target.jx)构建两个程序。运行时分别使用 Linux AArch64 环境和 Windows x64 环境。
+
+```sh
+jx build examples/cross_target.jx --backend=jx --target=aarch64-linux -o samples.arm64
+jx build examples/cross_target.jx --backend=jx --target=x86_64-windows -o samples.exe
+```
+
+示例保留数组引用，通过结构体追加数据，再从原引用读取。两种产物的输出相同。
+
+```text
+784 false 41 4 5 39
+39 40 true false 8
+4 2 -5 9 9 true true
+true true
+```
+
+| 能力 | 适用范围 |
+| --- | --- |
+| 数组 | 一维 `i32` 和 `bool` 定长、动态数组。支持索引、写入、长度、跨函数传递和返回。动态数组支持 `push` 与 `pop`，扩容保留别名 |
+| 对象 | `struct` 和类可保存上述数组、整数和布尔值。支持字段更新、身份比较、方法和调用布局一致的接口分派。具名对象引用只能在构造时写入字段 |
+| 标准库 | `std.math` 的整数 `min`、`max`、`abs`、`clamp`、`isEven`、`isOdd`，以及 `std.os.processId()` |
+| 限制 | 不支持动态对象字面量、嵌套数组、浮点数组、需要分批暂存的大型表达式数组。请打印字段和元素，直接打印容器会在构建时失败 |
+
+使用数组或具名对象的程序共用 8 MiB 数据区。每次新建对象、数组和扩容都计入用量，旧空间在进程结束时统一回收。循环中请尽量复用已有数组。
+
+容量不足时，程序报告 `aggregate storage exhausted`、源码行列并以状态 1 退出。详见[目标布局和验证](target-platforms.md#05-t1-数组对象和进程编号)。
+
 ### 交叉生成 Windows x64 PE（实验）
 
 在 Linux x86-64 上从仓库根目录构建示例。只有离线手册时，可自行保存 `print("JX", 6 * 7)` 为 `answer.jx` 并替换命令中的源码路径。
@@ -99,7 +134,7 @@ jx build examples/answer.jx --backend=jx --target=x86_64-windows -o answer.exe
 
 - 支持 `i32`、`bool`、`f64`、字符串字面量及其长度、分支、循环、模块变量、直接调用、尾调用、`print` 和标量清理。运行时算术错误保留源码位置，退出码为 1。
 - 标准输出与错误输出按 UTF-8 写入，换行用 LF。重定向可保留原始字节，终端显示取决于当前代码页。
-- 需要堆分配、数组、对象、并发或未适配的标准库服务时，编译会报错并保留已有输出文件。
+- 支持上表中的数组和对象。需要通用堆、并发或未适配的标准库服务时，编译会报错并保留已有输出文件。
 
 ### 交叉生成 Linux AArch64 ELF（实验）
 
@@ -118,8 +153,8 @@ qemu-aarch64 ./sum.arm64
 构建不需要交叉工具链或 QEMU。第二条命令使用 QEMU 用户态执行器，预期输出 `42`。产物依赖 Linux 系统调用。JSON 复现命令里的 `./jx-repro` 也需在目标环境执行。
 
 - 支持 `i32`、`bool`、整数算术和位运算、比较、分支、循环、标量模块变量、函数调用、尾调用与 `print`。整数溢出、取余零和移位越界保留源码位置。
-- 内部调用最多传 8 个字，缺省参数掩码也占用字。单帧上限 2048 字节，包含返回地址、局部变量、中间值和对齐。模块区共 512 个标量单元。
-- 目前不支持浮点、字符串、数组、对象、延迟清理或并发。构建遇到不支持的操作会报错，已有输出保持不变。后续章节中的本机 ELF 功能和容量均指 x86-64。
+- 内部调用最多传 8 个字，数组或对象引用各占一个字，缺省参数掩码也占用字。单帧上限 2048 字节，包含返回地址、局部变量、中间值和对齐。模块区共 512 个单元。
+- 支持上表中的数组和对象。目前不支持浮点、字符串、延迟清理或并发。构建遇到不支持的操作会报错，已有输出保持不变。后续章节中的本机 ELF 功能和容量均指 x86-64。
 
 ### QEMU virt 裸机启动（实验）
 
@@ -140,7 +175,25 @@ qemu-system-aarch64 -machine virt,secure=off,virtualization=off -cpu cortex-a53 
 python3 -B tools/virt_probe.py --jx "$(command -v jx)" --out virt-report.json
 ```
 
-此目标复用 AArch64 标量运算，支持 `print`、`defer print` 与 `errdefer print`。不支持通用堆、线程、文件、时钟服务、任意延迟函数或非尾递归。栈预算 64 KiB，Flash 预算 1 MiB。编译时可用 JSON 诊断，运行时的首个错误记录在固定 RAM 结果区。镜像只验收了上述 QEMU 配置。
+开发版可将第一行的源码换成 [`examples/virt_math.jx`](../examples/virt_math.jx)。样例将串口字节与初值 40 比较，输出较小值、较大值和差值的奇偶性。返回值是差的绝对值，限制在 0 到 40，写入 RAM 结果区。
+
+| 原始字节 | 串口输出（随后为 `.`） | 返回值 |
+| --- | --- | --- |
+| `0x01` | `1 40 false true` | 39 |
+| `0x28` | `40 40 true false` | 0 |
+| `0xff` | `40 255 false true` | 40 |
+
+裸机支持 `std.math` 的 `i32` 函数 `min`、`max`、`abs`、`clamp`、`isEven`、`isOdd`，以及 `print`、`defer print` 和 `errdefer print`。运行时首个错误的位置保存在结果区。
+
+此配置没有通用堆、线程、文件、标准流、进程或时钟服务。串口由固件直接驱动。编译器拒绝任意延迟函数和非尾递归，可输出 JSON 诊断。栈为 64 KiB，Flash 为 1 MiB，模块单元共 512 个。
+
+[资源边界与复位测试](target-platforms.md#05-t2-裸机整数数学与资源上限)覆盖上述 QEMU 配置。实体板仍待验证。
+
+运行以下命令可将数学样例的 3 个采样字节扩展为全部 256 种输入。工具先按整数公式核对 VM，再与固件逐项比较。加上其余 7 个固件，共启动 274 次。
+
+```sh
+python3 -B tools/virt_probe.py --jx "$(command -v jx)" --all-inputs --out virt-all.json
+```
 
 ### 标量 JIT 和本机 ELF
 
@@ -229,7 +282,7 @@ JIT 将数组长度和预留元素计入 1024 字节帧预算。动态 `f64[]` �
 - 文本常量驻留在只读池中。动态文本按引用计数管理，单页记录释放后可复用，多页记录直接归还系统。分配失败会在原位置报错并执行清理。
 - 独立 ELF 的定长与动态数组支持整数、浮点数、布尔、文本、记录及嵌套布局。每次求值分配独立存储，传参、返回和尾调用保留别名；重新绑定不会改变旧数组。动态数组支持 `push`、`pop`，扩容不改变身份。
 - 数组、文本和整数区间支持 `for value, index in source` 和单变量形式。区间端点各求值一次，修改循环变量不改变游标。初始长度限定数组遍历上限，元素逐次读取。支持部分标量、字段、整数数组元素及区间借用，检查身份、重叠和边界。
-- 支持跨模块全局绑定、`struct`、类、继承、部分接口及组件转发。构造参数按源码顺序求值，字段按声明布局存放。方法和 `compareTo` 可按实际布局分派；无返回值的方法只能作为语句调用。对象相等仍比较身份。
+- 支持跨模块全局绑定、`struct`、类、继承、部分接口及组件转发。构造参数按源码顺序求值，字段按声明布局存放。方法和 `compareTo` 可按实际布局分派。无返回值的方法在 Linux x86-64 上返回 `null`。对象相等仍比较身份。
 - `std.compare` 的 `deepEqual` 按内容比较受支持的数组和记录。每次最多检查 65,536 对值，含容器比较的程序额外预留 3.25 MiB 虚拟内存。
 - 记录和数组按引用计数管理。写入引用前检查是否成环，失败不提交写入。检查和回收用对象自身的临时链接，不随对象图深度递归消耗系统栈。
 - `std.math` 支持整数 `min`、`max`、`isEven`、`isOdd`；支持 `std.ascii` 全部五个函数。多参数 `print` 可含整数、布尔、文本、相应的一维数组和二维整数数组。
@@ -262,7 +315,36 @@ fn consumer() { print(2); awaitTask(0); print(4); return 0 }
 | `awaitTask(i)` | 等待第 `i` 个入口完成清理，再排队恢复并返回 `true`。已完成的目标仍让出一次。越界、自等或闭环报错。 |
 | `cancelTasks()` | 以错误停止整组，不再恢复挂起任务。未完成的任务按入口逆序清理，各自按登记逆序执行，保留首错。 |
 
-同名用户函数优先。这三个入口只在协程执行中有效，不在模块初始化和清理回调中挂起。入口返回值丢弃。此模式禁止导入和借用语法，协程内不能进入 `parallel`。不提供多线程迁移、异步 I/O 或计时抢占；不能与 `--jit` 或 `--jit-hot=N` 同时使用。
+同名用户函数优先。协程操作只能在任务执行中挂起。模块初始化和清理回调不能挂起。入口返回值丢弃。开发版允许导入 [`std.net`](network.md)，其他导入和借用语法仍受限。
+
+协程内不能进入 `parallel`。不提供多线程迁移或计时抢占，不能与 `--jit` 或 `--jit-hot=N` 同时使用。
+
+#### 定时等待与非阻塞字节流（开发版）
+
+用 [字节样例](../examples/async_bytes.jx) 在 Linux x86-64 上运行两个任务。读者让出执行权后，计算任务先打印 42。读者写回原始字节、打印数值并完成清理，最后计算任务从 `awaitTask(0)` 恢复。
+
+```sh
+printf A | jx run examples/async_bytes.jx --coroutines reader compute
+# 42
+# A
+# 65
+# reader done
+# joined
+```
+
+| 调用 | 返回值 |
+| --- | --- |
+| `sleepMs(ms)` | 到期后排队恢复，返回 `true`。传 0 也会让出一次。 |
+| `awaitStdinByte(ms)` | 读取一个原始字节，返回 0 至 255。流结束返回 `-1`，超时返回 `-2`。 |
+| `awaitStdoutByte(byte, ms)` | 写出一个字节，成功返回 `true`，超时返回 `false`。不自动添加换行。 |
+
+时长为非负 `i32` 毫秒，写入值为 0 至 255 的 `i32`。I/O 传 0 时立即尝试一次。正时限按单调时钟计算，调度器检查时若已到期就返回超时。超时不取消其他任务。
+
+同一方向按登记顺序处理，结果进入就绪队尾。取消整组时不再恢复任务，已经读写的字节不会回滚。流错误会报告调用位置并触发清理。普通 `print` 仍是同步输出，写端可能阻塞时请使用 `awaitStdoutByte`。
+
+字节流支持 Linux x86-64 的管道、流式套接字、终端和 `/dev/null`。管道与终端需能通过 `/proc/self/fd` 重新打开。终端保留原行规程。普通磁盘文件不支持异步等待。这些调用不适用于 `--isolated`、JIT 或 AOT。
+
+详见[事件循环与验收](host-services.md#06-b1-协程事件循环)。
 
 ### 隔离 VM 工作线程（实验）
 
@@ -437,6 +519,61 @@ jx fmt main.jx --fix --migrate --interactive --write
 
 `for (;;)`、空循环体和可能改变跨行解析的分号会保留。不会把 `return` 与下一行强行拼接。解析失败、确认期间原文改变、不能保留访问权限或替换失败时不覆盖原文件。写回依赖 Linux `/proc/self/fd`，仅支持单硬链接、可写、无特殊权限位的普通文件；拒绝符号链接、所有者或属组会改变的替换，以及检测到 ACL 或扩展属性的文件。使用同目录临时文件和原子重命名；请勿与其他写入者同时编辑同一文件。
 
+### 用 JX 格式化文件（开发版）
+
+在仓库根目录运行 `jx run compiler/fmt.jx -- input.jx` 预览完整源码。用 `--check` 检查，`--out new.jx` 另存，`--write` 写回。详见 [JX 格式化工具](jx-formatter.md)。
+
+### jx-lsp
+
+新版安装脚本在 `jx` 旁安装相对链接 `jx-lsp`。手动解压时请保留这两个文件的相对位置。运行 `jx-lsp --version` 可以检查版本。
+
+从不带语言服务的旧版本升级后，可再运行一次新版 `jx update` 补装链接。`--check` 不写文件。遇到已有同名程序会保留它，此时可用 `jx lsp --stdio`。
+
+在编辑器中关联扩展名 `.jx`、语言 ID `jx` 和命令数组 `["jx-lsp", "--stdio"]`。服务由编辑器按需启动。安装脚本不改编辑器设置。
+
+| 编辑时 | 服务返回 |
+| --- | --- |
+| 输入代码 | 候选包含关键字、原始类型、顶层声明、导入名、常见函数参数和块内局部变量。编辑器根据输入筛选。 |
+| 输入 `JSON.` | 提示 `parse`、`has`、`stringify`。 |
+| 输入 `user.` | 根据对象字面量、类构造、类型标注或简单别名提示字段和方法。动态计算的属性、复杂泛型和继承链可能无法推断。 |
+| 悬停 | 查看声明和紧邻其上方的 `//` 或 `///` 注释。 |
+| 跳转定义、查找引用 | 区分同名变量和导入别名。查找范围为已打开文件及其已解析的本地 JX 依赖。 |
+| 重命名 | 返回编辑清单，由客户端应用。支持普通变量、参数、函数、类型、显式导入别名。保留对象简写的原键名。 |
+| 编辑 `import { } from "std.math"` | 在花括号内请求补全，列出该标准模块的导出名。 |
+| 查看源码 | 用语义标记区分关键字、类型、函数、变量、属性、字符串、数字、注释和运算符。颜色由编辑器主题决定。 |
+| 打开文档大纲 | 列出本文件顶层的函数、类型、变量和常量。 |
+| 修改文件 | 对本地 `.jx` 缓冲区使用 `jx check` 的检查流程。优先读取已打开的导入文件，报告首个错误，不执行程序。无本地路径时只检查语法。 |
+| 格式化文档 | 以 `jx fmt` 默认规则计算编辑，校验通过后交由编辑器应用。服务不写回源码。 |
+
+重命名导出名称会修改范围内的导入处，保留显式别名。重命名别名只影响本地。服务会拒绝非法名称和已检测到的冲突。
+重命名前请打开其他依赖此模块的文件，并检查预览。服务不会扫描整个目录。属性、方法和复杂解构不支持可靠的重命名。
+
+目前使用全文同步和 UTF-16 位置。单条输入消息上限为 16 MiB。补全和高亮基于词法单元及其上下文，尚无项目级类型推断。
+
+以下配置适用于 [Neovim 0.11 的内置 LSP 客户端](https://neovim.io/doc/user/lsp/)。将它加入 `init.lua`，重新打开 `.jx` 文件。输入字母或点号可触发补全，也可按 `Ctrl-Space` 手动请求。
+
+```lua
+vim.filetype.add({ extension = { jx = "jx" } })
+vim.lsp.config("jx", {
+  cmd = { "jx-lsp", "--stdio" },
+  filetypes = { "jx" },
+  on_attach = function(client, buf)
+    local triggers = { "." }
+    for ch in ("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_"):gmatch(".") do
+      table.insert(triggers, ch)
+    end
+    client.server_capabilities.completionProvider.triggerCharacters = triggers
+    vim.lsp.completion.enable(true, client.id, buf, { autotrigger = true })
+    vim.keymap.set("i", "<C-Space>", vim.lsp.completion.get, { buffer = buf })
+    vim.keymap.set("n", "K", vim.lsp.buf.hover, { buffer = buf })
+    vim.keymap.set("n", "gd", vim.lsp.buf.definition, { buffer = buf })
+    vim.keymap.set("n", "grr", vim.lsp.buf.references, { buffer = buf })
+    vim.keymap.set("n", "grn", vim.lsp.buf.rename, { buffer = buf })
+  end,
+})
+vim.lsp.enable("jx")
+```
+
 ### Bash 自动补全
 
 在当前 Bash 会话中运行 `source <(jx completions bash)`，然后按 `Tab` 补全子命令、选项和 `.jx` 文件路径。安装脚本会尝试将补全文件写到 `${XDG_DATA_HOME:-$HOME/.local/share}/bash-completion/completions/jx`；已启用 `bash-completion` 的 Bash 可按需加载该文件。
@@ -482,7 +619,7 @@ jx fmt main.jx --fix --migrate --interactive --write
 
 ### 数值与溢出
 
-**从 v0.1.3 迁移**：源文件和导入模块统一用 `.jx`，请同时修改路径和导入语句。原 `.js` 代码不能只改后缀就假设行为不变。文件、REPL 和 `-e` 遵守同一套规则：
+**从 v0.1.3 迁移**：JX 源文件和代码模块统一用 `.jx`，请同时修改路径和导入语句。原 `.js` 代码不能只改后缀就假设行为不变。文件、REPL 和 `-e` 遵守同一套规则：
 
 - `i32` 范围内的裸十进制整数字面量默认为 `i32`。超出该范围时自动使用 `i64`，超出 `i64` 范围则在编译期拒绝。
 - 在直接初始化 `i64` 变量、形参、返回值、字段或数组元素时，小整数字面量也按 `i64` 处理。替换数组行、写入字段或调用 `push` 时先求值，再转换结果。
@@ -562,11 +699,13 @@ let 名单: string[] = [];
 | `[T; N]` | 元素类型为 `T`、恰有 `N` 个元素的定长数组，`N` 为非负整数字面量。 |
 | `T[]` | 元素类型为 `T` 的动态数组，可增减长度。可以嵌套，例如 `[i32; 2][]` 是由定长数组组成的动态数组。 |
 
-VM 中省略标注的绑定、参数或返回类型是动态的。`undefined` 可在 VM 和独立 ELF 中使用。它不能写在类型标注里，Rust 严格 AOT 也不支持它。当前版本对语句、表达式（含后缀链）和类型的嵌套设有 64 层保护。
+VM 中省略标注的绑定、参数或返回类型是动态的。v0.4.0 已移除 `undefined` 表达式，旧源码请改用 `null`。判断键是否存在请用 [JSON.has](#json开发版)。
+
+`null` 可在 VM 和独立 ELF 中使用。它不能写在类型标注里，Rust 严格 AOT 也不支持它。当前版本对语句、表达式（含后缀链）和类型的嵌套设有 64 层保护。
 
 ### 数组写入的位宽与条件表达式的目标类型
 
-下列规则适用于 v0.3.0。
+下列规则自 v0.3.0 起适用。
 
 - `const a=[i64(1)]` 只指定了初值的位宽。再写 `a[0]=-1`，VM 存入 `i32`，所以 `a[0]>>>1` 得到 `2147483647`。两种严格 AOT 都拒绝这次写入。
 - 需要 64 位结果时，可声明 `a: [i64; 1]` 或写 `a[0]=i64(-1)`。严格 AOT 也会检查整行替换。无法证明别名仍受原类型约束时，请显式标注类型。
@@ -668,11 +807,11 @@ print(work(free, 3), free) // 1 [5, 7]
 
 ### 函数声明
 
-函数只能在顶层声明，写作 `function 名称(参数: 类型, ...): 返回类型 { … }`（VM 可省略类型，也可用 `fn` 代替 `function`）。支持多条语句、局部变量、提前返回和递归。调用时必须提供所有必选参数，不能多传。同一模块的函数可以前向调用；函数访问的顶层变量必须已执行完初始化。`return` 只能用于函数内，返回表达式必须从同一行开始。未标注返回类型时，`return;` 或自然结束会返回 `undefined`；标注后所有路径都必须返回值，静态检查把 `while` 和 `for` 视为可能执行零次；`do…while` 的循环体至少执行一次。
+函数只能在顶层声明，写作 `function 名称(参数: 类型, ...): 返回类型 { … }`（VM 可省略类型，也可用 `fn` 代替 `function`）。支持多条语句、局部变量、提前返回和递归。调用时必须提供所有必选参数，不能多传。同一模块的函数可以前向调用；函数访问的顶层变量必须已执行完初始化。`return` 只能用于函数内，返回表达式必须从同一行开始。未标注返回类型时，`return;` 或自然结束会返回 `null`；标注后所有路径都必须返回值，静态检查把 `while` 和 `for` 视为可能执行零次；`do…while` 的循环体至少执行一次。
 
 ### 参数默认值与命名调用
 
-必选参数写在前面，末尾的参数可用 `= 表达式` 指定默认值。先求值实参，再从左到右计算省略的参数。默认表达式可以读取前面的参数和定义模块中的名字，不能提前读取自己或后面的参数。每次调用重新计算用到的默认值；传入 `0`、`false`、空串或显式 `undefined` 都不代表省略，仍需通过类型检查。
+必选参数写在前面，末尾的参数可用 `= 表达式` 指定默认值。先求值实参，再从左到右计算省略的参数。默认表达式可以读取前面的参数和定义模块中的名字，不能提前读取自己或后面的参数。每次调用重新计算用到的默认值；传入 `0`、`false`、空串或显式 `null` 都不代表省略，仍需通过类型检查。
 
 ```typescript
 fn area(width: i32, height: i32 = width): i32 => width * height
@@ -705,7 +844,7 @@ print(sum(100)) // 5050
 
 - 同一份源码可在 VM 运行，也可用 `jx build` 严格编译。VM 不用第一次调用锁定类型；严格 AOT 为可确定的参数类型组合生成独立实现，相同组合可复用。显式写出的参数和返回类型仍有效，可只标注需要限制的部分。
 - 命名参数按名字匹配后参与推断。未标注的可选参数若省略，从默认表达式推断；若显式提供，从实参推断，不执行默认表达式。推断不改写 `.jx`，不把推断类型当成新的赋值转换规则。
-- 每个实现都必须在所有路径返回同一静态类型。递归可从基础分支推断；纯循环依赖、没有任何调用的未标注参数、缺少元素类型的空数组等可能需要补充标注。例如 `fn first(xs: i32[]) => xs[0]`。
+- Rust 严格 AOT 要求每个实现都在所有路径返回同一静态类型。Linux x86-64 独立 ELF 允许未标注的函数只在部分路径返回值，其余路径返回 `null`。递归可从基础分支推断；纯循环依赖、没有任何调用的未标注参数、缺少元素类型的空数组等可能需要补充标注。例如 `fn first(xs: i32[]) => xs[0]`。
 - 编译器限制推断工作量，当前每个函数最多生成 64 个按参数推断的实现，整个模块图最多 4096 个。目标后端不支持的类型不会因为省略标注而变成 `i32`。
 
 `return f(x);` 中 `f` 的调用处于尾位置；`return 1 + f(x);` 则不是。VM 在尾位置、当前没有待执行的清理且调用方与被调用方的返回类型相同时复用调用帧（两个都未标注也算匹配）。这也适用于在返回位置的三元表达式中直接调用函数的分支。普通调用有 1024 层深度限制。下面的相互尾递归可运行一百万步。严格 AOT 将返回类型相同、目标可确定的直接或相互尾递归编译成循环，包括函数与实例方法之间的跨模块尾调用；有待执行清理的返回路径必须先等被调用方返回，不能复用帧。非尾递归仍使用原生栈。含清理的严格 AOT 程序会检查普通调用的 1024 层上限，但这不保证原生栈永不耗尽。
@@ -771,7 +910,7 @@ print(user.name, user.age, user.active, alias == user) // 张三 19 false true
 
 ### 泛型类（开发版）
 
-在同一文件中，先声明类和一个类型参数，再调用构造入口。以下示例需要从开发版源码构建的 `jx`。已发布的 v0.3.0 尚不支持这项语法。
+在同一文件中，先声明类和一个类型参数，再调用构造入口。以下示例需要 v0.4.0 或更新版本。
 
 ```jx
 class Stack<T>(items: T[]) {
@@ -833,7 +972,7 @@ print(Counter(1).add(n: 2).get())     // 3
 - 类体的左花括号与类名或构造参数列表的右括号写在同一行。换行后的独立块仍是普通语句块。在 REPL 中输入 `class Counter(value = 0) {` 后可分行输入方法。
 - `this` 隐式指向当前实例，不能在方法内声明或重新赋值。无歧义时可直接访问字段或调用同类方法，包括后面声明的方法。参数和局部变量优先；如 `set(value)` 中的 `value` 是参数，`this.value` 才是字段。没有 `self` 别名。方法必须调用，不能当作字段读取或写入；字段不能当作函数调用。
 - 先求值接收者一次，再按源码顺序计算显式实参。方法支持默认值、命名参数和单层参数解构；数组与字符串的内置方法仍只接受位置参数。通过导入别名调用时，方法仍使用定义模块的全局变量。
-- `return this` 返回原实例，不创建副本。无返回值的方法在 VM 中返回 `undefined`，严格 AOT 仅支持把这类方法作为独立语句调用，不能把结果用作值。严格 AOT 仍要求显式标注字段，方法的参数与返回类型可以按调用点推断。
+- `return this` 返回原实例，不创建副本。无返回值的方法在 VM 和 Linux x86-64 独立 ELF 中返回 `null`。Rust 严格 AOT 仅支持把这类方法作为独立语句调用，不能把结果用作值。严格 AOT 仍要求显式标注字段，方法的参数与返回类型可以按调用点推断。
 
 ### 类的二元算术运算符
 
@@ -1012,7 +1151,7 @@ print(a.x.length, a.x[1]) // 2 文
 
 例如 `const o = { xs: [i64(1)] }` 只推断了存储类型。在独立 ELF 中，`o.xs[0] = -1` 会在运行时报错。可写入 `i64(-1)`，或先声明 `const xs: [i64; 1] = [1]` 再用 `{ xs }`。显式约束对所有别名生效。
 
-- 支持 `{ k: v, ... }`（标识符键）创建动态对象，允许嵌套对象与数组、读取不存在的属性返回 `undefined`、动态新增或修改属性及复合赋值。同一个 `.jx` 文件中可以同时使用动态对象和 `struct`。
+- 支持 `{ k: v, ... }`（标识符键）创建动态对象，允许嵌套对象与数组、读取不存在的属性返回 `null`、动态新增或修改属性及复合赋值。同一个 `.jx` 文件中可以同时使用动态对象和 `struct`。
 
 用带默认参数的普通函数构造对象，无需 `class` 或 `new`：
 
@@ -1038,7 +1177,7 @@ print(a, b); // 3 4
 ```
 
 - 右侧表达式只执行一次，先读出所需值再按顺序写入。解构得到的是当时的值，不是实时绑定；若该值本身是容器，仍共享引用。写入仍受 `const`、只读导入和类型检查约束。
-- 数组越界会报错；动态对象缺失属性返回 `undefined`，结构体缺失字段报错。相同模式也可用于 `for in` 元素和函数必选位置参数。
+- 数组越界会报错；动态对象缺失属性返回 `null`，结构体缺失字段报错。相同模式也可用于 `for in` 元素和函数必选位置参数。
 - 函数参数的类型写在整个模式之后。调用时按位置传入一个完整值，不能把内部绑定名当成命名参数。显式实参求值并通过参数检查后，按顺序解构，再计算后续省略的默认值。解构出的名字可用于这些默认表达式。VM 可省略模式类型，严格 AOT 也能从实参推断数组或具名类型。
 
 ```typescript
@@ -1080,7 +1219,7 @@ print(p.x + p.y, created, p == alias); // 42 1 true
 
 - `import` 和 `export` 只能写在顶层。`import` 在换行或文件末尾可省略分号；同一行还有语句时须用分号隔开。可以导出 `function`、`fn`、`const`、`let`、`struct`、`class` 和 `interface`。`import { User as Member } from "./user"` 同时导入类型与构造入口，可写 `const u: Member = Member("张三")`。别名不改变类型身份；分别声明的类或结构体即使同名也不是同一类型。
 - 可写 `import { Point as P, point as make, created as count } from "./geometry";`。`as` 只改变本地名字，类型身份不变，导入仍然只读且实时。不同导入不能占用同一个本地名字。
-- 本地文件路径须以 `./` 或 `../` 开头，相对于导入文件的实际目录解析；`-e` 和 REPL 以启动目录为基准。省略扩展名时只补全 `.jx`，不允许其他扩展名、裸包名或循环导入。路径解析不是沙箱，`../` 和符号链接可以指向项目外部。
+- 本地文件路径须以 `./` 或 `../` 开头，相对于导入文件的实际目录解析；`-e` 和 REPL 以启动目录为基准。省略扩展名时只补全 `.jx`。开发版也可显式导入 `.proto`。不允许其他扩展名、裸包名或循环导入。路径解析不是沙箱，`../` 和符号链接可以指向项目外部。
 - 依赖先于导入方初始化，按规范化路径去重。多个模块导入同一个文件只初始化一次。REPL 缓存成功加载的模块，改动已加载的文件后需重启会话。
 
 ### 内置标准模块
@@ -1095,9 +1234,11 @@ print(toUpper("Jx-42"), toLower("Jx-42"))          // JX-42 jx-42
 print(codeAt("JX", 0), fromCode(88))                // 74 X
 ```
 
-JX 内置数学与文本模块 `std.math`、`std.ascii`、`std.string`、`std.bytes` 以及 `std.compare`、`std.resource` 和 `std.task`。
+JX 内置数学与文本模块 `std.math`、`std.ascii`、`std.string`、`std.bytes` 以及 `std.time`、`std.random`、`std.compare`、`std.resource` 和 `std.task`。
 
-还内置 `std.fs`、`std.path`、`std.io` 和 `std.process`。所有标准模块都无须安装包或另附源文件。
+还内置 `std.fs`、`std.path`、`std.io`、`std.process` 和 `std.os`。所有标准模块都无须安装包或另附源文件。
+
+开发版的 [`std.net`](network.md) 提供 TCP、UDP、地址解析与明文 HTTP/1.1、WebSocket 客户端。在 Linux x86-64 上用 VM 运行。TCP 和 UDP 的等待操作可以挂起当前协程。
 
 支持 `import { min as smaller } from "std.math"`，导入名只读。`./std.math.jx` 等本地文件需要显式路径。未知的 `std.*` 模块直接报错，不搜索文件系统。
 
@@ -1141,6 +1282,18 @@ print(isNaN(sqrt(-1)))                            // true
 
 四种取整操作都保留非有限值。结果为零时保留输入的符号。若要得到整数类型，请对结果再调用 `i32` 或 `i64` 做范围检查。
 
+三角、指数与对数函数也接收 `f64` 或 `i32`，返回 `f64`。除 `atan2(y, x)` 外，每个函数接收一个参数。角度一律用弧度。
+
+| 函数 | 用法 |
+| --- | --- |
+| `sin`、`cos`、`tan` | 计算正弦、余弦和正切。无穷输入返回 NaN。 |
+| `asin`、`acos`、`atan`、`atan2` | 前两项仅接受闭区间 [−1, 1] 内的数值，越界返回 NaN。`atan2` 先传纵坐标，再传横坐标。 |
+| `exp`、`exp2`、`expm1` | 分别计算 eˣ、2ˣ、eˣ − 1。最后一项适合接近零的变化量。 |
+| `log`、`ln`、`log2`、`log10` | 前两项同为自然对数，后两项的底分别为 2 和 10。两种零返回负无穷，负数返回 NaN。 |
+| `log1p` | 计算 ln(1 + x)。在 −1 处返回负无穷，更小的输入返回 NaN。 |
+
+运行 [`examples/elementary.jx`](../examples/elementary.jx) 查看用法。详见[边界行为和误差实测](elementary.md)。
+
 | 执行方式 | 本批支持范围 |
 | --- | --- |
 | Linux x86-64 VM 和默认 ELF | 支持上表全部函数，可使用 `f64` 字面量和函数签名。 |
@@ -1150,18 +1303,110 @@ print(isNaN(sqrt(-1)))                            // true
 
 默认 ELF 在调用 `abs`、`clamp` 时按动态对象属性的当前数值类型选择运算。延迟调用需在登记时确定宽度。若宽度仅在运行时可知，请写成 `defer abs(i64(obj.x))` 等显式转换。
 
+### `std.tui` 终端布局与绘图（开发版）
+
+用字符串组合面板和图表，先在普通输出中检查布局。下例生成两个并排的面板和一个进度条。
+
+```jx
+import { chart, menu, beside, panel, gauge } from "std.tui"
+
+const modes = menu(["Trend", "Mesh"], 0, 9)
+const plot = chart([1, 4, 3, 6, 2], "line", 18, 4)
+print(beside(panel("View", modes, 11, 6, true), panel("Signal", plot, 20, 6, false), 1))
+print(gauge(0.6, 32))
+```
+
+```text
++ View ===+ + Signal ----------+
+|> Trend  | |             *    |
+|  Mesh   | |    ***    ** **  |
+|         | |  **   ****     **|
+|         | |**                |
++=========+ +------------------+
+[###############----------]  60%
+```
+
+运行 [`jx run examples/tui.jx`](../examples/tui.jx) 体验键鼠控制、窗口缩放和三维旋转。接口和串口接入条件见[终端界面指南](tui.md)。
+
+### 离线寄存器采集（开发版）
+
+在 VM 中模拟站号 17 的设备，从地址 107 读取三个保持寄存器。下面的请求和响应都在内存中传递。
+
+```jx
+import { registerBank, exchange } from "std.device"
+import { readHoldingRequest, decodeHoldingResponse } from "std.modbus"
+import { logLine } from "std.log"
+
+const device = registerBank(17, 107, [555, 0, 100])
+const request = readHoldingRequest(42, 17, 107, 3)
+const values = decodeHoldingResponse(request, exchange(device, request))
+print(values)
+print(logLine("info", "registers.read", 17, values.length))
+```
+
+```text
+[555, 0, 100]
+{"level":"info","event":"registers.read","unit":17,"count":3}
+```
+
+要保存并复核这批读数，可使用 `std.db`、`std.compress` 与 `std.crypto`。这三个模块按调用启动系统 Python，详见[快照格式和资源限制](industrial.md)。
+
+### `std.numeric` 数值数组（开发版）
+
+在 VM 中使用一维数组传递有限的 `f64` 和 `i32`。矩阵按行排列，复数的实部与虚部分开传入。函数读取输入快照，返回独立的结果。
+
+```jx
+import { mean, variance, solve, matmul } from "std.numeric"
+
+const samples = [1, 3, 1, 3]
+print(mean(samples), variance(samples, 0)) // 2 1
+const a = [0, 1, 1, 2]
+const x = solve(a, [2, 5])
+print(x, matmul(a, x, 2, 2, 1)) // [1, 2] [2, 5]
+```
+
+| 入口 | 用途 |
+| --- | --- |
+| `sum`、`dot`、`mean` | 补偿求和、点积、均值。求和与点积允许空数组，均值要求样本非空。 |
+| `variance(x, ddof)`、`stddev(x, ddof)` | 以样本数减去 `ddof` 作分母。总体用 0，样本方差常用 1。 |
+| `matmul(a, b, m, k, n)`、`solve(a, b)` | 将 m×k 与 k×n 矩阵相乘，或求方阵方程组的单列解。 |
+| `fft(real, imag)`、`ifft(real, imag)` | 返回含 `real`、`imag` 数组的对象，逆变换除以长度。两数组等长，长度在 1 到 65,536 之间。 |
+| `trapezoid(x, y)`、`interpolate(x, y, point)` | 对严格递增的采样坐标作梯形积分或区间内线性插值。 |
+
+运行 [`examples/numeric.jx`](../examples/numeric.jx) 核对输出。详见[数值范围、误差与性能对照](numeric.md)。
+
+### `std.regex` 正则表达式（开发版）
+
+用 VM 运行 [`examples/regex.jx`](../examples/regex.jx)。先写模式，再写文本。反斜杠在 JX 字符串里需要转义。
+
+```jx
+import { compile, find, replaceAll } from "std.regex"
+
+const ticket = compile("([A-Z]+)-(\\d+)")
+const line = "发车🚆 JX-42 和 RX-7"
+const m = find(ticket, line)
+if m != null { print(m.start, m.end, m.groups[2]) } // 4 9 42
+print(replaceAll(ticket, line, "$1#$2")) // 发车🚆 JX#42 和 RX#7
+```
+
+`test` 返回布尔值，`find` 未命中时返回 `null`，`findAll` 未命中时返回空数组。`replace` 只改首个匹配，`replaceAll` 改全部非重叠匹配。
+
+返回区间左闭右开，按 Unicode 标量计数。捕获组 0 对应整个匹配。非法模式会报错。详见[语法、空匹配规则和资源上限](regex.md)。
+
 ### JSON（开发版）
 
-在 `jx run`、`jx -e` 和 REPL 中直接使用 `JSON.parse(text)` 和 `JSON.stringify(value)`。当前由 VM 执行。独立 ELF 和严格 Rust AOT 暂不支持动态 JSON。
+在 `jx run`、`jx -e` 和 REPL 中直接使用 `JSON.parse(text)`、`JSON.has(obj, key)` 和 `JSON.stringify(value)`。当前由 VM 执行。独立 ELF 和严格 Rust AOT 暂不支持动态 JSON。
 
 ```jx
 const info = JSON.parse('{"platform-name":"南口","delay":null}')
-print(info["platform-name"], info.delay == null, info.note == undefined)
+print(info["platform-name"], info.delay == null, !JSON.has(info, "note"))
 info["platform-name"] = "北口"
 print(JSON.stringify(info))
 ```
 
-第一行输出 `南口 true true`。第二行输出 `{"platform-name":"北口","delay":null}`。字段缺失返回 `undefined`，显式的 `null` 单独保留。
+第一行输出 `南口 true true`。第二行输出 `{"platform-name":"北口","delay":null}`。缺失字段和显式空值都读作 `null`。序列化只写入已有字段。
+
+`JSON.has(obj, key)` 检查对象自身是否有指定的字符串键。上例中 `JSON.has(info, "delay")` 为 `true`，`JSON.has(info, "note")` 为 `false`。读取缺失的键不会创建字段。
 
 JSON 解析出的动态对象支持字符串下标，适合空键和带空格、连字符的键。普通对象字面量仍使用点号访问字段。
 
@@ -1176,7 +1421,7 @@ print(JSON.stringify(stops))
 
 嵌套结构体见[线路示例](../examples/json.jx)。类型化绑定在直接调用 `JSON.parse` 时完成。先存入动态对象再赋给结构体变量仍遵循原有的名义类型检查。
 
-也可用 `import { parse, stringify } from "std.json"` 导入动态读写函数。需要按结构体布局绑定时，请使用带类型标注的 `JSON.parse`。用户自己声明的同名 `JSON` 优先。
+也可用 `import { parse, has, stringify } from "std.json"` 导入动态读写函数。需要按结构体布局绑定时，请使用带类型标注的 `JSON.parse`。用户自己声明的同名 `JSON` 优先。
 
 | 输入或操作 | 结果与边界 |
 | --- | --- |
@@ -1184,9 +1429,57 @@ print(JSON.stringify(stops))
 | 小数、指数和 `-0` | 使用 `f64`。保留负零。拒绝非有限值以及非零数下溢到零 |
 | 字符串 | 支持 UTF-8、JSON 转义和成对的 UTF-16 代理项。拒绝未转义的控制字符、无效转义和孤立代理项 |
 | 对象 | 解码后键名必须唯一。动态对象保留输入顺序，结构体按声明顺序输出 |
-| 输出 | 生成紧凑 JSON。拒绝 `undefined`、非有限数、资源句柄、闭包和有私有字段的类。标准集合可以先取 `values()` |
+| 输出 | 生成紧凑 JSON。拒绝非有限数、资源句柄、闭包和有私有字段的类。标准集合可以先取 `values()` |
 | 解析错误 | 报告 JX 调用位置和 JSON 文本从零开始的字节偏移。不回显输入正文 |
 | 资源上限 | 输入、转义后的输出各限 16 MiB。容器最多嵌套 64 层。每次最多访问 262,144 个值，含根值。共享子树每次输出都计数 |
+
+### Protobuf（开发版）
+
+JX 从本地 `.proto` 文件导入 proto3 消息。导入路径必须显式写出扩展名。[线路定义](../examples/protobuf/route.proto)和[示例程序](../examples/protobuf/main.jx)可以直接运行。
+
+```sh
+jx check examples/protobuf/route.proto
+jx run examples/protobuf/main.jx --check-safety
+jx build examples/protobuf/main.jx -o route
+./route
+```
+
+编译器在内存中生成 JX 类型和编解码函数。Linux x86-64 支持 VM、JX ELF 和 Rust 参考后端。编译不调用 `protoc`，独立程序运行时也无需源文件或第三方库。
+
+```jx
+import {Route, encodeRoute, decodeRoute} from "./route.proto"
+const result = encodeRoute(Route(id: 150))
+if result.ok {
+    print(result.bytes) // [8, 150, 1]
+    const decoded = decodeRoute(result.bytes)
+    if decoded.ok { print(decoded.value.id) }
+}
+```
+
+| 接口 | 约定 |
+| --- | --- |
+| `Route(...)` | 每条顶层消息生成一个类。字段按声明顺序排列，建议按名称传参。数值默认为零，布尔默认为假，文本和数组默认为空 |
+| `encodeRoute(value)` | 返回含 `ok` 和 `bytes: i32[]` 的结果。省略单值默认项，重复数值采用 packed 编码。无效字节、无符号越界或超限返回假和空数组 |
+| `decodeRoute(bytes)` | 返回 `ok`、`value`、`offset`。成功时偏移是消息长度。失败时返回默认实例和出错字段起始字节的零基偏移。整体超限或字节越界返回偏移 0 |
+| `value.unknownFields` | 未知字段和不匹配的线类型保留原始字节，重新编码时追加在已知字段之后。应原样保留 |
+| 重复字段 | 解码兼容 packed 和逐项编码，也接受两者混用。重复出现的单值字段取最后一项 |
+
+| proto3 类型 | JX 类型 |
+| --- | --- |
+| `int32`、`sint32`、`sfixed32` | `i32` |
+| `int64`、`sint64`、`sfixed64` | `i64` |
+| `uint32`、`fixed32` | `i64`，编码范围为 0–4294967295 |
+| `bool`、`string`、`bytes` | `bool`、UTF-8 字符串、元素为 0–255 的 `i32[]` |
+| `repeated T` | 相应的动态数组，暂不支持 `repeated bytes` |
+
+**兼容性检查**使用 `jx check NEW.proto --against OLD.proto`。例如升级线路消息时可以新增字段。删除字段需保留原编号，如 `reserved 4;`。原有保留名称和编号也必须保留。
+
+检查规则偏保守。更换包名、删除消息、字段改名或改号、变更字段类型或重复性均会报错。它不保证位置参数顺序或业务含义不变。
+
+- 每份定义和每条消息分别限制为 65,536 字节。一份定义最多 32 条消息，每条最多 64 个字段。标识符以 ASCII 字母开头，最多 128 个字符。字段名 `unknownFields` 留给编解码器。
+- 拒绝截断、溢出的变长整数、非法长度、无效 UTF-8 和不匹配的分组。读取未知旧式分组最多支持 32 层。
+- 支持可选包名、顶层消息和 `reserved` 声明。暂不支持跨文件 Schema 引用、嵌套消息、枚举、映射、`optional`、`oneof`、浮点数或无符号 64 位数。
+- JX 类型导出、动态 Schema 和反射仍在规划中。
 
 ### `std.collections`（开发版）
 
@@ -1331,7 +1624,7 @@ if err == null {
 **如何检查结果**
 
 - 使用 `const data, err = readText(path, limit)`，也可给导入的函数起别名。仅支持双变量声明，不能将整对作为数组使用或直接导出。用 `_` 丢弃不需要的绑定。
-- 配对错误用 `== null` 或 `!= null` 判断。可在成功分支或三元表达式的成功一侧读取数据，也可在失败分支用 `return`、`break` 或 `continue` 离开后再读。VM 还支持独立的 JSON 空值。
+- 配对错误用 `== null` 或 `!= null` 判断。可在成功分支或三元表达式的成功一侧读取数据，也可在失败分支用 `return`、`break` 或 `continue` 离开后再读。
 - `jx check`、`run --check-safety` 和两种构建后端拒绝未证明成功的读取。仅打印错误、检查另一次调用或丢弃错误都无法证明成功。
 - 普通 VM 实际读取未检查的结果时，成功则每个使用位置警告一次，失败则报运行时错误。JSON 诊断模式省略文本警告。进入函数或在 REPL 新一轮读取时要重新判断。
 - 取得错误类别后正常退出只运行 `defer`。若后续代码或清理报运行时错误，尚待执行的 `errdefer` 也会运行。详见[清理与首错](design.md#可恢复错误与清理)。
@@ -1354,6 +1647,73 @@ Linux x86-64 的 VM、默认 ELF 和 Rust 后端共用[文件工具约定](file-
 [统计行数示例](../examples/file_lines.jx)演示如何获取路径、处理失败、排他新建报告并写到标准输出。为便于验证超限，示例的输入上限设为 26 字节。
 
 [源码统计工具](file-tools.md#03-e1-源码统计工具)沿用这一上限，增加词法分析。成功后可在新报告和标准输出中查看行数、词法单元总数及分类计数。
+
+### 用 JX 解析源码（开发版）
+
+在仓库根目录运行 `jx run compiler/main.jx -- examples/scalar.jx` 可查看词法单元和节点数量。[前端手册](frontend.md)给出语法树遍历、首错诊断和 Unicode 分类示例。
+
+### 目录、环境与子进程
+
+Linux x86-64 的 VM、默认 ELF 和 Rust 后端支持下列调用。除 `processId()` 外都用 `const value, err = …` 接收结果。跨目标限制见[平台服务表](file-tools.md#05-c1-目录环境与子进程)。
+
+| 模块 | 调用 | 成功值 |
+| --- | --- | --- |
+| `std.fs` | `makeDir(path)`、`removeDir(path)` | 原路径。只创建单层目录，删除仅限空目录。 |
+| | `readDir(path, limit)` | 文件名之间以 NUL 分隔的字符串。空目录返回空串。上限按 UTF-8 字节计算。 |
+| `std.os` | `currentDir()` | 当前工作目录的绝对路径。 |
+| | `getEnv(name)` | 指定环境变量的值。缺失返回 `NotFound`，空值返回空串。 |
+| | `processId()` | 直接返回当前进程的 `i32` 编号。 |
+| | `runProcess(path, args)` | 等待子进程结束，返回 `i32` 退出码。子进程使用空环境，继承标准流和工作目录。 |
+
+```jx
+import { runProcess } from "std.os"
+const code, err = runProcess("/bin/echo", ["甲 乙", "*"])
+if err == null { print("exit", code) }
+else { print("launch", err) }
+```
+
+示例逐项传递参数，输出 `甲 乙 *` 和 `exit 0`。可执行文件路径须包含斜杠。调用不会搜索 PATH 或解析 shell 表达式。非零退出码也是成功等待的结果。
+
+[目录计数示例](../examples/directory_count.jx)读取 `JX_LIST_DIR`。变量缺失时使用当前工作目录。列举目录时先判断空串，再用 `split(names, fromCode(0))` 拆分。
+
+### 网络与回环测试（开发版）
+
+```sh
+jx run examples/network.jx --coroutines server client compute
+# computing
+# 42
+# done
+```
+
+[示例](../examples/network.jx)绑定本机回环地址，由系统选择端口。客户端发送两个字节并关闭写端。服务端逐字节读取并求和。计算任务等待服务端完成清理。
+
+在 [网络接口手册](network.md) 查看同步调用、协程调度、超时、短写、半关闭、UDP 空包及 HTTP 和 WebSocket 的使用限制。
+
+### 时间与随机数
+
+[示例](../examples/time_random.jx)在 Linux x86-64 的 VM、JX ELF 和 Rust 参考后端运行。用 `jx run examples/time_random.jx` 查看。
+
+| 模块 | 调用 | 结果 |
+| --- | --- | --- |
+| `std.time` | `unixMillis()` | `i64`，从 1970-01-01 UTC 零时起算的毫秒数。系统校时可能使它回退 |
+| | `formatUtc(millis)` | 按公历生成 UTC 字符串，保留三位毫秒。年份超出 0001–9999 返回空串 |
+| | `monotonicNanos()` | `i64`，单调时钟的纳秒读数。起点未指定，用两次读数相减测量耗时 |
+| `std.random` | `RandomV1(seed)` | 以一个 `i32` 种子创建独立的模拟随机流，支持零和负数种子 |
+| | `stream.nextI32()` | 推进一次并返回带符号的 32 位整数 |
+| | `stream.nextF64()` | 推进一次，取高 31 位除以 2³¹，结果在 `[0, 1)` |
+| | `secureI32()` | 从 Linux 系统随机源读取 4 个字节，按小端解释为 `i32` |
+
+```jx
+import {formatUtc} from "std.time"
+import {RandomV1} from "std.random"
+print(formatUtc(-1)) // 1969-12-31T23:59:59.999Z
+const stream = RandomV1(42)
+print(stream.nextI32(), stream.nextI32()) // -638953894 504890879
+```
+
+V1 固定使用 xorshift128，初始四个字依次为 123456789、362436069、521288629 和种子的位模式。每轮输出更新后的第四个字。版本、种子和调用顺序相同时可重放。仅用于模拟，不能用于安全用途。
+
+时钟和系统随机源都在运行时读取。时钟不可用或读数溢出时报告错误。`secureI32()` 使用 `getrandom`，被中断后重试，短读时继续读取，失败时报错，绝不改用模拟流。
 
 ### `std.compare` 深比较
 
@@ -1821,6 +2181,6 @@ jx build answer.jx -o ./answer
 
 - **支持**：多个 `.jx` 模块、具名结构体、`i32`、`i64`、`bool`、`string`（内部用 `Rc<str>`）及由这些类型组成的定长、动态和嵌套数组。支持局部类型推断、按调用点推断函数参数和返回值、静态递归与相互递归、分支、循环、数组及字符串操作、检查溢出的整数算术（除法除外）。数组字面量须有一致的元素类型；空数组字面量需要能从声明等上下文确定元素类型，例如 `let a: i32[] = [];`。
 - **约束**：变量推断出的类型不能在之后赋值时改变；三元表达式两支需要统一的类型，可以是共同的父类或显式指定的接口。条件必须是 `bool`，索引与切片端点必须是 `i32`。函数可访问定义模块的顶层绑定。需要反复赋值 `[]` 时应显式标注数组类型，不能只靠先前值的推断类型。对于嵌套数组，`[row]` 中的 `row` 即使是 `i32[]`，也不会自动约束外层数组。若希望 `rows[0] = [1]` 写入可扩容的行，请明确标注 `rows: [i32[]; 1]`，或先把新行声明为 `i32[]` 再写入。严格 AOT 无法证明约束时会拒绝该写入。无待执行清理、可确定目标且返回类型一致的直接或相互尾递归会编译成循环。非尾递归使用原生栈，未使用清理的严格 AOT 程序没有 VM 的 1024 层检查；深层遍历建议用循环。共享对象按每个引用展开显示，打印整个对象图可能产生大量输出。
-- **不支持**：动态对象、浮点签名与数组、显式数值转换外的浮点字面量和内置除法、`undefined`、无法推断出完整静态签名的函数、隐式收窄或隐式字符串拼接。即使代码在未执行的分支里，也要通过静态检查。遇到不支持的代码直接报错，不回退到 VM，不留下残缺的输出文件。
+- **不支持**：动态对象、浮点签名与数组、显式数值转换外的浮点字面量和内置除法、`null`、无法推断出完整静态签名的函数、隐式收窄或隐式字符串拼接。即使代码在未执行的分支里，也要通过静态检查。遇到不支持的代码直接报错，不回退到 VM，不留下残缺的输出文件。
 
 完整 ECMAScript、Node.js API、嵌套闭包、异常处理、完整语言的热点 JIT、混合 AOT、挂起帧跨线程迁移与完整标准库不属于当前版本的能力。

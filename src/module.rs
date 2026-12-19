@@ -116,10 +116,23 @@ enum State {
 }
 
 // Share only immutable source bytes across isolated VMs, never parsed values.
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    target_pointer_width = "64"
+))]
+use crate::host::file::Source as SourceText;
+#[cfg(not(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    target_pointer_width = "64"
+)))]
+type SourceText = String;
+
 pub(crate) struct FileSource {
     path: PathBuf,
     source: String,
-    text: String,
+    text: SourceText,
 }
 
 struct Pending {
@@ -181,9 +194,9 @@ impl Pending {
                     };
                 (program, builtins)
             }
-            StandardModule::Source(text) => {
+            StandardModule::Source(text, functions) => {
                 let program = parse(text).map_err(|e| ModuleError::new(&name, e))?;
-                (program, &[][..])
+                (program, functions)
             }
             StandardModule::Builtins(functions) => (Program::default(), functions),
         };
@@ -198,30 +211,60 @@ impl Pending {
 }
 
 impl FileSource {
+    pub(crate) fn contents(&self) -> &str {
+        &self.text
+    }
+
     fn read(path: PathBuf, source: String) -> ModuleResult<Self> {
-        let metadata =
-            fs::metadata(&path).map_err(|e| ModuleError::at_start(&source, e.to_string()))?;
-        if !metadata.is_file() {
-            return Err(ModuleError::at_start(&source, "not a regular source file"));
-        }
+        #[cfg(all(
+            target_os = "linux",
+            target_arch = "x86_64",
+            target_pointer_width = "64"
+        ))]
         let text =
-            fs::read_to_string(&path).map_err(|e| ModuleError::at_start(&source, e.to_string()))?;
+            SourceText::read(&path).map_err(|e| ModuleError::at_start(&source, e.to_string()))?;
+        #[cfg(not(all(
+            target_os = "linux",
+            target_arch = "x86_64",
+            target_pointer_width = "64"
+        )))]
+        let text = {
+            let metadata =
+                fs::metadata(&path).map_err(|e| ModuleError::at_start(&source, e.to_string()))?;
+            if !metadata.is_file() {
+                return Err(ModuleError::at_start(&source, "not a regular source file"));
+            }
+
+            fs::read_to_string(&path).map_err(|e| ModuleError::at_start(&source, e.to_string()))?
+        };
         Ok(Self { path, source, text })
     }
 
     fn entry(&self) -> ModuleResult<Pending> {
-        let program = parse(&self.text).map_err(|e| ModuleError::new(&self.source, e))?;
-        let base = self
-            .path
+        Self::parse_entry(&self.path, &self.source, &self.text)
+    }
+
+    fn parse_entry(path: &Path, source: &str, text: &str) -> ModuleResult<Pending> {
+        let (program, builtins) = if path.extension().is_some_and(|ext| ext == "proto") {
+            crate::proto::compile(text).map_err(|e| ModuleError::new(source, e))?
+        } else {
+            (
+                parse(text).map_err(|e| ModuleError::new(source, e))?,
+                &[][..],
+            )
+        };
+        let base = path
             .parent()
             .expect("canonical file path has a parent")
             .to_path_buf();
-        Ok(Pending::new(
+        let mut pending = Pending::new(
             program,
-            diagnostic_text(&self.source),
-            Some(self.path.clone()),
+            diagnostic_text(source),
+            Some(path.to_owned()),
             base,
-        ))
+        );
+        pending.module.builtins = builtins;
+        Ok(pending)
     }
 }
 
@@ -231,7 +274,29 @@ pub(crate) fn is_source_path(path: &Path) -> bool {
     path.extension().is_some_and(|ext| ext == SOURCE_EXT)
 }
 
-fn resolve_path(base: &Path, spec: &str) -> Result<PathBuf, String> {
+// The editor may have opened a new file before it exists on disk. Keep the
+// canonical directory identity shared with imports from saved modules.
+pub(crate) fn editor_path(path: &Path) -> Option<PathBuf> {
+    if !path.is_absolute() || !is_source_path(path) {
+        return None;
+    }
+    let actual = fs::canonicalize(path).ok().or_else(|| {
+        Some(
+            fs::canonicalize(path.parent()?)
+                .ok()?
+                .join(path.file_name()?),
+        )
+    })?;
+    is_source_path(&actual).then_some(actual)
+}
+
+type Overlay<'a> = dyn FnMut(&Path) -> Option<std::rc::Rc<str>> + 'a;
+
+fn resolve_path(
+    base: &Path,
+    spec: &str,
+    overlay: &mut Option<&mut Overlay<'_>>,
+) -> Result<PathBuf, String> {
     if !spec.starts_with("./") && !spec.starts_with("../") {
         return Err(format!(
             "import path '{spec}' must start with './' or '../'"
@@ -242,19 +307,39 @@ fn resolve_path(base: &Path, spec: &str) -> Result<PathBuf, String> {
         return Err(format!("import path '{spec}' must name a .jx file"));
     }
     match path.extension() {
-        Some(ext) if ext != SOURCE_EXT => {
-            return Err(format!("import path '{spec}' must use the .jx extension"));
+        Some(ext) if ext != SOURCE_EXT && ext != "proto" => {
+            return Err(format!(
+                "import path '{spec}' must use the .jx extension or explicitly name a .proto file"
+            ));
         }
         Some(_) => {}
         None => {
             path.set_extension(SOURCE_EXT);
         }
     }
-    let canonical = fs::canonicalize(&path)
-        .map_err(|e| format!("cannot resolve import '{spec}' ({}): {e}", path.display()))?;
-    if !is_source_path(&canonical) {
+    let canonical = match fs::canonicalize(&path) {
+        Ok(path) => path,
+        Err(e) => {
+            if let Some(lookup) = overlay
+                && let Some(candidate) = editor_path(&path)
+                && lookup(&candidate).is_some()
+            {
+                return Ok(candidate);
+            }
+            return Err(format!(
+                "cannot resolve import '{spec}' ({}): {e}",
+                path.display()
+            ));
+        }
+    };
+    if canonical.extension() != path.extension() {
+        let ext = if spec.ends_with(".proto") {
+            "proto"
+        } else {
+            SOURCE_EXT
+        };
         return Err(format!(
-            "import path '{spec}' resolves to {}; expected a .jx file",
+            "import path '{spec}' resolves to {}; expected a .{ext} file",
             canonical.display()
         ));
     }
@@ -262,6 +347,18 @@ fn resolve_path(base: &Path, spec: &str) -> Result<PathBuf, String> {
 }
 
 impl FileSource {
+    pub(crate) fn proto_text(path: &Path) -> ModuleResult<impl std::ops::Deref<Target = str>> {
+        let source = path.display().to_string();
+        let canonical =
+            fs::canonicalize(path).map_err(|e| ModuleError::at_start(&source, e.to_string()))?;
+        if path.extension().is_none_or(|ext| ext != "proto")
+            || path.extension() != canonical.extension()
+        {
+            return Err(ModuleError::at_start(&source, "expected a .proto file"));
+        }
+        Ok(Self::read(canonical, source)?.text)
+    }
+
     pub(crate) fn open(path: &Path) -> ModuleResult<Self> {
         let source = path.display().to_string();
         if !is_source_path(path) {
@@ -282,10 +379,21 @@ impl FileSource {
     }
 
     pub(crate) fn coroutine_graph(&self) -> ModuleResult<ModuleGraph> {
+        self.task_graph(false)
+    }
+
+    pub(crate) fn task_graph(&self, network: bool) -> ModuleResult<ModuleGraph> {
         let entry = self.entry()?;
         // Reject before loan lowering erases the lifetime information. This
         // mode cannot yet prove a borrow is safe across a suspension point.
-        if entry.module_loans || !entry.loan_functions.is_empty() || entry.imports.len() != 0 {
+        if entry.module_loans
+            || !entry.loan_functions.is_empty()
+            || entry
+                .imports
+                .as_slice()
+                .iter()
+                .any(|item| !network || item.path != "std.net")
+        {
             return Err(ModuleError::at_start(
                 &entry.module.source,
                 "coroutines require a single module without imports or borrows",
@@ -303,12 +411,21 @@ impl ModuleGraph {
     // Type hints use the formatter's in-memory entry, including migrations,
     // while imports and cycle checks still use the canonical file identity.
     pub(crate) fn from_file_text(path: &Path, source: &str, text: &str) -> ModuleResult<Self> {
-        let entry = FileSource {
-            path: path.to_owned(),
-            source: source.into(),
-            text: text.into(),
-        };
-        Self::load(entry.entry()?, None, |_| None)
+        Self::load(FileSource::parse_entry(path, source, text)?, None, |_| None)
+    }
+
+    pub(crate) fn from_buffer(
+        path: &Path,
+        uri: &str,
+        text: &str,
+        lookup: &mut Overlay<'_>,
+    ) -> ModuleResult<Self> {
+        Self::load_sources(
+            FileSource::parse_entry(path, uri, text)?,
+            None,
+            |_| None,
+            Some(lookup),
+        )
     }
 
     pub fn from_program<'a>(
@@ -329,6 +446,15 @@ impl ModuleGraph {
         entry: Pending,
         session: Option<&Scope>,
         cached: impl Fn(&Path) -> Option<&'a Scope>,
+    ) -> ModuleResult<Self> {
+        Self::load_sources(entry, session, cached, None)
+    }
+
+    fn load_sources<'a>(
+        entry: Pending,
+        session: Option<&Scope>,
+        cached: impl Fn(&Path) -> Option<&'a Scope>,
+        mut overlay: Option<&mut Overlay<'_>>,
     ) -> ModuleResult<Self> {
         let mut states = HashMap::new();
         if let Some(path) = &entry.module.path {
@@ -369,9 +495,21 @@ impl ModuleGraph {
             };
             // File identities are canonical absolute paths. Only registered
             // standard modules get a relative key, never passed to the OS.
-            let standard = crate::stdlib::lookup(&import.path);
+            let mut standard = crate::stdlib::lookup(&import.path);
             let target = if let Some(spec) = import.collection {
                 PathBuf::from(format!("std.collections/{}", spec.name()))
+            } else if let Some(StandardModule::Source(_, functions)) = standard
+                && !functions.is_empty()
+                && import
+                    .names
+                    .iter()
+                    .all(|name| functions.iter().any(|op| op.name() == name.exported))
+            {
+                // Mixed standard modules have no initializers. A builtin-only
+                // import need not link their classes or formatting code. Keep
+                // a distinct cache key so a later import can load the source.
+                standard = Some(StandardModule::Builtins(functions));
+                PathBuf::from(&import.path).join("builtins")
             } else if standard.is_some() {
                 PathBuf::from(&import.path)
             } else if import.path.starts_with("std.") {
@@ -382,7 +520,7 @@ impl ModuleGraph {
                         .error(format!("unknown standard module '{}'", import.path)),
                 ));
             } else {
-                resolve_path(&current.base, &import.path).map_err(|message| {
+                resolve_path(&current.base, &import.path, &mut overlay).map_err(|message| {
                     ModuleError::new(&current.module.source, import.pos.error(message))
                 })?
             };
@@ -414,6 +552,10 @@ impl ModuleGraph {
                 None => {
                     let pending = if let Some(module) = standard {
                         Pending::standard(target.clone(), import.path, module, import.collection)?
+                    } else if let Some(lookup) = &mut overlay
+                        && let Some(text) = lookup(&target)
+                    {
+                        FileSource::parse_entry(&target, &target.display().to_string(), &text)?
                     } else {
                         Pending::file(target.clone(), target.display().to_string())?
                     };

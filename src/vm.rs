@@ -322,7 +322,7 @@ impl ReadSite {
 
     fn check(&self, value: &Value, source: &str, pos: Pos, operation: &str) -> Result<()> {
         let name = &self.name;
-        if matches!(value, Value::Undefined) {
+        if matches!(value, Value::Null) {
             return Err(pos.error(format!(
                 "unchecked result '{name}' after {operation} failed"
             )));
@@ -1422,6 +1422,7 @@ impl Vm {
         let mut undo = ArrayConstraintUndo::new(self.next_run);
         self.next_run += 1;
         let mut runtime = Runtime {
+            running_tasks: false,
             modules: &self.modules,
             methods: &self.methods,
             globals: &mut self.globals,
@@ -1457,12 +1458,34 @@ fn binary_on_stack(stack: &mut Vec<Value>, op: BinaryOp, pos: Pos) -> Result<()>
 // Nested cleanups share mutable globals and the same rollback journal. Code
 // and method tables remain immutable while any caller holds a frame.
 struct Runtime<'a> {
+    running_tasks: bool,
     modules: &'a [Namespace],
     methods: &'a HashMap<StructId, Methods>,
     globals: &'a mut [Globals],
     next_run: usize,
 }
 impl<'vm> Runtime<'vm> {
+    // Deferred expressions resolve through Op::Call, while direct imports
+    // use Op::Builtin. Both must obey the same scheduling boundary.
+    fn network_request(
+        &self,
+        f: Builtin,
+        args: &[Value],
+        named: bool,
+        pos: Pos,
+        cooperative: bool,
+    ) -> Result<Option<coroutines::Request>> {
+        let Builtin::Net(op) = f else { return Ok(None) };
+        if self.running_tasks && !cooperative && op.may_wait() {
+            return Err(pos.error("network waits cannot run during coroutine cleanup"));
+        }
+        if !cooperative {
+            return Ok(None);
+        }
+        f.check(args.len(), named, pos)?;
+        Ok(op.event(args, pos)?.map(coroutines::Request::network))
+    }
+
     fn resume<'a>(
         &mut self,
         frames: coroutines::Frames<'a>,
@@ -1829,6 +1852,20 @@ impl<'vm> Runtime<'vm> {
                 }
                 Op::Builtin(f, argc, named) => {
                     let base = stack.len() - argc;
+                    if let Some(request) =
+                        self.network_request(*f, &stack[base..], *named, *pos, cooperative)?
+                    {
+                        stack.truncate(base);
+                        return Ok(Some(coroutines::Pause {
+                            frames: coroutines::Frames {
+                                frame,
+                                callers,
+                                cooperative,
+                            },
+                            request,
+                            pos: *pos,
+                        }));
+                    }
                     let result = f.call(
                         &stack[base..],
                         *named,
@@ -2002,6 +2039,24 @@ impl<'vm> Runtime<'vm> {
                                 );
                             }
                             let base = stack.len() - site.argc;
+                            if let Some(request) = self.network_request(
+                                f,
+                                &stack[base..],
+                                site.named.is_some(),
+                                *pos,
+                                cooperative,
+                            )? {
+                                stack.truncate(base);
+                                return Ok(Some(coroutines::Pause {
+                                    frames: coroutines::Frames {
+                                        frame,
+                                        callers,
+                                        cooperative,
+                                    },
+                                    request,
+                                    pos: *pos,
+                                }));
+                            }
                             let result = f.call(
                                 &stack[base..],
                                 site.named.is_some(),
@@ -2447,7 +2502,7 @@ impl Vm {
                         compiler.statement(&mut scope, inner).map_err(located)?;
                     }
                     if result == Type::Dynamic {
-                        compiler.emit(pos, Op::Push(Value::Undefined));
+                        compiler.emit(pos, Op::Push(Value::Null));
                         compiler.emit(pos, Op::Return(compiler.pending));
                     }
                     let slot = session.map_or(0, |s| s.bodies.len()) + namespace.bodies.len();
@@ -2947,7 +3002,7 @@ print(row.push(7),child.rows)
 "#,
         )
         .unwrap();
-        assert_eq!(output, "7 7 ok undefined 7\n1 [7]\n");
+        assert_eq!(output, "7 7 ok null 7\n1 [7]\n");
         let ns = &vm.modules[SESSION];
         let ops = &ns.bodies[ns.functions["update"]].code;
         assert!(ops.iter().any(|(_, op)| matches!(op, Op::LocalField(0, 0))));
@@ -3733,7 +3788,7 @@ let alias=first
         assert_eq!(
             output,
             concat!(
-                "111 6 100 3 undefined\n",
+                "111 6 100 3 null\n",
                 "{fn: [{c: 100}], length: 3, newKey: {c: 6}} true false\n",
             )
         );
@@ -3757,7 +3812,7 @@ let alias=first
         );
         assert_eq!(
             run(&mut vm, "print(saved.parent, obj.fn.length);").unwrap(),
-            "undefined 1\n"
+            "null 1\n"
         );
     }
 

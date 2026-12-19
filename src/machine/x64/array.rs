@@ -321,12 +321,12 @@ impl Code {
         let constrained = self.offset(&[0x0f, 0x85]);
         self.load(0, value);
         self.emit(&[0xf7, 0xd8]);
-        let undefined = self.offset(&[0x0f, 0x84]);
+        let null = self.offset(&[0x0f, 0x84]);
         let tag = self.box_tag(source)?;
         self.emit(&[0x81, 0x78, 8]);
         self.emit(&tag.to_le_bytes());
         self.guard(0x75, pos, "JX backend: cannot change the element type of an inferred fixed array; add an explicit array type");
-        self.here(undefined)?;
+        self.here(null)?;
         self.here(constrained)
     }
     fn load_element(&mut self, base: Slot) {

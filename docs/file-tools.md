@@ -84,6 +84,18 @@
 
 非阻塞输出暂不可用返回 `WouldBlock`，其他输出失败为 `IoError`。流可能已送出部分字节，失败后不能假定整段重发安全。不同流之间没有合并顺序保证。
 
+## 开发版核对原文后替换文件
+
+Linux x86-64 VM 提供 `std.fs.replaceTextIfUnchanged(path, original, text)`。三个参数都是字符串。用 `const n, err = …` 接收结果。成功时 `n` 是新文本的 UTF-8 字节数。
+
+路径无效或文本超限时返回 `InvalidPath` 或 `TooLarge`。原文和新文本各限 16 MiB。文件系统和元数据检查失败时，`err` 为具体错误消息。应检查 `err != null`，不要依赖消息的语言或拼写。
+
+[替换实现](../src/formatter/save.rs)与 Rust 格式化器共用。目标须为只有一个硬链接的可写普通文件。拒绝符号链接、特殊权限位以及无法保留的所有者、属组、ACL 或扩展属性。
+
+在同目录写入临时文件，提交前重新比对原文件内容、标识和元数据，再原子重命名。最后一次检查与重命名之间仍有竞争窗口，调用方应避免并发写同一文件。失败时清理本次创建的临时文件。
+
+[JX 格式化工具](jx-formatter.md)会跳过无变化的写回。替换成功后若状态消息写入标准输出失败，文件已更新。两个原生后端均不支持该替换函数。
+
 ## 程序参数与退出
 
 普通文件运行时，驱动只消费第一个分隔符 `--` 及之前的选项。无分隔符时沿用现有命令行，用户参数为零。独立程序仅排除可执行文件名。下表展示相同的参数序列。
@@ -221,3 +233,79 @@ symbols=4
 cargo test --locked --offline --bin jx -- lexer::bootstrap_tests
 cargo test --locked --offline --test cli -- bootstrap:: source_stats::
 ```
+
+## 05-C1 目录、环境与子进程
+
+[操作手册](manual.md#目录环境与子进程) · [目录计数示例](../examples/directory_count.jx) · [跨后端测试](../tests/cli/platform.rs)
+
+### 可用平台
+
+| 运行方式或构建目标 | 目录 | 环境读取 | 进程编号 | 同步启动子进程 |
+| --- | --- | --- | --- | --- |
+| Linux x86-64 VM | 支持 | 支持 | 支持 | 支持 |
+| Linux x86-64 独立 ELF | 支持 | 支持 | 支持 | 支持 |
+| Linux x86-64 Rust 参考产物 | 支持 | 支持 | 支持 | 支持 |
+| Windows x64 交叉构建 | 拒绝 | 拒绝 | 支持 | 拒绝 |
+| Linux AArch64 交叉构建 | 拒绝 | 拒绝 | 支持 | 拒绝 |
+| AArch64 virt 裸机 | 拒绝 | 拒绝 | 拒绝 | 拒绝 |
+
+构建时按实际调用检查能力。未执行的分支、模块初始化器和延迟清理中的调用也要检查。失败时指出源码位置以及缺失的服务，不生成产物。仅导入不触发检查。
+
+缺失服务名依次为 `directory`、`environment`、`process` 和 `child process`。子进程还依赖进程服务。普通程序检查不会读取用户环境、创建目录或执行子进程。
+
+### 目录和环境
+
+除 `processId()` 外，下列调用都返回配对结果。沿用文件工具的路径长度、NUL 检查和成功分支规则。
+
+| 模块与签名 | 成功值 | 边界 |
+| --- | --- | --- |
+| `std.fs.makeDir(path: string)` | 原路径 | 新建一层，权限为 0700 再受 umask 限制。同名文件、目录或链接均返回 `AlreadyExists`。 |
+| `std.fs.removeDir(path: string)` | 原路径 | 仅删除空目录。非空返回 `NotEmpty`。不删除链接及其指向的目录。 |
+| `std.fs.readDir(path: string, limit: i32)` | 以 NUL 分隔的名称串 | 只列直接子项，跳过 `.` 和 `..`，保留隐藏项。不递归，不排序。 |
+| `std.os.currentDir()` | 运行时工作目录 | 绝对路径。超过 4095 字节返回 `TooLarge`。 |
+| `std.os.getEnv(name: string)` | 指定变量的完整值 | 精确区分大小写。缺失返回 `NotFound`，已设置为空则成功返回空串。 |
+| `std.os.processId()` | 直接返回 `i32` | VM 取本次运行的宿主编号，独立程序取自己的编号。 |
+
+`readDir` 限制为 0 至 16 MiB，按名称和分隔符的 UTF-8 总字节数计算。末尾无分隔符。空目录返回空串。名称可含换行，拆分前先判断空串。
+
+限制无效返回 `InvalidLimit`，超过限制返回 `TooLarge`，仅在长度合规后检查编码。名称含非法 UTF-8 时整次返回 `InvalidUtf8`。并发修改目录时不保证快照一致性。
+
+环境变量名须为 1 至 4095 个 UTF-8 字节，禁止 NUL 和等号，违规返回 `InvalidName`。只解码指定变量的值。值或工作目录编码非法时返回 `InvalidUtf8`。接口只读。
+
+### 启动并等待
+
+`std.os.runProcess(path: string, args: string[])` 同步执行指定文件。路径必须含 `/`，例如 `./tool` 或 `/bin/echo`。不搜索 PATH，不经 shell 展开。参数中允许空串、空格和通配符。
+
+| 条件 | 结果 |
+| --- | --- |
+| 程序路径不合规 | `InvalidPath` |
+| 超过 128 项，或全部参数连同每项末尾一个 NUL 共超过 65,536 字节 | `TooLarge`。不计程序路径。 |
+| 参数内嵌 NUL | `InvalidArgument` |
+| 可执行文件缺失、没有执行权限 | `NotFound`、`PermissionDenied` |
+| 正常退出 | 配对成功值为 0 至 255 的 `i32`，包括非零退出码。 |
+| 被信号终止 | `Signaled` |
+| 其他系统错误 | `IoError` |
+
+子进程的第一个参数为程序路径，后面跟随逐项传入的参数。子进程使用空环境，继承工作目录与标准流。等待没有超时，调用方应选择能自行结束的程序。
+
+独立 ELF 用带 `O_CLOEXEC` 的管道传递启动错误。执行成功时内核自动关闭管道写端。父进程等待指定子进程，遇中断重试。这样可以区分执行文件失败和程序自行退出 127。VM 与 Rust 参考产物使用 posix_spawn 和 waitpid。
+
+### 本地复验
+
+```sh
+cargo test --locked --offline --bin jx -- machine::target::
+cargo test --locked --offline --test cli -- platform::
+work=$(mktemp -d)
+mkdir "$work/input"
+touch "$work/input/甲" "$work/input/.hidden"
+jx build examples/directory_count.jx -o "$work/count"
+env -i JX_LIST_DIR="$work/input" "$work/count"
+```
+
+示例输出 2。构建后可更换输入目录。清空变量值返回 `readDir InvalidPath`，完全不设置变量则统计当前目录。
+
+三条执行路径都核对了实际进程编号、非 UTF-8 工作目录和 4095、4096 字节的变量名。带执行权限但无解释器声明的纯文本文件返回 `IoError`，没有交给 shell。
+
+Linux x86-64 复验还把描述符上限降到 12。三条执行路径分别循环 50 次，每轮读取目录、等待正常子进程并检查一次缺失程序，均无错误。
+
+独立 ELF 的 wait4 和 getdents64 注入 EINTR 后重试成功。目录读取或关闭返回 EIO、fork 返回 EAGAIN、pipe2 返回 EMFILE 时均报告 `IoError`，后续各轮仍可运行。

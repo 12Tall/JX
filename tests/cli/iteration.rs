@@ -94,7 +94,7 @@ for ch in "🌏" { print(ch) }
             "-e",
             "for {x, y: z}, i in [{x:1},{x:2,y:3}] {print(i,x,z)}"
         ])),
-        "0 1 undefined\n1 2 3\n"
+        "0 1 null\n1 2 3\n"
     );
 }
 
@@ -166,7 +166,7 @@ print(combine([3], k: calc(p,[3,4],f:2)), tail(p))
             "-e",
             "fn f({x:y, missing}, [a], z = a + y) => [z,missing]\nprint(f({x:4},[5]))"
         ])),
-        "[9, undefined]\n"
+        "[9, null]\n"
     );
 }
 

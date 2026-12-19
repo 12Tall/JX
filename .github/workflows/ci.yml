@@ -91,6 +91,7 @@ jobs:
           (cd dist && sha256sum --check SHA256SUMS)
           tar -xzf dist/jx-*.tar.gz -C "$RUNNER_TEMP"
           cmp "$RUNNER_TEMP/jx" "target/$TARGET/release/jx"
+          python3 -B tools/lsp_probe.py --install dist
           printf 'JX 42\n' > "$RUNNER_TEMP/expected"
           check_answer() {
             env -i "$@" > "$RUNNER_TEMP/actual" 2> "$RUNNER_TEMP/stderr"
