@@ -155,6 +155,8 @@ jx_workers:
 .Lseal:
     test rbx, rbx
     jz .Lret
+    cmp dword ptr [rbx+1272], 0   // parent catch depth, after plan path and before lane IDs
+    jne .Lret
     call .Llock
     test eax, eax
     jnz .Lsealed

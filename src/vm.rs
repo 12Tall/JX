@@ -227,6 +227,7 @@ impl Resolver<'_> {
             Statement::DefinePattern(_, _, expr)
             | Statement::Assign(_, expr)
             | Statement::Return(expr)
+            | Statement::Throw(expr)
             | Statement::Defer { call: expr, .. }
             | Statement::Evaluate(expr) => self.expr(expr)?,
             Statement::Print(args) => self.exprs(args)?,
@@ -252,6 +253,10 @@ impl Resolver<'_> {
                 self.statements(body)?;
             }
             Statement::Block(body) => self.statements(body)?,
+            Statement::Try(a, b) => {
+                self.statements(a)?;
+                self.statements(b)?;
+            }
             Statement::If(test, yes, no) => {
                 self.expr(test)?;
                 self.statements(yes)?;
@@ -357,6 +362,8 @@ enum Op {
     JumpUnlessLocalLocal(usize, BinaryOp, usize, usize),
     JumpCase(usize),
     Jump(usize),
+    Protect(usize),
+    Throw,
     IterStart {
         range: bool,
     },
@@ -527,6 +534,7 @@ impl Compiler<'_> {
             | Op::JumpUnlessLocalInt(.., target)
             | Op::JumpUnlessLocalLocal(.., target)
             | Op::JumpCase(target)
+            | Op::Protect(target)
             | Op::Jump(target) => *target = end,
             _ => unreachable!("not a jump"),
         }
@@ -1053,6 +1061,24 @@ impl Compiler<'_> {
                 self.emit(*access_pos, store);
             }
             Statement::Block(body) => self.block(pos, scope, body)?,
+            Statement::Try(body, handler) => {
+                let saved = self.pending;
+                let enter = self.emit(pos, Op::Protect(0));
+                self.pending += 1;
+                self.block(pos, scope, body)?;
+                self.leave(pos, saved);
+                let end = self.emit(pos, Op::Jump(0));
+                self.patch(enter);
+                let mut header = Scope::new(Some(scope), &[]);
+                header.define("#caught", Type::String, false);
+                self.block(pos, &header, handler)?;
+                self.emit(pos, Op::Truncate(scope.slots));
+                self.patch(end);
+            }
+            Statement::Throw(expr) => {
+                self.expr(scope, expr, false);
+                self.emit(pos, Op::Throw);
+            }
             Statement::If(test, yes, no) => {
                 let branch = self.branch_unless(scope, test, pos);
                 self.block(pos, scope, yes)?;
@@ -1488,7 +1514,7 @@ impl<'vm> Runtime<'vm> {
 
     fn resume<'a>(
         &mut self,
-        frames: coroutines::Frames<'a>,
+        mut frames: coroutines::Frames<'a>,
         active: &mut usize,
         out: &mut impl Write,
         undo: &mut ArrayConstraintUndo,
@@ -1497,11 +1523,45 @@ impl<'vm> Runtime<'vm> {
     where
         'vm: 'a,
     {
-        let coroutines::Frames {
-            mut frame,
-            mut callers,
-            cooperative,
-        } = frames;
+        loop {
+            match self.dispatch(&mut frames, active, out, undo, execution) {
+                Ok(pause) => {
+                    return Ok(pause.map(|(request, pos)| coroutines::Pause {
+                        frames,
+                        request,
+                        pos,
+                    }));
+                }
+                Err(error) => {
+                    let Some((depth, pc, source)) = execution.recover(self, out, undo) else {
+                        return Err(error);
+                    };
+                    while frames.callers.len() > depth {
+                        frames.frame = frames.callers.pop().unwrap();
+                    }
+                    frames.frame.pc = pc;
+                    frames.frame.source = source;
+                    *active = source;
+                    execution.stack.push(Value::Text(error.message.into()));
+                }
+            }
+        }
+    }
+
+    fn dispatch<'a>(
+        &mut self,
+        frames: &mut coroutines::Frames<'a>,
+        active: &mut usize,
+        out: &mut impl Write,
+        undo: &mut ArrayConstraintUndo,
+        execution: &mut cleanup::Execution,
+    ) -> Result<Option<(coroutines::Request, Pos)>>
+    where
+        'vm: 'a,
+    {
+        let cooperative = frames.cooperative;
+        let frame = &mut frames.frame;
+        let callers = &mut frames.callers;
         // Preserve live locals and iterators across error unwinding. A lease
         // held by either can still be observed by a pending cleanup.
         while let Some((pos, op)) = frame.code.get(frame.pc) {
@@ -1594,6 +1654,23 @@ impl<'vm> Runtime<'vm> {
                         return Err(pos.error("compareTo must return i32"));
                     }
                     stack.push(result.binary(*cmp, &Value::Int(0), *pos)?);
+                }
+                Op::Protect(pc) => execution.register(
+                    frame.module,
+                    true,
+                    cleanup::Action::Handler {
+                        _groups: crate::stdlib::worker::protect_groups(),
+                        depth: callers.len(),
+                        pc: *pc,
+                        source: frame.source,
+                    },
+                    0,
+                ),
+                Op::Throw => {
+                    let Some(Value::Text(message)) = stack.pop() else {
+                        return Err(pos.error("throw expects a string"));
+                    };
+                    return Err(pos.error(message.to_string()));
                 }
                 Op::Jump(ip) => frame.pc = *ip,
                 Op::JumpUnless(ip) => {
@@ -1856,15 +1933,7 @@ impl<'vm> Runtime<'vm> {
                         self.network_request(*f, &stack[base..], *named, *pos, cooperative)?
                     {
                         stack.truncate(base);
-                        return Ok(Some(coroutines::Pause {
-                            frames: coroutines::Frames {
-                                frame,
-                                callers,
-                                cooperative,
-                            },
-                            request,
-                            pos: *pos,
-                        }));
+                        return Ok(Some((request, *pos)));
                     }
                     let result = f.call(
                         &stack[base..],
@@ -1980,15 +2049,7 @@ impl<'vm> Runtime<'vm> {
                             && !namespace.contains(name)
                             && let Some(request) = coroutines::request(site, stack, *pos)?
                         {
-                            return Ok(Some(coroutines::Pause {
-                                frames: coroutines::Frames {
-                                    frame,
-                                    callers,
-                                    cooperative,
-                                },
-                                request,
-                                pos: *pos,
-                            }));
+                            return Ok(Some((request, *pos)));
                         }
                         if name == "#String" || (name == "String" && !namespace.contains(name)) {
                             if site.named.is_some() {
@@ -2047,15 +2108,7 @@ impl<'vm> Runtime<'vm> {
                                 cooperative,
                             )? {
                                 stack.truncate(base);
-                                return Ok(Some(coroutines::Pause {
-                                    frames: coroutines::Frames {
-                                        frame,
-                                        callers,
-                                        cooperative,
-                                    },
-                                    request,
-                                    pos: *pos,
-                                }));
+                                return Ok(Some((request, *pos)));
                             }
                             let result = f.call(
                                 &stack[base..],
@@ -2159,13 +2212,10 @@ impl<'vm> Runtime<'vm> {
                         stack.drain(frame.base..base);
                         base = frame.base;
                     }
-                    if !reuse_frame {
-                        callers.push(frame);
-                    }
                     // Attribute errors to the callee only after all argument
                     // checks have succeeded. Keep its module through return casts.
                     *active = module;
-                    frame = Frame {
+                    let next = Frame {
                         code: &f.code,
                         module,
                         source: module,
@@ -2175,6 +2225,10 @@ impl<'vm> Runtime<'vm> {
                         result,
                         deferred_return,
                     };
+                    let old = std::mem::replace(frame, next);
+                    if !reuse_frame {
+                        callers.push(old);
+                    }
                 }
                 Op::Return(count) => {
                     let mut value = stack.pop().unwrap();
@@ -2189,7 +2243,7 @@ impl<'vm> Runtime<'vm> {
                     execution.cursors.truncate(frame.cursor_base);
                     execution.stack.truncate(frame.base);
                     execution.stack.push(value);
-                    frame = callers.pop().unwrap();
+                    *frame = callers.pop().unwrap();
                     *active = frame.source;
                 }
             }

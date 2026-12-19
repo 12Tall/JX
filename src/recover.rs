@@ -245,6 +245,7 @@ impl Pass {
             | S::Assign(_, e)
             | S::Evaluate(e)
             | S::Return(e)
+            | S::Throw(e)
             | S::Defer { call: e, .. } => {
                 self.expr(e)?;
             }
@@ -270,6 +271,10 @@ impl Pass {
                 self.block(body, None)?;
                 self.scopes.pop();
                 self.proven = saved;
+            }
+            S::Try(a, b) => {
+                self.block(a, None)?;
+                self.block(b, None)?;
             }
             S::If(test, yes, no) => {
                 let guard = self.expr(test)?;

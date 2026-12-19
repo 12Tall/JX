@@ -223,7 +223,27 @@ struct Definitions {
     globals: Vec<Global>,
 }
 
+#[derive(Clone, Copy, Default)]
+enum Jump {
+    #[default]
+    Absent,
+    Local,
+    Relay,
+}
+
+impl Jump {
+    fn protected(self) -> Self {
+        match self {
+            Self::Absent => Self::Absent,
+            _ => Self::Relay,
+        }
+    }
+}
+
 struct Context<'a> {
+    protected: bool,
+    on_break: Jump,
+    on_continue: Jump,
     source: &'a str,
     symbols: &'a Symbols<'a>,
     defs: &'a Definitions,
@@ -234,6 +254,14 @@ struct Context<'a> {
 }
 
 impl Context<'_> {
+    fn in_loop(&self) -> Self {
+        Self {
+            on_break: Jump::Local,
+            on_continue: Jump::Local,
+            ..*self
+        }
+    }
+
     fn can_reuse(&self, expr: &Expr) -> bool {
         self.defs
             .reusable
@@ -2882,9 +2910,9 @@ fn report(pos: &str, message: &str) -> String {
     code.push_str(include_str!("native/depth_runtime.rs"));
     if defs.cleanup {
         code.push_str(if defs.tasks {
-            "use worker::stop_unwinding;\n"
+            "use worker::{stop_unwinding,protect_groups};\n"
         } else {
-            "fn stop_unwinding() {}\n"
+            "fn protect_groups() {} fn stop_unwinding() {}\n"
         });
         code.push_str(include_str!("native/cleanup_runtime.rs"));
         code.push_str("fn program() {\n");
@@ -2925,6 +2953,9 @@ struct Linked<'a> {
 impl Linked<'_> {
     fn context<'a>(&'a self, defs: &'a Definitions, owner: Owner) -> Context<'a> {
         Context {
+            protected: false,
+            on_break: Jump::Absent,
+            on_continue: Jump::Absent,
             source: &self.module.source,
             symbols: &self.symbols,
             defs,
@@ -3101,7 +3132,12 @@ impl Definitions {
                 .collect::<Result<Vec<_>>>()?;
             let result = annotation(result, pos)?;
             let id = self.functions.len();
-            let mut unit = false;
+            // A function that can only throw has no return operand from
+            // which to infer a type. Use the statement-only convention.
+            let mut unit = result == Type::Dynamic && crate::syntax::returns_on_all_paths(body);
+            if unit {
+                crate::syntax::visit_returns(body, &mut |_| unit = false);
+            }
             let method_of = if let Some(method) = inherit::method_name(name, params) {
                 let Type::Struct(layout) = types[0] else {
                     unreachable!("method receiver has a resolved class type")
@@ -3575,6 +3611,61 @@ fn lower_tail(
     }
 }
 
+fn protected_block(
+    code: &mut String,
+    ctx: &Context,
+    vars: &Scope,
+    body: &[Stmt],
+    handler: &[Stmt],
+    result: &Type,
+) -> Result<()> {
+    let inner = Context {
+        protected: true,
+        on_break: ctx.on_break.protected(),
+        on_continue: ctx.on_continue.protected(),
+        ..*ctx
+    };
+    let unit = !matches!(ctx.owner, Owner::Function(id) if !ctx.defs.functions[id].unit);
+    let ty = if unit {
+        "()".to_owned()
+    } else {
+        ctx.tail_group
+            .map_or_else(|| rust_type(result), |g| format!("Tail{g}"))
+    };
+    writeln!(code, "match protect::<{ty}>(|| {{").unwrap();
+    block(code, &inner, vars, body, result)?;
+    code.push_str("Transfer::Next }) { Ok(Transfer::Next) => (),\n");
+    if matches!(ctx.owner, Owner::Function(_)) {
+        code.push_str("Ok(Transfer::Return(v)) => {");
+        code.push_str(if ctx.protected {
+            "return Transfer::Return(v);"
+        } else if unit {
+            "return ();"
+        } else {
+            "jx_result = v; break 'jx_return;"
+        });
+        code.push_str("}\n");
+    }
+    for (kind, target, direct) in [
+        ("Break", ctx.on_break, "break 'jx_exit"),
+        ("Continue", ctx.on_continue, "continue 'jx_loop"),
+    ] {
+        match target {
+            Jump::Absent => (),
+            Jump::Local => writeln!(code, "Ok(Transfer::{kind}) => {direct},").unwrap(),
+            Jump::Relay => {
+                writeln!(code, "Ok(Transfer::{kind}) => return Transfer::{kind},").unwrap()
+            }
+        }
+    }
+    let mut header = Scope::new(Some(vars), &[]);
+    let slot = header.define("#caught", Type::String, false, false);
+    writeln!(code, "Ok(_) => unreachable!(), Err(v{slot}) =>").unwrap();
+    block(code, ctx, &header, handler, result)?;
+    code.push_str("}\n");
+    Ok(())
+}
+
 fn block(
     code: &mut String,
     ctx: &Context,
@@ -3972,6 +4063,20 @@ fn statement<'a>(
             }
         }
         Statement::Block(inner) => block(code, ctx, vars, inner, result)?,
+        Statement::Try(body, handler) => protected_block(code, ctx, vars, body, handler, result)?,
+        Statement::Throw(expr) => {
+            let (ty, value) = lower(expr, vars, ctx)?;
+            let at = ctx.location(*pos);
+            if ty == Type::String {
+                writeln!(code, "fail({at}, &({value}));").unwrap();
+            } else {
+                writeln!(
+                    code,
+                    r#"let _ = {value}; fail({at}, "throw expects a string");"#
+                )
+                .unwrap();
+            }
+        }
         Statement::If(test, yes, no) => {
             let (ty, condition) = lower(test, vars, ctx)?;
             require(&ty, &Type::Bool, test.pos)?;
@@ -3986,7 +4091,7 @@ fn statement<'a>(
             let (ty, condition) = lower(test, vars, ctx)?;
             require(&ty, &Type::Bool, test.pos)?;
             writeln!(code, "'jx_exit: {{ 'jx_loop: while {condition} ").unwrap();
-            block(code, ctx, vars, inner, result)?;
+            block(code, &ctx.in_loop(), vars, inner, result)?;
             code.push_str("}\n");
         }
         Statement::DoWhile(test, inner) => {
@@ -3995,7 +4100,7 @@ fn statement<'a>(
             // Let Rust's continue re-enter at the condition, skipping the
             // condition only on the first entry. Break leaves both behind.
             writeln!(code, "'jx_exit: {{\nlet mut first = true;\n'jx_loop: while {{\nif first {{ first = false; true }} else {{ {condition} }}\n}} ").unwrap();
-            block(code, ctx, vars, inner, result)?;
+            block(code, &ctx.in_loop(), vars, inner, result)?;
             code.push_str("}\n");
         }
         Statement::Switch(value, arms) => {
@@ -4031,7 +4136,16 @@ fn statement<'a>(
             // Once selected, all following bodies run unless control jumps out.
             for (i, arm) in arms.iter().enumerate() {
                 write!(code, "if entry <= {i} ").unwrap();
-                block(code, ctx, vars, &arm.body, result)?;
+                block(
+                    code,
+                    &Context {
+                        on_break: Jump::Local,
+                        ..*ctx
+                    },
+                    vars,
+                    &arm.body,
+                    result,
+                )?;
             }
             code.push_str("}\n");
         }
@@ -4063,7 +4177,7 @@ fn statement<'a>(
             } else {
                 code.push_str(&format!("'jx_loop: while {condition} "));
             }
-            block(code, ctx, &header, body, result)?;
+            block(code, &ctx.in_loop(), &header, body, result)?;
             code.push_str("}\n");
         }
         Statement::ForIn {
@@ -4073,13 +4187,17 @@ fn statement<'a>(
             body,
         } => {
             let iteration = for_in_scope(code, ctx, vars, source, end.as_ref(), *indexed)?;
-            block(code, ctx, &iteration, body, result)?;
+            block(code, &ctx.in_loop(), &iteration, body, result)?;
             code.push_str("}\n}\n");
         }
         Statement::Return(expr) if matches!(ctx.owner, Owner::Function(id) if ctx.defs.functions[id].unit) =>
         {
             debug_assert!(empty_return(expr));
-            code.push_str("return ();\n");
+            code.push_str(if ctx.protected {
+                "return Transfer::Return(());\n"
+            } else {
+                "return ();\n"
+            });
         }
         Statement::Return(expr) => {
             let (ty, text) = if let Some(group) = ctx.tail_group {
@@ -4093,7 +4211,9 @@ fn statement<'a>(
                 ctx.defs.require_subtype(&ty, bound, *pos)?;
             }
             let text = ctx.defs.convert(&ty, result, text, *pos)?;
-            if ctx.defs.cleanup {
+            if ctx.protected {
+                writeln!(code, "return Transfer::Return({text});").unwrap();
+            } else if ctx.defs.cleanup {
                 writeln!(code, "jx_result = {text}; break 'jx_return;").unwrap();
             } else {
                 writeln!(code, "return {text};").unwrap();
@@ -4101,6 +4221,12 @@ fn statement<'a>(
         }
         // Rust resolves these lexically: every breakable construct shadows
         // jx_exit, but only loops shadow jx_loop.
+        Statement::Break if matches!(ctx.on_break, Jump::Relay) => {
+            code.push_str("return Transfer::Break;\n")
+        }
+        Statement::Continue if matches!(ctx.on_continue, Jump::Relay) => {
+            code.push_str("return Transfer::Continue;\n")
+        }
         Statement::Break => code.push_str("break 'jx_exit;\n"),
         Statement::Continue => code.push_str("continue 'jx_loop;\n"),
         Statement::Evaluate(expr) => {

@@ -164,6 +164,18 @@ impl Code {
                 Op::BoxValue(_, value) => {
                     boxed.insert(value.1);
                 }
+                Op::JsonParse(_, _, array, _) => {
+                    objects = true;
+                    boxed.extend([
+                        Kind::Text,
+                        Kind::Int,
+                        Kind::Long,
+                        Kind::Bool,
+                        Kind::Float,
+                        Kind::Object,
+                        *array,
+                    ]);
+                }
                 Op::Object(_) => objects = true,
                 _ => {}
             }

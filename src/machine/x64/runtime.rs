@@ -22,8 +22,10 @@ pub(in crate::machine) struct Runtime {
     pub synchronization: bool,
     pub write: bool,
     pub elementary: Option<&'static [u8]>,
+    pub exception: Option<&'static [u8]>,
     pub decimal: Option<&'static [u8]>,
     pub compare: Option<&'static [u8]>,
+    pub json_writer: Option<&'static [u8]>,
     pub read_text: Option<&'static [u8]>,
     pub workers: Option<&'static [u8]>,
 }
@@ -61,9 +63,11 @@ impl Runtime {
             threads: !windows,
             synchronization: !windows,
             write: true,
+            exception: None,
             decimal: None,
             elementary: None,
             compare: None,
+            json_writer: None,
             read_text: None,
             workers: None,
         };
@@ -179,10 +183,22 @@ mod bundled {
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod bundled {
     use crate::stdlib::compare::LIMIT;
+    core::arch::global_asm!(include_str!("exception.S"), options(raw));
     core::arch::global_asm!(include_str!("decimal.S"), options(raw));
+    core::arch::global_asm!(
+        include_str!("json.S"),
+        include_str!("json_scalar.S"),
+        ".Ljs_end: .org jx_json_writer + 2048",
+        ".popsection",
+        jxc = const 0,
+        max_bytes = const crate::value::json::MAX_BYTES,
+        max_values = const crate::value::json::MAX_VALUES,
+        max_depth = const crate::value::json::MAX_DEPTH,
+    );
     core::arch::global_asm!(
         include_str!("read_text.S"),
         include_str!("platform.S"),
+        jxc = const 0,
         max_args = const crate::stdlib::fs::MAX_ARGS,
         max_arg_bytes = const crate::stdlib::fs::MAX_ARG_BYTES,
         max_limit = const crate::stdlib::fs::MAX_LIMIT,
@@ -203,8 +219,10 @@ mod bundled {
     pub(super) fn install(runtime: &mut super::Runtime) {
         unsafe extern "C" {
             static jx_elementary: [u8; 2048];
+            static jx_exception: [u8; 256];
             static jx_decimal: [u8; 1024];
             static jx_compare: [u8; 1024];
+            static jx_json_writer: [u8; 2048];
             static jx_read_text: [u8; 4096];
             static jx_workers: [u8; 8192];
         }
@@ -214,8 +232,10 @@ mod bundled {
             // The decimal formatter is freestanding x86-64 integer code.
             runtime.decimal = Some(&jx_decimal);
             if !runtime.windows {
+                runtime.exception = Some(&jx_exception);
                 runtime.elementary = Some(&jx_elementary);
                 runtime.compare = Some(&jx_compare);
+                runtime.json_writer = Some(&jx_json_writer);
                 runtime.read_text = Some(&jx_read_text);
                 runtime.workers = Some(&jx_workers);
             }

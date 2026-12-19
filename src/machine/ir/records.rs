@@ -12,15 +12,60 @@ fn layout<'a>(prepared: &'a Prepared<'_>, id: StructId, pos: Pos) -> Result<&'a 
         .ok_or_else(|| pos.error("unsupported JX backend polymorphic layout"))
 }
 
-fn field_kind(def: &StructDef, i: usize, pos: Pos) -> Result<Kind> {
+pub(super) fn field_kind(def: &StructDef, i: usize, pos: Pos) -> Result<Kind> {
     match def.field_types().get(i) {
         Some(Type::I32) => Ok(Kind::Int),
         Some(Type::I64) => Ok(Kind::Long),
+        Some(Type::Number) if !def.is_class && !def.is_interface => Ok(Kind::Float),
         Some(Type::Bool) => Ok(Kind::Bool),
         Some(Type::String) => Ok(Kind::Text),
         Some(ty @ (Type::DynArray(_) | Type::Array(..) | Type::Struct(_))) => super::kind(ty, pos),
         _ => Err(pos.error("unsupported JX backend record field layout")),
     }
+}
+
+// A parsed record need not have any constructor sites in the program.
+// Validate every reachable layout, even through empty or recursive arrays.
+pub(super) fn json_layouts(
+    prepared: &Prepared<'_>,
+    root: Kind,
+    pos: Pos,
+    seen: &mut std::collections::HashSet<StructId>,
+    displays: &mut std::collections::BTreeMap<usize, super::DisplayLayout>,
+) -> Result<()> {
+    let mut queue = vec![root];
+    while let Some(mut ty) = queue.pop() {
+        while let Some(elem) = ty.element() {
+            ty = elem;
+        }
+        let Kind::Record(id) = ty else { continue };
+        if !seen.insert(id) {
+            continue;
+        }
+        let def = prepared
+            .record_fields(id)
+            .filter(|def| !def.is_class && !def.is_interface)
+            .ok_or_else(|| pos.error("JSON.parse requires a plain struct target"))?;
+        let mut fields = Vec::new();
+        let mut words = 0;
+        for (i, name) in def.field_names().iter().enumerate() {
+            let field = field_kind(def, i, pos)?;
+            words += 1 + usize::from(field.wide());
+            fields.push((name.clone(), field));
+            queue.push(field);
+        }
+        if words > super::MAX_SLOTS {
+            return Err(pos.error("JX backend record exceeds layout limits"));
+        }
+        displays.insert(
+            id.0,
+            super::DisplayLayout {
+                name: def.name.clone(),
+                fields,
+            },
+        );
+    }
+    Ok(())
 }
 
 impl<'a> Lower<'a> {
@@ -323,7 +368,11 @@ pub(super) fn verify(
                     .iter()
                     .map(|t| {
                         let start = word;
-                        word += if *t == Type::I64 { 2 } else { 1 };
+                        word += if matches!(t, Type::I64 | Type::Number) {
+                            2
+                        } else {
+                            1
+                        };
                         start
                     })
                     .collect()

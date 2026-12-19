@@ -5,6 +5,12 @@ use super::*;
 
 pub(super) enum Action {
     Call(Rc<Code>),
+    Handler {
+        _groups: crate::stdlib::worker::CatchBoundary,
+        depth: usize,
+        pc: usize,
+        source: usize,
+    },
     Group(Pos, crate::stdlib::worker::Group),
 }
 
@@ -88,6 +94,28 @@ impl Execution {
         result
     }
 
+    // The marker is part of the same stack as defers. Popping it
+    // restores the operand stack, iterators and pending default arguments.
+    pub(super) fn recover(
+        &mut self,
+        vm: &mut Runtime,
+        out: &mut impl Write,
+        undo: &mut ArrayConstraintUndo,
+    ) -> Option<(usize, usize, usize)> {
+        let index = self
+            .pending
+            .iter()
+            .rposition(|item| matches!(item.action, Action::Handler { .. }))?;
+        self.unwind(index + 1, vm, out, undo);
+        let Action::Handler {
+            depth, pc, source, ..
+        } = self.pop()?.action
+        else {
+            unreachable!()
+        };
+        Some((depth, pc, source))
+    }
+
     pub(super) fn unwind(
         &mut self,
         mark: usize,
@@ -119,7 +147,12 @@ impl Execution {
                 if let Err(error) = item.invoke(false, self.depth, vm, active, out, undo) {
                     // Keep the computed return value alive until this exit's
                     // remaining guards have run, even when one fails.
-                    self.unwind(mark, vm, out, undo);
+                    // A failed exit can still be caught inside this suffix.
+                    let stop = self.pending[mark..]
+                        .iter()
+                        .rposition(|item| matches!(item.action, Action::Handler { .. }))
+                        .map_or(mark, |i| mark + i + 1);
+                    self.unwind(stop, vm, out, undo);
                     return Err(error);
                 }
                 *active = saved;
@@ -144,6 +177,7 @@ impl Pending {
             Action::Group(at, mut group) => {
                 return group.finish(failing).map_err(|message| at.error(message));
             }
+            Action::Handler { .. } => return Ok(()),
             Action::Call(code) => code,
         };
         let (at, op) = &action[0];

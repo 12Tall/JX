@@ -139,6 +139,12 @@ pub(crate) fn complete(
         }
         let word = spelling(token);
         match word {
+            "(" if i >= 2
+                && spelling(&tokens[i - 1]) == "catch"
+                && spelling(&tokens[i - 2]) == "}" =>
+            {
+                in_params = true
+            }
             "(" if i >= 2 && matches!(spelling(&tokens[i - 2]), "fn" | "function") => {
                 in_params = true
             }

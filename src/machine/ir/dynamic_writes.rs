@@ -34,8 +34,15 @@ impl Lower<'_> {
             self.reject_layout(base, Kind::Text, pos, "cannot assign to string index")?;
             self.box_value(right, pos)?
         };
-        let arrays = self.dynamic_layouts(pos)?.into_iter().filter(|k| k.array());
+        let arrays = self.dynamic_layouts(pos)?.into_iter().filter(|k| {
+            k.array() || (*k == Kind::Object && matches!(index.1, Kind::Variant | Kind::Text))
+        });
         self.dynamic_branches(base, arrays, pos, "cannot index non-array", |s, array| {
+            if array.1 == Kind::Object {
+                let key = s.json_key(index, pos)?;
+                s.emit(pos, Op::JsonSet(array, key, value));
+                return Ok(());
+            }
             let index = s.checked_subscript(index, false, pos)?;
             let element = array.1.element().unwrap();
             // The RHS may have resized the array. Match Value::set_index
@@ -131,7 +138,17 @@ impl Lower<'_> {
             format!("method '{name}' requires an array"),
             |s, array| {
                 let element = array.1.element().unwrap();
-                if !array.1.dynamic() {
+                if element == Kind::Variant && array.1.dynamic() {
+                    // Parsed, unannotated arrays have no element constraint in the VM.
+                    let never = s.imm(pos, Kind::Bool, 0)?;
+                    s.emit(
+                        pos,
+                        Op::Require(
+                            never,
+                            format!("method '{name}' requires a dynamic array (T[])").into(),
+                        ),
+                    );
+                } else if !array.1.dynamic() {
                     let never = s.imm(pos, Kind::Bool, 0)?;
                     s.emit(
                         pos,

@@ -1,8 +1,38 @@
-// The optional interoperability fixture is never linked into normal builds.
+#[path = "tools/linux_json.rs"]
+mod linux_json;
+
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux")
+        && std::env::var("CARGO_CFG_TARGET_ARCH").as_deref() == Ok("x86_64")
+    {
+        json_reader();
+    }
     #[cfg(feature = "c-abi-probe")]
     fixture::build();
+}
+
+// Build once with the JX compiler. No toolchain is invoked by jx build.
+// Only core is used. Avoid pulling in a target CRT, including for musl.
+fn json_reader() {
+    use std::{env, path::PathBuf, process::Command};
+    let source = "src/machine/x64/reader.rs";
+    for file in [
+        source,
+        "tools/linux_json.rs",
+        "src/machine/x64/reader_common.rs",
+        "src/machine/x64/reader.ld",
+        "src/value/json_syntax.rs",
+    ] {
+        println!("cargo:rerun-if-changed={file}");
+    }
+    let mut rustc = Command::new(env::var_os("RUSTC").unwrap());
+    rustc.arg("--target").arg(env::var_os("TARGET").unwrap());
+    if env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("musl") {
+        rustc.args(["-Clink-self-contained=no", "-Ctarget-feature=-crt-static"]);
+    }
+    let out = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("json_reader.bin");
+    linux_json::compile(rustc, source, &out);
 }
 
 #[cfg(feature = "c-abi-probe")]

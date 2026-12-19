@@ -263,6 +263,14 @@ impl Unit {
                 continue;
             }
             match self.prev(i) {
+                "(" if i >= 3
+                    && self.at(i - 2) == "catch"
+                    && self.at(i - 3) == "}"
+                    && self.at(i + 1) == ")"
+                    && self.at(i + 2) == "{" =>
+                {
+                    self.declare(i, Some(i + 2), Role::Binding);
+                }
                 "for" if self.at(i + 1) == "in" => {
                     if let Some(body) = (i + 2..self.tokens.len()).find(|&j| {
                         self.sites[j].parent == scope && matches!(self.at(j), "{" | ";" | "}")

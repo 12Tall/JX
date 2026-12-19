@@ -246,6 +246,8 @@ pub enum Statement {
     StructDecl(String, Vec<FieldDecl>, RecordDecl),
     Block(Vec<Stmt>),
     If(Expr, Vec<Stmt>, Vec<Stmt>),
+    Try(Vec<Stmt>, Vec<Stmt>),
+    Throw(Expr),
     While(Expr, Vec<Stmt>),
     DoWhile(Expr, Vec<Stmt>),
     Switch(Expr, Vec<SwitchArm>),
@@ -324,6 +326,12 @@ pub fn visit_exits<'a>(body: &'a [Stmt], tail_only: bool, visit: &mut impl FnMut
         match &stmt.kind {
             Statement::Defer { .. } if tail_only => break,
             Statement::Return(expr) => visit(expr),
+            Statement::Try(body, handler) => {
+                if !tail_only {
+                    visit_exits(body, false, visit);
+                }
+                visit_exits(handler, tail_only, visit);
+            }
             Statement::If(_, yes, no) => {
                 visit_exits(yes, tail_only, visit);
                 visit_exits(no, tail_only, visit);
@@ -358,7 +366,8 @@ fn completion(stmts: &[Stmt]) -> u8 {
             break;
         }
         let stmt_exits = match &stmt.kind {
-            Statement::Return(_) => 0,
+            Statement::Return(_) | Statement::Throw(_) => 0,
+            Statement::Try(body, handler) => completion(body) | completion(handler),
             Statement::Break => BREAK,
             Statement::Continue => CONTINUE,
             Statement::Block(body) => completion(body),
@@ -1497,10 +1506,10 @@ impl<'a> Parser<'a> {
         })
     }
 
-    fn for_name_binding(name: String, pos: Pos, hidden: &str) -> Stmt {
+    fn hidden_binding(name: String, pos: Pos, hidden: &str, ty: Type, mutable: bool) -> Stmt {
         let param = Param {
             name,
-            ty: Type::Dynamic,
+            ty,
             pos,
             default: None,
             default_source: None,
@@ -1512,7 +1521,7 @@ impl<'a> Parser<'a> {
         };
         Stmt {
             pos,
-            kind: Statement::Define(param, true, value),
+            kind: Statement::Define(param, mutable, value),
         }
     }
 
@@ -1539,7 +1548,7 @@ impl<'a> Parser<'a> {
             }
         } else {
             let pos = self.peek().pos;
-            Self::for_name_binding(self.name()?, pos, "#item")
+            Self::hidden_binding(self.name()?, pos, "#item", Type::Dynamic, true)
         };
         let indexed = self.take(",");
         let mut bindings = vec![item];
@@ -1549,7 +1558,13 @@ impl<'a> Parser<'a> {
             if bindings[0].kind.declared_names().any(|item| item == name) {
                 return Err(pos.error(format!("'{name}' is already defined")));
             }
-            bindings.push(Self::for_name_binding(name, pos, "#index"));
+            bindings.push(Self::hidden_binding(
+                name,
+                pos,
+                "#index",
+                Type::Dynamic,
+                true,
+            ));
         }
         self.expect("in")?;
         let (source, _) = self.expr_in_context(0, ExprContext::ForHead)?;
@@ -1580,6 +1595,23 @@ impl<'a> Parser<'a> {
         let stmt = self.parse_statement();
         self.stmt_depth -= 1;
         stmt
+    }
+
+    // Keep an adjacent throw(...) call and indexed lvalues compatible
+    // with user-defined identifiers, as in the self-hosted parser.
+    fn starts_throw(&self) -> bool {
+        let [word, next, ..] = self.tokens else {
+            return false;
+        };
+        matches!(&word.kind, Kind::Word(w) if w == "throw")
+            && match next.kind {
+                Kind::Symbol("(" | "[") => word.end_col != next.pos.col,
+                Kind::Symbol(
+                    "." | "=" | "+=" | "-=" | "*=" | "/=" | "%=" | "&=" | "|=" | "^=" | "<<="
+                    | ">>=" | ">>>=" | "++" | "--",
+                ) => false,
+                _ => true,
+            }
     }
 
     fn parse_statement(&mut self) -> Result<Stmt> {
@@ -1643,6 +1675,40 @@ impl<'a> Parser<'a> {
             let body = self.statements(vec![marker], &[], false)?;
             self.expect("}")?;
             Statement::Block(body)
+        } else if matches!(&self.peek().kind, Kind::Word(w) if w == "try")
+            && self.tokens[1].kind == Kind::Symbol("{")
+        {
+            self.bump();
+            let body = self.block(&[])?;
+            self.expect("catch")?;
+            self.expect("(")?;
+            if let Some(marks) = &mut self.marks {
+                marks.space_before.insert(self.last.pos);
+            }
+            let at = self.peek().pos;
+            let name = self.name()?;
+            if matches!(name.as_str(), "this" | "super") {
+                return Err(at.error("invalid catch binding"));
+            }
+            self.expect(")")?;
+            self.expect("{")?;
+            // Like #item, the handler input is supplied by the backend.
+            let binding = Self::hidden_binding(name, at, "#caught", Type::String, false);
+            let handler = self.statements(vec![binding], &[], false)?;
+            self.expect("}")?;
+            Statement::Try(body, handler)
+        } else if self.starts_throw() {
+            self.bump();
+            if self.peek().pos.line != pos.line
+                || matches!(self.peek().kind, Kind::End | Kind::Symbol(";" | "}"))
+            {
+                return Err(pos.error("throw needs an expression on the same line"));
+            }
+            let start = self.peek().pos;
+            if let Some(marks) = &mut self.marks {
+                marks.space_before.insert(start);
+            }
+            Statement::Throw(self.expr(0)?)
         } else if self.peek().kind == Kind::Symbol("{") {
             Statement::Block(self.block(&[])?)
         } else if self.take("if") {
@@ -1745,6 +1811,7 @@ impl<'a> Parser<'a> {
             Statement::Function(..)
                 | Statement::StructDecl(..)
                 | Statement::Block(_)
+                | Statement::Try(..)
                 | Statement::If(..)
                 | Statement::While(..)
                 | Statement::Switch(..)

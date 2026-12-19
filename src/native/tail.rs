@@ -7,7 +7,7 @@ use std::collections::HashSet;
 pub(super) fn has_cleanup(body: &[crate::syntax::Stmt]) -> bool {
     use crate::syntax::Statement::*;
     body.iter().any(|s| match &s.kind {
-        Defer { .. } => true,
+        Defer { .. } | Try(..) | Throw(_) => true,
         Function(_, _, _, b)
         | Block(b)
         | While(_, b)

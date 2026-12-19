@@ -206,7 +206,8 @@ impl Edits {
             | S::Assign(_, e)
             | S::Evaluate(e)
             | S::Defer { call: e, .. }
-            | S::Return(e) => self.expr(e)?,
+            | S::Return(e)
+            | S::Throw(e) => self.expr(e)?,
             S::AssignIndex {
                 target,
                 index,
@@ -269,6 +270,10 @@ impl Edits {
                 for e in values {
                     self.expr(e)?;
                 }
+            }
+            S::Try(a, b) => {
+                self.list(a)?;
+                self.list(b)?;
             }
             S::If(test, a, b) => {
                 self.expr(test)?;

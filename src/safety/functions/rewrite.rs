@@ -355,7 +355,9 @@ impl<'a> Pass<'a> {
             S::Assign(n, _) if self.helper(n, s.pos)?.is_some() => {
                 return Err(s.pos.error(format!("cannot assign to borrow helper '{n}'")));
             }
-            S::Assign(_, v) | S::DefinePattern(_, _, v) | S::Return(v) => self.expr(v)?,
+            S::Assign(_, v) | S::DefinePattern(_, _, v) | S::Return(v) | S::Throw(v) => {
+                self.expr(v)?
+            }
             S::AssignIndex {
                 target, index, rhs, ..
             } => {
@@ -379,6 +381,10 @@ impl<'a> Pass<'a> {
                 for e in args {
                     self.expr(e)?;
                 }
+            }
+            S::Try(a, b) => {
+                self.list(a)?;
+                self.list(b)?;
             }
             S::If(t, a, b) => {
                 self.expr(t)?;

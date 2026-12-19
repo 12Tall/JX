@@ -5,6 +5,66 @@ use crate::lexer::{Pos, Result};
 use crate::syntax::{Expr, FieldInit};
 
 impl Lower<'_> {
+    pub(super) fn json_has(&mut self, object: &Expr, key: &Expr, pos: Pos) -> Result<Slot> {
+        const ERROR: &str = "JSON.has expects an object and a string key";
+        let base = self.expr(object)?;
+        let key = self.expr(key)?;
+        let key = match key.1 {
+            Kind::Text => key,
+            Kind::Variant => {
+                let valid = self.is_kind(key, Kind::Text, pos)?;
+                self.emit(pos, Op::Require(valid, ERROR.into()));
+                self.unbox(key, Kind::Text, pos)?
+            }
+            _ => return Err(pos.error(ERROR)),
+        };
+        let dst = self.slot(Kind::Bool, pos)?;
+        let check = |s: &mut Self, receiver: Slot| -> Result<()> {
+            match receiver.1 {
+                Kind::Object => {
+                    s.emit(pos, Op::Has(dst, receiver, key));
+                }
+                Kind::Record(id) => {
+                    // Nominal fields are fixed. Never expose private storage.
+                    let def = s
+                        .module
+                        .and_then(|(p, _)| p.record_fields(id))
+                        .ok_or_else(|| pos.error(ERROR))?;
+                    let mut done = Vec::new();
+                    s.emit(pos, Op::Imm(dst, 0));
+                    if crate::value::closure_interface(&def.name).is_none() {
+                        for name in def.field_names() {
+                            if crate::value::private_field(name) {
+                                continue;
+                            }
+                            let literal = s.slot(Kind::Text, pos)?;
+                            s.emit(pos, Op::Text(literal, name.as_str().into()));
+                            s.emit(pos, Op::Binary(dst, "==", key, literal));
+                            let next = s.emit(pos, Op::Unless(dst, 0));
+                            done.push(s.emit(pos, Op::Jump(0)));
+                            s.bind(next);
+                        }
+                    }
+                    for exit in done {
+                        s.bind(exit);
+                    }
+                }
+                _ => return Err(pos.error(ERROR)),
+            }
+            Ok(())
+        };
+        if base.1 == Kind::Variant {
+            let layouts = self
+                .dynamic_layouts(pos)?
+                .into_iter()
+                .filter(|k| matches!(k, Kind::Object | Kind::Record(_)));
+            self.dynamic_branches(base, layouts, pos, ERROR, check)?;
+        } else {
+            check(self, base)?;
+        }
+        Ok(dst)
+    }
+
     pub(super) fn box_value(&mut self, src: Slot, pos: Pos) -> Result<Slot> {
         if src.1 == Kind::Variant {
             return Ok(src);

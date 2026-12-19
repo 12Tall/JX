@@ -5,9 +5,14 @@
 use super::{Code, Kind, Pos, Slot, worker};
 
 pub(super) const OBJECT: u32 = worker::WORK + 1;
-const PROPERTY: u32 = OBJECT + 1;
+pub(super) const PROPERTY: u32 = OBJECT + 1;
 pub(super) const BOX_BASE: u32 = PROPERTY + 1;
 pub(super) const LAST_BOX: u32 = BOX_BASE + 0x00ff_ffff;
+
+pub(super) enum Key<'a> {
+    Name(&'a str),
+    Computed(Slot),
+}
 
 impl Code {
     pub(super) fn box_tag(&mut self, kind: Kind) -> Result<u32, String> {
@@ -99,26 +104,71 @@ impl Code {
         Ok(())
     }
 
-    // EDI is the untagged object. EDX is the matching property, or zero.
-    fn find_property(&mut self, base: Slot, key: u32) -> Result<(), String> {
-        self.load(7, base);
-        self.emit(&[0xf7, 0xdf, 0x8b, 0x57, 20]);
+    // RDX and RSI point to resolved text headers. Compare byte lengths
+    // before reading either payload. Preserve RAX and RDX for list walks.
+    fn same_text_bytes(&mut self) {
+        self.emit(&[0x8b, 0x0a, 0x48, 0x8d, 0x7a, 8, 0x48, 0x83, 0xc6, 8]);
+        self.emit(&[0x3b, 0x4e, 0xf8, 0x75, 2, 0xf3, 0xa6]);
+    }
+
+    // EDI contains the query handle. Return the raw node in EDX and
+    // raw receiver in EDI, including for computed and decoded keys.
+    fn find_property(&mut self, base: Slot) -> Result<(), String> {
+        // Computed strings need not share the interned property's handle.
+        // Test the node itself, since an explicit null has a zero value.
+        self.text_address();
+        self.emit(&[0x48, 0x89, 0xf2]); // rdx = query header
+        self.load(0, base);
+        self.emit(&[0xf7, 0xd8, 0x8b, 0x40, 20]); // eax = head
         let next = self.bytes.len();
-        self.emit(&[0xf7, 0xda]);
-        let empty = self.offset(&[0x0f, 0x84]);
-        self.emit(&[0x81, 0x7a, 20]);
-        self.emit(&key.to_le_bytes());
+        self.emit(&[0xf7, 0xd8]); // untag node, zero means absent
+        let absent = self.offset(&[0x0f, 0x84]);
+        self.emit(&[0x8b, 0x78, 20]); // edi = pooled or heap key
+        self.text_address();
+        self.same_text_bytes();
         let found = self.offset(&[0x0f, 0x84]);
-        self.emit(&[0x8b, 0x52, 24]);
+        self.emit(&[0x8b, 0x40, 24]); // eax = successor
         let more = self.offset(&[0xe9]);
         self.patch(more, next)?;
-        self.here(empty)?;
-        self.here(found)
+        self.here(found)?;
+        self.here(absent)?;
+        self.emit(&[0x89, 0xc2]);
+        self.load(7, base);
+        self.emit(&[0xf7, 0xdf]);
+        Ok(())
+    }
+    fn parsed_object(&mut self, base: Slot, pos: Pos) {
+        self.load(0, base);
+        self.emit(&[0xf7, 0xd8, 0x83, 0x78, 4, 24]);
+        self.guard(0x74, pos, "cannot index non-array");
+    }
+    pub(super) fn object_has(&mut self, dst: Slot, base: Slot, key: Slot) -> Result<(), String> {
+        self.load(7, key);
+        self.find_property(base)?;
+        self.emit(&[0x31, 0xc0, 0x85, 0xd2, 0x0f, 0x95, 0xc0]);
+        self.save(0, dst);
+        Ok(())
     }
 
     pub(super) fn object_get(&mut self, dst: Slot, base: Slot, name: &str) -> Result<(), String> {
         let key = self.pool.intern(name)?;
-        self.find_property(base, key)?;
+        self.emit(&[0xbf]);
+        self.emit(&key.to_le_bytes());
+        self.read_key(dst, base)
+    }
+    pub(super) fn json_get(
+        &mut self,
+        dst: Slot,
+        base: Slot,
+        key: Slot,
+        pos: Pos,
+    ) -> Result<(), String> {
+        self.parsed_object(base, pos);
+        self.load(7, key);
+        self.read_key(dst, base)
+    }
+    fn read_key(&mut self, dst: Slot, base: Slot) -> Result<(), String> {
+        self.find_property(base)?;
         self.emit(&[0x31, 0xc0, 0x85, 0xd2, 0x74, 3, 0x8b, 0x42, 28]);
         self.save_borrowed(dst);
         Ok(())
@@ -127,23 +177,44 @@ impl Code {
     pub(super) fn object_set(
         &mut self,
         base: Slot,
-        name: &str,
+        name: Key<'_>,
         value: Slot,
         pos: Pos,
     ) -> Result<(), String> {
         self.text
             .children
             .entry(PROPERTY)
-            .or_insert_with(|| vec![24, 28]);
+            .or_insert_with(|| vec![20, 24, 28]);
+        if matches!(name, Key::Computed(_)) {
+            self.parsed_object(base, pos)
+        }
         self.check_edge(base, value, pos, "property assignment would create a cycle");
-        let key = self.pool.intern(name)?;
-        self.find_property(base, key)?;
+        let key = match name {
+            Key::Name(name) => {
+                let k = self.pool.intern(name)?;
+                self.emit(&[0xbf]);
+                self.emit(&k.to_le_bytes());
+                Some(k)
+            }
+            Key::Computed(slot) => {
+                self.load(7, slot);
+                None
+            }
+        };
+        self.find_property(base)?;
         self.emit(&[0x85, 0xd2]);
         let replace = self.offset(&[0x0f, 0x85]);
         // No mutation before allocation succeeds. alloc_text preserves RDI.
         self.object_node(PROPERTY, pos);
-        self.emit(&[0xc7, 0x40, 20]);
-        self.emit(&key.to_le_bytes());
+        if let Some(key) = key {
+            self.emit(&[0xc7, 0x40, 20]);
+            self.emit(&key.to_le_bytes());
+        } else if let Key::Computed(slot) = name {
+            self.emit(&[0x89, 0xc2]);
+            self.load(0, slot);
+            self.retain_text();
+            self.emit(&[0x89, 0x42, 20, 0x89, 0xd0]);
+        }
         self.emit(&[0x89, 0xc2, 0xf7, 0xd8, 0x8b, 0x4f, 24, 0x89, 0x47, 24]);
         self.emit(&[0xf7, 0xd9]); // ecx = previous tail
         let first = self.offset(&[0x0f, 0x84]);
@@ -222,8 +293,7 @@ impl Code {
         self.text_address();
         self.emit(&[0x89, 0xd7, 0x48, 0x89, 0xf2]);
         self.text_address();
-        self.emit(&[0x8b, 0x0a, 0x48, 0x8d, 0x7a, 8, 0x48, 0x83, 0xc6, 8]);
-        self.emit(&[0x3b, 0x4e, 0xf8, 0x75, 2, 0xf3, 0xa6]);
+        self.same_text_bytes();
         let strings = self.offset(&[0xe9]);
         self.here(number)?;
         self.emit(&[0xf2, 0x0f, 0x10, 0x47, 20, 0xf2, 0x0f, 0x10, 0x4e, 20]);

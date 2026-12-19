@@ -455,6 +455,10 @@ pub(super) enum Op {
     Negate(Slot, Slot),
     Text(Slot, Rc<str>),
     Stringify(Slot, Slot),
+    JsonParse(Slot, Slot, Kind, Pos),
+    JsonGet(Slot, Slot, Slot),
+    JsonSet(Slot, Slot, Slot),
+    JsonStringify(Slot, Slot),
     Slice(Slot, Slot, Slot, Option<Slot>), // missing end means index
     Find(Slot, Slot, Slot),
     Length(Slot, Slot),
@@ -464,6 +468,7 @@ pub(super) enum Op {
     Record(Slot, Vec<Slot>),
     Object(Slot),
     Get(Slot, Slot, Rc<str>),
+    Has(Slot, Slot, Slot),
     Set(Slot, Rc<str>, Slot),
     BoxValue(Slot, Slot),
     Unbox(Slot, Slot),
@@ -489,6 +494,9 @@ pub(super) enum Op {
     Drop(Slot),      // lexical release, including exceptional exits
     Temporary(Slot), // a call can take this operand instead of retaining it
     DeferBuiltin(Slot, Builtin, Vec<Slot>, bool),
+    Protect(usize),
+    Caught(Slot),
+    Throw(Slot),
     Jump(usize),
     Unless(Slot, usize),
     // No destination means a same-result tail transfer, not a discarded call.
@@ -683,6 +691,7 @@ impl Function {
             }
             Op::Object(Slot(_, Kind::Object)) => (),
             Op::Get(Slot(_, Kind::Variant), Slot(_, Kind::Object), _) => (),
+            Op::Has(Slot(_, Kind::Bool), Slot(_, Kind::Object), Slot(_, Kind::Text)) => (),
             Op::Set(Slot(_, Kind::Object), _, Slot(_, Kind::Variant)) => (),
             Op::BoxValue(Slot(_, Kind::Variant), s) | Op::Unbox(s, Slot(_, Kind::Variant))
                 if s.1 != Kind::Variant && s.1.reusable() => {}
@@ -690,6 +699,7 @@ impl Function {
                 if *ty != Kind::Variant && ty.reusable() => {}
             Op::Object(..)
             | Op::Get(..)
+            | Op::Has(..)
             | Op::Set(..)
             | Op::BoxValue(..)
             | Op::Unbox(..)
@@ -756,6 +766,25 @@ impl Function {
             Op::Stringify(dst, src) => {
                 if dst.1 != Kind::Text || !src.1.printable() {
                     return Err("invalid IR string conversion");
+                }
+            }
+            Op::JsonParse(dst, src, array, _) => {
+                if src.1 != Kind::Text
+                    || !(dst.1 == Kind::Variant
+                        || matches!(dst.1, Kind::Record(_))
+                        || dst.1.array())
+                    || array.element() != Some(Kind::Variant)
+                    || !array.dynamic()
+                {
+                    return Err("invalid IR JSON reader");
+                }
+            }
+            Op::JsonGet(Slot(_, Kind::Variant), Slot(_, Kind::Object), Slot(_, Kind::Text))
+            | Op::JsonSet(Slot(_, Kind::Object), Slot(_, Kind::Text), Slot(_, Kind::Variant)) => (),
+            Op::JsonGet(..) | Op::JsonSet(..) => return Err("invalid IR JSON key"),
+            Op::JsonStringify(dst, src) => {
+                if dst.1 != Kind::Text || !src.1.reusable() {
+                    return Err("invalid IR JSON conversion");
                 }
             }
             Op::Slice(dst, base, start, end) => {
@@ -883,6 +912,16 @@ impl Function {
                     || dst.1 != result
                 {
                     return Err("invalid IR operands");
+                }
+            }
+            Op::Protect(target) => {
+                if !matches!(self.ops.get(*target), Some((_, Op::Caught(_)))) {
+                    return Err("invalid IR catch target");
+                }
+            }
+            Op::Caught(s) | Op::Throw(s) => {
+                if s.1 != Kind::Text {
+                    return Err("invalid IR exception payload");
                 }
             }
             Op::Require(test, _) => {
@@ -1404,7 +1443,7 @@ impl<'a> Lower<'a> {
     fn bind(&mut self, pc: usize) {
         let end = self.f.ops.len();
         match &mut self.f.ops[pc].1 {
-            Op::Jump(to) | Op::Unless(_, to) => *to = end,
+            Op::Protect(to) | Op::Jump(to) | Op::Unless(_, to) => *to = end,
             _ => unreachable!("not a forward branch"),
         }
     }
@@ -1509,13 +1548,63 @@ impl<'a> Lower<'a> {
             _ => value.expect(ty, pos),
         }
     }
+    fn parse_target(&self, e: &Expr) -> bool {
+        let E::MethodCall { method, args } = &e.kind else {
+            return false;
+        };
+        let [receiver, _] = args.values.as_slice() else {
+            return false;
+        };
+        self.module.is_some()
+            && method == "parse"
+            && args.named.is_empty()
+            && matches!(&receiver.kind,E::Name(name) if name=="JSON")
+            && !self.locals.contains_key("JSON")
+            && self.capture("JSON").is_none()
+            && (self.resolve)(method, e).is_none()
+    }
+    fn json_parse(&mut self, e: &Expr, target: Kind, binding: Pos) -> Result<Slot> {
+        let E::MethodCall { args, .. } = &e.kind else {
+            unreachable!()
+        };
+        let mark = self.pending;
+        let src = self.expr(&args.values[1])?;
+        let src = match src.1 {
+            Kind::Text => src,
+            Kind::Variant => {
+                let ok = self.is_kind(src, Kind::Text, e.pos)?;
+                self.emit(
+                    e.pos,
+                    Op::Require(ok, "JSON.parse expects one string".into()),
+                );
+                self.unbox(src, Kind::Text, e.pos)?
+            }
+            _ => return Err(e.pos.error("JSON.parse expects one string")),
+        };
+        let dst = self.slot(target, e.pos)?;
+        self.emit(
+            e.pos,
+            Op::JsonParse(
+                dst,
+                src,
+                arrays::container(Kind::Variant, None, e.pos)?,
+                binding,
+            ),
+        );
+        self.leave(e.pos, mark, true);
+        Ok(dst)
+    }
     fn result_value(&mut self, e: &Expr, sig: &Signature, pos: Pos) -> Result<Slot> {
         if sig.result == Kind::Variant {
             let tail = (self.pending == self.drops.len()).then_some(sig.result);
             let value = self.expr_with_tail(e, tail, false)?;
             return self.box_value(value, pos);
         }
-        let value = if sig.result.record_choice(e) {
+        let value = if (matches!(sig.result, Kind::Record(_)) || sig.result.array())
+            && self.parse_target(e)
+        {
+            self.json_parse(e, sig.result, pos)?
+        } else if sig.result.record_choice(e) {
             // A pending defer keeps both arms in this frame until cleanup.
             self.typed_expr(e, sig.result)?
         } else if let E::Array(items) = &e.kind {
@@ -1829,6 +1918,27 @@ impl<'a> Lower<'a> {
                 Ok(dst)
             }
             E::MethodCall { method, args } if args.named.is_empty() => {
+                if self.module.is_some()
+                    && let [receiver, explicit @ ..] = args.values.as_slice()
+                    && matches!(&receiver.kind, E::Name(name) if name == "JSON")
+                    && !self.locals.contains_key("JSON")
+                    && self.capture("JSON").is_none()
+                {
+                    match (method.as_str(), explicit) {
+                        ("parse", [_]) => return self.json_parse(e, Kind::Variant, p),
+                        ("has", [object, key]) => return self.json_has(object, key, p),
+                        ("stringify", [value]) => {
+                            let src = self.expr(value)?;
+                            if !src.1.reusable() {
+                                return Err(p.error("JSON.stringify unsupported value"));
+                            }
+                            let dst = self.slot(Kind::Text, p)?;
+                            self.emit(p, Op::JsonStringify(dst, src));
+                            return Ok(dst);
+                        }
+                        _ => return Err(p.error("dynamic JSON operations require the VM")),
+                    }
+                }
                 if method == "pop"
                     && let [base] = args.values.as_slice()
                 {
@@ -2467,7 +2577,13 @@ impl<'a> Lower<'a> {
                             .and_then(|(prepared, m)| prepared.global_record(m, &param.name)),
                         _ => None,
                     };
-                    let mut slot = if let Some(id) = join
+                    let mut slot = if matches!(
+                        param.ty,
+                        Type::Named(_) | Type::Array(..) | Type::DynArray(_)
+                    ) && self.parse_target(expr)
+                    {
+                        self.json_parse(expr, self.declared_kind(&param.ty, p)?, p)?
+                    } else if let Some(id) = join
                         && matches!(expr.kind, E::Choose(..))
                     {
                         self.typed_expr(expr, Kind::Record(id))?
@@ -2705,6 +2821,42 @@ impl<'a> Lower<'a> {
                     self.emit(p, Op::Return(unit));
                 }
                 S::Return(e) => self.tail(p, e)?,
+                S::Throw(expr) => {
+                    let mut message = self.expr(expr)?;
+                    if message.1 == Kind::Variant {
+                        let valid = self.is_kind(message, Kind::Text, p)?;
+                        self.emit(p, Op::Require(valid, "throw expects a string".into()));
+                        message = self.unbox(message, Kind::Text, p)?;
+                    } else if message.1 != Kind::Text {
+                        message = self.slot(Kind::Text, p)?;
+                        self.emit(p, Op::Text(message, "throw expects a string".into()));
+                    }
+                    self.emit(p, Op::Throw(message));
+                }
+                S::Try(body, handler) => {
+                    let mark = self.pending;
+                    let enter = self.emit(p, Op::Protect(0));
+                    self.pending += 1;
+                    self.block(body)?;
+                    self.leave(p, mark, true);
+                    let end = self.emit(p, Op::Jump(0));
+                    self.bind(enter);
+                    let slot = self.slot(Kind::Text, p)?;
+                    self.emit(p, Op::Caught(slot));
+                    let outer = self.locals.clone();
+                    self.locals.insert(
+                        "#caught".into(),
+                        Some(Binding {
+                            slot,
+                            mutable: false,
+                            constrained: false,
+                            module_scope: false,
+                        }),
+                    );
+                    self.block(handler)?;
+                    self.locals = outer;
+                    self.bind(end);
+                }
                 S::Defer { on_error, call } => self.defer(call, *on_error)?,
                 S::Print(args) => {
                     let mark = self.pending;
@@ -2923,10 +3075,13 @@ pub(super) fn jit_definitions(
             None,
             &shadowed_casts,
         ) && f.verify_inline_arrays().is_ok()
-            && !f
-                .ops
-                .iter()
-                .any(|(_, op)| op.allocates() || matches!(op, Op::Print(_) | Op::Defer { .. }))
+            && !f.ops.iter().any(|(_, op)| {
+                op.allocates()
+                    || matches!(
+                        op,
+                        Op::Print(_) | Op::Defer { .. } | Op::Protect(_) | Op::Throw(_)
+                    )
+            })
         {
             lowered.insert(sig.index, (module, Rc::new(f)));
         }
@@ -3100,11 +3255,16 @@ pub(super) fn program_with_entry<'a>(
         functions.push(f);
     }
     let mut displays = std::collections::BTreeMap::new();
+    let mut json_records = HashSet::new();
     let mut offsets = HashMap::new();
     for (f, source) in functions.iter_mut().zip(&sources) {
         for (pos, op) in &mut f.ops {
             records::verify(&prepared, *pos, op, &mut offsets)
                 .map_err(|e| ModuleError::new(source, e))?;
+            if let Op::JsonParse(dst, ..) = op {
+                records::json_layouts(&prepared, dst.1, *pos, &mut json_records, &mut displays)
+                    .map_err(|e| ModuleError::new(source, e))?;
+            }
             if let Op::Record(Slot(_, Kind::Record(id)), values) = op {
                 displays.entry(id.0).or_insert_with(|| {
                     let def = prepared.record_fields(*id).expect("verified record");

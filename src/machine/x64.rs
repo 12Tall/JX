@@ -16,6 +16,7 @@ mod display;
 mod float;
 mod graph;
 mod inline;
+mod json;
 mod kernel;
 mod layout;
 mod mailbox;
@@ -88,6 +89,10 @@ pub(super) struct Code {
     record_prints: Vec<usize>,
     box_kinds: Vec<Kind>,
     comparisons: Vec<usize>,
+    json_writers: Vec<usize>,
+    json_readers: Vec<usize>,
+    json_layouts: Vec<(usize, Kind, Kind)>,
+    json_errors: HashMap<usize, u32>,
     read_text_calls: Vec<usize>,
     process_state: Option<u32>,
     stdout_writes: Vec<usize>,
@@ -104,6 +109,10 @@ pub(super) struct Code {
     array_base: u64,
     batches: batches::Batches,
     handlers: Vec<cleanup::Handler>,
+    catch_jumps: Vec<(usize, usize)>,
+    exceptions: bool,
+    error_literals: Vec<(usize, usize)>,
+    throws: std::collections::HashSet<usize>,
     secondary: Option<Vec<usize>>,
     grows: Vec<usize>,
     workers: worker::Workers,
@@ -217,6 +226,12 @@ impl Code {
         }
         self.errors.push((pos, message.into()));
         self.emit(&[success, 10 + self.failure_len(), 0x48, 0xb8]); // jcc ok; movabs rax,error<<32
+        // In programs with handlers, the low half of a failure owns
+        // the message. Patch pool offsets after linking all callees.
+        if self.exceptions {
+            self.error_literals
+                .push((self.bytes.len(), self.errors.len() - 1));
+        }
         self.emit(&((self.errors.len() as u64) << 32).to_le_bytes());
         self.failure();
     }
@@ -611,6 +626,14 @@ impl Code {
                 Op::Kernel(dst, k) => self.kernel(*dst, k, *pos)?,
                 Op::Omitted(dst) => self.clear_root(*dst),
                 Op::Stringify(dst, src) => self.stringify(*dst, *src, *pos)?,
+                Op::JsonParse(dst, src, array, binding) => {
+                    self.json_parse(*dst, *src, *array, *pos, *binding)?
+                }
+                Op::JsonGet(dst, base, key) => self.json_get(*dst, *base, *key, *pos)?,
+                Op::JsonSet(base, key, value) => {
+                    self.object_set(*base, object::Key::Computed(*key), *value, *pos)?
+                }
+                Op::JsonStringify(dst, src) => self.json_stringify(*dst, *src, *pos)?,
                 Op::Slice(dst, src, start, end) => self.slice(*dst, *src, *start, *end, *pos)?,
                 Op::Find(dst, src, needle) => self.find_text(*dst, *src, *needle)?,
                 Op::ByteLength(dst, src) => {
@@ -652,7 +675,10 @@ impl Code {
                 Op::Unbox(dst, value) => self.unbox(*dst, *value, *pos)?,
                 Op::Is(dst, value, ty) => self.is_kind(*dst, *value, *ty)?,
                 Op::Get(dst, base, key) => self.object_get(*dst, *base, key)?,
-                Op::Set(base, key, value) => self.object_set(*base, key, *value, *pos)?,
+                Op::Has(dst, base, key) => self.object_has(*dst, *base, *key)?,
+                Op::Set(base, key, value) => {
+                    self.object_set(*base, object::Key::Name(key), *value, *pos)?
+                }
                 Op::Record(dst, values) => {
                     let Kind::Record(id) = dst.1 else {
                         return Err("invalid IR record".into());
@@ -793,6 +819,21 @@ impl Code {
                     };
                     jumps.push((self.offset(&[0x0f, 0x80 | inverse]), *to));
                 }
+                Op::Protect(to) => {
+                    self.group_boundary(true);
+                    self.register_action(*pos, true, cleanup::Action::Catch(*to), &[])
+                }
+                Op::Caught(dst) => {
+                    self.group_boundary(false);
+                    self.save_owned(*dst)
+                }
+                Op::Throw(src) => {
+                    self.load(0, *src);
+                    if self.text.managed {
+                        self.retain_text();
+                    }
+                    self.raise(*pos);
+                }
                 Op::Jump(to) => jumps.push((self.offset(&[0xe9]), *to)),
                 Op::Require(test, message) => {
                     self.load(0, *test);
@@ -897,6 +938,7 @@ impl Code {
         labels.push(self.bytes.len());
         self.emit(&[0x31, 0xc0]); // successful initializer
         self.finish_frame()?;
+        jumps.append(&mut self.catch_jumps);
         for (at, target) in jumps {
             self.patch(at, *labels.get(target).ok_or("invalid IR branch")?)?;
         }
@@ -1167,7 +1209,12 @@ impl Code {
             c.data_address(0, state);
             c.emit(&[0x48, 0x89, 0x20]); // [rax] = rsp
         }
-        c.text.managed = needs.managed;
+        c.exceptions = program.functions.iter().any(|f| {
+            f.ops
+                .iter()
+                .any(|(_, op)| matches!(op, Op::Protect(_) | Op::Throw(_)))
+        });
+        c.text.managed = needs.managed || (needs.workers && c.exceptions);
         if c.text.managed {
             c.emit(&[0x45, 0x31, 0xe4]); // xor r12d,r12d
             for (i, f) in program.functions.iter().enumerate() {
@@ -1177,7 +1224,7 @@ impl Code {
             }
         }
         if needs.workers {
-            c.worker_state(&program.sources, header.is_some())?;
+            c.worker_state(&program.sources, header.is_some() && !c.exceptions)?;
         }
         // A single active JX execution context owns the area. Arguments
         // remain in frame homes through evaluation, cleanup and retention.
@@ -1208,6 +1255,9 @@ impl Code {
             }
             let at = c.offset(&[0xe8]);
             c.calls.push((at, init));
+            if c.exceptions {
+                c.emit(&[0x41, 0x89, 0xc5]);
+            } // preserve message in r13d
             c.emit(&[0x48, 0xc1, 0xe8, 32]); // error ID, zero on success
             errors.push(c.offset(&[0x0f, 0x85]));
         }
@@ -1222,7 +1272,20 @@ impl Code {
             frames,
             program.initializers,
         )?;
+        for (at, id) in std::mem::take(&mut c.error_literals) {
+            let offset = c.pool.intern(&c.errors[id].1)?;
+            c.bytes[at..at + 4].copy_from_slice(&offset.to_le_bytes());
+        }
+        let writer = if c.throws.is_empty() {
+            None
+        } else {
+            Some(c.exception_writer(
+                header.is_some(),
+                Runtime::helper(runtime.exception, "exception output")?,
+            ))
+        };
         c.emit_read_text(runtime)?;
+        c.emit_json_layouts(program)?;
         c.emit_heap()?;
         c.emit_workers(runtime)?;
         c.emit_display(program)?;
@@ -1247,6 +1310,7 @@ impl Code {
             }
             c.emit(Runtime::helper(runtime.elementary, "elementary math")?);
         }
+        c.emit_json_writer(program, runtime)?;
         c.emit_decimal(runtime)?;
         if !c.stdout_writes.is_empty() {
             c.emit_stdout_write()?;
@@ -1322,8 +1386,20 @@ impl Code {
             if prefix.is_empty() {
                 c.emit(&[0xbf, 2, 0, 0, 0]);
             }
-            if c.workers.diagnostics.binary_search(&i).is_ok() {
-                // Only bounded ASCII from the worker formatter replaces this
+            if c.throws.contains(&i) {
+                let (before, after) = message
+                    .rsplit_once("#exception")
+                    .ok_or("missing exception marker")?;
+                c.write_exception(before, writer.unwrap())?;
+                message = after.to_owned();
+            } else if let Some(address) = c.json_errors.get(&i).copied().or_else(|| {
+                c.workers
+                    .diagnostics
+                    .binary_search(&i)
+                    .is_ok()
+                    .then(|| c.workers.state.unwrap() + 16)
+            }) {
+                // Only bounded runtime diagnostic text replaces this
                 // field; filenames and the JSON envelope remain pre-escaped.
                 let (before, after) = message
                     .rsplit_once(reason.as_ref())
@@ -1338,7 +1414,7 @@ impl Code {
                 c.emit(before.as_bytes());
                 c.here(skip)?;
                 c.emit(&[0xbe]);
-                c.emit(&(c.workers.state.unwrap() + 16).to_le_bytes());
+                c.emit(&address.to_le_bytes());
                 c.emit(&[0x8b, 0x56, 0xfc]);
                 let failed = c.write_all()?;
                 c.here(failed)?;

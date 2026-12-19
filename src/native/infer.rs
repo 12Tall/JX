@@ -9,6 +9,12 @@ use crate::syntax::returns_on_all_paths;
 const MAX_INSTANCES: usize = 64;
 const MAX_TOTAL: usize = 4096;
 
+// Only instantiate the selected JSON wrappers. A writer-only ELF never
+// needs to embed the reader or its layout tables.
+fn lazy_json(machine: bool, module: &Linked) -> bool {
+    machine && module.module.path.as_deref() == Some(Path::new("std.json"))
+}
+
 struct Solver<'a> {
     defs: &'a mut Definitions,
     has_methods: bool,
@@ -131,7 +137,11 @@ pub(super) fn resolve(
         let f = &solver.defs.functions[i];
         // A public borrow formula is closed and validated before linking.
         // It needs no runtime instance when no borrower calls it.
-        if f.template && !solver.instances.contains_key(&i) && !decl.name.ends_with("#borrow") {
+        if f.template
+            && !solver.instances.contains_key(&i)
+            && !decl.name.ends_with("#borrow")
+            && !lazy_json(solver.defs.machine, &modules[f.module])
+        {
             return Err(ModuleError::new(
                 &modules[f.module].module.source,
                 decl.pos.error(format!(
@@ -166,6 +176,9 @@ impl Solver<'_> {
         }
         let mut default_instances = Vec::new();
         for (id, f) in defs.functions.iter_mut().enumerate() {
+            if lazy_json(defs.machine, &modules[f.module]) {
+                f.template = true;
+            }
             if open(&f.result) {
                 f.result_bound = Some(std::mem::replace(&mut f.result, Type::Dynamic));
             }
@@ -667,7 +680,7 @@ impl Probe<'_, '_> {
                         self.expr(e, vars)?;
                     }
                 }
-                Evaluate(e) | Defer { call: e, .. } => {
+                Throw(e) | Evaluate(e) | Defer { call: e, .. } => {
                     self.expr_used(e, vars, true)?;
                 }
                 Assign(name, e) => {
@@ -712,6 +725,12 @@ impl Probe<'_, '_> {
                     }
                 }
                 Block(inner) => self.block(inner, vars)?,
+                Try(body, handler) => {
+                    self.block(body, vars)?;
+                    let mut header = SlotScope::new(Some(vars), &[]);
+                    header.define("#caught", Type::String, false);
+                    self.block(handler, &header)?;
+                }
                 If(test, yes, no) => {
                     self.expr(test, vars)?;
                     self.block(yes, vars)?;
@@ -1068,6 +1087,35 @@ impl Probe<'_, '_> {
         let [receiver, explicit @ ..] = args.values.as_slice() else {
             unreachable!("method calls carry a receiver")
         };
+        if self.solver.defs.machine
+            && matches!(method, "has" | "stringify" | "parse")
+            && matches!(&receiver.kind, Expression::Name(name) if name == "JSON")
+            && !self.symbols.contains_key("JSON")
+            && vars.resolve("JSON", receiver.pos)?.is_none()
+        {
+            if method == "parse" {
+                if explicit.len() != 1 || !args.named.is_empty() {
+                    return Err(pos.error("JSON.parse expects one string"));
+                }
+                self.expr(&explicit[0], vars)?;
+                self.dynamic_layout(Type::DynArray(Box::new(variant())), pos);
+                return Ok(variant());
+            }
+            if method == "stringify" {
+                if explicit.len() != 1 || !args.named.is_empty() {
+                    return Err(pos.error("JSON.stringify expects one value"));
+                }
+                self.expr(&explicit[0], vars)?;
+                return Ok(Type::String);
+            }
+            if explicit.len() != 2 || !args.named.is_empty() {
+                return Err(pos.error("JSON.has expects an object and a string key"));
+            }
+            for arg in explicit {
+                self.expr(arg, vars)?;
+            }
+            return Ok(Type::Bool);
+        }
         let ty = self.expr(receiver, vars)?;
         let site = (self.owner, expr as *const Expr);
         if let Expression::Arithmetic(op, _) = &expr.kind

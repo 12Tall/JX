@@ -36,7 +36,7 @@ pub(super) fn rebound_params(params: &[Param], body: &[Stmt]) -> HashSet<usize> 
     while let Some(stmt) = pending.pop() {
         match &stmt.kind {
             Statement::Assign(name, _) => rebound.extend(candidates.get(name.as_str()).copied()),
-            Statement::If(_, yes, no) => {
+            Statement::If(_, yes, no) | Statement::Try(yes, no) => {
                 pending.extend(yes);
                 pending.extend(no);
             }
@@ -181,7 +181,12 @@ impl Definitions {
                     (name, ty)
                 })
                 .collect();
-            self.structs[i] = StructDef::new(def.id, def.name.clone(), fields);
+            let mut layout = StructDef::new(def.id, def.name.clone(), fields);
+            // Nominal JSON binding must distinguish plain structs from
+            // classes, including leaf classes without any methods.
+            layout.is_class = self.class_methods.contains_key(&def.id.0);
+            layout.is_interface = self.interfaces.contains(&def.id);
+            self.structs[i] = layout;
         }
         for i in 0..self.functions.len() {
             let f = &self.functions[i];

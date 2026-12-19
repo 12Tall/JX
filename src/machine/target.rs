@@ -241,7 +241,7 @@ impl X64<'_> {
             arena_span,
             cells,
         };
-        let code = x64::Code::program(&program, layouts, header, area, runtime, needs)?;
+        let mut code = x64::Code::program(&program, layouts, header, area, runtime, needs)?;
         let addressed_bytes = code
             .addressed_arrays
             .checked_mul(ARRAY_RECORD)
@@ -278,7 +278,12 @@ impl X64<'_> {
                 target.link.as_deref(),
                 &program,
             )?,
-            Self::Linux(target) => target.map.image(&code.bytes, data_bytes)?,
+            Self::Linux(target) => {
+                code.finish_json_reader(
+                    target.map.text + MemoryMap::code_offset(data_bytes) as u64,
+                )?;
+                target.map.image(&code.bytes, data_bytes)?
+            }
             Self::Windows => code.windows_image(data_bytes)?,
         })
     }

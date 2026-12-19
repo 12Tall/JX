@@ -114,6 +114,7 @@ pub(super) fn image(
     // Keep local intra-section displacements intact. Align the actual memory
     // address, accounting for the ELF header and any zero-fill segment.
     let start = MemoryMap::code_offset(data_bytes);
+    code.finish_json_reader(map.text + start as u64)?;
     let mut sections = BTreeMap::new();
     let mut targets = BTreeMap::new();
     for (symbol, definition) in definitions {

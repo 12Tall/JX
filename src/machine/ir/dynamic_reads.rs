@@ -120,15 +120,33 @@ impl Lower<'_> {
         }
     }
 
+    pub(super) fn json_key(&mut self, key: Slot, pos: Pos) -> Result<Slot> {
+        if key.1 == Kind::Text {
+            return Ok(key);
+        }
+        let ok = self.is_kind(key, Kind::Text, pos)?;
+        self.emit(pos, Op::Require(ok, "cannot index non-array".into()));
+        self.unbox(key, Kind::Text, pos)
+    }
     pub(super) fn dynamic_index(&mut self, base: Slot, index: Slot, pos: Pos) -> Result<Slot> {
         let mut layouts = self.dynamic_layouts(pos)?;
-        layouts.retain(|k| k.array() || *k == Kind::Text);
+        layouts.retain(|k| {
+            k.array()
+                || *k == Kind::Text
+                || (*k == Kind::Object && matches!(index.1, Kind::Variant | Kind::Text))
+        });
         self.dynamic_read(
             base,
             layouts,
             pos,
             "cannot index non-array",
             |lower, receiver| {
+                if receiver.1 == Kind::Object {
+                    let key = lower.json_key(index, pos)?;
+                    let dst = lower.slot(Kind::Variant, pos)?;
+                    lower.emit(pos, Op::JsonGet(dst, receiver, key));
+                    return Ok(dst);
+                }
                 let index = lower.checked_subscript(index, receiver.1 == Kind::Text, pos)?;
                 if let Some(element) = receiver.1.element() {
                     let dst = lower.slot(element, pos)?;

@@ -19,7 +19,7 @@ fn align(out: &mut Vec<u8>, boundary: usize) -> usize {
 
 pub(super) fn image(
     map: MemoryMap,
-    code: Code,
+    mut code: Code,
     data_bytes: usize,
     library: &Path,
     needed: &BTreeSet<Symbol>,
@@ -63,6 +63,7 @@ pub(super) fn image(
     let relasz = needed.len() * 24;
     file.resize(rela + relasz, 0);
     let entry = align(&mut file, 16);
+    code.finish_json_reader(addr(entry))?;
     file.extend(code.bytes);
     let text_end = file.len();
 

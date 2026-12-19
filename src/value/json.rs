@@ -3,12 +3,13 @@
 use super::{
     ArrayConstraintUndo, FieldNames, ObjectData, ObjectLayout, StructDef, StructId, Type, Value,
 };
-use crate::lexer::{Error, Pos, Result};
+use crate::lexer::{Pos, Result};
 use std::{cell::RefCell, collections::HashMap, rc::Rc};
 
-pub(crate) const MAX_BYTES: usize = 16 * 1024 * 1024;
-const MAX_DEPTH: usize = 64;
-const MAX_VALUES: usize = 262_144;
+#[path = "json_syntax.rs"]
+mod syntax;
+use syntax::{Atom, Sink};
+pub(crate) use syntax::{MAX_BYTES, MAX_DEPTH, MAX_VALUES};
 type Layouts = HashMap<StructId, Rc<StructDef>>;
 
 pub(crate) fn call(
@@ -95,253 +96,68 @@ pub(crate) fn parse(input: &str, pos: Pos, undo: &ArrayConstraintUndo) -> Result
     if input.len() > MAX_BYTES {
         return Err(pos.error("JSON input exceeds 16 MiB"));
     }
-    let mut p = Parser {
-        input,
-        at: 0,
-        pos,
+    let mut tree = Tree {
         undo,
-        remaining: MAX_VALUES,
+        text: String::new(),
+        stack: Vec::new(),
+        root: None,
     };
-    let value = p.value(0)?;
-    p.space();
-    if p.at != input.len() {
-        return Err(p.error("trailing input"));
-    }
-    Ok(value)
+    syntax::read(input, &mut tree)
+        .map_err(|(at, msg)| pos.error(format!("JSON.parse at byte {at}: {msg}")))?;
+    Ok(tree.root.expect("complete JSON value"))
 }
-
-struct Parser<'a> {
-    input: &'a str,
-    at: usize,
-    pos: Pos,
+struct Tree<'a> {
     undo: &'a ArrayConstraintUndo,
-    remaining: usize,
+    text: String,
+    stack: Vec<(Option<FieldNames>, Vec<Value>)>,
+    root: Option<Value>,
 }
-
-impl Parser<'_> {
-    fn error(&self, message: &str) -> Error {
-        self.pos
-            .error(format!("JSON.parse at byte {}: {message}", self.at))
+impl Tree<'_> {
+    fn push(&mut self, value: Value) {
+        if let Some((_, items)) = self.stack.last_mut() {
+            items.push(value)
+        } else {
+            self.root = Some(value)
+        }
     }
-
-    fn peek(&self) -> Option<u8> {
-        self.input.as_bytes().get(self.at).copied()
+}
+impl Sink for Tree<'_> {
+    fn part(&mut self, text: &str) {
+        self.text.push_str(text)
     }
-
-    fn take(&mut self, byte: u8) -> bool {
-        if self.peek() != Some(byte) {
+    fn key(&mut self) -> bool {
+        let fields = self.stack.last_mut().unwrap().0.as_mut().unwrap();
+        if fields.slot(&self.text).is_some() {
             return false;
         }
-        self.at += 1;
+        fields.append(&self.text);
+        self.text.clear();
         true
     }
-
-    fn space(&mut self) {
-        while matches!(self.peek(), Some(b' ' | b'\t' | b'\n' | b'\r')) {
-            self.at += 1;
-        }
+    fn atom(&mut self, value: Atom) {
+        let value = match value {
+            Atom::Text => Value::Text(std::mem::take(&mut self.text).into()),
+            Atom::Null => Value::Null,
+            Atom::Bool(b) => Value::Bool(b),
+            Atom::Int(n) => Value::Int(n),
+            Atom::Long(n) => Value::Long(n),
+            Atom::Number(n) => Value::Number(n),
+        };
+        self.push(value);
     }
-
-    fn value(&mut self, depth: usize) -> Result<Value> {
-        self.space();
-        self.remaining = self
-            .remaining
-            .checked_sub(1)
-            .ok_or_else(|| self.error("value limit exceeded"))?;
-        match self.peek() {
-            Some(b'{' | b'[') if depth >= MAX_DEPTH => Err(self.error("nesting limit exceeded")),
-            Some(b'{') => self.object(depth + 1),
-            Some(b'[') => self.array(depth + 1),
-            Some(b'"') => Ok(Value::Text(self.string()?.into())),
-            Some(b'-' | b'0'..=b'9') => self.number(),
-            Some(b't') => self.keyword("true", Value::Bool(true)),
-            Some(b'f') => self.keyword("false", Value::Bool(false)),
-            Some(b'n') => self.keyword("null", Value::Null),
-            _ => Err(self.error("expected a JSON value")),
-        }
+    fn open(&mut self, object: bool) {
+        self.stack
+            .push((object.then(|| FieldNames::new(Vec::new())), Vec::new()))
     }
-
-    fn keyword(&mut self, word: &str, value: Value) -> Result<Value> {
-        if !self.input[self.at..].starts_with(word) {
-            return Err(self.error("invalid literal"));
-        }
-        self.at += word.len();
-        Ok(value)
-    }
-
-    fn array(&mut self, depth: usize) -> Result<Value> {
-        self.at += 1;
-        self.space();
-        let mut items = Vec::new();
-        if !self.take(b']') {
-            loop {
-                items.push(self.value(depth)?);
-                self.space();
-                if self.take(b']') {
-                    break;
-                }
-                if !self.take(b',') {
-                    return Err(self.error("expected ',' or ']'"));
-                }
-            }
-        }
-        Ok(self.undo.array(items))
-    }
-
-    fn object(&mut self, depth: usize) -> Result<Value> {
-        self.at += 1;
-        self.space();
-        let mut fields = FieldNames::new(Vec::new());
-        let mut values = Vec::new();
-        if !self.take(b'}') {
-            loop {
-                self.space();
-                if self.peek() != Some(b'"') {
-                    return Err(self.error("expected a quoted object key"));
-                }
-                let key = self.string()?;
-                if fields.slot(&key).is_some() {
-                    return Err(self.error("duplicate object key"));
-                }
-                fields.append(&key);
-                self.space();
-                if !self.take(b':') {
-                    return Err(self.error("expected ':'"));
-                }
-                values.push(self.value(depth)?);
-                self.space();
-                if self.take(b'}') {
-                    break;
-                }
-                if !self.take(b',') {
-                    return Err(self.error("expected ',' or '}'"));
-                }
-            }
-        }
-        Ok(Value::Object(Rc::new(RefCell::new(ObjectData {
-            layout: ObjectLayout::Json(fields),
-            values,
-        }))))
-    }
-
-    fn digits(&mut self) -> Result<()> {
-        let start = self.at;
-        while matches!(self.peek(), Some(b'0'..=b'9')) {
-            self.at += 1;
-        }
-        if self.at == start {
-            return Err(self.error("expected digit"));
-        }
-        Ok(())
-    }
-
-    fn number(&mut self) -> Result<Value> {
-        let start = self.at;
-        self.take(b'-');
-        if self.take(b'0') {
-            if matches!(self.peek(), Some(b'0'..=b'9')) {
-                return Err(self.error("leading zero"));
-            }
-        } else {
-            self.digits()?;
-        }
-        let fraction = self.take(b'.');
-        if fraction {
-            self.digits()?
-        }
-        let mantissa_end = self.at;
-        let exponent = self.take(b'e') || self.take(b'E');
-        if exponent {
-            if !self.take(b'+') {
-                self.take(b'-');
-            }
-            self.digits()?;
-        }
-        let token = &self.input[start..self.at];
-        if !fraction && !exponent && token != "-0" {
-            let n = token
-                .parse::<i64>()
-                .map_err(|_| self.error("integer outside i64 range"))?;
-            return Ok(i32::try_from(n).map_or(Value::Long(n), Value::Int));
-        }
-        let n = token
-            .parse::<f64>()
-            .map_err(|_| self.error("invalid number"))?;
-        if !n.is_finite()
-            || (n == 0.0
-                && self.input.as_bytes()[start..mantissa_end]
-                    .iter()
-                    .any(|b| matches!(b, b'1'..=b'9')))
-        {
-            return Err(self.error("number outside f64 range"));
-        }
-        Ok(Value::Number(n))
-    }
-
-    fn string(&mut self) -> Result<String> {
-        self.at += 1;
-        let mut text = String::new();
-        loop {
-            // Only ASCII delimiters end a run, so both offsets are UTF-8 boundaries.
-            let start = self.at;
-            while let Some(b) = self.peek() {
-                if matches!(b, 0..=31 | b'"' | b'\\') {
-                    break;
-                }
-                self.at += 1;
-            }
-            text.push_str(&self.input[start..self.at]);
-            if self.take(b'"') {
-                return Ok(text);
-            }
-            if !self.take(b'\\') {
-                return Err(self.error(if self.peek().is_none() {
-                    "unterminated string"
-                } else {
-                    "unescaped control character"
-                }));
-            }
-            let escape = self.peek().ok_or_else(|| self.error("incomplete escape"))?;
-            self.at += 1;
-            text.push(match escape {
-                b'"' | b'\\' | b'/' => char::from(escape),
-                b'b' => '\u{8}',
-                b'f' => '\u{c}',
-                b'n' => '\n',
-                b'r' => '\r',
-                b't' => '\t',
-                b'u' => self.unicode()?,
-                _ => return Err(self.error("invalid escape")),
-            });
-        }
-    }
-
-    fn hex4(&mut self) -> Result<u32> {
-        let mut n = 0;
-        for _ in 0..4 {
-            let digit = self
-                .peek()
-                .and_then(|b| char::from(b).to_digit(16))
-                .ok_or_else(|| self.error("expected four hexadecimal digits"))?;
-            self.at += 1;
-            n = n * 16 + digit;
-        }
-        Ok(n)
-    }
-
-    fn unicode(&mut self) -> Result<char> {
-        let mut n = self.hex4()?;
-        if (0xd800..=0xdbff).contains(&n) {
-            if !self.take(b'\\') || !self.take(b'u') {
-                return Err(self.error("missing low surrogate"));
-            }
-            let low = self.hex4()?;
-            if !(0xdc00..=0xdfff).contains(&low) {
-                return Err(self.error("invalid low surrogate"));
-            }
-            n = 0x10000 + ((n - 0xd800) << 10) + (low - 0xdc00);
-        }
-        char::from_u32(n).ok_or_else(|| self.error("unpaired low surrogate"))
+    fn close(&mut self) {
+        let (fields, values) = self.stack.pop().unwrap();
+        self.push(match fields {
+            Some(fields) => Value::Object(Rc::new(RefCell::new(ObjectData {
+                layout: ObjectLayout::Json(fields),
+                values,
+            }))),
+            None => self.undo.array(values),
+        })
     }
 }
 

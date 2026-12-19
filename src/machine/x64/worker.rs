@@ -111,6 +111,17 @@ impl Code {
         self.guard(0x74, pos, "task group allocation failed");
         self.register_action(pos, false, cleanup::Action::Group, &[]);
     }
+    // The group pointer is unchanged once all inner groups have left.
+    // Preserve RAX (the exception payload) on the way into a handler.
+    pub(super) fn group_boundary(&mut self, enter: bool) {
+        if let Some(registry) = self.workers.state {
+            self.emit(&[0xb9]);
+            self.emit(&registry.to_le_bytes());
+            self.emit(&[0x48, 0x8b, 0x09, 0x48, 0x85, 0xc9, 0x74, 6]); // rcx = active group or null
+            self.emit(&[0xff, if enter { 0x81 } else { 0x89 }]); // inc/dec dword [rcx+1272]
+            self.emit(&1272u32.to_le_bytes());
+        }
+    }
     pub(super) fn abort_groups(&mut self) {
         if self.workers.state.is_some() {
             self.worker_call(Entry::Abort);
@@ -128,20 +139,36 @@ impl Code {
         let again = self.offset(&[0xe9]);
         self.patch(again, next)?;
         self.here(done)?;
+        if self.exceptions {
+            // Any previous diagnostic now belongs to its exception object.
+            self.emit(&[0xb9]);
+            self.emit(&self.workers.state.unwrap().to_le_bytes());
+            self.emit(&[0xc7, 0x41, 12, 0, 0, 0, 0]);
+        }
         self.worker_call(Entry::Leave);
         if !failing {
             self.reject_status(5, pos, CANCELLED);
             self.reject_status(6, pos, EXPIRED);
             self.reject_status(8, pos, CLOCK);
-            self.dynamic_fault(pos);
+            self.dynamic_fault(pos)?;
         }
         Ok(())
     }
-    fn dynamic_fault(&mut self, pos: Pos) {
+    fn dynamic_fault(&mut self, pos: Pos) -> Result<(), String> {
+        if self.exceptions && self.secondary.is_none() {
+            self.emit(&[0x83, 0xf8, 13]);
+            return self.buffer_guard(
+                0x75,
+                pos,
+                "parallel group failed",
+                self.workers.state.unwrap() + 12,
+            );
+        }
         if self.secondary.is_none() {
             self.workers.diagnostics.push(self.errors.len());
         }
         self.reject_status(13, pos, "parallel group failed");
+        Ok(())
     }
     fn group_status(&mut self, pos: Pos, outside: &'static str) {
         for (code, message) in [
@@ -182,7 +209,7 @@ impl Code {
                 "dependencies require workers in the same open plan",
             );
             self.reject_status(15, pos, "worker already has a dependency rule");
-            self.dynamic_fault(pos);
+            self.dynamic_fault(pos)?;
         }
         self.group_status(pos, OUTSIDE);
         Ok(())

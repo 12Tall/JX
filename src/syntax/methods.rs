@@ -423,7 +423,9 @@ impl Members<'_> {
                 }
                 self.expr(scope, rhs, 1)?;
             }
-            Assign(_, expr) | Return(expr) | Evaluate(expr) => self.expr(scope, expr, 1)?,
+            Assign(_, expr) | Return(expr) | Throw(expr) | Evaluate(expr) => {
+                self.expr(scope, expr, 1)?
+            }
             AssignIndex {
                 target, index, rhs, ..
             } => {
@@ -454,6 +456,10 @@ impl Members<'_> {
             }
             Print(args) => self.exprs(scope, args, 1)?,
             Block(body) => self.block(scope, body)?,
+            Try(a, b) => {
+                self.block(scope, a)?;
+                self.block(scope, b)?;
+            }
             If(test, yes, no) => {
                 self.expr(scope, test, 1)?;
                 self.block(scope, yes)?;

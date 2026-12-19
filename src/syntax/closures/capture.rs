@@ -396,7 +396,7 @@ impl<'a> Pass<'a> {
                 self.expr(target)?;
                 self.expr(rhs)?;
             }
-            Return(e) | Evaluate(e) => self.expr(e)?,
+            Return(e) | Throw(e) | Evaluate(e) => self.expr(e)?,
             Defer { call, .. } => {
                 self.expr(call)?;
                 if !matches!(call.kind, Expression::Call(..)) {
@@ -405,6 +405,10 @@ impl<'a> Pass<'a> {
             }
             Print(values) => self.exprs(values)?,
             Block(body) => self.block(body)?,
+            Try(a, b) => {
+                self.block(a)?;
+                self.block(b)?;
+            }
             If(test, yes, no) => {
                 self.expr(test)?;
                 self.block(yes)?;
