@@ -54,8 +54,10 @@ core::arch::global_asm!(
     include_str!("../compiler/host/replace64.S"),
     include_str!("../compiler/host/services64.S"),
     include_str!("../src/machine/x64/read_text.S"),
-    ".Lfs_end: .org jxc_services + 4096",
-    ".popsection",
+    include_str!("../src/machine/x64/platform.S"),
+    jxc = const 1,
+    max_args = const 128,
+    max_arg_bytes = const 65536,
     max_limit = const 16 * 1024 * 1024,
     max_path = const 4095,
 );

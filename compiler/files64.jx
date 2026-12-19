@@ -1,4 +1,4 @@
-// Selectors 0..6 use the shared read_text.S ABI. Selector 7 has its own
+// Selectors 0..12 use the shared Linux ABI. Selector 13 has its own
 // three-string entry point and shares the write-result convention.
 import { Image } from "./elf"
 import { fileServices, replaceService } from "./tables"
@@ -8,11 +8,29 @@ export fn selector(key: string): i32 {
     if key == "@readText 2" { return 0 }
     if key == "@readStdin 1" { return 1 }
     if key == "@arg 1" { return 2 }
+    if key == "@joinPath 2" { return 3 }
     if key == "@writeTextNew 2" { return 4 }
     if key == "@writeStdout 1" { return 5 }
     if key == "@writeStderr 1" { return 6 }
-    if key == "@replaceTextIfUnchanged 3" { return 7 }
+    if key == "@makeDir 1" { return 7 }
+    if key == "@removeDir 1" { return 8 }
+    if key == "@readDir 2" { return 9 }
+    if key == "@currentDir 0" { return 10 }
+    if key == "@getEnv 1" { return 11 }
+    if key == "@runProcess 2" { return 12 }
+    if key == "@replaceTextIfUnchanged 3" { return 13 }
     return -1
+}
+
+// RSI takes the path, key or stream payload. RDX carries the index,
+// byte limit, second string or child arguments when present.
+export fn rdxKind(service: i32): string {
+    if service <= 2 { return "i32" }
+    if service <= 4 { return "string" }
+    if service == 9 { return "i32" }
+    if service == 12 { return "array" }
+    if service == 13 { return "string" }
+    return ""
 }
 
 // The initial stack pointer and exit code live just above the global slots.
@@ -45,8 +63,11 @@ export fn services(a: Image, save: bool) {
     a.label("!fileResult")
     a.bytes("4531d285d2") // restore display depth; test edx,edx
     a.rel("0f85", "!fileError")
-    a.bytes("83ff04")
+    // Writes and runProcess return an i32. All other services return text.
+    a.bytes("83ff0c")
     a.rel("0f83", "!writeCount")
+    a.bytes("8d4ffc83f902") // unsigned(selector - 4) <= 2
+    a.rel("0f86", "!writeCount")
     a.bytes("85c0")
     a.rel("0f85", "!readValue")
     a.rel("8d05", a.stringLabel(""))
@@ -57,7 +78,8 @@ export fn services(a: Image, save: bool) {
 
     a.label("!fileError")
     const errors: string[] = ["InvalidLimit", "InvalidPath", "NotFound", "PermissionDenied", "IoError",
-        "TooLarge", "InvalidUtf8", "AlreadyExists", "ArgOutOfRange", "WouldBlock", "BrokenPipe"]
+        "TooLarge", "InvalidUtf8", "AlreadyExists", "ArgOutOfRange", "WouldBlock", "BrokenPipe",
+        "InvalidName", "NotEmpty", "InvalidArgument", "Signaled"]
     if save {
         errors.push("source changed; refusing to overwrite it")
         errors.push("expected a regular file with one link and no special mode bits")

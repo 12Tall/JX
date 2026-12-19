@@ -27,6 +27,30 @@ pub fn call(name: &str, args: &[V]) -> Result<V> {
         ("@stringify", [value]) => text(value.json()?),
         ("@has", [Object(obj), Text(key)]) => Bool(obj.has(key)),
         ("@has", _) => return Err("JSON.has expects an object and a string key".into()),
+        ("@processId", []) => Int(std::process::id() as i32),
+        ("@currentDir", []) => pair(fs::current_dir(), false),
+        ("@getEnv", [Text(name)]) => pair(fs::get_env(name), false),
+        ("@joinPath", [Text(base), Text(part)]) => pair(fs::join_path(base, part), false),
+        ("@makeDir", [Text(path)]) => pair(fs::edit_dir(path, true), false),
+        ("@removeDir", [Text(path)]) => pair(fs::edit_dir(path, false), false),
+        ("@readDir", [Text(path), Int(limit)]) => pair(fs::read_dir(path, *limit), false),
+        ("@runProcess", [Text(path), Array(args)]) => {
+            // Keep one extra element for the shared argument limit check.
+            let args = args
+                .items
+                .borrow()
+                .iter()
+                .take(fs::MAX_ARGS + 1)
+                .map(|v| match v {
+                    Text(s) => Ok(s.clone()),
+                    _ => Err("runProcess expects a string path and a string[] argument list"),
+                })
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            pair(fs::run_process(path, &args), true)
+        }
+        ("@runProcess", _) => {
+            return Err("runProcess expects a string path and a string[] argument list".into());
+        }
         ("@argCount", []) => Int(fs::arg_count()),
         ("@arg", [Int(i)]) => pair(fs::arg(*i), false),
         ("@setExitCode", [Int(n)]) => Int(fs::set_exit_code(*n)?),

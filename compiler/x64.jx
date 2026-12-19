@@ -10,7 +10,7 @@ import { cleanupHelpers, registerAction, registerHandler } from "./cleanup64"
 import { helpers, printValues, failure } from "./print64"
 import { arena, arenaHelpers, arrayHelpers, arrayLiteral } from "./array64"
 import { combine, conversion, replacement, comparisons, textStorage, asciiCase, textAccess, textArrays } from "./text64"
-import { selector, processStart, processCall, services, exitError } from "./files64"
+import { selector, rdxKind, processStart, processCall, services, exitError } from "./files64"
 import { predicate, unicodeHelpers } from "./unicode64"
 import { Layout, newLayout } from "./objects64"
 import { longLiteral, emitLong, longHelpers, longUnary, longBinary } from "./int64"
@@ -211,7 +211,7 @@ class Backend(a: Image, lines: string[], functions: Routine[], globals: string[]
     expand: bool = false, convert: bool = false, replace: bool = false,
     bytes: bool = false, ascii: bool = false, casing: bool = false, fromCode: bool = false,
     unicode: bool = false, quote: bool = false,
-    files: bool = false, process: bool = false, save: bool = false, json: bool = false, decoding: bool = false) {
+    files: bool = false, process: bool = false, save: bool = false, child: bool = false, json: bool = false, decoding: bool = false) {
     // A unique routine address identifies each canonical element type.
     register(kind: string) {
         slot(checks, kind)
@@ -240,7 +240,8 @@ class Backend(a: Image, lines: string[], functions: Routine[], globals: string[]
             if line.indexOf("call @") == 0 {
                 const op = selector(line.slice(5, line.length))
                 if op >= 0 { files = true; process = true; arrays = true }
-                if op == 7 { save = true }
+                if op == 12 { child = true }
+                if op == 13 { save = true }
             }
             if line == "call @quoteChar 1" { quote = true; alloc = true }
             if line.indexOf("call @is") == 0 {
@@ -382,6 +383,7 @@ class Backend(a: Image, lines: string[], functions: Routine[], globals: string[]
         a.bytes("b83c0000000f05")
         if process { exitError(a) }
         if files { services(a, save) }
+        if child { failure(a, "!childArgs", "runProcess expects a string path and a string[] argument list") }
         if layout.wide {
             longHelpers(a)
             a.label("!numericEqual")
@@ -643,6 +645,10 @@ class Backend(a: Image, lines: string[], functions: Routine[], globals: string[]
             a.bytes("50")
             return
         }
+        if key == "@processId 0" {
+            a.bytes("b8270000000f0550") // getpid; push i32
+            return
+        }
         if key == "@argCount 0" ? true : key == "@setExitCode 1" {
             if key == "@setExitCode 1" { a.bytes("58"); guard(a, "i32") }
             processCall(a, key, processOffset())
@@ -650,20 +656,27 @@ class Backend(a: Image, lines: string[], functions: Routine[], globals: string[]
         }
         const service = selector(key)
         if service >= 0 {
-            if service == 7 {
+            if service == 13 {
                 a.bytes("58"); guard(a, "string")
                 a.bytes("4189c1") // r9d = replacement
             }
-            if service <= 4 ? true : service == 7 {
-                a.bytes("58"); guard(a, service >= 4 ? "string" : "i32")
+            const mismatch = service == 12 ? "!childArgs" : "!type"
+            const kind = rdxKind(service)
+            if kind != "" {
+                a.bytes("58"); guard(a, kind, mismatch)
                 a.bytes("4189c0") // preserve the second argument across guard
             }
-            if service == 0 ? true : service >= 4 {
-                a.bytes("58"); guard(a, "string"); a.bytes("89c6")
+            // Only readStdin, arg and currentDir have no text operand.
+            if service == 0 ? true : service >= 3 ? service != 10 : false {
+                a.bytes("58"); guard(a, "string", mismatch); a.bytes("89c6")
             }
             a.bytes("4489c2bf"); a.word(service)
             a.bytes("4d8d97"); a.word(processOffset())
-            a.rel("e8", service == 7 ? "!replaceFile" : "!fileService")
+            a.rel("e8", service == 13 ? "!replaceFile" : "!fileService")
+            if service == 12 {
+                a.bytes("85d2") // negative status means a non-string array element
+                a.rel("0f88", "!childArgs")
+            }
             a.rel("e8", "!fileResult")
             a.bytes("5052")
             arrayLiteral(a, 2)

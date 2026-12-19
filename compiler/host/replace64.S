@@ -270,19 +270,19 @@ jxc_replace:
     mov dword ptr [rbp+STATUS], 3
     jmp .Lfinish
 .Lstale:
-    mov dword ptr [rbp+STATUS], 12
+    mov dword ptr [rbp+STATUS], 16
     jmp .Lfinish
 .Lunsafe_file:
-    mov dword ptr [rbp+STATUS], 13
+    mov dword ptr [rbp+STATUS], 17
     jmp .Lfinish
 .Lreadonly:
-    mov dword ptr [rbp+STATUS], 14
+    mov dword ptr [rbp+STATUS], 18
     jmp .Lfinish
 .Lattrs_error:
-    mov dword ptr [rbp+STATUS], 15
+    mov dword ptr [rbp+STATUS], 19
     jmp .Lfinish
 .Lowner_error:
-    mov dword ptr [rbp+STATUS], 16
+    mov dword ptr [rbp+STATUS], 20
 .Lfinish:
     mov edi, [rbp+STAGEFD]
     test edi, edi

@@ -663,8 +663,15 @@ fn builtin(module: string, name: string): i32 {
     if module == "std.io" {
         if inSet(name, " writeStdout writeStderr readStdin ") { return 1 }
     }
+    if module == "std.path" ? name == "joinPath" : false { return 2 }
+    if module == "std.os" {
+        if inSet(name, " currentDir processId ") { return 0 }
+        if name == "getEnv" { return 1 }
+        if name == "runProcess" { return 2 }
+    }
     if module == "std.fs" {
-        if inSet(name, " readText writeTextNew ") { return 2 }
+        if inSet(name, " makeDir removeDir ") { return 1 }
+        if inSet(name, " readText writeTextNew readDir ") { return 2 }
         if name == "replaceTextIfUnchanged" { return 3 }
     }
     return -1

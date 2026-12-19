@@ -175,7 +175,8 @@ class Code(u: Unit, out: string[], locals: Symbol[], members: Symbol[],
         const parts = u.kids(id)
         const s = resolve(id)
         const service = s.target.indexOf("@") == 0 ? inSet(s.target,
-            " @arg @readText @readStdin @writeStdout @writeStderr @writeTextNew @replaceTextIfUnchanged ") : false
+            " @arg @readText @readStdin @writeStdout @writeStderr @writeTextNew @replaceTextIfUnchanged " +
+            "@joinPath @makeDir @removeDir @readDir @currentDir @getEnv @runProcess ") : false
         if paired ? !service : false {
             u.fail(id, "a fallible binding requires a call to std.fs.readText or another paired standard function")
             return
@@ -193,7 +194,7 @@ class Code(u: Unit, out: string[], locals: Symbol[], members: Symbol[],
                 return
             }
             if parts.length != s.total {
-                const arity = s.total == 1 ? "one argument" : s.total == 2 ? "two arguments" : "three arguments"
+                const arity = s.total == 0 ? "no arguments" : s.total == 1 ? "one argument" : s.total == 2 ? "two arguments" : "three arguments"
                 u.fail(id, name + " expects " + arity)
                 return
             }
