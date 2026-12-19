@@ -82,7 +82,7 @@ C0 验收应覆盖同一操作的静态与动态调用。以 `min` 为例，显�
 
 **动态求值（X5）**：独立模块暂名 `std.vm`，须显式导入，不提供全局 `eval`。先定义可见绑定、模块权限、执行与内存限额，再验证越权访问和超限行为。显式导入本身不构成安全隔离。`defer` 不依赖此模块。
 
-**JSON 与 Protobuf 内置**。开发版 VM 已支持 [JSON 读写和结构体绑定](manual.md#json开发版)。独立编译产物的 JSON 支持留待后续扩展。
+**JSON 与 Protobuf 内置**。开发版 VM 和 Linux x86-64 独立 ELF 支持 [JSON 读写和结构体绑定](manual.md#json开发版)，包括动态键查询和更新。
 
 [Protobuf 开发版](manual.md#protobuf开发版)已支持部分 proto3 定义导入、编译期编解码和兼容性检查。后续补 JX 类型导出、动态 Schema 与反射。gRPC 依赖 HTTP/2 和 Protobuf，不阻塞基础网络。
 

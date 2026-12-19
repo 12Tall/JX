@@ -25,7 +25,9 @@ v0.4.0 可从 `.proto` 导入消息并生成编解码函数。运行 `jx run exa
 
 v0.4.0 已移除 `undefined`。函数自然结束、空返回和读取动态对象缺失属性都得到 `null`。用 `JSON.has(obj, key)` 判断键是否存在。
 
-VM 和 REPL 内置 `JSON.parse`、`JSON.has` 和 `JSON.stringify`。[线路示例](examples/json.jx)把 JSON 读入含结构体数组的记录，添加站点后再输出。详见 [JSON 手册](docs/manual.md#json开发版)。
+开发版 Linux x86-64 的默认 `jx build` 已支持 `JSON.parse`、`JSON.has` 和 `JSON.stringify`。独立 ELF 能读取运行时文本、按键更新对象，并将结果写回 JSON。
+
+[命令行示例](examples/json_encode.jx)将运行时参数编码为 JSON。[线路示例](examples/json.jx)把 JSON 读入含结构体数组的记录，添加站点后再输出。详见 [JSON 手册](docs/manual.md#json开发版)。
 
 Linux x86-64 的[固定签名 C ABI 验证](docs/linux-c-abi.md)用同一份 C 测试库对照 VM 和两个编译后端。[通道报告](tools/linux_abi/report.jx)串联 JSON、闭包、集合和 C 调用。仅在构建时显式启用。
 
@@ -424,9 +426,42 @@ print(codeAt("JX", 0), fromCode(88)) // 74 X
 work=$(mktemp -d)
 python3 -B tools/selfhost.py --seed "$(command -v jx)" --out "$work/boot" --native-only
 cmp "$work/boot/native1" "$work/boot/native3"
+"$work/boot/fmt" examples/scalar.jx
+JX_LIST_DIR=examples "$work/boot/directory-count"
+"$work/boot/report" 京都 大阪
+# {"count":2,"names":["京都","大阪"],"note":null}
+printf '%s\n' '{ "delay": null }' > "$work/input.json"
+"$work/boot/read-json" "$work/input.json"
+# {"delay":null}
+"$work/boot/mean" '[1,2,3.75]'
+# {"count":3,"mean":2.25}
 ```
 
-需要支持本仓库开发版语法和标准库的种子 `jx`。自举编译器也能生成 JXB1 字节码。它仍只支持 JX 子集，默认 `jx build` 继续使用生产后端。
+以上步骤已用 v0.4.0 作为种子验证。自举的原生和字节码编译器都支持 [64 位整数](docs/selfhost.md#64-位整数)、[双精度浮点数](docs/selfhost.md#双精度浮点数)和[结构体与类型化 JSON](docs/selfhost.md#结构体与类型化-json)。
+
+[均值示例](examples/json_mean.jx)接收非空 JSON 数组并输出样本数和均值。[类字面量示例](docs/selfhost.md#类的全字段字面量)演示如何跳过构造器的默认值计算。
+
+两种自举后端都支持[单继承与方法重写](docs/selfhost.md#单继承与方法重写)、[接口与动态分派](docs/selfhost.md#接口与动态分派)和[运行时引用环检查](docs/selfhost.md#运行时引用环检查)。
+
+[函数值与闭包](docs/selfhost.md#函数值与闭包)支持多个回调共享状态，见[账户示例](examples/closures.jx)。[泛型类](docs/selfhost.md#泛型类)支持五种标量类型，见[泛型栈](examples/generic_stack.jx)。
+
+[标准集合](docs/selfhost.md#标准集合)示例用队列和哈希表统计词频。[双变量错误处理](docs/selfhost.md#双变量错误处理)示例演示如何检查读取结果并取出首行。
+
+[目录计数示例](examples/directory_count.jx)读取环境变量并统计直接子项。两种自举后端都支持[路径拼接、目录操作及子进程](docs/selfhost.md#linux-路径目录与进程)。
+
+[自动组合](docs/selfhost.md#自动组合)支持创建私有组件、转发方法和处理同名冲突。[车队示例](examples/bench/fleet.jx)用两个独立里程表分别记录总里程和上次检查后的里程。
+
+`jx` 和 [`jxc`](docs/selfhost.md#异常处理) 都支持用 `try/catch` 捕获运行错误，用 `throw` 抛出字符串。运行 `jx run examples/exceptions.jx` 查看[异常处理与清理顺序](docs/manual.md#异常处理)。
+
+[块级清理](docs/selfhost.md#块级清理)支持 `defer` 和 `errdefer`。[槽位池示例](examples/cleanup.jx)演示正常返回和提前返回时如何归还槽位。
+
+[计量示例](examples/bench/meters.jx)演示通过接口数组调用三种计量器。[电价计算示例](examples/bench/tariffs.jx)用三种计费规则处理 65,536 条用电记录。
+
+[迭代示例](examples/iteration.jx)演示[单层解构](docs/selfhost.md#单层解构和具名实参)，[计数器](examples/methods.jx)演示[动态方法的具名实参](docs/selfhost.md#动态方法的具名实参)。
+
+三代编译器生成相同的独立格式化程序 `fmt`、[JSON 编码示例](examples/json_encode.jx) `report` 和[文件解析示例](examples/json_read.jx) `read-json`。
+
+写回验证需要 `/proc/self/fd`。自举编译器仍只支持 JX 子集，默认 `jx build` 继续使用生产后端。
 
 运行 `jx run compiler/fmt.jx -- examples/scalar.jx` 可预览 [JX 格式化工具](docs/jx-formatter.md)的输出。支持检查、另存和核对原文后写回。
 
@@ -687,7 +722,7 @@ Release 页面提供 Linux x86-64 musl 程序、`.tar.gz` 和 `SHA256SUMS`。 [�
 
 [v0.1.10 计划与验收](docs/v0.1.10-plan.md)列出原生后端、热点计数和内存边界。挂起帧迁移与非阻塞 I/O 仅在测试构建中验证，不是命令行功能。
 
-[跨平台交叉编译与裸机运行计划](docs/target-platforms.md)以同一份 JX 源码为起点，为不同 CPU、操作系统和板卡分别生成原生产物。先统一调用布局，再验证第二种 CPU、无操作系统启动和实板运行。交叉编译、宿主脱离 libc 和编译器自举分别验收。前端仍只在 Linux x86-64 验收。开发版已在 QEMU 中验证 Linux AArch64 标量程序以及无来宾操作系统的 virt 固件。实体板仍待验证。
+[跨平台交叉编译与裸机运行计划](docs/target-platforms.md)以同一份 JX 源码为起点，为不同 CPU、操作系统和板卡分别生成原生产物。当前优先完成 Linux 版，先在 Linux x86-64 验收。裸机支持暂停，保留已有 QEMU virt 实验目标和验证记录。
 
 ## 吉祥物
 

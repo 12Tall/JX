@@ -219,6 +219,17 @@ tail_calls_reuse_frames_but_non_tail_calls_are_bounded = "验证百万次相互�
 "machine::data::float_arrays::failed_store_after_rhs_pop_unwinds_each_scope_once" = "右侧弹出元素导致写回失败时各作用域只清理一次"
 
 ["独立 ELF 动态对象"]
+"machine::objects::json_has_observes_keys_including_null_without_inserting_missing_fields" = "对照 Linux VM 与 ELF 的 JSON.has、导入别名、动态键、显式空值、类字段和求值顺序"
+"machine::objects::json_has_checks_dynamic_operands_and_parsed_objects" = "核对错用 JSON.has 的诊断，以及全局与导入的解析入口"
+"machine::objects::json_file_reader_preserves_bytes_and_reports_only_the_error" = "独立程序从文件读取中文与大整数，错误只输出一行 JSON 诊断且不包含输入正文"
+"machine::objects::json_parse_reads_new_documents_without_source_or_runtime" = "删除源码后读取新参数，验证极值、Unicode、深度和字节偏移"
+"machine::objects::json_parse_reuses_heap_and_keeps_computed_keys_alive" = "反复解析并更新动态键，验证引用保留和乱序对象的深比较"
+"machine::objects::json_parse_binding_checks_lengths_and_cleans_up_on_error" = "对照宽字段、定长数组、未标注数组的限制、错误位置和延迟清理"
+"machine::objects::json_parse_enforces_input_and_value_limits" = "验证 16 MiB 输入边界和 262144 个值的访问上限"
+"machine::objects::default_elf_encodes_arguments_after_removing_the_source" = "删除源码后运行默认 ELF，用 Python 独立解析带控制字符和中文参数的 JSON 输出"
+"machine::objects::json_stringify_preserves_shared_records_key_order_and_snapshots" = "独立 ELF 对照动态对象、共享结构体、嵌套数组和序列化前后的对象更新"
+"machine::objects::json_stringify_matches_unicode_escapes_and_number_boundaries" = "核对控制字符、Unicode 标量计数、64 位整数、负零和浮点指数格式"
+"machine::objects::json_stringify_limits_and_cleanup_match_the_vm" = "对照深度、访问次数、输出字节上限、私有字段和非有限浮点出错时的清理"
 "machine::objects::compound_write_captures_the_original_receiver_and_value_once" = "复合写入只求值一次并保留原接收者和旧值"
 "machine::objects::destructuring_reads_missing_keys_without_inserting_them" = "解构读取缺失字段不插入键"
 "machine::objects::shared_objects_keep_key_order_and_replacing_fields_preserves_snapshots" = "共享引用保留键序，覆盖字段不影响旧快照"
@@ -475,6 +486,13 @@ import_aliases_preserve_live_bindings_types_and_read_only_access = "具名导入
 "cleanup::only_pending_registrations_block_tail_frame_reuse" = "只在仍有清理待执行的返回路径上阻止尾调用帧复用"
 "cleanup::output_failures_become_jx_errors_during_cleanup" = "输出失败也通过 JX 错误路径退出"
 "cleanup::cleanup_depth_is_bounded_without_losing_outer_registrations" = "限制清理函数嵌套深度，保留外层清理"
+"cleanup::catch_restores_the_calling_scope_and_preserves_the_first_failure" = "恢复调用方的作用域并保留第一个错误"
+"cleanup::handlers_cover_cleanup_failures_and_retire_on_loop_and_return_exits" = "捕获清理失败并在循环跳转和返回时移除处理器"
+"cleanup::rethrow_reports_its_own_location_once_after_cleanup" = "清理后只报告一次重新抛出的位置"
+"cleanup::catch_binding_is_lexical_and_throw_calls_survive_formatting" = "捕获绑定遵循词法作用域，格式化保留抛出和调用的区别"
+"cleanup::catch_keeps_raw_text_but_uncaught_diagnostics_escape_controls" = "保留捕获的原文并在未捕获诊断中转义控制字符"
+"cleanup::catch_preserves_json_reader_detail_across_cleanup_and_jit" = "清理期间保留 JSON 解析错误详情并核对 JIT 模式"
+"cleanup::malformed_handlers_and_incomplete_return_paths_fail_before_execution" = "执行前拒绝错误的处理器语法和缺失的返回路径"
 "cleanup::repl_cleanup_runs_before_rollback_without_leaking_to_next_input" = "REPL 在导入回滚前清理，不遗留到下次输入"
 
 ["同步受管缓冲区与关闭安全"]
@@ -537,6 +555,7 @@ import_aliases_preserve_live_bindings_types_and_read_only_access = "具名导入
 "workers::contextual_parallel_and_cleanup_in_unwinding_calls" = "关键字保留上下文，错误清理可执行独立的正常任务组"
 
 ["隔离的 JX 标量函数与快速失败任务组"]
+"parallel::caught_failures_leave_the_enclosing_group_open" = "局部捕获保留外层组并可重复读取内层任务失败详情"
 "parallel::example_maps_two_functions_and_joins_before_return" = "两个独立 JX 标量变换在返回前完成等待"
 "parallel::map_matches_ordinary_checked_scalar_calls_and_lazy_choices" = "后台计算与普通调用一致，条件表达式只求值选中分支"
 "parallel::imported_transform_and_builtin_alias_resolve_to_original_declarations" = "跨模块变换和标准库别名按声明解析"
@@ -640,6 +659,7 @@ import_aliases_preserve_live_bindings_types_and_read_only_access = "具名导入
 "machine::virt_rejects_bad_entries_unbounded_stack_and_missing_services_before_publication" = "拒绝错误入口、无界调用栈和缺少运行时服务的程序，不留下产物或覆盖已有文件"
 
 ["VM 协作式协程"]
+"coroutines::catch_restores_the_suspended_caller_and_loop_cursor" = "挂起后抛出异常，恢复调用方与循环游标"
 "coroutines::nested_vm_frames_resume_and_waiters_observe_cleanup" = "保留嵌套函数局部值，清理结束后唤醒等待任务"
 "coroutines::fifo_preserves_loops_and_wakes_each_waiter_once" = "保持遍历位置和就绪顺序，每位等待者只恢复一次"
 "coroutines::group_cancellation_unwinds_sleeping_tasks_without_resuming_them" = "整组取消只执行清理，不再恢复挂起点"
@@ -861,7 +881,7 @@ import_aliases_preserve_live_bindings_types_and_read_only_access = "具名导入
 "tui::pseudo_terminal_handles_split_input_mouse_resize_and_cleanup" = "伪终端验证分段键鼠、增量绘制、缩放及异常恢复"
 
 ["自举编译器 · JXB1 与原生 ELF"]
-"frontend::selfhost_rebuilds_and_runs_without_the_seed" = "原生 ELF 和 JXB1 各自连续三代一致，交叉重编相同源码，对照执行与诊断，修改编译逻辑后两类产物行为同步变化"
+"frontend::selfhost_rebuilds_and_runs_without_the_seed" = "三代 ELF 与 JXB1 一致，交叉重编，验证容量、内存扩展、数值、JSON、格式化、数组实时遍历、解构、单继承、自动组合、闭包、泛型类、标准集合、目录与子进程、双变量错误检查、异常捕获与重新抛出、接口分派、跨参数数量尾调用、引用环、块级清理、首错保留和编译诊断"
 
 ["编辑器语言服务"]
 "lsp::stdio_checks_unsaved_imports_completions_highlights_and_utf16_edits" = "验证未保存的导入、对象补全、语义高亮、悬停、跨文件定义与引用、作用域重命名和 UTF-16 编辑"

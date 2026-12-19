@@ -4,6 +4,8 @@
 
 ## 先预览，再检查
 
+可以按[原生自举步骤](selfhost.md#只复验原生编译器)生成独立的 `fmt`。把下面命令中的 `jx run compiler/fmt.jx --` 换成生成的 `fmt` 路径即可。运行该程序无需种子 VM 或 Rust。
+
 在仓库根目录使用开发版 Linux x86-64 VM。以下命令在临时目录中练习，保留仓库文件。
 
 ```sh
@@ -74,6 +76,12 @@ cargo test --locked --offline --bin jx -- syntax::frontend_tests
 cargo test --locked --offline --test cli -- jx_formatter:: frontend:: formatter::
 jx run compiler/fmt.jx -- compiler/formatter.jx
 ```
+
+## 原生格式化工具验收
+
+对 `compiler`、`examples` 与 `src/stdlib` 下的 145 个 JX 文件，分别用默认选项及 `--fix --migrate` 在临时副本上测试。两组预览与写回结果均和生产版 `jx fmt` 逐字节一致，再次检查均通过。
+
+自举脚本还验证了 1 MiB 输出边界、写入中途失败、陈旧原文、只读文件、特殊权限、软硬链接和可用的扩展属性。写入失败后核对原文件及临时文件清理结果。
 
 ## 07-D2 验收范围
 

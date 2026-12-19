@@ -805,9 +805,43 @@ print(work(free, 3), free) // 1 [5, 7]
 - **借用**：可以用 `defer print(raw p[0])` 保存读出的标量，不能保存借用 `p`。若退出内层块时调用的函数可能破坏后续仍要使用的外层借用，编译器会拒绝。仅在出错时执行的清理不会影响正常路径上的后续访问。
 - 每条登记最多调用一次；对同一资源登记两次是两个独立调用。此功能不提供唯一所有权、强制关闭或进程崩溃后的清理保证。异步取消尚未接入。另见[提前返回示例](../examples/cleanup.jx)和[批量槽位归还](../examples/bench/cleanup.jx)。
 
+### 异常处理
+
+用 `try` 保护可能失败的代码，最近的 `catch` 接收首个错误的消息。
+
+运行 `jx run examples/exceptions.jx` 即可试用[完整示例](../examples/exceptions.jx)。
+
+```jx
+try {
+    defer print("释放资源")
+    throw "数量不能为负"
+} catch (err) {
+    print("输入错误", err)
+}
+print("继续执行")
+```
+
+程序依次打印 `释放资源`、`输入错误 数量不能为负` 和 `继续执行`。将 `throw` 换成 `print(1 % 0)`，同一处理块会收到 `remainder by zero`。
+
+| 写法 | 行为 |
+| --- | --- |
+| `throw message` | 表达式从同一行开始。值必须是字符串，其他类型产生 `throw expects a string` 运行错误。 |
+| `throw (message)` | 空格保留抛出语义。紧贴括号的 `throw(message)` 调用名为 `throw` 的函数。 |
+| `catch (err)` | `err` 是处理块内的只读字符串。用 `throw err` 再次抛出，交给更外层的处理器。 |
+| `defer` 和 `errdefer` | 进入处理块前逆序执行已登记的清理。后续清理失败不会替换首错。正常离开处理块后外层继续按正常路径执行。 |
+| 未捕获的错误 | 程序向标准错误输出一次诊断。诊断转义控制字符，处理块收到的字符串保留原文。 |
+
+`jx run`、`jx check` 和 Linux x86-64 的两种构建后端都识别异常语法。使用 `--jit` 时，包含异常处理的函数由 VM 执行。
+
+各后端原有的类型和标准库限制仍然适用。例如，动态 `JSON.parse` 可用 VM 或 Linux x86-64 的 `--backend=jx` 运行。
+
+在 `parallel` 内捕获局部异常后，仍可向同一任务组提交工作。异常离开内层任务组时，先清理该组，再进入外层的 `catch`。
+
+编译错误无法用 `catch` 捕获。暂不支持 `finally` 或按类型筛选异常。需要无论成功或失败都执行的动作时，使用 `defer`。
+
 ### 函数声明
 
-函数只能在顶层声明，写作 `function 名称(参数: 类型, ...): 返回类型 { … }`（VM 可省略类型，也可用 `fn` 代替 `function`）。支持多条语句、局部变量、提前返回和递归。调用时必须提供所有必选参数，不能多传。同一模块的函数可以前向调用；函数访问的顶层变量必须已执行完初始化。`return` 只能用于函数内，返回表达式必须从同一行开始。未标注返回类型时，`return;` 或自然结束会返回 `null`；标注后所有路径都必须返回值，静态检查把 `while` 和 `for` 视为可能执行零次；`do…while` 的循环体至少执行一次。
+函数只能在顶层声明，写作 `function 名称(参数: 类型, ...): 返回类型 { … }`（VM 可省略类型，也可用 `fn` 代替 `function`）。支持多条语句、局部变量、提前返回和递归。调用时必须提供所有必选参数，不能多传。同一模块的函数可以前向调用；函数访问的顶层变量必须已执行完初始化。`return` 只能用于函数内，返回表达式必须从同一行开始。未标注返回类型时，`return;` 或自然结束会返回 `null`；标注后所有正常返回路径都必须返回值，抛出异常的路径除外，静态检查把 `while` 和 `for` 视为可能执行零次；`do…while` 的循环体至少执行一次。
 
 ### 参数默认值与命名调用
 
@@ -1395,7 +1429,36 @@ print(replaceAll(ticket, line, "$1#$2")) // 发车🚆 JX#42 和 RX#7
 
 ### JSON（开发版）
 
-在 `jx run`、`jx -e` 和 REPL 中直接使用 `JSON.parse(text)`、`JSON.has(obj, key)` 和 `JSON.stringify(value)`。当前由 VM 执行。独立 ELF 和严格 Rust AOT 暂不支持动态 JSON。
+在 `jx run`、`jx -e` 和 REPL 中直接使用 `JSON.parse(text)`、`JSON.has(obj, key)` 和 `JSON.stringify(value)`。严格 Rust AOT 暂不支持动态 JSON。
+
+开发版 Linux x86-64 的默认 `jx build` 支持这三个方法。生成的 ELF 在运行时解析文本，可直接读取命令行参数和文件内容。
+
+`has` 可以查询动态对象、结构体和类的公开字段。键可以是运行时生成的字符串。
+
+```jx
+import {has as exists} from "std.json"
+const info = {delay:null}
+print(JSON.has(info, "de" + "lay"), exists(info, "note")) // true false
+```
+
+独立 ELF 可以将原生后端支持的标量、数组、对象和公开记录编码为紧凑 JSON。对象保持键的插入顺序。生成的字符串可继续参与拼接、索引和文件写入。下例无需在运行时安装 JX。
+
+```sh
+jx build examples/json_encode.jx -o report
+./report 京都 '东"京'
+# {"count":2,"names":["京都","东\"京"],"note":null}
+```
+
+[文件读取示例](../examples/json_read.jx)接收一个文件路径，解析 JSON 并输出紧凑文本。输入有语法错误时，程序会向标准错误报告字节偏移，退出码为 1。
+
+```sh
+jx build examples/json_read.jx -o json-read
+printf '%s\n' '{ "name": "京都", "id": 9007199254740993 }' > station.json
+./json-read station.json
+# {"name":"京都","id":9007199254740993}
+```
+
+以下示例可用 `jx run` 执行，也可以编译为 Linux x86-64 独立程序。
 
 ```jx
 const info = JSON.parse('{"platform-name":"南口","delay":null}')
@@ -1419,7 +1482,16 @@ stops.push(Stop { name: "大阪", minutes: 30 })
 print(JSON.stringify(stops))
 ```
 
-嵌套结构体见[线路示例](../examples/json.jx)。类型化绑定在直接调用 `JSON.parse` 时完成。先存入动态对象再赋给结构体变量仍遵循原有的名义类型检查。
+[线路示例](../examples/json.jx)会保留超过 53 位精度的整数标识，并按声明顺序写出嵌套的结构体字段。
+
+```sh
+jx build examples/json.jx -o route
+./route
+```
+
+Linux ELF 需要在解析时直接声明数组类型，例如 `const ids: i64[] = JSON.parse(text)`。未标注类型的数组可按下标读写。需要 `push` 或 `pop` 时，请直接声明为 `T[]`。
+
+类型化绑定在直接调用 `JSON.parse` 时完成。先存入动态对象再赋给结构体变量仍遵循原有的名义类型检查。
 
 也可用 `import { parse, has, stringify } from "std.json"` 导入动态读写函数。需要按结构体布局绑定时，请使用带类型标注的 `JSON.parse`。用户自己声明的同名 `JSON` 优先。
 
@@ -1432,6 +1504,8 @@ print(JSON.stringify(stops))
 | 输出 | 生成紧凑 JSON。拒绝非有限数、资源句柄、闭包和有私有字段的类。标准集合可以先取 `values()` |
 | 解析错误 | 报告 JX 调用位置和 JSON 文本从零开始的字节偏移。不回显输入正文 |
 | 资源上限 | 输入、转义后的输出各限 16 MiB。容器最多嵌套 64 层。每次最多访问 262,144 个值，含根值。共享子树每次输出都计数 |
+
+独立 ELF 还受可用内存限制。动态对象的键、属性和值各占用堆空间。大型文档可能在达到上述语法上限前报告 `JSON.parse allocation failed`。已知字段类型时，直接绑定普通结构体可减少分配。
 
 ### Protobuf（开发版）
 
@@ -1624,9 +1698,11 @@ if err == null {
 **如何检查结果**
 
 - 使用 `const data, err = readText(path, limit)`，也可给导入的函数起别名。仅支持双变量声明，不能将整对作为数组使用或直接导出。用 `_` 丢弃不需要的绑定。
-- 配对错误用 `== null` 或 `!= null` 判断。可在成功分支或三元表达式的成功一侧读取数据，也可在失败分支用 `return`、`break` 或 `continue` 离开后再读。
+- 闭包不能直接捕获双变量声明中的任一绑定。需要保留数据时，可在成功分支中先写 `const saved = data`，再捕获 `saved`。
+- 配对错误用 `== null` 或 `!= null` 判断。可在成功分支或三元表达式的成功一侧读取数据，也可在失败分支用 `return`、`break`、`continue` 或 `throw err` 离开后再读。
 - `jx check`、`run --check-safety` 和两种构建后端拒绝未证明成功的读取。仅打印错误、检查另一次调用或丢弃错误都无法证明成功。
 - 普通 VM 实际读取未检查的结果时，成功则每个使用位置警告一次，失败则报运行时错误。JSON 诊断模式省略文本警告。进入函数或在 REPL 新一轮读取时要重新判断。
+- 双变量返回不会自动触发 [`catch`](#异常处理)。需要传播时写 `if err != null { throw err }`。
 - 取得错误类别后正常退出只运行 `defer`。若后续代码或清理报运行时错误，尚待执行的 `errdefer` 也会运行。详见[清理与首错](design.md#可恢复错误与清理)。
 
 ### 路径、新建文件、标准流与程序参数
@@ -1654,7 +1730,9 @@ Linux x86-64 的 VM、默认 ELF 和 Rust 后端共用[文件工具约定](file-
 
 ### 目录、环境与子进程
 
-Linux x86-64 的 VM、默认 ELF 和 Rust 后端支持下列调用。除 `processId()` 外都用 `const value, err = …` 接收结果。跨目标限制见[平台服务表](file-tools.md#05-c1-目录环境与子进程)。
+Linux x86-64 的 VM、默认 ELF、Rust 后端与[两种自举后端](selfhost.md#linux-路径目录与进程)支持下列调用。
+
+除 `processId()` 外都用 `const value, err = …` 接收结果。跨目标限制见[平台服务表](file-tools.md#05-c1-目录环境与子进程)。
 
 | 模块 | 调用 | 成功值 |
 | --- | --- | --- |
@@ -2183,4 +2261,4 @@ jx build answer.jx -o ./answer
 - **约束**：变量推断出的类型不能在之后赋值时改变；三元表达式两支需要统一的类型，可以是共同的父类或显式指定的接口。条件必须是 `bool`，索引与切片端点必须是 `i32`。函数可访问定义模块的顶层绑定。需要反复赋值 `[]` 时应显式标注数组类型，不能只靠先前值的推断类型。对于嵌套数组，`[row]` 中的 `row` 即使是 `i32[]`，也不会自动约束外层数组。若希望 `rows[0] = [1]` 写入可扩容的行，请明确标注 `rows: [i32[]; 1]`，或先把新行声明为 `i32[]` 再写入。严格 AOT 无法证明约束时会拒绝该写入。无待执行清理、可确定目标且返回类型一致的直接或相互尾递归会编译成循环。非尾递归使用原生栈，未使用清理的严格 AOT 程序没有 VM 的 1024 层检查；深层遍历建议用循环。共享对象按每个引用展开显示，打印整个对象图可能产生大量输出。
 - **不支持**：动态对象、浮点签名与数组、显式数值转换外的浮点字面量和内置除法、`null`、无法推断出完整静态签名的函数、隐式收窄或隐式字符串拼接。即使代码在未执行的分支里，也要通过静态检查。遇到不支持的代码直接报错，不回退到 VM，不留下残缺的输出文件。
 
-完整 ECMAScript、Node.js API、嵌套闭包、异常处理、完整语言的热点 JIT、混合 AOT、挂起帧跨线程迁移与完整标准库不属于当前版本的能力。
+完整 ECMAScript、Node.js API、嵌套闭包、完整语言的热点 JIT、混合 AOT、挂起帧跨线程迁移与完整标准库不属于当前版本的能力。

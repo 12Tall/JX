@@ -95,8 +95,8 @@ cargo test --locked --offline --bin jx -- syntax::frontend_tests
 cargo test --locked --offline --test cli -- frontend::
 ```
 
-当前 AST 保留类、闭包、泛型、解构和循环等源码结构。[自举编译器](selfhost.md)已对部分语法实现模块链接、名称解析和字节码生成，也能为标量、数组和字符串子集生成 Linux x86-64 ELF。
+当前 AST 保留类、闭包、泛型、解构和循环等源码结构。[自举编译器](selfhost.md)已对部分语法实现模块链接、名称解析和字节码生成，也能为标量、字符串、嵌套数组、结构体、类和接口生成 Linux x86-64 ELF。
 
-完整类型推断、泛型实例化、捕获分析与借用检查仍由 Rust 编译器负责。
+自举编译器在收集模块符号前[实例化本地泛型类](selfhost.md#泛型类)，在生成指令时分析[闭包捕获](selfhost.md#函数值与闭包)。完整类型推断与借用检查仍由 Rust 编译器负责。
 
 默认 `jx run`、`jx check` 和 `jx build` 仍走 Rust 前端。[早期词法子集](lexer-bootstrap.md)与统计工具沿用原约定。完整自举的验收见[路线图](v0.3.0-plan.md)。
