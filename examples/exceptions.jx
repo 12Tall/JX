@@ -1,0 +1,13 @@
+fn checkCount(n: i32): i32 {
+    errdefer print("回滚")
+    defer print("释放资源")
+    if n < 0 { throw "数量不能为负" }
+    return n
+}
+
+try {
+    print(checkCount(-1))
+} catch (err) {
+    print("输入错误", err)
+}
+print("继续执行")

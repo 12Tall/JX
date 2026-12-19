@@ -25,6 +25,30 @@ fn example_maps_two_functions_and_joins_before_return() {
 }
 
 #[test]
+fn caught_failures_leave_the_enclosing_group_open() {
+    let out = checked(
+        "parallel-catch",
+        r#"
+fn bad(x:i32):i32=>3%x
+fn ok(x:i32):i32=>x+4
+fn fail() {defer print("cleanup");throw "local"}
+const q=slot()
+parallel {
+    try {fail()} catch(e) {print(e)}
+    for i in 0..2 {
+        try {parallel all {submit(q,buffer(1));startMap(q,bad)}} catch(e) {print(i,e)}
+    }
+    submit(q,buffer(1));print(read(borrowRead(resultBuffer(startMap(q,ok))),0))
+}
+"#,
+    );
+    assert_eq!(
+        success(out),
+        "cleanup\nlocal\n0 parallel all: #1: worker remainder by zero\n1 parallel all: #1: worker remainder by zero\n4\n"
+    );
+}
+
+#[test]
 fn map_matches_ordinary_checked_scalar_calls_and_lazy_choices() {
     let out = checked(
         "parallel-formula",

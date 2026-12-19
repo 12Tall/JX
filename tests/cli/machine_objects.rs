@@ -21,6 +21,176 @@ fn compare(name: &str, source: &str, stdout: &str, error: Option<&str>) {
 }
 
 #[test]
+fn json_has_observes_keys_including_null_without_inserting_missing_fields() {
+    compare(
+        "jx-has",
+        r#"
+import {has as exists} from "std.json"
+let calls=0
+const data={a:null,中文:1}
+fn target(){ calls++; return data }
+fn key():string { calls+=10; data.added=null; return "added" }
+const holder={item:data,key:"中"+"文"}
+print(JSON.has({},""), JSON.has(data,"a"), exists(data,"b"), data.b, data)
+print(JSON.has(holder.item,holder.key), exists(data,"中"), JSON.has(data,"文中"))
+print(JSON.has(target(),key()),calls,exists(data,"added"),data)
+class Box(a:i32,b:string)
+const b=Box(1,"x")
+const wrap={inner:b}
+print(JSON.has(b,"a"),JSON.has(wrap.inner,"b"),JSON.has(b,"c"))
+class User { has(a:i32,b:i32):i32 => a+b }
+fn shadow(JSON:User):i32 => JSON.has(2,3)
+print(shadow(User()))
+"#,
+        concat!(
+            "false true false null {a: null, 中文: 1}\n",
+            "true false false\n",
+            "true 11 true {a: null, 中文: 1, added: null}\n",
+            "true true false\n5\n"
+        ),
+        None,
+    );
+}
+
+#[test]
+fn json_has_checks_dynamic_operands_and_parsed_objects() {
+    for (name, source) in [
+        (
+            "jx-has-key",
+            "const obj={key:1}\nprint(JSON.has({},obj.key))",
+        ),
+        (
+            "jx-has-base",
+            "const obj={a:1}\nprint(JSON.has(obj.a,\"x\"))",
+        ),
+    ] {
+        compare(
+            name,
+            source,
+            "",
+            Some("2:12: JSON.has expects an object and a string key"),
+        );
+    }
+
+    for source in [
+        r#"import {parse} from "std.json"; print(parse("{}"))"#,
+        r#"print(JSON.parse("{}"))"#,
+    ] {
+        compare("jx-has-codec", source, "{}\n", None);
+    }
+}
+
+#[test]
+fn default_elf_encodes_arguments_after_removing_the_source() {
+    let p = Project::new("jx-json-args");
+    p.write("main.jx", include_str!("../../examples/json_encode.jx"));
+    success(isolated(&p, &["build", "main.jx", "-o", "app"]));
+    fs::remove_file(p.0.join("main.jx")).unwrap();
+    for args in [vec![], vec!["京都", "东\"京", "a\nb", "🙂", ""]] {
+        let encoded = success(
+            Command::new(p.0.join("app"))
+                .env_clear()
+                .args(&args)
+                .output()
+                .unwrap(),
+        );
+        // Decode independently to verify that command-line UTF-8 and control
+        // characters survive the standalone writer without a JX runtime.
+        success(
+            Command::new("python3")
+                .args(["-IBc", "import json,sys; names=sys.argv[2:]; assert json.loads(sys.argv[1]) == dict(count=len(names), names=names, note=None)"])
+                .arg(encoded)
+                .args(args)
+                .output()
+                .unwrap(),
+        );
+    }
+}
+
+#[test]
+fn json_stringify_preserves_shared_records_key_order_and_snapshots() {
+    compare(
+        "jx-json-shared",
+        r#"import {stringify as encode, has} from "std.json"
+struct Stop {name:string,n:i32}
+let calls = 0
+const a = Stop{name:"东京",n:2}
+const o = {first:a,second:a,rows:[[1,2],[3,4]],note:null}
+fn get(){calls++;return o}
+const old=encode(get())
+a.n++
+o.ok=true
+print(old, JSON.stringify(o), calls)
+print(has(o,"note"), JSON.stringify(o.none))
+class User { stringify(v:i32):i32 => v+1 }
+fn show(JSON:User):i32 => JSON.stringify(3)
+print(show(User()))"#,
+        concat!(
+            r#"{"first":{"name":"东京","n":2},"second":{"name":"东京","n":2},"rows":[[1,2],[3,4]],"note":null} "#,
+            r#"{"first":{"name":"东京","n":3},"second":{"name":"东京","n":3},"rows":[[1,2],[3,4]],"note":null,"ok":true}"#,
+            " 1\ntrue null\n4\n"
+        ),
+        None,
+    );
+}
+
+#[test]
+fn json_stringify_matches_unicode_escapes_and_number_boundaries() {
+    compare(
+        "jx-json-values",
+        concat!(
+            "const s=\"\0\u{1f}\u{7f}\u{80}\u{9f}\u{a0}\u{2028}\u{2029}€🐷\"\n",
+            r#"const out=JSON.stringify(s)
+print(out,out.length,JSON.stringify("a\"\\/\n"))
+print(JSON.stringify([9223372036854775807,-9223372036854775808]))
+print(JSON.stringify([0.0,-0.0,1.0,5e-324,1e-4,1e-5,1e16,1e15,1.7976931348623157e308]))"#,
+        ),
+        concat!(
+            r#""\u0000\u001f\u007f\u0080\u009f"#,
+            "\u{a0}",
+            r#"\u2028\u2029€🐷" 47 "a\"\\/\u000a""#,
+            "\n[9223372036854775807,-9223372036854775808]\n",
+            "[0.0,-0.0,1.0,5e-324,0.0001,1e-5,1e16,1000000000000000.0,1.7976931348623157e308]\n"
+        ),
+        None,
+    );
+}
+
+#[test]
+fn json_stringify_limits_and_cleanup_match_the_vm() {
+    compare(
+        "jx-json-depth",
+        "let v={}\nfor i in 0..63 { v={x:v} }\nprint(JSON.stringify(v).length)\nprint(JSON.stringify({v}))",
+        "380\n",
+        Some("4:12: JSON.stringify nesting limit exceeded"),
+    );
+    compare(
+        "jx-json-visits",
+        "let v={}\nfor i in 0..17 { v={a:v,b:v} }\nprint(JSON.stringify({v}).length)\nprint(JSON.stringify({v,b:1}))",
+        "1703931\n",
+        Some("4:12: JSON.stringify value limit exceeded"),
+    );
+    compare(
+        "jx-json-bytes",
+        "let s=\"a\"\nfor i in 0..24 { s+=s }\nprint(JSON.stringify(s.slice(2,s.length)).length)\nprint(JSON.stringify(s.slice(1,s.length)))",
+        "16777216\n",
+        Some("4:12: JSON output exceeds 16 MiB"),
+    );
+    compare(
+        "jx-json-float",
+        "fn run():i32 {\n    defer print(\"cleanup\")\n    print(JSON.stringify({bad:1/0}))\n    return 0\n}\nrun()",
+        "cleanup\n",
+        Some("3:16: JSON.stringify expects finite numbers"),
+    );
+    compare(
+        "jx-json-private",
+        "import {Vector} from 'std.collections'\nprint(JSON.stringify(Vector<i32>()))",
+        "",
+        Some("2:12: JSON.stringify does not support private fields"),
+    );
+}
+
+#[test]
 fn compound_write_captures_the_original_receiver_and_value_once() {
     compare(
         "jx-object-target",
@@ -663,5 +833,164 @@ fn empty_returns_and_absent_properties_share_null() {
         "#,
         "null 42 s null\nnull null null null 1\n42 null ok null\nnull [1, 2] true true\n",
         None,
+    );
+}
+
+#[test]
+fn json_parse_reads_new_documents_without_source_or_runtime() {
+    let p = Project::new("jx-json-input");
+    p.write(
+        "main.jx",
+        r#"import { arg } from "std.process"
+import { parse, stringify } from "std.json"
+const text, error = arg(0)
+if error == null { print(stringify(parse(text))) }"#,
+    );
+    success(isolated(&p, &["build", "main.jx", "-o", "app"]));
+    fs::remove_file(p.0.join("main.jx")).unwrap();
+    let run = |text: &str| {
+        Command::new(p.0.join("app"))
+            .env_clear()
+            .arg(text)
+            .output()
+            .unwrap()
+    };
+    for (input, expected) in [
+        ("null", "null"),
+        (
+            r#"{"\u0061":1,"a b":true,"":"\uD83C\uDFAF"}"#,
+            r#"{"a":1,"a b":true,"":"🎯"}"#,
+        ),
+        (
+            r#"[{}, [], true, false, null, ""]"#,
+            r#"[{},[],true,false,null,""]"#,
+        ),
+        (
+            "[-9223372036854775808,9007199254740993,9223372036854775807,-0,5e-324,1.7976931348623157e308]",
+            "[-9223372036854775808,9007199254740993,9223372036854775807,-0.0,5e-324,1.7976931348623157e308]",
+        ),
+    ] {
+        assert_eq!(success(run(input)), format!("{expected}\n"));
+    }
+    let text = format!("{}0{}", "[".repeat(64), "]".repeat(64));
+    assert_eq!(success(run(&text)), format!("{text}\n"));
+    failure(
+        run(&format!("[{text}]")),
+        "JSON.parse at byte 64: nesting limit exceeded",
+    );
+    let out = run(r#"{"保密":}"#);
+    assert!(!String::from_utf8_lossy(&out.stderr).contains("保密"));
+    failure(out, "JSON.parse at byte 10: expected a JSON value");
+}
+
+#[test]
+fn json_parse_reuses_heap_and_keeps_computed_keys_alive() {
+    compare(
+        "jx-json-reuse",
+        r#"import {deepEqual} from "std.compare"
+const doc=JSON.parse('{"a":null,"row":[1,2]}')
+for i in 0..1000 {
+    const key=JSON.parse('"\\u006b"')
+    doc[key]=JSON.parse('{"b":1,"c":[false,"京都",null]}')
+    doc.k.b+=1
+}
+doc["row"][1]=doc.k.c[1]
+print(doc["k"].b, JSON.has(doc,"k"), doc.row[1])
+print(deepEqual(doc.k,JSON.parse('{"c":[false,"京都",null],"b":2}')))
+print(deepEqual(doc.k,JSON.parse('{"d":[false,"京都",null],"b":2}')))
+print(JSON.stringify(doc))"#,
+        "2 true 京都\ntrue\nfalse\n{\"a\":null,\"row\":[1,\"京都\"],\"k\":{\"b\":2,\"c\":[false,\"京都\",null]}}\n",
+        None,
+    );
+}
+
+#[test]
+fn json_parse_binding_checks_lengths_and_cleans_up_on_error() {
+    compare(
+        "jx-json-wide",
+        r#"struct Reading { temp:f64, label:string, id:i64, active:bool }
+const r:Reading=JSON.parse('{"label":"京都","temp":1.25,"active":true,"id":9007199254740993}')
+print(r.temp,r.label,r.id,r.active)
+r.temp=2.25
+print(JSON.stringify(r))"#,
+        "1.25 京都 9007199254740993 true\n{\"temp\":2.25,\"label\":\"京都\",\"id\":9007199254740993,\"active\":true}\n",
+        None,
+    );
+    compare(
+        "jx-json-fixed",
+        r#"struct Row { labels:[string;2], enabled:bool, ids:i64[] }
+const row:Row=JSON.parse('{"ids":[1,9007199254740993],"labels":["A","B"],"enabled":true}')
+row.ids.push(3)
+print(row.labels[1],JSON.stringify(row))"#,
+        "B {\"labels\":[\"A\",\"B\"],\"enabled\":true,\"ids\":[1,9007199254740993,3]}\n",
+        None,
+    );
+    compare(
+        "jx-json-untyped",
+        "const a=JSON.parse(\"[]\")\na.push(1)",
+        "",
+        Some("2:3: method 'push' requires a dynamic array (T[])"),
+    );
+    compare(
+        "jx-json-failed-bind",
+        r#"fn read():i32 {
+    defer print("cleanup")
+    const xs:[i32;2]=JSON.parse("[1]")
+    return xs[0]
+}
+read()"#,
+        "cleanup\n",
+        Some("3:5: expected array of length 2, got 1"),
+    );
+}
+
+#[test]
+fn json_parse_enforces_input_and_value_limits() {
+    compare(
+        "jx-json-max-input",
+        "let s=\" \"\nfor i in 0..24 { s+=s }\nprint(JSON.parse(s.slice(1,s.length)+\"0\"))\nprint(JSON.parse(s+\"0\"))",
+        "0\n",
+        Some("4:12: JSON input exceeds 16 MiB"),
+    );
+    compare(
+        "jx-json-max-values",
+        "let text=\"0,\"\nfor i in 0..18 { text+=text }\nprint(JSON.parse(\"[\"+text+\"0]\"))",
+        "",
+        Some("3:12: JSON.parse at byte 524287: value limit exceeded"),
+    );
+}
+
+#[test]
+fn json_file_reader_preserves_bytes_and_reports_only_the_error() {
+    let p = Project::new("jx-json-read-file");
+    p.write("main.jx", include_str!("../../examples/json_read.jx"));
+    success(isolated(
+        &p,
+        &["--diagnostic=json", "build", "main.jx", "-o", "app"],
+    ));
+    fs::remove_file(p.0.join("main.jx")).unwrap();
+    let run = || {
+        Command::new(p.0.join("app"))
+            .env_clear()
+            .current_dir(&p.0)
+            .arg("doc.json")
+            .output()
+            .unwrap()
+    };
+    p.write("doc.json", r#"{ "name": "京都", "id": 9007199254740993 }"#);
+    assert_eq!(
+        success(run()),
+        "{\"name\":\"京都\",\"id\":9007199254740993}\n"
+    );
+    p.write("doc.json", r#"{"保密":}"#);
+    let error = run();
+    assert_eq!(error.status.code(), Some(1));
+    assert!(error.stdout.is_empty());
+    let stderr = String::from_utf8(error.stderr).unwrap();
+    assert!(!stderr.contains("保密"));
+    assert_eq!(stderr.lines().count(), 1);
+    assert!(
+        stderr.contains(r#""message":"JSON.parse at byte 10: expected a JSON value""#),
+        "{stderr}"
     );
 }

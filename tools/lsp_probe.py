@@ -89,7 +89,7 @@ def session(command, root):
         sym, = request("textDocument/documentSymbol", dict(textDocument=doc))["result"]
         assert sym["name"] == "名" and sym["location"]["range"]["start"]["character"] == 4
         labels = labels_at(0, 0)
-        assert {"null", "名", "fn"} <= labels and "undefined" not in labels
+        assert {"null", "名", "fn", "try", "catch", "throw"} <= labels and "undefined" not in labels
         change(uri, 3, "import {n} from './lib'\nprint(n)")
         assert "cannot resolve" in diagnostics(uri, 3)[0]["message"]
         valid = "import {writeTextNew} from 'std.fs'\nexport const n=42\nconst bytes,e=writeTextNew('ran','oops')"
@@ -110,12 +110,19 @@ fn 加(x:i32) {
     print("🙂//", local) /* 中文
 comment */ return x
 }
-print(JSON.has({}, "key"))"""
+print(JSON.has({}, "key"))
+try { throw "x" } catch (reason) {
+    print(reason)
+}
+print(1)"""
         change(uri, 4, sample)
         diagnostics(uri, 4)
         assert {"sqrt", "sin", "cos"} <= labels_at(0, 8)
         assert {"x", "local", "root", "加"} <= labels_at(3, 20)
         assert not {"x", "local", "sqrt"} & labels_at(6, 0)
+        assert "reason" in labels_at(8, 4) and "reason" not in labels_at(10, 0)
+        decl = query("definition", 8, 12)["result"]
+        assert decl["range"]["start"] == dict(line=7, character=25), decl
         assert labels_at(6, 11) == {"has", "parse", "stringify"}
         assert not labels_at(3, 14) and not labels_at(4, 3)
         provider = init["capabilities"]["semanticTokensProvider"]
@@ -131,7 +138,7 @@ print(JSON.has({}, "key"))"""
             raw = sample.splitlines()[line].encode("utf-16-le")
             assert length and (col + length) * 2 <= len(raw) and not flags
             spans[raw[col*2:(col+length)*2].decode("utf-16-le")] = types[kind]
-        for fragment, kind in [("fn", "keyword"), ("加", "function"), ("i32", "type"),
+        for fragment, kind in [("fn", "keyword"), ("try", "keyword"), ("catch", "keyword"), ("throw", "keyword"), ("加", "function"), ("i32", "type"),
                                ("local", "variable"), ("42", "number"), ('"🙂//"', "string"),
                                ("/* 中文", "comment"), ("comment */", "comment")]:
             assert spans.get(fragment) == kind, spans

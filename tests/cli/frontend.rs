@@ -184,7 +184,66 @@ fn selfhost_rebuilds_and_runs_without_the_seed() {
     assert!(report.contains("Stage 1/2/3 identical"));
     assert!(report.contains("Native 1/2/3 identical"));
     assert!(report.contains("Native and bytecode compilers agree"));
+    assert!(report.contains(
+        "Native paths, directory operations, environment, PID and child status verified"
+    ));
+    assert!(report.contains(
+        "Three native and bytecode compiler generations agree on Linux platform services"
+    ));
+    assert!(report.contains("Native image boundary verified"));
+    assert!(report.contains("Native array growth and template scratch reuse match the seed"));
+    assert!(report.contains("Native arena growth, live aliases and failed expansion verified"));
+    assert!(report.contains("Native cycle traversal restores 90000 nodes and reuses scratch"));
     assert!(report.contains("Native parser matches the seed"));
+    assert!(report.contains("Native f64 arithmetic, JSON and process arguments verified"));
+    assert!(report.contains("Native structs, nested typed arrays and JSON binding match the seed"));
+    assert!(report.contains(
+        "Native loop and parameter patterns, named arguments and defaults match the seed"
+    ));
+    assert!(report.contains("Explicit argument and default evaluation order verified"));
+    assert!(report.contains("Named method dispatch, receiver order and tail calls match the seed"));
+    assert!(report.contains("Native class literals, field order and member scopes match the seed"));
+    assert!(
+        report.contains("Native inheritance, lexical super and dynamic dispatch match the seed")
+    );
+    assert!(
+        report.contains(
+            "Interfaces, live iteration, mixed tail calls and shared graphs match the seed"
+        )
+    );
+    assert!(
+        report.contains(
+            "Native cleanup captures, lexical exits and recursive returns match the seed"
+        )
+    );
+    assert!(report.contains(
+        "Cleanup failure order, first error, depth, exit code and failed output verified"
+    ));
+    assert!(
+        report.contains(
+            "Private components, constructor order and forwarded tail calls match the seed"
+        )
+    );
+    assert!(report.contains(
+        "Closures, shared cells, lexical shadowing and tail call isolation match the seed"
+    ));
+    assert!(report.contains(
+        "Generic class specialization, scalar inference and named arguments match the seed"
+    ));
+    assert!(report.contains(
+        "Collection aliases, hash growth, UTF-8 keys and guarded paired results match the seed"
+    ));
+    assert!(
+        report.contains("Exceptions, rethrows, cleanup precedence and handler lifetimes verified")
+    );
+    assert!(report.contains("class and local initialization failures verified"));
+    assert!(report.contains("named method diagnostics and side effects verified"));
+    assert!(report.contains("typed failures confirmed on seed, bytecode and native"));
+    assert!(report.contains("Native i64 arithmetic and typed assignments match the seed"));
+    assert!(report.contains("Native JSON.parse matches the seed and Python"));
+    assert!(report.contains("Native JSON.stringify matches the seed and Python"));
+    assert!(report.contains("Native formatter and guarded replacement verified"));
+    assert!(report.contains("Dynamic objects, destructuring and JSON.has match the seed"));
     assert!(report.contains("native executions match the seed"));
     assert!(report.contains("Native runtime failures and unsupported features checked"));
     assert!(report.contains("Modified JX compiler changes the generated program"));

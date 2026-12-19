@@ -1,0 +1,17 @@
+// Build on Linux x86-64 with jx build examples/json_encode.jx -o report
+import { argCount, arg, setExitCode } from "std.process"
+import { stringify } from "std.json"
+
+fn main(): i32 {
+    const names: string[] = []
+    for i in 0..argCount() {
+        const name, error = arg(i)
+        if error != null { return 1 }
+        names.push(name)
+    }
+    const report = { count: names.length, names, note: null }
+    print(stringify(report))
+    return 0
+}
+
+setExitCode(main())

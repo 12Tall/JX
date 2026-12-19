@@ -1,0 +1,22 @@
+// Build on Linux x86-64 with jx build examples/json_read.jx -o json-read
+import { arg, argCount, setExitCode } from "std.process"
+import { readText } from "std.fs"
+import { writeStderr } from "std.io"
+import { parse, stringify } from "std.json"
+
+fn fail(message: string, status: i32): i32 {
+    const _, _ = writeStderr(message + "\n")
+    return status
+}
+
+fn main(): i32 {
+    if argCount() != 1 { return fail("usage json-read FILE", 2) }
+    const path, argError = arg(0)
+    if argError != null { return fail(argError, 2) }
+    const text, readError = readText(path, 16777216)
+    if readError != null { return fail(readError, 1) }
+    print(stringify(parse(text)))
+    return 0
+}
+
+setExitCode(main())
