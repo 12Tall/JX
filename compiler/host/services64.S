@@ -1,5 +1,5 @@
-// ABI adapter for the shared Linux read_text.S routine. Only selectors
-// 0,1,2,4,5,6 are emitted. R10 points to [initial rsp, exit code, padding].
+// ABI adapter for the shared Linux read_text.S routine.
+// R10 points to [initial rsp, exit code, padding].
 // ESI/EDX hold untagged arguments. EAX returns a text address or byte count,
 // EDX an error index. R12 is unused by read_text.S and carries scratch state.
 .pushsection .rodata.jx_read_text,"a",@progbits
@@ -13,7 +13,7 @@ jxc_services:
     push r10
     push rdi
     push r13                    // arena cursor, committed only for a read
-    push rbx                    // exclusive end
+    push rbx                    // bounds: end, base, grow callback
     mov r12, rsp
     xor r9d, r9d                // success byte count for writes
     cmp edi, 1
@@ -58,10 +58,14 @@ jxc_services:
 .Ladapt_text:
     mov r9d, [r8+4]
     lea rax, [r13+r9+8]
-    cmp rax, rbx
-    ja .Lno_room
     push rdi
     push rsi
+    cmp rax, [rbx]
+    jbe .Lcopy_input
+    mov rdi, rbx
+    mov rsi, rax
+    call [rbx+16]
+.Lcopy_input:
     mov rdi, r13
     mov r13, rax
     mov rax, rdi
@@ -75,11 +79,6 @@ jxc_services:
     pop rsi
     pop rdi
     ret
-.Lno_room:
-    add rsp, 8
-    mov edx, 5
-    xor eax, eax
-    jmp .Ldone
 
 // The production allocator preserves ECX (bytes) and EDX (scalars).
 // Its caller writes the scalar count and payload starting at offset 8.
@@ -87,13 +86,17 @@ jxc_services:
     mov rax, [r12+8]
     lea rdi, [rax+rcx+19]
     and rdi, -8
-    cmp rdi, [r12]
-    ja .Lfailed
+    // read_text owns RBX here. Recover the bounds from the adapter frame
+    // and grow for the bytes actually read, not the user's read limit.
+    mov rsi, [r12]
+    cmp rdi, [rsi]
+    jbe .Lcommit
+    xchg rsi, rdi
+    call [rdi+16]
+    mov rdi, rsi
+.Lcommit:
     mov [r12+8], rdi
     mov [rax+4], ecx
-    ret
-.Lfailed:
-    xor eax, eax
     ret
 .Lindices:
     .long 0,1,2,3,4,5,6,7,8,9,10,11

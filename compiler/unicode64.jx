@@ -66,7 +66,7 @@ export fn unicodeHelpers(a: Image, quote: bool) {
 
 fn shortEscape(a: Image, code: i32, escaped: string) {
     const next = "!otherEscape" + String(code)
-    a.bytes("83f8"); a.data.push(code)
+    a.bytes("83f8"); a.byte(code)
     a.rel("0f85", next)
     a.rel("8d05", a.stringLabel("'\\" + escaped + "'"))
     a.bytes("48ba00000000030000004809d0c3")

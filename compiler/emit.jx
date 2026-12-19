@@ -1,6 +1,8 @@
 // One stack program per function. Branches target instruction offsets inside
 // that function. The runtime sees resolved slots and symbols, never an AST.
-import { Symbol, Unit, find, inSet } from "./link"
+import { ClassInfo, Graph, Parameter, Symbol, Unit, find, inSet, jsonArity } from "./link"
+import { arrange } from "./arguments"
+import { returnsValue, fallsThrough } from "./parser"
 import { replaceAll } from "std.string"
 
 fn escape(value: string): string {
@@ -11,14 +13,19 @@ fn escape(value: string): string {
     return s
 }
 
+class Cleanup(name: string, instruction: string, count: i32)
+
 class Code(u: Unit, out: string[], locals: Symbol[], members: Symbol[],
-    exits: i32[], steps: i32[], base: i32 = 0, owner: string = "") {
+    exits: i32[], steps: i32[], records: Symbol[], needed: string[], units: Unit[], parents: Symbol[] = [],
+    base: i32 = 0, owner: string = "", resultType: string = "", inDefault: bool = false,
+    actions: Cleanup[] = [], pending: i32 = 0, breakBase: i32 = 0, stepBase: i32 = 0,
+    outer: Symbol[] = [], boxed: i32[] = [], deferredCode: string[] = [], callbackBody: bool = false,
+    proven: i32[] = []) {
     here(): i32 => out.length - base
-    emit(op: string): i32 => out.push(op + "\n") - 1
+    emit(op: string): i32 => out.push(op) - 1
 
     patch(index: i32) {
-        const op = out[index]
-        out[index] = op.slice(0, op.length - 1) + " " + String(here()) + "\n"
+        out[index] += " " + String(here())
     }
 
     fix(list: i32[], mark: i32) {
@@ -29,49 +36,330 @@ class Code(u: Unit, out: string[], locals: Symbol[], members: Symbol[],
         while locals.length > mark { locals.pop() }
     }
 
-    bind(label: string, k: string): string {
+    bind(label: string, k: string, annotation: string = ""): string {
         const slot = String(locals.length)
-        locals.push(Symbol(label, slot, k, false))
+        locals.push(Symbol(label, slot, k, false, 0, 0, annotation))
         return slot
     }
 
     resolve(id: i32): Symbol {
         const label = u.word(id)
+        if label == "this" ? owner != "" : false { return Symbol(label, "", "Self", false) }
         const local = find(locals, label)
         if local >= 0 { return locals[local] }
         const member = find(members, label)
         if member >= 0 { return members[member] }
+        if callbackBody {
+            const source = find(outer, label)
+            if source >= 0 { return capture(id, outer[source]) }
+        }
+        if label == "super" ? parents.length > 0 : false {
+            u.fail(id, "'super' can only be used to call a parent method (super.method())")
+            return Symbol("", "", "Error", false)
+        }
         const index = find(u.names, label)
         if index >= 0 { return u.names[index] }
-        if label == "this" ? owner != "" : false { return Symbol(label, "", "Self", false) }
         if inSet(label, " String i32 i64 f64 ") { return Symbol(label, "@" + label, "Function", false, 1, 1) }
+        // Supplying the argument bypasses its entire default expression.
+        if inDefault { return Symbol(label, "", "Unbound", false) }
         u.fail(id, "unknown name '" + label + "'")
         return Symbol("", "", "Error", false)
     }
 
+    // Capture by declaration, not by name. A first emission discovers
+    // mutable bindings whose reads and writes must all share one cell.
+    needsCell(node: i32): bool {
+        for id in boxed { if id == node { return true } }
+        return false
+    }
+
+    capture(id: i32, source: Symbol): Symbol {
+        if source.kind == "Pending" { u.fail(id, "cannot capture '" + source.name + "' before initialization") }
+        if source.pair != 0 ? true : source.node >= 0 ? u.kind(source.node) == "Pattern" : false {
+            u.fail(id, "destructured bindings cannot be captured")
+        }
+        const shared = inSet(source.kind, " Mutable Cell ")
+        if shared ? !needsCell(source.node) : false { boxed.push(source.node) }
+        const slot = Symbol(source.name, "#capture" + source.target, shared ? "CapturedCell" : "Captured",
+            false, 0, 0, source.annotation)
+        slot.callback = source.callback
+        members.push(slot)
+        return slot
+    }
+
+    cell(s: Symbol) {
+        if s.kind == "Cell" { emit("local " + s.target) }
+        else { emit("self"); emit("get " + s.target) }
+    }
+
+    // Pair identities are declaration node indices plus one. Positive
+    // denotes data, negative its error. A signed test says which arm is safe.
+    checked(id: i32, s: Symbol) {
+        if s.pair <= 0 { return }
+        for pair in proven { if pair == s.pair { return } }
+        u.fail(id, "unchecked result '" + s.name + "'; check its error against null first")
+    }
+
+    proof(test: i32): i32 {
+        const parts = u.kids(test)
+        if u.kind(test) == "Unary" ? u.word(test) == "!" : false { return -proof(parts[0]) }
+        if u.kind(test) != "Binary" { return 0 }
+        const op = u.word(test)
+        if op != "==" ? op != "!=" : false { return 0 }
+        const first = u.kind(parts[0]) == "Literal" ? u.word(parts[0]) == "null" : false
+        const other = first ? parts[0] : parts[1]
+        const name = first ? parts[1] : parts[0]
+        if u.kind(other) != "Literal" ? true : u.word(other) != "null" { return 0 }
+        if u.kind(name) != "Name" { return 0 }
+        const pair = resolve(name).pair
+        if pair >= 0 { return 0 }
+        return op == "==" ? -pair : pair
+    }
+
+    restoreProofs(mark: i32) {
+        while proven.length > mark { proven.pop() }
+    }
+
     read(id: i32, s: Symbol) {
+        if s.pair > 0 { checked(id, s) }
         if s.kind == "Field" { emit("self"); emit("get " + s.name) }
+        else if inSet(s.kind, " Component Captured ") { emit("self"); emit("get " + s.target) }
+        else if inSet(s.kind, " Cell CapturedCell ") { cell(s); emit("get #value") }
         else if s.kind == "Self" { emit("self") }
+        else if s.kind == "Method" { u.fail(id, "method '" + s.name + "' must be called") }
         else if inSet(s.kind, " const let ") { emit("global " + s.target) }
+        else if s.kind == "Pending" { emit("uninitialized " + s.name) }
+        else if s.kind == "Unbound" { emit("raise unknown variable '" + s.name + "'") }
         else if inSet(s.kind, " Local Mutable ") { emit("local " + s.target) }
         else { u.fail(id, "expected a value") }
     }
 
-    invoke(id: i32) {
-        const parts = u.kids(id)
-        const s = resolve(id)
-        if !inSet(s.kind, " Method Function Class ") { u.fail(id, "expected a callable"); return }
-        if parts.length < s.required ? true : parts.length > s.total {
-            u.fail(id, "wrong argument count for '" + s.name + "'")
-            return
+    // The caller evaluates explicit arguments in source order. Only
+    // named arguments need temporary slots. Defaults stay in the callee.
+    named(id: i32, s: Symbol, parts: i32[]) {
+        const names: string[] = []
+        for arg in parts { if u.kind(arg) == "Named" { names.push(u.word(arg)) } }
+        const plan = arrange(s.name, s.labels, s.required, parts.length, names)
+        if plan.error != "" { u.fail(plan.at < 0 ? id : parts[plan.at], plan.error); return }
+        const mark = locals.length
+        const prefix = parts.length - names.length
+        for arg, i in parts {
+            let pos = i
+            if i >= prefix {
+                for src, j in plan.slots { if src == i { pos = j; break } }
+            }
+            expression(i < prefix ? arg : u.kids(arg)[0], pos < s.types.length ? s.types[pos] : "")
+            if i >= prefix { emit("store " + bind("", "Local")) }
         }
-        if s.kind == "Method" { emit("self") }
-        for arg in parts { expression(arg) }
-        if s.kind == "Method" { emit("method " + s.name + " " + String(parts.length)) }
-        else { emit("call " + s.target + " " + String(parts.length)) }
+        for i in prefix..s.total {
+            const src = plan.slots[i]
+            emit(src < 0 ? "omit" : "local " + String(mark + src - prefix))
+        }
+        unwind(mark)
     }
 
-    expression(id: i32) {
+    // A dynamic receiver selects the method signature at runtime. Keep
+    // explicit values in source order and encode only the named suffix.
+    method(name: string, parts: i32[], receiver: bool = true) {
+        let labels = ""
+        for arg in parts {
+            if u.kind(arg) == "Named" {
+                labels += (labels == "" ? " :" : ",") + u.word(arg)
+                expression(u.kids(arg)[0])
+            } else { expression(arg) }
+        }
+        emit("method " + name + " " + String(receiver ? parts.length - 1 : parts.length) + labels)
+    }
+
+    invoke(id: i32, paired: bool = false, standalone: bool = false) {
+        const parts = u.kids(id)
+        const s = resolve(id)
+        const service = s.target.indexOf("@") == 0 ? inSet(s.target,
+            " @arg @readText @readStdin @writeStdout @writeStderr @writeTextNew @replaceTextIfUnchanged ") : false
+        if paired ? !service : false {
+            u.fail(id, "a fallible binding requires a call to std.fs.readText or another paired standard function")
+            return
+        }
+        if service ? true : s.target == "@setExitCode" {
+            const name = s.target.slice(1, s.target.length)
+            if service ? !paired : false {
+                const args = name == "readText" ? "(path, limit)" : "(...)"
+                u.fail(id, name + " requires const value, err = " + name + args)
+                return
+            }
+            if !service ? !standalone : false { u.fail(id, "setExitCode can only be used as a statement"); return }
+            if parts.length > 0 ? u.kind(parts[parts.length - 1]) == "Named" : false {
+                u.fail(id, name + " does not accept named arguments")
+                return
+            }
+            if parts.length != s.total {
+                const arity = s.total == 1 ? "one argument" : s.total == 2 ? "two arguments" : "three arguments"
+                u.fail(id, name + " expects " + arity)
+                return
+            }
+        }
+        const angle = s.name.indexOf("<")
+        if angle > 0 ? members.length > 0 : false {
+            const template = s.name.slice(0, angle)
+            if find(members, template) >= 0 { u.fail(id, "member shadows generic class '" + template + "'"); return }
+        }
+        if s.kind == "Pending" { emit("uninitialized " + s.name); return }
+        if s.kind == "Unbound" { emit("raise unknown function '" + s.name + "'"); return }
+        if s.callback { read(id, s); method("call", parts, false); return }
+        if s.kind == "Interface" { u.fail(id, "cannot construct interface '" + s.name + "'"); return }
+        if s.kind == "Self" { u.fail(id, "'this' is not callable"); return }
+        if s.kind == "Field" { u.fail(id, "field '" + s.name + "' is not callable"); return }
+        if !inSet(s.kind, " Method Function Class ") { u.fail(id, "expected a callable"); return }
+        if s.kind == "Method" { emit("self") }
+        let count = parts.length
+        if count > 0 ? u.kind(parts[count - 1]) == "Named" : false {
+            named(id, s, parts)
+            count = s.total
+        } else {
+            if count < s.required ? true : count > s.total {
+                u.fail(id, "wrong argument count for '" + s.name + "'")
+                return
+            }
+            for arg, i in parts {
+                expression(arg, i < s.types.length ? s.types[i] : "")
+            }
+        }
+        if s.kind == "Method" { emit("method " + s.name + " " + String(count)) }
+        else { emit("call " + s.constructor() + " " + String(count)) }
+    }
+
+    // A lexical super call selects one implementation but passes the live
+    // receiver, so ordinary calls inside the parent remain virtual.
+    parentCall(id: i32): bool {
+        const parts = u.kids(id)
+        const receiver = parts[0]
+        if owner == "" ? true : u.kind(receiver) != "Name" { return false }
+        if u.word(receiver) != "super" { return false }
+        if find(locals, "super") >= 0 ? true : find(members, "super") >= 0 { return false }
+        if parents.length == 0 { u.fail(receiver, "'super' requires a parent class"); return true }
+        const methods = parents[0].classes[0].methods
+        const label = u.word(id)
+        const index = find(methods, label)
+        if index < 0 { u.fail(id, "unknown parent method '" + label + "'"); return true }
+        const s = methods[index]
+        const args: i32[] = []
+        for i in 1..parts.length { args.push(parts[i]) }
+        emit("self")
+        named(id, s, args)
+        emit("method #" + s.target + " " + String(s.total))
+        return true
+    }
+
+    jsonBuiltin(receiver: i32): bool {
+        if u.kind(receiver) != "Name" { return false }
+        if u.word(receiver) != "JSON" { return false }
+        if find(locals, "JSON") >= 0 { return false }
+        if find(members, "JSON") >= 0 { return false }
+        return find(u.names, "JSON") < 0
+    }
+
+    // Literal heads resolve in the type namespace. A class literal must
+    // supply every field, so its constructor cannot run any defaults.
+    record(id: i32) {
+        const label = u.word(id)
+        const index = find(u.names, label)
+        if index >= 0 ? u.names[index].kind == "Interface" : false {
+            u.fail(id, "cannot construct interface '" + label + "'")
+            return
+        }
+        if index < 0 ? true : !inSet(u.names[index].kind, " Struct Class ") {
+            u.fail(id, "unknown struct '" + label + "'")
+            return
+        }
+        const binding = u.names[index]
+        const s = binding.kind == "Class" ? binding.classes[0].layout : binding
+        for key in s.labels {
+            if key[0] == "#" { u.fail(id, "class '" + label + "' requires constructor call"); return }
+        }
+        const mark = locals.length
+        const slots: string[] = []
+        for i in 0..s.total { slots.push("") }
+        // Keep the evaluation order independent of the layout order.
+        for field in u.kids(id) {
+            const key = u.word(field)
+            let pos = -1
+            for name, i in s.labels { if name == key { pos = i; break } }
+            if pos < 0 { u.fail(field, "unknown field '" + key + "' in struct '" + label + "'"); return }
+            expression(u.kids(field)[0], s.types[pos])
+            slots[pos] = bind("", "Local")
+            emit("store " + slots[pos])
+        }
+        for slot, i in slots {
+            if slot == "" { u.fail(id, "missing field '" + s.labels[i] + "' in struct '" + label + "'"); return }
+            emit("local " + slot)
+        }
+        unwind(mark)
+        emit("call " + s.target + " " + String(s.total))
+    }
+
+    // Only a direct parse in a typed context can acquire a struct layout.
+    // Queue each helper once, including recursive types such as Node[].
+    decode(t: string) {
+        if t.indexOf(".") < 0 { return }
+        let leaf = t
+        while leaf.indexOf("[") == 0 { leaf = leaf.slice(leaf.indexOf("]") + 1, leaf.length) }
+        for s in records {
+            if s.target != leaf { continue }
+            emit("call #json" + t + " 1")
+            for name in needed { if name == t { return } }
+            needed.push(t)
+            return
+        }
+    }
+
+    decoder(t: string) {
+        begin("#json" + t, 1, 1)
+        if t.indexOf("[") == 0 {
+            // Parsed trees are fresh. Replace each child before the normal
+            // array guard attaches the permanent element and length checks.
+            emit("arg 0")
+            emit("guard array")
+            emit("store 0")
+            emit("number 0")
+            emit("store 1")
+            const loop = here()
+            emit("local 1")
+            emit("local 0")
+            emit("get length")
+            emit("bin <")
+            const done = emit("unless")
+            emit("local 0")
+            emit("local 1")
+            emit("dup2")
+            emit("at")
+            decode(t.slice(t.indexOf("]") + 1, t.length))
+            emit("set")
+            emit("local 1")
+            emit("number 1")
+            emit("bin +")
+            emit("store 1")
+            emit("jump " + String(loop))
+            patch(done)
+            emit("local 0")
+            emit("ret")
+            return
+        }
+        for s in records {
+            if s.target != t { continue }
+            for name, i in s.labels {
+                emit("arg 0")
+                emit("required " + name)
+                decode(s.types[i])
+            }
+            emit("arg 0")
+            emit("exact " + String(s.total))
+            emit("call " + t + " " + String(s.total))
+            emit("ret")
+            return
+        }
+    }
+
+    expression(id: i32, expected: string = "") {
         if u.error != "" { return }
         const k = u.kind(id)
         const parts = u.kids(id)
@@ -84,13 +372,35 @@ class Code(u: Unit, out: string[], locals: Symbol[], members: Symbol[],
         } else if k == "RadixInt" { emit("bits " + op) }
         else if k == "Literal" { emit(op) }
         else if k == "Call" { invoke(id) }
+        else if k == "Closure" { closure(id) }
+        else if k == "Record" { record(id) }
+        else if k == "Object" {
+            for field in parts {
+                emit("text " + escape(u.word(field)))
+                expression(u.kids(field)[0])
+            }
+            emit("object " + String(parts.length))
+        } else if k == "MethodCall" ? parentCall(id) : false { return }
+        else if k == "MethodCall" ? jsonBuiltin(parts[0]) : false {
+            const count = jsonArity(op)
+            if count < 0 { u.fail(id, "unsupported JSON method " + op); return }
+            if parts.length != count + 1 { u.fail(id, "wrong argument count for 'JSON." + op + "'"); return }
+            for i in 1..parts.length { expression(parts[i]) }
+            emit("call @" + op + " " + String(count))
+            if op == "parse" { decode(expected) }
+        } else if k == "MethodCall" { method(op, parts) }
         else if k == "Choose" {
             expression(parts[0])
             const no = emit("unless")
+            const guard = proof(parts[0])
+            if guard > 0 { proven.push(guard) }
             expression(parts[1])
+            if guard > 0 { proven.pop() }
             const end = emit("jump")
             patch(no)
+            if guard < 0 { proven.push(-guard) }
             expression(parts[2])
+            if guard < 0 { proven.pop() }
             patch(end)
         } else {
             for item in parts { expression(item) }
@@ -100,11 +410,41 @@ class Code(u: Unit, out: string[], locals: Symbol[], members: Symbol[],
             else if k == "Unary" {
                 if !inSet(op, " - ! ~ ") { u.fail(id, "unsupported unary operator"); return }
                 emit("un " + op)
-            } else if k == "Property" { emit("get " + op) }
+            } else if k == "Property" {
+                const slot = component(id)
+                emit("get " + (slot == "" ? op : slot))
+            }
             else if k == "Index" { emit("at") }
-            else if k == "MethodCall" { emit("method " + op + " " + String(parts.length - 1)) }
             else { u.fail(id, "unsupported expression " + k) }
         }
+    }
+
+    // Only literal this.alias may name a private slot through a receiver.
+    component(id: i32): string {
+        if owner == "" { return "" }
+        const receiver = u.kids(id)[0]
+        if u.kind(receiver) != "Name" ? true : u.word(receiver) != "this" { return "" }
+        const index = find(members, u.word(id))
+        if index < 0 ? true : members[index].kind != "Component" { return "" }
+        return members[index].target
+    }
+
+    writable(id: i32): Symbol {
+        const s = resolve(id)
+        if s.kind == "Component" { u.fail(id, "cannot assign to component '" + s.name + "'") }
+        if s.kind == "Self" { u.fail(id, "cannot rebind 'this'") }
+        if s.kind == "Method" { u.fail(id, "cannot assign to method '" + s.name + "'") }
+        if s.kind == "Captured" { u.fail(id, "cannot assign to const '" + s.name + "'") }
+        if !inSet(s.kind, " Field Mutable Cell CapturedCell Pending let ") { u.fail(id, "cannot assign to '" + s.name + "'") }
+        return s
+    }
+
+    destination(s: Symbol): string {
+        if s.kind == "Field" { return "put " + s.name }
+        if inSet(s.kind, " Cell CapturedCell ") { return "put #value" }
+        if s.kind == "let" { return "publish " + s.target }
+        if s.kind == "Pending" { return "uninitialized " + s.name }
+        return "store " + s.target
     }
 
     // Keep a property receiver or array and index on the stack. Compound
@@ -116,14 +456,16 @@ class Code(u: Unit, out: string[], locals: Symbol[], members: Symbol[],
         const left = parts[0]
         const target = u.kids(left)
         let store = ""
+        let annotation = ""
         if u.kind(left) == "Name" {
-            const s = resolve(left)
-            if s.kind == "Field" { emit("self"); store = "put " + s.name }
-            else if s.kind == "Mutable" { store = "store " + s.target }
-            else if s.kind == "let" { store = "publish " + s.target }
-            else { u.fail(left, "cannot assign to '" + s.name + "'"); return }
+            const s = writable(left)
+            annotation = s.annotation
+            if s.kind == "Field" { emit("self") }
+            if inSet(s.kind, " Cell CapturedCell ") { cell(s) }
+            store = destination(s)
             if changed { read(left, s) }
         } else if u.kind(left) == "Property" {
+            if component(left) != "" { u.fail(left, "cannot assign to component '" + u.word(left) + "'"); return }
             expression(target[0])
             if changed { emit("dup"); emit("get " + u.word(left)) }
             store = "put " + u.word(left)
@@ -136,29 +478,195 @@ class Code(u: Unit, out: string[], locals: Symbol[], members: Symbol[],
         if parts.length == 1 { emit("number 1") }
         else { expression(parts[1]) }
         if changed { emit("bin " + op.slice(0, op.length - 1)) }
+        if annotation != "" { emit("guard " + annotation) }
         emit(store)
+    }
+
+    // Reserve lexical bindings before lowering expressions. Defaults
+    // see parameters, but not names from the method body.
+    reserve(id: i32) {
+        if u.kind(id) == "Pattern" {
+            for part in u.kids(id) {
+                reserve(u.bindingName(part))
+                locals[locals.length - 1].node = id
+            }
+            return
+        }
+        const name = u.word(id)
+        if owner != "" ? name == "this" : false { u.fail(id, "cannot declare 'this' in an instance method") }
+        bind(name, "Pending")
+        locals[locals.length - 1].node = id
+    }
+
+    reserveDefinition(id: i32) {
+        if u.kind(id) != "Define" { return }
+        const parts = u.kids(id)
+        if parts.length == 3 ? u.kind(parts[1]) == "Name" : false {
+            for i in 0..2 {
+                if u.word(parts[i]) == "_" { continue }
+                reserve(parts[i])
+                locals[locals.length - 1].pair = i == 0 ? id + 1 : -(id + 1)
+            }
+        } else { reserve(parts[0]) }
+    }
+
+    initialize(name: string, mode: string, annotation: string = "") {
+        const slot = find(locals, name)
+        const local = locals[slot]
+        local.kind = mode
+        local.annotation = annotation
+        local.callback = u.callbackType(annotation)
+        if mode == "Mutable" ? needsCell(local.node) : false {
+            local.kind = "Cell"
+            emit("call " + u.tag + ".#Cell 1")
+        }
+        if mode == "Field" { emit("put " + name) }
+        else { emit("store " + String(slot)) }
+    }
+
+    // Consume one source value. Assignment must finish every read before
+    // the first write, including aliased targets and repeated names.
+    unpack(pattern: i32, mode: string, top: bool = false, source: i32 = -1) {
+        const fields = u.kids(pattern)
+        const targets: Symbol[] = []
+        if mode == "Assign" {
+            for field in fields {
+                const target = writable(u.bindingName(field))
+                if inSet(target.kind, " Cell CapturedCell ") {
+                    u.fail(field, "destructuring assignment to a captured variable is not supported")
+                    return
+                }
+                targets.push(target)
+            }
+            expression(source)
+        }
+        const array = u.word(pattern) == "["
+        const mark = locals.length
+        emit(array ? "guard arrayPattern" : "guard objectPattern")
+        for field, i in fields {
+            emit("dup")
+            if array { emit("number " + String(i)); emit("at") }
+            else { emit("get " + u.word(field)) }
+            if mode == "Assign" { emit("store " + bind("", "Local")); continue }
+            const name = u.word(u.bindingName(field))
+            if top { emit("publish " + u.tag + "." + name) }
+            else { initialize(name, mode) }
+        }
+        emit("drop")
+        if mode != "Assign" { return }
+        for s, i in targets {
+            if s.kind == "Field" { emit("self") }
+            emit("local " + String(mark + i))
+            if s.annotation != "" { emit("guard " + s.annotation) }
+            emit(destination(s))
+        }
+        unwind(mark)
     }
 
     define(id: i32, top: bool) {
         const parts = u.kids(id)
+        if u.kind(parts[0]) == "Pattern" {
+            expression(parts[1])
+            unpack(parts[0], u.word(id) == "let" ? "Mutable" : "Local", top)
+            return
+        }
         const pair = parts.length == 3 ? u.kind(parts[1]) == "Name" : false
-        expression(parts[parts.length - 1])
-        if !pair ? parts.length == 3 : false { emit("guard " + typeName(parts[1])) }
+        const annotation = u.annotation(parts)
+        const value = parts[parts.length - 1]
+        if pair {
+            if u.kind(value) != "Call" {
+                u.fail(value, "a fallible binding requires a call to std.fs.readText or another paired standard function")
+                return
+            }
+            invoke(value, true)
+        } else { expression(value, annotation) }
+        if annotation != "" { emit("guard " + annotation) }
         if pair { emit("unpack") }
         for j in 0..(pair ? 2 : 1) {
             const name = u.word(parts[j])
             if u.kind(parts[j]) != "Name" { u.fail(id, "unsupported binding pattern"); return }
             if pair ? name == "_" : false { emit("drop"); continue }
             if top { emit("publish " + u.tag + "." + name) }
-            else { emit("store " + bind(name, u.word(id) == "let" ? "Mutable" : "Local")) }
+            else {
+                initialize(name, u.word(id) == "let" ? "Mutable" : "Local", annotation)
+                if !pair ? annotation == "" : false {
+                    const local = locals[find(locals, name)]
+                    if u.kind(value) == "Closure" { local.callback = true }
+                    if u.kind(value) == "Name" { local.callback = resolve(value).callback }
+                    if u.kind(value) == "Call" {
+                        const callee = resolve(value)
+                        if callee.kind == "Function" { local.callback = u.callbackType(callee.annotation) }
+                    }
+                }
+            }
         }
     }
 
+    // Capture explicit arguments in order. Only the terminal call runs
+    // later, so failed argument evaluation never publishes a registration.
+    registerCleanup(id: i32) {
+        const stmt = u.kids(id)[0]
+        const printing = u.kind(stmt) == "Print"
+        const call = printing ? stmt : u.kids(stmt)[0]
+        const count = u.kids(call).length
+        let instruction = "print " + String(count)
+        if printing {
+            for arg in u.kids(call) { expression(arg) }
+        } else {
+            invoke(call, false, true)
+            if u.error != "" { return }
+            instruction = out.pop()
+            if instruction.indexOf("call ") != 0 {
+                u.fail(call, "defer requires a direct function call")
+                return
+            }
+        }
+        const label = (printing ? "#print" : "#defer") + u.tag + "_" + String(actions.length)
+        actions.push(Cleanup(label, instruction, count))
+        emit(u.word(id) + " " + label + " " + String(count))
+        pending++
+    }
+
+    // Each registration has a private routine with exactly the captured
+    // arity. Reuse normal invocation for defaults, imports and services.
+    cleanupBodies() {
+        for action in actions {
+            begin(action.name, action.count, action.count)
+            for i in 0..action.count { emit("arg " + String(i)) }
+            emit(action.instruction)
+            if action.instruction.indexOf("print ") == 0 { emit("null") }
+            emit("ret")
+        }
+    }
+
+    leave(saved: i32) {
+        if pending > saved { emit("leave " + String(pending - saved)) }
+    }
+
+    finishReturn() {
+        if pending > 0 {
+            // Cast first. A bad return must run the error-only actions too.
+            if resultType != "" { emit("guard " + resultType) }
+            const slot = bind("", "Local")
+            emit("store " + slot)
+            leave(0)
+            emit("local " + slot)
+            locals.pop()
+        }
+        emit("ret")
+    }
+
     // Each branch, including a single-statement body, owns its locals.
-    scoped(id: i32) {
+    scoped(id: i32, guard: i32 = 0) {
+        const proofs = proven.length
+        if guard > 0 { proven.push(guard) }
         const mark = locals.length
+        const saved = pending
         statement(id, false)
+        leave(saved)
+        pending = saved
         unwind(mark)
+        restoreProofs(proofs)
     }
 
     // Labels run in source order until a match. Arms then fall through
@@ -167,6 +675,8 @@ class Code(u: Unit, out: string[], locals: Symbol[], members: Symbol[],
         const parts = u.kids(id)
         const mark = locals.length
         const exitMark = exits.length
+        const outerBreak = breakBase
+        breakBase = pending
         const subject = bind("", "Local")
         expression(parts[0])
         emit("store " + subject)
@@ -192,15 +702,22 @@ class Code(u: Unit, out: string[], locals: Symbol[], members: Symbol[],
         for j in 1..parts.length {
             patch(targets[j])
             const body = u.kids(parts[j])
-            for n in (j == fallback ? 0 : 1)..body.length { statement(body[n], false) }
+            const first = j == fallback ? 0 : 1
+            const proofs = proven.length
+            for n in first..body.length { reserveDefinition(body[n]) }
+            for n in first..body.length { statement(body[n], false) }
+            leave(breakBase)
+            pending = breakBase
+            restoreProofs(proofs)
             unwind(mark + 1)
         }
+        breakBase = outerBreak
         fix(exits, exitMark)
         unwind(mark)
     }
 
-    // Ranges evaluate both bounds once. Collection iteration snapshots the
-    // elements, including the Unicode scalars of a string.
+    // Evaluate the source once. Keep its initial length as an upper bound,
+    // but observe replacements and stop early if the array shrinks.
     loopBody(id: i32) {
         const mark = locals.length
         const exitMark = exits.length
@@ -209,21 +726,25 @@ class Code(u: Unit, out: string[], locals: Symbol[], members: Symbol[],
         let start = here()
         let counter = ""
         const kind = u.kind(id)
+        let guard = 0
         if kind == "While" {
             expression(parts[0])
+            guard = proof(parts[0])
             exits.push(emit("unless"))
         } else if kind == "For" {
+            reserveDefinition(parts[0])
             statement(parts[0], false)
             start = here()
             if u.kind(parts[1]) != "Empty" {
                 expression(parts[1])
+                guard = proof(parts[1])
                 exits.push(emit("unless"))
             }
         } else if kind == "ForIn" {
             const names = u.kids(parts[0])
-            if u.kind(names[0]) != "Name" { u.fail(id, "unsupported loop pattern"); return }
             const source = parts[1]
             const range = u.kind(source) == "Range"
+            let collection = ""
             const limit = bind("", "Local")
             counter = bind("", "Mutable")
             if range {
@@ -237,6 +758,10 @@ class Code(u: Unit, out: string[], locals: Symbol[], members: Symbol[],
                 emit("store " + counter)
                 expression(source)
                 emit("items")
+                collection = bind("", "Local")
+                emit("dup")
+                emit("store " + collection)
+                emit("get length")
             }
             emit("store " + limit)
             let origin = ""
@@ -248,20 +773,34 @@ class Code(u: Unit, out: string[], locals: Symbol[], members: Symbol[],
             start = here()
             emit("local " + counter)
             emit("local " + limit)
-            if !range { emit("get length") }
             emit("bin <")
             exits.push(emit("unless"))
-            if !range { emit("local " + limit) }
+            if !range {
+                emit("local " + counter)
+                emit("local " + collection)
+                emit("get length")
+                emit("bin <")
+                exits.push(emit("unless"))
+                emit("local " + collection)
+            }
             emit("local " + counter)
             if !range { emit("at") }
-            emit("store " + bind(u.word(names[0]), "Local"))
+            for target in names { reserve(target) }
+            if u.kind(names[0]) == "Pattern" { unpack(names[0], "Mutable") }
+            else { initialize(u.word(names[0]), "Mutable") }
             if names.length == 2 {
                 emit("local " + counter)
                 if range { emit("local " + origin); emit("bin -") }
-                emit("store " + bind(u.word(names[1]), "Local"))
+                initialize(u.word(names[1]), "Mutable")
             }
         }
-        scoped(kind == "DoWhile" ? parts[0] : parts[parts.length - 1])
+        const outerBreak = breakBase
+        const outerStep = stepBase
+        breakBase = pending
+        stepBase = pending
+        scoped(kind == "DoWhile" ? parts[0] : parts[parts.length - 1], guard)
+        breakBase = outerBreak
+        stepBase = outerStep
         fix(steps, stepMark)
         if kind == "DoWhile" {
             expression(parts[1])
@@ -284,10 +823,15 @@ class Code(u: Unit, out: string[], locals: Symbol[], members: Symbol[],
             const parts = u.kids(id)
             expression(parts[0])
             const no = emit("unless")
+            const guard = proof(parts[0])
+            if guard > 0 { proven.push(guard) }
             returned(parts[1])
+            if guard > 0 { proven.pop() }
             patch(no)
+            if guard < 0 { proven.push(-guard) }
             returned(parts[2])
-        } else { expression(id); emit("ret") }
+            if guard < 0 { proven.pop() }
+        } else { expression(id, resultType); finishReturn() }
     }
 
     statement(id: i32, top: bool) {
@@ -296,87 +840,258 @@ class Code(u: Unit, out: string[], locals: Symbol[], members: Symbol[],
         const parts = u.kids(id)
         if k == "Block" {
             const mark = locals.length
+            const proofs = proven.length
+            const saved = pending
+            for child in parts { reserveDefinition(child) }
             for child in parts { statement(child, false) }
+            leave(saved)
+            pending = saved
             unwind(mark)
-        } else if k == "Define" { define(id, top) }
+            restoreProofs(proofs)
+        } else if k == "Try" {
+            // A handler occupies one cleanup slot. Return, break and continue
+            // retire it only after the protected block's actions succeed.
+            const handler = emit("protect")
+            pending++
+            scoped(parts[0])
+            pending--
+            emit("leave 1")
+            const end = emit("jump")
+            patch(handler)
+            emit("store " + bind(u.word(parts[1]), "Local", "string"))
+            scoped(parts[2])
+            locals.pop()
+            patch(end)
+        } else if k == "Throw" {
+            expression(parts[0])
+            emit("throw")
+        } else if k == "Defer" { registerCleanup(id) }
+        else if k == "Define" { define(id, top) }
+        else if k == "Destructure" { unpack(parts[0], "Assign", false, parts[1]) }
         else if k == "Assign" { assign(id) }
         else if k == "Print" {
             for child in parts { expression(child) }
             emit("print " + String(parts.length))
         } else if k == "Return" {
-            if parts.length == 0 { emit("null"); emit("ret") }
+            if parts.length == 0 { emit("null"); finishReturn() }
             else { returned(parts[0]) }
-        } else if k == "Evaluate" { expression(parts[0]); emit("drop") }
+        } else if k == "Evaluate" {
+            if u.kind(parts[0]) == "Call" { invoke(parts[0], false, true) }
+            else { expression(parts[0]) }
+            emit("drop")
+        }
         else if k == "If" {
             expression(parts[0])
             const no = emit("unless")
-            scoped(parts[1])
+            const guard = proof(parts[0])
+            scoped(parts[1], guard)
             if parts.length == 2 { patch(no) }
             else {
                 const end = emit("jump")
                 patch(no)
-                scoped(parts[2])
+                scoped(parts[2], -guard)
                 patch(end)
+            }
+            // A failed operation can no longer reach subsequent statements.
+            if guard != 0 {
+                const bad = guard < 0 ? 1 : 2
+                if bad < parts.length ? !fallsThrough(u.tree, parts[bad]) : false {
+                    proven.push(guard < 0 ? -guard : guard)
+                }
             }
         } else if inSet(k, " While ForIn For DoWhile ") { loopBody(id) }
         else if k == "Switch" { selection(id) }
-        else if k == "Break" { exits.push(emit("jump")) }
-        else if k == "Continue" { steps.push(emit("jump")) }
+        else if k == "Break" { leave(breakBase); exits.push(emit("jump")) }
+        else if k == "Continue" { leave(stepBase); steps.push(emit("jump")) }
         else if k != "Empty" { u.fail(id, "unsupported statement " + k) }
-    }
-
-    typeName(id: i32): string {
-        if u.kind(id) == "ArrayType" {
-            typeName(u.kids(id)[0])
-            return "array"
-        }
-        if u.kind(id) != "Type" ? true : u.kids(id).length != 1 {
-            u.fail(id, "unsupported type annotation")
-            return ""
-        }
-        const label = u.word(id)
-        if inSet(label, " i32 bool string i64 f64 ") { return label }
-        if label == "int32" { return "i32" }
-        if label == "int64" { return "i64" }
-        if label == "float64" { return "f64" }
-        const index = find(u.names, label)
-        if index < 0 ? true : u.names[index].kind != "Class" {
-            u.fail(id, "unknown type '" + label + "'")
-            return ""
-        }
-        return u.names[index].target
     }
 
     begin(name: string, required: i32, total: i32, result: string = "") {
         unwind(0)
+        pending = 0
+        restoreProofs(0)
         emit("fn " + name + " " + String(required) + " " + String(total) + result)
         base = out.length
     }
 
-    routine(id: i32, s: Symbol) {
+    // Check supplied values before reading any pattern or running an
+    // earlier default. Save conversions for the second pass.
+    paramType(s: Symbol, p: i32, i: i32): string {
+        return s.kind == "Method" ? s.types[i] : u.annotation(u.kids(p))
+    }
+
+    prepare(params: i32[], s: Symbol): string[] {
+        const slots: string[] = []
+        let stage = false
+        let optional = false
+        for p, i in params {
+            if u.kind(u.kids(p)[0]) == "Pattern" { stage = true; break }
+            if optional ? paramType(s, p, i) != "" : false { stage = true; break }
+            optional = u.optional(p)
+        }
+        if !stage { return slots }
+        for p, i in params {
+            const t = paramType(s, p, i)
+            if t == "" { slots.push(""); continue }
+            const slot = bind("", "Local")
+            slots.push(slot)
+            let skip = -1
+            if u.optional(p) { emit("has " + String(i)); skip = emit("unless") }
+            emit("arg " + String(i))
+            emit("guard " + t)
+            emit("store " + slot)
+            if skip >= 0 { patch(skip) }
+        }
+        return slots
+    }
+
+    header(s: Symbol) {
+        resultType = s.annotation
+        let suffix = resultType == "" ? "" : " " + resultType
+        if s.kind == "Method" {
+            for label, i in s.labels {
+                suffix += (i == 0 ? " :" : ",") + (label == "" ? "-" : label)
+            }
+        }
+        begin(s.target, s.required, s.total, suffix)
+    }
+
+    // Preserve omitted arguments so defaults and patterns run on the
+    // component. An inherited interface bridge keeps the current receiver.
+    bridge(s: Symbol) {
+        header(s)
+        emit("self")
+        let destination = s.name
+        if s.component != "" { emit("get " + s.component) }
+        else {
+            const methods = parents[0].classes[0].methods
+            destination = "#" + methods[find(methods, s.name)].target
+        }
+        for t, i in s.types {
+            let missing = -1
+            if i >= s.required { emit("has " + String(i)); missing = emit("unless") }
+            emit("arg " + String(i))
+            if t != "" { emit("guard " + t) }
+            if missing >= 0 {
+                const next = emit("jump")
+                patch(missing)
+                emit("omit")
+                patch(next)
+            }
+        }
+        emit("method " + destination + " " + String(s.total))
+        emit("ret")
+    }
+
+    matchesFunction(target: Symbol, req: Symbol): bool {
+        if target.kind != "Function" ? true : target.node < 0 { return false }
+        if target.annotation != req.annotation ? true : target.total != req.total { return false }
+        for name, i in req.labels {
+            if name == target.name ? true : target.types[i] != req.types[i] { return false }
+        }
+        return true
+    }
+
+    // Each literal has one private class. Compile the method separately
+    // so lexical lookup can discover just the fields its body needs.
+    closure(id: i32) {
+        if inDefault { u.fail(id, "closures are not supported in parameter defaults"); return }
+        if callbackBody ? true : owner != "" { u.fail(id, "closures cannot be nested in closures or class bodies"); return }
         const parts = u.kids(id)
+        const label = u.word(parts[0])
+        const iface = u.names[find(u.names, label)]
+        const req = iface.classes[0].methods[0]
+        const name = "#fn" + u.tag + "_" + String(id) + "." + label
+        const method = Symbol("call", name + ".call", "Method", false, req.total, req.total,
+            req.annotation, req.labels, req.types)
+        const captures: Symbol[] = []
+        const body: string[] = []
+        const child = Code(u, body, [], captures, [], [], records, needed, units)
+        child.actions = actions
+        child.outer = locals
+        child.boxed = boxed
+        child.callbackBody = true
+        if parts.length == 2 {
+            const target = u.word(parts[1])
+            const index = find(u.names, target)
+            if find(locals, target) >= 0 ? true : index < 0 ? true : !matchesFunction(u.names[index], req) {
+                u.fail(id, "expected a local function matching '" + label + "' for '" + target + "'")
+                return
+            }
+            child.header(method)
+            for t, i in req.types {
+                child.emit("arg " + String(i))
+                child.emit("guard " + t)
+            }
+            child.emit("call " + u.names[index].target + " " + String(req.total))
+            child.emit("ret")
+        } else {
+            for param in u.kids(parts[1]) {
+                if u.optional(param) ? true : u.kind(u.kids(param)[0]) != "Name" {
+                    u.fail(param, "closure parameters must be simple required names")
+                    return
+                }
+            }
+            const actual = u.signature(id, name, false)
+            if parts.length == 4 { actual.annotation = u.typeName(parts[2]) }
+            const suite = parts[parts.length - 1]
+            actual.literal = u.literalResult(suite, actual.annotation)
+            if !u.matchesContract(actual, req) ? true : (u.returnKinds(suite) & 1) != 0 ? true : !returnsValue(u.tree, suite) {
+                u.fail(id, "interface signature mismatch for method 'call'")
+                return
+            }
+            child.routine(id, method)
+        }
+        if u.error != "" { return }
+        const count = String(captures.length)
+        deferredCode.push("fn " + name + " " + count + " " + count)
+        deferredCode.push("new " + name + ":" + iface.target)
+        for slot, i in captures {
+            const source = locals[find(locals, slot.name)]
+            emit("local " + source.target)
+            deferredCode.push("self")
+            deferredCode.push("arg " + String(i))
+            deferredCode.push("put " + slot.target)
+        }
+        deferredCode.push("self")
+        deferredCode.push("ret")
+        for line in body { deferredCode.push(line) }
+        emit("call " + name + " " + count)
+    }
+
+    routine(id: i32, s: Symbol) {
+        const parts = u.routineParts(id)
         const ctor = s.kind == "Class"
-        let result = ""
-        if !ctor ? parts.length == 4 : false { result = " " + typeName(parts[2]) }
-        begin(s.target, s.required, s.total, result)
-        if ctor { emit("new " + s.target) }
+        if s.kind == "Function" ? parts.length == 4 : false { s.annotation = u.typeName(parts[2]) }
+        header(s)
+        if ctor { emit("new " + s.classes[0].lineage) }
         if parts.length > 1 ? u.kind(parts[1]) == "Params" : false {
-            for p, index in u.kids(parts[1]) {
+            const params = u.kids(parts[1])
+            const slots = prepare(params, s)
+            for p in params { reserve(u.kids(p)[0]) }
+            for p, index in params {
                 const param = u.kids(p)
                 const label = u.word(param[0])
+                const t = paramType(s, p, index)
+                const saved = slots.length > 0 ? slots[index] : ""
+                const source = saved == "" ? "arg " + String(index) : "local " + saved
                 if ctor { emit("self") }
                 if u.optional(p) {
                     emit("has " + String(index))
                     const useDefault = emit("unless")
-                    emit("arg " + String(index))
+                    emit(source)
                     const after = emit("jump")
                     patch(useDefault)
+                    inDefault = true
                     expression(param[param.length - 1])
+                    inDefault = false
+                    if !ctor ? saved != "" : false { emit("guard " + t) }
                     patch(after)
-                } else { emit("arg " + String(index)) }
-                if param.length > (u.optional(p) ? 2 : 1) { emit("guard " + typeName(param[1])) }
-                if ctor { emit("put " + label) }
-                else { emit("store " + bind(label, "Mutable")) }
+                } else { emit(source) }
+                // Constructor guards also describe field types to both backends.
+                if t != "" ? (ctor ? true : saved == "") : false { emit("guard " + t) }
+                if u.kind(param[0]) == "Pattern" { unpack(param[0], "Mutable") }
+                else { initialize(label, ctor ? "Field" : "Mutable", t) }
             }
         } else if !ctor { u.fail(id, "unsupported function signature"); return }
         if ctor { emit("self") }
@@ -384,24 +1099,135 @@ class Code(u: Unit, out: string[], locals: Symbol[], members: Symbol[],
         emit("ret")
     }
 
-    classBody(id: i32, s: Symbol) {
-        owner = s.target
+    // A record uses the same nominal instance representation as a class.
+    // Only record expressions can call this private constructor.
+    structure(id: i32, s: Symbol) {
+        begin(s.target, s.required, s.total)
+        emit("record " + s.target)
         const parts = u.kids(id)
-        for j in 1..parts.length {
-            const item = parts[j]
-            if u.kind(item) == "Params" {
-                for p in u.kids(item) {
-                    const label = u.word(u.kids(p)[0])
-                    members.push(Symbol(label, label, "Field", false))
-                }
-            } else if u.kind(item) == "Method" { members.push(u.signature(item, owner, false)) }
-            else { u.fail(item, "unsupported class member"); return }
+        for i in 1..parts.length {
+            const field = parts[i]
+            emit("self")
+            emit("arg " + String(i - 1))
+            emit("guard " + u.typeName(u.kids(field)[0]))
+            emit("put " + u.word(field))
         }
-        routine(id, s)
-        for item in parts {
-            if u.kind(item) == "Method" { routine(item, u.signature(item, owner, false)) }
+        emit("self")
+        emit("ret")
+    }
+
+    // An inherited default can see only parameters of its declaring class.
+    // Preserve slot numbers while hiding names introduced by subclasses.
+    defaultValue(ref: Parameter) {
+        const origin = units[ref.module]
+        const signature = origin.names[find(origin.names, ref.owner)]
+        const scope: Symbol[] = []
+        for local in locals {
+            let visible = false
+            for name in signature.labels { if local.name == name { visible = true; break } }
+            scope.push(visible ? local : Symbol("", "", "Hidden", false))
+        }
+        const code = Code(origin, out, scope, [], [], [], records, needed, units)
+        code.base = base
+        code.inDefault = true
+        const parts = origin.kids(ref.node)
+        code.expression(parts[parts.length - 1])
+        if origin.error != "" { u.error = origin.error }
+    }
+
+    derived(s: Symbol, info: ClassInfo) {
+        // The raw constructor takes every field, including inherited ones.
+        // A literal calls it directly, bypassing all forwarding and defaults.
+        const layout = info.layout
+        begin(s.target, layout.total, layout.total)
+        emit("new " + info.lineage)
+        for name, i in layout.labels {
+            emit("self")
+            emit("arg " + String(i))
+            if layout.types[i] != "" { emit("guard " + layout.types[i]) }
+            emit("put " + name)
+        }
+        emit("self")
+        emit("ret")
+
+        begin(s.constructor(), s.required, s.total)
+        for name, i in s.labels {
+            const slot = bind(name, "Pending", s.types[i])
+            let skip = -1
+            if i >= s.required { emit("has " + slot); skip = emit("unless") }
+            emit("arg " + slot)
+            if s.types[i] != "" { emit("guard " + s.types[i]) }
+            emit("store " + slot)
+            if skip >= 0 { patch(skip) }
+        }
+        for ref, i in info.params {
+            if i >= s.required {
+                emit("has " + String(i))
+                const missing = emit("unless")
+                const next = emit("jump")
+                patch(missing)
+                defaultValue(ref)
+                if s.types[i] != "" { emit("guard " + s.types[i]) }
+                emit("store " + String(i))
+                patch(next)
+            }
+            locals[i].kind = "Local"
+        }
+        // The parent constructor runs exactly once. Its reference-valued
+        // fields retain identity when copied into the flattened layout.
+        let temp = ""
+        let inherited = 0
+        if info.base >= 0 {
+            const parent = info.parents[0]
+            if info.explicit {
+                const args: i32[] = []
+                const parts = u.kids(info.base)
+                for i in 1..parts.length { args.push(parts[i]) }
+                named(info.base, parent, args)
+            } else {
+                for label in parent.labels { emit("local " + String(find(locals, label))) }
+            }
+            emit("call " + parent.constructor() + " " + String(parent.total))
+            temp = bind("", "Local")
+            emit("store " + temp)
+            inherited = parent.classes[0].layout.total
+        }
+        for field in info.components {
+            const name = u.word(u.kids(field.node)[0])
+            const target = u.names[find(u.names, name)]
+            named(field.node, target, u.componentArgs(field.node))
+            emit("call " + target.constructor() + " " + String(target.total))
+            emit("store " + bind(field.target, "Local"))
+        }
+        for label, i in layout.labels {
+            if i < inherited { emit("local " + temp); emit("get " + label) }
+            else { emit("local " + String(find(locals, label))) }
+        }
+        emit("call " + s.target + " " + String(layout.total))
+        emit("ret")
+    }
+
+    classBody(id: i32, s: Symbol) {
+        const info = s.classes[0]
+        if s.constructor() == s.target { routine(id, s) }
+        else { derived(s, info) }
+        owner = s.target
+        parents = info.parents
+        for field in info.components { members.push(field) }
+        for label, i in info.layout.labels {
+            // Library storage is private to its generated module. Component
+            // slots in user classes remain accessible only via their aliases.
+            if label[0] == "#" ? u.tag[0] != "c" : false { continue }
+            members.push(Symbol(label, label, "Field", false, 0, 0, info.layout.types[i]))
+        }
+        for m in info.methods { members.push(m) }
+        for m in info.methods {
+            if m.target != owner + "." + m.name { continue }
+            if m.node < 0 { bridge(m) }
+            else { routine(m.node, m) }
         }
         owner = ""
+        parents = []
         while members.length > 0 { members.pop() }
     }
 
@@ -410,20 +1236,58 @@ class Code(u: Unit, out: string[], locals: Symbol[], members: Symbol[],
         for wrapper in items {
             const id = u.plain(wrapper)
             if u.kind(id) == "Function" { routine(id, u.signature(id, u.tag, false)) }
-            if u.kind(id) == "Class" { classBody(id, u.signature(id, u.tag, false)) }
+            if u.kind(id) == "Struct" { structure(id, u.signature(id, u.tag, false)) }
+            if u.kind(id) == "Class" { classBody(id, u.names[find(u.names, u.word(u.kids(id)[0]))]) }
             if u.error != "" { return }
         }
         begin(u.tag, 0, 0)
         for wrapper in items {
             const id = u.plain(wrapper)
-            if !inSet(u.kind(id), " Import Function Class ") { statement(id, true) }
+            if !inSet(u.kind(id), " Import Function Class Struct Interface ") { statement(id, true) }
         }
+        leave(0)
         emit("null")
         emit("ret")
+        cleanupBodies()
+        if boxed.length > 0 {
+            const name = u.tag + ".#Cell"
+            begin(name, 1, 1)
+            emit("record " + name)
+            emit("self")
+            emit("arg 0")
+            emit("put #value")
+            emit("self")
+            emit("ret")
+        }
+        for line in deferredCode { emit(line) }
     }
 }
 
-export fn generate(unit: Unit, output: string[]) {
-    const code = Code(unit, output, [], [], [], [])
-    code.compile()
+export fn generate(graph: Graph, output: string[]) {
+    const records: Symbol[] = []
+    const needed: string[] = []
+    for index in graph.order {
+        const unit = graph.units[index]
+        for s in unit.names {
+            if s.kind == "Struct" ? s.target == unit.tag + "." + s.name : false { records.push(s) }
+        }
+        const code = Code(unit, output, [], [], [], [], records, needed, graph.units)
+        // Skip discovery for modules with no closures, including jxc itself.
+        for node in unit.tree.nodes {
+            if node.kind != "Closure" { continue }
+            const probe = Code(unit, [], [], [], [], [], records, [], graph.units)
+            probe.compile()
+            if unit.error != "" { graph.error = unit.error; return }
+            code.boxed = probe.boxed
+            break
+        }
+        code.compile()
+        if unit.error != "" { graph.error = unit.error; return }
+    }
+    const helpers = Code(graph.units[0], output, [], [], [], [], records, needed, graph.units)
+    let i = 0
+    while i < needed.length {
+        helpers.decoder(needed[i])
+        i++
+    }
 }

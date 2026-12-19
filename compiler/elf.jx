@@ -3,13 +3,10 @@
 import { utf8ByteAt, utf8Length } from "std.unicode"
 import { join } from "./lexer"
 
+// writeTextNew accepts 16 MiB. Each byte takes two hex characters,
+// plus five bytes for the JXE1 header and one for the final newline.
+const maxImageBytes = (16 * 1024 * 1024 - 6) >> 1
 const digits = "0123456789abcdef"
-
-fn nibble(byte: i32): i32 {
-    if byte >= 48 ? byte <= 57 : false { return byte - 48 }
-    if byte >= 97 ? byte <= 102 : false { return byte - 87 }
-    return -1
-}
 
 // Label resolution is read-only after emission. Index names once instead
 // of snapshotting the entire label array for every branch relocation.
@@ -19,36 +16,69 @@ fn bucket(name: string): i32 {
     return h
 }
 
-class Fixup(offset: i32, label: string)
+class Fixup(slot: i32, base: i32, label: string)
 
-export class Image(data: i32[], names: string[], positions: i32[], uses: Fixup[],
-    strings: string[], problem: string = "") {
+// Keep each validated literal as a single fragment. Slots index fragments,
+// while labels and relative displacements always use ELF byte offsets.
+export class Image(data: string[], pairs: string[], names: string[], positions: i32[], uses: Fixup[],
+    strings: string[], problem: string = "", size: i32 = 0, fileSlot: i32 = -1, memorySlot: i32 = -1, handlers: bool = false) {
     fail(message: string) {
         if problem == "" { problem = message }
     }
 
-    offset(): i32 => data.length
+    offset(): i32 => size
+
+    fits(count: i32): bool {
+        if count <= maxImageBytes - offset() { return true }
+        fail("JXE1 output exceeds 16 MiB")
+        return false
+    }
+
+    byte(value: i32) {
+        if !fits(1) { return }
+        data.push(pairs[value])
+        size++
+    }
 
     bytes(hex: string) {
-        if (utf8Length(hex) & 1) != 0 { fail("odd machine code literal"); return }
-        let i = 0
-        while i < utf8Length(hex) {
-            const hi = nibble(utf8ByteAt(hex, i))
-            const lo = nibble(utf8ByteAt(hex, i + 1))
-            if (hi | lo) < 0 { fail("invalid machine code literal"); return }
-            data.push((hi << 4) | lo)
-            i += 2
+        const n = utf8Length(hex)
+        if n == 0 { return }
+        if (n & 1) != 0 { fail("odd machine code literal"); return }
+        if !fits(n >> 1) { return }
+        for i in 0..n {
+            const ch = utf8ByteAt(hex, i)
+            if ch >= 48 ? ch <= 57 : false { continue }
+            if ch < 97 ? true : ch > 102 { fail("invalid machine code literal"); return }
         }
+        data.push(hex)
+        size += n >> 1
+    }
+
+    littleEndian(value: i32): string {
+        if value == 0 { return "00000000" }
+        if value == -1 { return "ffffffff" }
+        const low = pairs[value & 255]
+        if (value >>> 8) == 0 { return low + "000000" }
+        return low + pairs[(value >>> 8) & 255] + pairs[(value >>> 16) & 255] + pairs[value >>> 24]
     }
 
     word(value: i32) {
-        for i in 0..4 { data.push((value >>> (i * 8)) & 255) }
+        if !fits(4) { return }
+        data.push(littleEndian(value))
+        size += 4
     }
 
     quad(low: i32) { word(low); word(0) }
 
-    patch(pos: i32, value: i32) {
-        for i in 0..4 { data[pos + i] = (value >>> (i * 8)) & 255 }
+    // A reserved word always occupies exactly one slot, even when patched.
+    reserve(): i32 {
+        const slot = data.length
+        word(0)
+        return slot
+    }
+
+    patchSlot(slot: i32, value: i32) {
+        data[slot] = littleEndian(value)
     }
 
     label(name: string) {
@@ -58,8 +88,8 @@ export class Image(data: i32[], names: string[], positions: i32[], uses: Fixup[]
 
     rel(op: string, target: string) {
         bytes(op)
-        uses.push(Fixup(offset(), target))
-        word(0)
+        const slot = reserve()
+        uses.push(Fixup(slot, offset(), target))
     }
 
     stringLabel(value: string): string {
@@ -82,8 +112,8 @@ export class Image(data: i32[], names: string[], positions: i32[], uses: Fixup[]
         quad(0)
         quad(0x400000)
         quad(0x400000)
-        quad(0)
-        quad(0)
+        fileSlot = reserve(); word(0)
+        memorySlot = reserve(); word(0)
         quad(4096)
         word(0x6474e551)
         word(6)
@@ -96,13 +126,13 @@ export class Image(data: i32[], names: string[], positions: i32[], uses: Fixup[]
         if problem != "" { return "" }
         for value, i in strings {
             label(":" + String(i))
-            const size = utf8Length(value)
-            if data.length + 8 + size > 1048576 { fail("native image exceeds 1 MiB"); return "" }
+            const n = utf8Length(value)
+            if !fits(8 + n) { return "" }
             word(value.length)
-            word(size)
-            for j in 0..size { data.push(utf8ByteAt(value, j)) }
+            word(n)
+            for j in 0..n { data.push(pairs[utf8ByteAt(value, j)]) }
+            size += n
         }
-        if data.length > 1048576 { fail("native image exceeds 1 MiB"); return "" }
         const head: i32[] = []
         const next: i32[] = []
         for i in 0..4096 { head.push(-1) }
@@ -118,17 +148,19 @@ export class Image(data: i32[], names: string[], positions: i32[], uses: Fixup[]
                 index = next[index]
             }
             if index < 0 { fail("unresolved label " + use.label); return "" }
-            patch(use.offset, positions[index] - use.offset - 4)
+            patchSlot(use.slot, positions[index] - use.base)
         }
-        patch(96, data.length)
-        patch(104, data.length)
-        const encoded: string[] = ["JXE1\n"]
-        const pairs: string[] = []
-        for b in 0..256 { pairs.push(digits[b >> 4] + digits[b & 15]) }
-        for i in 0..data.length { encoded.push(pairs[data[i]]) }
-        encoded.push("\n")
-        return join(encoded)
+        patchSlot(fileSlot, size)
+        patchSlot(memorySlot, size)
+        data[0] = "JXE1\n" + data[0]
+        const last = data.length - 1
+        data[last] += "\n"
+        return join(data)
     }
 }
 
-export fn newImage(): Image => Image([], [], [], [], [])
+export fn newImage(): Image {
+    const pairs: string[] = []
+    for b in 0..256 { pairs.push(digits[b >> 4] + digits[b & 15]) }
+    return Image([], pairs, [], [], [], [])
+}

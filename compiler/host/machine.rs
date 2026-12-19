@@ -13,6 +13,7 @@ struct Op<'a> {
     key: &'a str,
     n: usize,
     literal: Option<V>,
+    labels: Vec<&'a str>,
 }
 
 fn decode(s: &str) -> Result<V> {
@@ -42,6 +43,7 @@ impl<'a> Op<'a> {
     fn parse(line: &'a str) -> Result<Self> {
         let (name, mut key) = line.split_once(' ').unwrap_or((line, ""));
         let mut n = 0;
+        let mut labels = vec![];
         let literal = match name {
             "number" => Some(if key.contains(['.', 'e']) {
                 Float(key.parse().map_err(|_| "invalid number")?)
@@ -53,22 +55,37 @@ impl<'a> Op<'a> {
             "text" => Some(decode(key)?),
             "true" | "false" => Some(Bool(name == "true")),
             "null" => Some(Null),
-            "call" | "method" => {
+            "omit" if key.is_empty() => Some(Omitted),
+            "call" | "method" | "defer" | "errdefer" => {
                 let (target, argc) = key.split_once(' ').ok_or("invalid call")?;
-                n = count(argc)?;
+                if let Some((size, suffix)) = argc.split_once(" :") {
+                    n = count(size)?;
+                    labels = suffix.split(',').collect();
+                    if name != "method"
+                        || labels.len() > n
+                        || labels.iter().any(|v| v.is_empty() || *v == "-")
+                    {
+                        return Err("invalid argument labels".into());
+                    }
+                } else {
+                    n = count(argc)?;
+                }
                 key = target;
                 None
             }
-            "array" | "print" | "join" | "local" | "store" | "arg" | "has" | "jump" | "unless" => {
+            "array" | "object" | "exact" | "print" | "join" | "local" | "store" | "arg" | "has"
+            | "jump" | "unless" | "protect" | "leave" => {
                 n = count(key)?;
                 None
             }
-            "global" | "publish" | "get" | "put" | "bin" | "un" | "new" | "guard"
+            "global" | "publish" | "raise" | "uninitialized" | "get" | "required" | "put"
+            | "bin" | "un" | "new" | "record" | "guard"
                 if !key.is_empty() =>
             {
                 None
             }
-            "drop" | "dup" | "dup2" | "ret" | "items" | "self" | "at" | "set" | "unpack"
+            "throw" | "drop" | "dup" | "dup2" | "ret" | "items" | "self" | "at" | "set"
+            | "unpack"
                 if key.is_empty() =>
             {
                 None
@@ -80,6 +97,7 @@ impl<'a> Op<'a> {
             key,
             n,
             literal,
+            labels,
         })
     }
 }
@@ -89,42 +107,116 @@ struct Function<'a> {
     result: &'a str,
     required: usize,
     total: usize,
+    labels: Vec<&'a str>,
     code: Vec<Op<'a>>,
+    field_types: HashMap<&'a str, &'a str>,
 }
 
 pub struct Program<'a>(HashMap<&'a str, Function<'a>>);
 
 impl Function<'_> {
+    // Only named calls need a permutation. A pattern consumes a positional
+    // slot marked "-" and never exposes its individual bindings as labels.
+    fn bind_named(&self, name: &str, args: Vec<V>, names: &[&str]) -> Result<Vec<V>> {
+        let prefix = args.len() - names.len();
+        if prefix > self.total {
+            return Err(format!(
+                "too many positional arguments for '{name}': expected at most {}, got {prefix}",
+                self.total
+            ));
+        }
+        if self.labels.len() != self.total {
+            return Err("missing parameter labels".into());
+        }
+        let mut slots = vec![Omitted; self.total];
+        for (i, value) in args.into_iter().enumerate() {
+            let pos = if i < prefix {
+                i
+            } else {
+                let key = names[i - prefix];
+                let pos = self
+                    .labels
+                    .iter()
+                    .position(|&s| s == key)
+                    .ok_or_else(|| format!("unknown argument '{key}' for '{name}'"))?;
+                if !matches!(slots[pos], Omitted) {
+                    return Err(format!("duplicate argument '{key}' for '{name}'"));
+                }
+                pos
+            };
+            slots[pos] = value;
+        }
+        for (i, value) in slots.iter().take(self.required).enumerate() {
+            if matches!(value, Omitted) {
+                let desc = match self.labels[i] {
+                    "-" => format!("positional argument {}", i + 1),
+                    label => format!("argument '{label}'"),
+                };
+                return Err(format!("missing required {desc} for '{name}'"));
+            }
+        }
+        Ok(slots)
+    }
+
     // Check each reachable instruction once. A join must have the same
     // operand stack depth on all incoming edges, including loop backedges.
     fn verify(&self) -> Result<()> {
         let mut depths = vec![None; self.code.len()];
-        let mut work = vec![(0, 0usize)];
-        while let Some((pc, before)) = work.pop() {
+        let mut work = vec![(0, 0usize, 0usize)];
+        while let Some((pc, before, mut pending)) = work.pop() {
             if let Some(prior) = depths[pc] {
-                if before != prior {
+                if (before, pending) != prior {
                     return Err(format!("inconsistent stack in {} at {pc}", self.name));
                 }
                 continue;
             }
-            depths[pc] = Some(before);
+            depths[pc] = Some((before, pending));
             let op = &self.code[pc];
             let (consume, produce) = match op.name {
+                "protect" => {
+                    // The handler resumes with one message, after unlinking
+                    // itself and discarding any interrupted expression.
+                    if before != 0 {
+                        return Err("nonempty stack at try entry".into());
+                    }
+                    work.push((op.n, 1, pending));
+                    pending += 1;
+                    (0, 0)
+                }
+                "throw" => {
+                    if before != 1 {
+                        return Err("expected one throw operand".into());
+                    }
+                    continue;
+                }
+                "defer" | "errdefer" => {
+                    pending += 1;
+                    (op.n, 0)
+                }
+                "leave" => {
+                    pending = pending.checked_sub(op.n).ok_or("cleanup stack underflow")?;
+                    (0, 0)
+                }
                 "ret" => {
+                    if pending != 0 {
+                        return Err(format!("pending cleanup in {}", self.name));
+                    }
                     if before != 1 {
                         return Err(format!("unbalanced return in {}", self.name));
                     }
                     continue;
                 }
-                "jump" | "new" => (0, 0),
-                "drop" | "unless" | "store" | "publish" => (1, 0),
-                "get" | "items" | "un" | "guard" => (1, 1),
+                "uninitialized" | "raise" => continue,
+                "jump" | "new" | "record" => (0, 0),
+                "drop" | "exact" | "unless" | "store" | "publish" => (1, 0),
+                "get" | "required" | "items" | "un" | "guard" => (1, 1),
                 "dup" | "unpack" => (1, 2),
                 "dup2" => (2, 4),
                 "put" => (2, 0),
                 "set" => (3, 0),
                 "bin" | "at" => (2, 1),
                 "call" | "array" | "join" => (op.n, 1),
+                "object" => (2 * op.n, 1),
                 "method" => (op.n + 1, 1),
                 "print" => (op.n, 0),
                 _ => (0, 1),
@@ -134,10 +226,10 @@ impl Function<'_> {
                 .ok_or_else(|| format!("stack underflow in {} at {pc}", self.name))?
                 + produce;
             if matches!(op.name, "jump" | "unless") {
-                work.push((op.n, after))
+                work.push((op.n, after, pending))
             }
             if op.name != "jump" {
-                work.push((pc + 1, after))
+                work.push((pc + 1, after, pending))
             }
         }
         Ok(())
@@ -152,7 +244,11 @@ impl<'a> Program<'a> {
         }
         let mut functions = HashMap::new();
         while let Some(header) = lines.next() {
-            let mut words = header.split(' ');
+            let (signature, labels) = match header.split_once(" :") {
+                Some((sig, list)) => (sig, list.split(',').collect::<Vec<_>>()),
+                None => (header, vec![]),
+            };
+            let mut words = signature.split(' ');
             if words.next() != Some("fn") {
                 return Err("expected function".into());
             }
@@ -163,12 +259,25 @@ impl<'a> Program<'a> {
             if name.is_empty() || required > total || words.next().is_some() {
                 return Err("invalid signature".into());
             }
+            if !labels.is_empty() && (labels.len() != total || labels.iter().any(|s| s.is_empty()))
+            {
+                return Err("invalid parameter labels".into());
+            }
             let mut code = vec![];
             while lines.peek().is_some_and(|s| !s.starts_with("fn ")) {
                 code.push(Op::parse(lines.next().unwrap())?);
             }
             if code.last().is_none_or(|op| op.name != "ret") {
                 return Err(format!("unterminated function {name}"));
+            }
+            // Constructor guards are adjacent to the corresponding put.
+            let mut field_types = HashMap::new();
+            if matches!(code[0].name, "new" | "record") {
+                for pair in code.windows(2) {
+                    if pair[0].name == "guard" && pair[1].name == "put" {
+                        field_types.insert(pair[1].key, pair[0].key);
+                    }
+                }
             }
             if functions
                 .insert(
@@ -178,7 +287,9 @@ impl<'a> Program<'a> {
                         result,
                         required,
                         total,
+                        labels,
                         code,
+                        field_types,
                     },
                 )
                 .is_some()
@@ -190,10 +301,12 @@ impl<'a> Program<'a> {
         p.lookup("entry", 0)?;
         for f in p.0.values() {
             for op in &f.code {
-                if matches!(op.name, "jump" | "unless") && op.n >= f.code.len() {
+                if matches!(op.name, "jump" | "unless" | "protect") && op.n >= f.code.len() {
                     return Err(format!("invalid jump in {}", f.name));
                 }
-                if op.name == "call" && !op.key.starts_with('@') {
+                if matches!(op.name, "defer" | "errdefer")
+                    || op.name == "call" && !op.key.starts_with('@')
+                {
                     p.lookup(op.key, op.n)?;
                 }
             }
@@ -201,6 +314,25 @@ impl<'a> Program<'a> {
         }
         Ok(p)
     }
+    fn method(&self, lineage: &str, key: &str) -> Result<&Function<'a>> {
+        // A super call names the declaring ancestor. Ordinary calls start
+        // from the concrete class, including calls inside inherited methods.
+        let mut owners = lineage.split(':').filter(|name| !name.starts_with('@'));
+        if let Some(target) = key.strip_prefix('#') {
+            let owner = target.rsplit_once('.').map(|(owner, _)| owner);
+            if owners.skip(1).any(|name| Some(name) == owner) {
+                return self
+                    .0
+                    .get(target)
+                    .ok_or_else(|| format!("unknown method '{target}'"));
+            }
+            return Err(format!("invalid super method '{target}'"));
+        }
+        owners
+            .find_map(|owner| self.0.get(format!("{owner}.{key}").as_str()))
+            .ok_or_else(|| format!("unknown method '{key}'"))
+    }
+
     fn lookup(&self, name: &str, n: usize) -> Result<&Function<'a>> {
         let f = self
             .0
@@ -237,6 +369,10 @@ impl<'a> Frame<'a> {
             stack: vec![],
         }
     }
+    fn argument(&self, n: usize) -> Option<&V> {
+        self.args.get(n).filter(|v| !matches!(v, Omitted))
+    }
+
     fn pop(&mut self) -> Result<V> {
         self.stack.pop().ok_or_else(|| "empty operand stack".into())
     }
@@ -250,12 +386,60 @@ impl<'a> Frame<'a> {
     }
 }
 
+struct Cleanup<'a> {
+    function: &'a Function<'a>,
+    args: Vec<V>,
+    on_error: bool,
+}
+
+enum Exit<'a> {
+    Action(Cleanup<'a>),
+    Handler { frames: usize, pc: usize },
+}
+
 impl Program<'_> {
     pub fn run(&self) -> Result<()> {
-        let mut globals = HashMap::<&str, V>::new();
-        let mut frames = Vec::<Frame>::new();
-        let mut f = Frame::new(self.lookup("entry", 0)?, Null, vec![]);
-        let result = (|| -> Result<()> {
+        let f = Frame::new(self.lookup("entry", 0)?, Null, vec![]);
+        let mut origin = String::new();
+        self.execute(f, &mut HashMap::new(), 0, &mut origin)
+            .map_err(|e| format!("{origin}: {e}"))
+    }
+
+    fn clean<'a>(
+        &'a self,
+        action: Cleanup<'a>,
+        globals: &mut HashMap<&'a str, V>,
+        depth: usize,
+        origin: &mut String,
+    ) -> Result<()> {
+        // A final print does not call a user function. Bound even malformed
+        // images that try to disguise recursive functions as print actions.
+        if depth >= 16 && !(depth == 16 && action.function.name.starts_with("#print")) {
+            return Err("cleanup depth exceeded".into());
+        }
+        self.execute(
+            Frame::new(action.function, Null, action.args),
+            globals,
+            depth + 1,
+            origin,
+        )
+    }
+
+    // Ordinary calls share a LIFO registration list. Each cleanup gets
+    // fresh frames and its own exit reason while retaining module globals.
+    fn execute<'a>(
+        &'a self,
+        mut f: Frame<'a>,
+        globals: &mut HashMap<&'a str, V>,
+        depth: usize,
+        origin: &mut String,
+    ) -> Result<()> {
+        let dispatch = |f: &mut Frame<'a>,
+                        frames: &mut Vec<Frame<'a>>,
+                        pending: &mut Vec<Exit<'a>>,
+                        globals: &mut HashMap<&'a str, V>,
+                        origin: &mut String|
+         -> Result<()> {
             loop {
                 let op = f
                     .function
@@ -269,13 +453,30 @@ impl Program<'_> {
                     continue;
                 }
                 let result = match op.name {
-                    "arg" => f.args.get(n).ok_or("missing argument")?.clone(),
-                    "has" => Bool(n < f.args.len()),
-                    "new" => {
+                    "arg" => f.argument(n).ok_or("missing argument")?.clone(),
+                    "has" => Bool(f.argument(n).is_some()),
+                    "new" | "record" => {
                         f.receiver = object(key);
                         continue;
                     }
                     "self" => f.receiver.clone(),
+                    "protect" => {
+                        pending.push(Exit::Handler {
+                            frames: frames.len(),
+                            pc: n,
+                        });
+                        continue;
+                    }
+                    "throw" => {
+                        let Text(message) = f.pop()? else {
+                            return Err("throw expects a string".into());
+                        };
+                        return Err(message.to_string());
+                    }
+                    "raise" => return Err(key.into()),
+                    "uninitialized" => {
+                        return Err(format!("cannot access '{key}' before initialization"));
+                    }
                     "global" => globals
                         .get(key)
                         .ok_or_else(|| format!("uninitialized {key}"))?
@@ -297,6 +498,16 @@ impl Program<'_> {
                         continue;
                     }
                     "array" => array(f.take(n)?),
+                    "object" => {
+                        let mut fields = Vec::with_capacity(n);
+                        for pair in f.take(2 * n)?.chunks_exact(2) {
+                            let Text(key) = &pair[0] else {
+                                return Err("expected object key".into());
+                            };
+                            fields.push((key.to_string(), pair[1].clone()));
+                        }
+                        super::value::dynamic(fields)
+                    }
                     "items" => f.pop()?.items()?,
                     "drop" => {
                         f.pop()?;
@@ -316,28 +527,89 @@ impl Program<'_> {
                         f.stack.push(pair.at(1)?);
                         pair.at(0)?
                     }
+                    "required" | "exact" => {
+                        let v = f.pop()?;
+                        let Object(obj) = &v else {
+                            return Err("JSON.parse expected an object".into());
+                        };
+                        if !obj.parsed {
+                            return Err("JSON.parse expected an object".into());
+                        }
+                        if op.name == "exact" {
+                            if obj.field_count() != n {
+                                return Err("JSON.parse unexpected field".into());
+                            }
+                            continue;
+                        }
+                        if !obj.has(key) {
+                            return Err(format!("JSON.parse missing field '{key}'"));
+                        }
+                        v.get(key)?
+                    }
                     "get" => f.pop()?.get(key)?,
                     "put" => {
                         let v = f.pop()?;
-                        let Object(obj) = f.pop()? else {
+                        let base = f.pop()?;
+                        let Object(obj) = &base else {
                             return Err("expected instance".into());
+                        };
+                        if !obj.class().is_empty()
+                            && obj.class() != f.function.name
+                            && !obj.has_slot(key)
+                        {
+                            return Err(format!("missing field '{key}'"));
+                        }
+                        if obj.class() != f.function.name {
+                            v.check_edge(&base, "property assignment")?;
+                        }
+                        let v = match self
+                            .0
+                            .get(obj.class())
+                            .and_then(|ctor| ctor.field_types.get(key))
+                        {
+                            Some(kind) => v.checked(kind)?,
+                            None => v,
                         };
                         obj.put(key, v);
                         continue;
                     }
                     "at" => {
-                        let i = f.pop()?.integer()?;
-                        f.pop()?.at(i)?
+                        let index = f.pop()?;
+                        let base = f.pop()?;
+                        if let (Object(obj), Text(key)) = (&base, &index)
+                            && obj.parsed
+                        {
+                            base.get(key)?
+                        } else {
+                            let invalid = if matches!(base, Text(_)) {
+                                "string index must be an integer"
+                            } else {
+                                "array index must be an integer"
+                            };
+                            base.at(index.index(invalid)?)?
+                        }
                     }
                     "set" => {
                         let value = f.pop()?;
-                        let i = f.pop()?.integer()?;
-                        let Array(a) = f.pop()? else {
+                        let index = f.pop()?;
+                        let base = f.pop()?;
+                        if let (Object(obj), Text(key)) = (&base, &index)
+                            && obj.parsed
+                        {
+                            value.check_edge(&base, "property assignment")?;
+                            obj.put(key, value);
+                            continue;
+                        }
+                        let i = index.index("array index must be an integer")?;
+                        let Array(a) = &base else {
                             return Err("expected array".into());
                         };
-                        *a.borrow_mut()
-                            .get_mut(i as usize)
-                            .ok_or("index outside array")? = value;
+                        if i as usize >= a.items.borrow().len() {
+                            return Err("index out of bounds".into());
+                        }
+                        value.check_edge(&base, "array assignment")?;
+                        let value = a.check_item(value)?;
+                        a.items.borrow_mut()[i as usize] = value;
                         continue;
                     }
                     "guard" => f.pop()?.checked(key)?,
@@ -349,12 +621,12 @@ impl Program<'_> {
                             && (order || matches!(key, "+" | "-" | "*" | "/" | "%"))
                         {
                             let method = if order { "compareTo" } else { key };
-                            let fun = self.lookup(&format!("{}.{method}", o.class), 1)?;
+                            let fun = self.lookup(self.method(&o.lineage, method)?.name, 1)?;
                             f.order = order.then_some(key);
                             if frames.len() >= 4096 {
                                 return Err("call depth limit".into());
                             }
-                            frames.push(std::mem::replace(&mut f, Frame::new(fun, lhs, vec![rhs])));
+                            frames.push(std::mem::replace(f, Frame::new(fun, lhs, vec![rhs])));
                             continue;
                         }
                         lhs.binary(key, &rhs)?
@@ -368,6 +640,25 @@ impl Program<'_> {
                     }
                     "jump" => {
                         f.pc = n;
+                        continue;
+                    }
+                    "defer" | "errdefer" => {
+                        pending.push(Exit::Action(Cleanup {
+                            function: self.lookup(key, n)?,
+                            args: f.take(n)?,
+                            on_error: op.name == "errdefer",
+                        }));
+                        continue;
+                    }
+                    "leave" => {
+                        for _ in 0..n {
+                            if let Exit::Action(action) =
+                                pending.pop().ok_or("cleanup stack underflow")?
+                                && !action.on_error
+                            {
+                                self.clean(action, globals, depth, origin)?;
+                            }
+                        }
                         continue;
                     }
                     "join" | "print" => {
@@ -388,7 +679,7 @@ impl Program<'_> {
                             return Err("unbalanced stack".into());
                         }
                         if let Some(caller) = frames.pop() {
-                            f = caller;
+                            *f = caller;
                             if let Some(op) = f.order.take() {
                                 result.checked("i32")?.binary(op, &Int(0))?
                             } else {
@@ -400,40 +691,89 @@ impl Program<'_> {
                     }
                     "call" if key.starts_with('@') => services::call(key, &f.take(n)?)?,
                     "method" | "call" => {
-                        let args = f.take(n)?;
-                        let (target, receiver) = if op.name == "method" {
+                        let mut args = f.take(n)?;
+                        let (target, receiver) = if !op.labels.is_empty() {
+                            let v = f.pop()?;
+                            let unsupported =
+                                || format!("method '{key}' does not accept named arguments");
+                            let Object(o) = &v else {
+                                return Err(unsupported());
+                            };
+                            if !self
+                                .0
+                                .get(o.class())
+                                .is_some_and(|ctor| ctor.code[0].name == "new")
+                            {
+                                return Err(unsupported());
+                            }
+                            let method = self.method(&o.lineage, key)?;
+                            args = method.bind_named(key, args, &op.labels)?;
+                            (method, v)
+                        } else if op.name == "method" {
                             let v = f.pop()?;
                             let Object(o) = &v else {
                                 let result = v.method(key, &args)?;
                                 f.stack.push(result);
                                 continue;
                             };
-                            (self.lookup(&format!("{}.{key}", o.class), n)?, v)
+                            (self.lookup(self.method(&o.lineage, key)?.name, n)?, v)
                         } else {
                             (self.lookup(key, n)?, Null)
                         };
                         if f.stack.is_empty()
                             && f.function.code.get(f.pc).is_some_and(|op| op.name == "ret")
-                            && (f.function.result.is_empty() || f.function.result == target.result)
+                            && (f.function.result.is_empty() || f.function.result == target.result
+                                // A recurring interface bridge already has this exact
+                                // return check waiting below the untyped tail chain.
+                                || (target.result.is_empty() && frames.last().is_some_and(|caller| {
+                                    std::ptr::eq(caller.function, f.function) && caller.pc == f.pc
+                                        && caller.order.is_none() && caller.stack.is_empty()
+                                })))
                         {
-                            f = Frame::new(target, receiver, args);
+                            *f = Frame::new(target, receiver, args);
                             continue;
                         }
                         if frames.len() >= 4096 {
                             return Err("call depth limit".into());
                         }
-                        frames.push(std::mem::replace(
-                            &mut f,
-                            Frame::new(target, receiver, args),
-                        ));
+                        frames.push(std::mem::replace(f, Frame::new(target, receiver, args)));
                         continue;
                     }
                     _ => return Err("invalid opcode".into()),
                 };
                 f.stack.push(result);
             }
-        })();
-        result.map_err(|e| format!("{}:{}: {e}", f.function.name, f.pc))
+        };
+        let mut frames = Vec::new();
+        let mut pending = Vec::new();
+        'resume: loop {
+            let Err(message) = dispatch(&mut f, &mut frames, &mut pending, globals, origin) else {
+                return Ok(());
+            };
+            if origin.is_empty() {
+                *origin = format!("{}:{}", f.function.name, f.pc);
+            }
+            while let Some(exit) = pending.pop() {
+                match exit {
+                    Exit::Action(action) => {
+                        // A failed cleanup cannot replace the original error.
+                        let _ = self.clean(action, globals, depth, &mut String::new());
+                    }
+                    Exit::Handler { frames: saved, pc } => {
+                        while frames.len() > saved {
+                            f = frames.pop().unwrap();
+                        }
+                        f.pc = pc;
+                        f.order = None;
+                        f.stack.clear();
+                        f.stack.push(text(message));
+                        origin.clear();
+                        continue 'resume;
+                    }
+                }
+            }
+            return Err(message);
+        }
     }
 }
 fn fs_output(line: &str) -> [std::rc::Rc<str>; 2] {

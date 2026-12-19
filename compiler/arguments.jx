@@ -1,0 +1,28 @@
+// Destination parameter -> index in the evaluated argument list, or -1
+// for a default. Named arguments always follow the positional prefix.
+export class ArgumentOrder(slots: i32[], error: string = "", at: i32 = -1)
+
+export fn arrange(name: string, labels: string[], required: i32, count: i32, names: string[]): ArgumentOrder {
+    const prefix = count - names.length
+    const slots: i32[] = []
+    if prefix > labels.length {
+        return ArgumentOrder(slots, "too many positional arguments for '" + name + "': expected at most " +
+            String(labels.length) + ", got " + String(prefix))
+    }
+    for i in 0..labels.length { slots.push(i < prefix ? i : -1) }
+    for key, j in names {
+        let index = -1
+        for label, i in labels { if label == key { index = i; break } }
+        const suffix = " argument '" + key + "' for '" + name + "'"
+        if index < 0 { return ArgumentOrder(slots, "unknown" + suffix, prefix + j) }
+        if slots[index] >= 0 { return ArgumentOrder(slots, "duplicate" + suffix, prefix + j) }
+        slots[index] = prefix + j
+    }
+    for i in 0..required {
+        if slots[i] >= 0 { continue }
+        const label = labels[i]
+        const desc = label == "" ? "positional argument " + String(i + 1) : "argument '" + label + "'"
+        return ArgumentOrder(slots, "missing required " + desc + " for '" + name + "'")
+    }
+    return ArgumentOrder(slots)
+}

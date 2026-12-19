@@ -1,20 +1,50 @@
-// Native arrays use a stable 16-byte descriptor: u32 length, u32 capacity,
-// and a pointer to tagged words. Growth moves the words, never the descriptor.
+// Native arrays use a stable 24-byte descriptor: u32 length, u32 capacity,
+// data pointer, u32 element guard address (0 if unbound), i32 size (-1 for T[]).
+// Growth moves the words, never the descriptor shared by aliases.
 import { Image } from "./elf"
 import { failure } from "./print64"
 
-// Low addresses fit the payload. Linux MAP_32BIT | PRIVATE | ANONYMOUS.
-// r13 advances inside this process-lifetime arena, rbx holds its exclusive
-// end. Computed strings and arrays share this allocation cursor.
-export fn arena(a: Image, files: bool) {
-    // Source tools retain parser trees and output buffers together.
-    const size = files ? 268435456 : 16777216
-    a.bytes("b80900000031ffbe"); a.word(size)
+// Low addresses fit the payload. RBX points at [end, base, grow] on the
+// initial stack, shared with file and JSON services. R13 is the cursor.
+const chunk = 1048576
+
+export fn arena(a: Image) {
+    // mmap(NULL, chunk, RW, MAP_32BIT | PRIVATE | ANONYMOUS, -1, 0)
+    a.bytes("b80900000031ffbe"); a.word(chunk)
     a.bytes("ba03000000")
     a.bytes("41ba6200000049c7c0ffffffff4531c90f054885c0")
     a.rel("0f88", "!memory")
-    a.bytes("4989c5488d98"); a.word(size)
-    a.bytes("4531d2") // r10d tracks print nesting
+    a.bytes("4989c5") // mov r13,rax
+    a.rel("488d0d", "!growArena")
+    a.bytes("51504805"); a.word(chunk) // push grow; push base; add rax,chunk
+    a.bytes("504889e34531d2") // push end; mov rbx,rsp; clear display depth
+}
+
+export fn arenaHelpers(a: Image) {
+    // Check the next cursor before writing. Preserve all live registers.
+    a.label("!ensure")
+    a.bytes("4c3b2b") // cmp r13,[rbx]
+    a.rel("0f86", "!arenaReady")
+    a.bytes("57564889df4c89ee") // save rdi,rsi; pass bounds and required end
+    a.rel("e8", "!growArena")
+    a.bytes("5e5f")
+    a.label("!arenaReady")
+    a.bytes("c3")
+
+    // SysV (bounds, required). Call only for a required end above [bounds].
+    // mremap without MAYMOVE preserves every live address. Never cross 2 GiB.
+    a.label("!growArena")
+    a.bytes("505152564152415357") // save rax,rcx,rdx,rsi,r10,r11,rdi
+    a.bytes("4889f8488b7808") // rax = bounds; rdi = base
+    a.bytes("488d96"); a.word(chunk - 1)
+    a.bytes("4829fa4881e2"); a.word(-chunk) // rdx = roundUp(required - base)
+    a.bytes("488d3417b9000000804839ce") // cmp base + new length, 0x80000000
+    a.rel("0f87", "!memory")
+    a.bytes("56488b304829fe") // push new end; rsi = old end - base
+    a.bytes("4531d2b8190000000f054839f8") // flags = 0; mremap; cmp rax,rdi
+    a.rel("0f85", "!memory")
+    a.bytes("5e5f488937") // update [bounds] only after success
+    a.bytes("415b415a5e5a5958c3")
 }
 
 fn punctuation(a: Image, text: string) {
@@ -45,7 +75,50 @@ fn display(a: Image) {
     a.bytes("4883c41041ffcac3")
 }
 
+// Checks accept a tagged value in rax and return its coerced value there.
+// For a field or indexed store, preserve the destination and convert r8.
+fn constraints(a: Image) {
+    failure(a, "!fixedPush", "method 'push' requires a dynamic array (T[])")
+    failure(a, "!fixedPop", "method 'pop' requires a dynamic array (T[])")
+    failure(a, "!badLength", "expected array of length matching the declaration")
+    failure(a, "!badKind", "incompatible array kind")
+    failure(a, "!badElement", "incompatible array element type")
+    a.label("!checkStore")
+    a.bytes("85c9")
+    a.rel("0f84", "!storeDone")
+    a.bytes("504c89c0ffd14989c058")
+    a.label("!storeDone")
+    a.bytes("c3")
+
+    // rax = array, ecx = element check, edx = declared size or -1.
+    a.label("!bindArray")
+    a.bytes("89c783faff")
+    a.rel("0f84", "!arrayKind")
+    a.bytes("3917")
+    a.rel("0f85", "!badLength")
+    a.label("!arrayKind")
+    a.bytes("837f1000")
+    a.rel("0f84", "!firstBinding")
+    a.bytes("395714")
+    a.rel("0f85", "!badKind")
+    a.bytes("394f10")
+    a.rel("0f85", "!badElement")
+    a.bytes("c3")
+
+    // Bind once, before descending. Save cursors across nested checks.
+    a.label("!firstBinding")
+    a.bytes("894f10895714508b17488b7708488d3cd6")
+    a.label("!checkNext")
+    a.bytes("4839fe")
+    a.rel("0f84", "!checkedArray")
+    a.bytes("515756488b06ffd15e5f594889064883c608")
+    a.rel("e9", "!checkNext")
+    a.label("!checkedArray")
+    a.bytes("58c3")
+}
+
 export fn arrayHelpers(a: Image) {
+    constraints(a)
     failure(a, "!index", "index out of bounds")
     failure(a, "!empty", "pop from empty array")
     failure(a, "!nesting", "display depth limit")
@@ -54,8 +127,9 @@ export fn arrayHelpers(a: Image) {
     // ecx = count. Return tagged descriptor in rax, data in rdx.
     // Leave rcx and rsi intact for a snapshot copy.
     a.label("!allocate")
-    a.bytes("4489ef498d55104c8d2cca4939dd")
-    a.rel("0f87", "!memory")
+    a.bytes("4489ef498d55184c8d2cca")
+    a.rel("e8", "!ensure")
+    a.bytes("48c7471000000000") // clear constraint
     a.bytes("890f894f044889570889f8480fbae822c3")
 
     a.label("!snapshot")
@@ -67,10 +141,22 @@ export fn arrayHelpers(a: Image) {
     a.label("!push")
     a.bytes("89c78b173b5704") // edx = length; compare with capacity
     a.rel("0f82", "!append")
-    a.bytes("8d4c1204894f044d89e9") // capacity = length * 2 + 4
-    a.bytes("4d8d6ccd004939dd")
-    a.rel("0f87", "!memory")
-    a.bytes("488b77084c894f084c89cf89d1f348a589c7") // copy old words
+    // Start at four slots and double on subsequent growth. Adding four
+    // every time would force another allocation just before each power of two.
+    a.bytes("8d0c1285c9") // lea ecx,[rdx*2]; test ecx,ecx
+    a.rel("0f85", "!grow")
+    a.bytes("b904000000")
+    a.label("!grow")
+    // If the old buffer ends at the arena cursor, grow it in place.
+    // Otherwise leave intervening allocations intact and move the words.
+    a.bytes("894f04488b7708") // store capacity; rsi = old data
+    a.bytes("4c8d0cd64d39e9") // cmp old end (rsi + 8*length),r13
+    a.bytes("4d89e94c0f44ce") // r9 = at end ? old data : cursor
+    a.bytes("4d8d2cc9") // lea r13,[r9+rcx*8]
+    a.rel("e8", "!ensure")
+    a.bytes("4939f1") // cmp r9,rsi
+    a.rel("0f84", "!append")
+    a.bytes("4c894f084c89cf89d1f348a589c7") // copy old words
     a.label("!append")
     a.bytes("488b77084c8904d68d42018907c3") // store r8; return ++length
 

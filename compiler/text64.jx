@@ -28,8 +28,7 @@ export fn textStorage(a: Image) {
     // Keep r8, r9 and rsi intact. Round the arena cursor to a whole word.
     a.label("!newText")
     a.bytes("4489e84d8d6c0d0f4983e5f8") // mov eax,r13d; lea r13,[r13+rcx+15]; and r13,-8
-    a.bytes("4939dd") // cmp r13,rbx
-    a.rel("0f87", "!memory")
+    a.rel("e8", "!ensure")
     a.bytes("8910894804488d7808") // mov [rax],edx; mov [rax+4],ecx; lea rdi,[rax+8]
     a.bytes("49bb00000000030000004c09d8c3") // mov r11,0x300000000; or rax,r11; ret
     a.label("!copyText")
@@ -43,6 +42,27 @@ export fn textStorage(a: Image) {
     a.bytes("498d7008418b4804f3a4") // lea rsi,[r8+8]; mov ecx,[r8+4]; rep movsb
     a.bytes("498d7108418b4904f3a4") // lea rsi,[r9+8]; mov ecx,[r9+4]; rep movsb
     a.bytes("c3") // ret
+}
+
+// r8b is the first letter to change ('a' or 'A'). Only the 26 letters
+// in that range differ by bit 5. Copy everything else, including NUL.
+export fn asciiCase(a: Image) {
+    a.label("!asciiCase")
+    a.bytes("89c68b0e3b4e04") // esi = text, ecx = scalar count
+    a.rel("0f85", "!notAscii")
+    a.bytes("4883c60889ca")
+    a.rel("e8", "!newText")
+    a.bytes("5085c9") // preserve tagged result across lodsb
+    a.rel("0f84", "!caseDone")
+    a.label("!caseNext")
+    a.bytes("ac88c24428c280fa19") // lodsb; mov dl,al; sub dl,r8b; cmp dl,25
+    a.rel("0f87", "!caseCopy")
+    a.bytes("3420")
+    a.label("!caseCopy")
+    a.bytes("aaffc9") // stosb; dec ecx
+    a.rel("0f85", "!caseNext")
+    a.label("!caseDone")
+    a.bytes("58c3")
 }
 
 export fn textAccess(a: Image) {
@@ -218,6 +238,19 @@ export fn replacement(a: Image) {
 }
 
 export fn conversion(a: Image, objects: bool) {
+    // All arguments were evaluated before this private array was allocated.
+    // Only the final text escapes. Move its header, bytes and padding down
+    // over the array and conversion scratch, even if the regions overlap.
+    a.label("!template")
+    a.bytes("50") // save tagged descriptor as the allocation mark
+    a.rel("e8", "!stringifyItems")
+    a.rel("8d0d", a.stringLabel(""))
+    a.rel("e8", "!combine")
+    a.bytes("89c65f89ff") // esi = result; pop rdi; edi = untagged mark
+    a.bytes("4c89e94829f1") // rcx = r13 - rsi
+    a.bytes("89f8f3a44989fd") // eax = edi; rep movsb; r13 = new end
+    a.rel("e9", "!tagText")
+
     // Stringify in place only on a private template or a shallow snapshot.
     a.label("!stringifyItems")
     a.bytes("5089c08b08") // push rax; mov eax,eax; mov ecx,[rax]
@@ -256,8 +289,10 @@ export fn conversion(a: Image, objects: bool) {
     a.label("!alreadyText")
     a.bytes("c3") // ret
     a.label("!stringNumber")
+    a.bytes("4863c0")
+    a.label("!stringWide")
     a.bytes("4883ec20488d742420") // sub rsp,32; lea rsi,[rsp+32]
-    a.rel("e8", "!format")
+    a.rel("e8", "!format64")
     a.bytes("89d1") // mov ecx,edx
     a.rel("e8", "!copyText")
     a.bytes("4883c420c3") // add rsp,32; ret

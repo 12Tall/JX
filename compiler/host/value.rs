@@ -4,22 +4,109 @@ use std::{cell::RefCell, rc::Rc};
 
 #[derive(Clone)]
 pub enum V {
+    // Private call slot, distinct from an explicitly supplied null.
+    Omitted,
     Null,
     Bool(bool),
     Int(i32),
     Long(i64),
     Float(f64),
     Text(Rc<str>),
-    Array(Rc<RefCell<Vec<V>>>),
+    Array(Rc<List>),
     Object(Rc<Instance>),
 }
 
+pub struct List {
+    pub items: RefCell<Vec<V>>,
+    constraint: std::cell::OnceCell<ArrayType>,
+}
+
+struct ArrayType {
+    fixed: Option<usize>,
+    element: String,
+}
+
+impl List {
+    fn bind(&self, kind: &str) -> Result<()> {
+        let (size, element) = kind[1..].split_once(']').ok_or("invalid array type")?;
+        let fixed = if size.is_empty() {
+            None
+        } else {
+            Some(size.parse::<usize>().map_err(|_| "invalid array length")?)
+        };
+        if fixed.is_some_and(|n| n != self.items.borrow().len()) {
+            return Err("expected array of length ".to_owned() + size);
+        }
+        if let Some(bound) = self.constraint.get() {
+            if fixed != bound.fixed {
+                return Err("incompatible array kind".into());
+            }
+            if element != bound.element {
+                return Err("incompatible array element type".into());
+            }
+            return Ok(());
+        }
+        if element.is_empty() || element.matches('[').count() >= 64 {
+            return Err("invalid array element type".into());
+        }
+        // Install before descending so aliases see the same constraint.
+        // A failed check terminates the program.
+        self.constraint
+            .set(ArrayType {
+                fixed,
+                element: element.into(),
+            })
+            .ok();
+        let len = self.items.borrow().len();
+        for i in 0..len {
+            let value = self.items.borrow()[i].clone().checked(element)?;
+            self.items.borrow_mut()[i] = value;
+        }
+        Ok(())
+    }
+
+    pub fn check_item(&self, value: V) -> Result<V> {
+        match self.constraint.get() {
+            Some(bound) => value.checked(&bound.element),
+            None => Ok(value),
+        }
+    }
+}
+
 pub struct Instance {
-    pub class: String,
+    // Concrete class, ancestors in nearest-first order, then @interface identities.
+    // All entries participate in type guards. Only classes own implementations.
+    pub lineage: String,
+    pub parsed: bool,
     fields: RefCell<Vec<(String, V)>>,
 }
 
 impl Instance {
+    pub fn class(&self) -> &str {
+        self.lineage.split(':').next().unwrap()
+    }
+
+    pub fn field_count(&self) -> usize {
+        self.fields.borrow().len()
+    }
+
+    fn callback(&self) -> bool {
+        self.class().starts_with("#fn")
+    }
+
+    fn visible(&self, key: &str) -> bool {
+        self.lineage.is_empty() || !key.starts_with('#')
+    }
+
+    pub fn has(&self, key: &str) -> bool {
+        self.visible(key) && self.has_slot(key)
+    }
+
+    // Compiler-generated stores can update a private captured cell.
+    pub fn has_slot(&self, key: &str) -> bool {
+        self.fields.borrow().iter().any(|(k, _)| k == key)
+    }
+
     pub fn put(&self, key: &str, value: V) {
         let mut fields = self.fields.borrow_mut();
         if let Some((_, slot)) = fields.iter_mut().find(|(k, _)| k == key) {
@@ -34,26 +121,124 @@ pub fn text(s: impl Into<Rc<str>>) -> V {
     Text(s.into())
 }
 pub fn array(values: Vec<V>) -> V {
-    Array(Rc::new(RefCell::new(values)))
+    Array(Rc::new(List {
+        items: values.into(),
+        constraint: Default::default(),
+    }))
 }
 pub fn object(class: &str) -> V {
     Object(Rc::new(Instance {
-        class: class.into(),
+        lineage: class.into(),
+        parsed: false,
         fields: RefCell::default(),
     }))
 }
 
+// Class symbols are always module-qualified. Literals and JSON objects have no class.
+pub fn dynamic(fields: Vec<(String, V)>) -> V {
+    Object(Rc::new(Instance {
+        lineage: String::new(),
+        parsed: false,
+        fields: RefCell::new(fields),
+    }))
+}
+
+#[path = "json.rs"]
+mod json;
+
 impl V {
+    fn identity(&self) -> Option<usize> {
+        match self {
+            Array(a) => Some(Rc::as_ptr(a) as usize),
+            Object(o) => Some(Rc::as_ptr(o) as usize),
+            _ => None,
+        }
+    }
+
+    // Only the new edge can close a cycle. Keep shared children on the
+    // worklist once, without holding borrows across visits or mutations.
+    pub fn check_edge(&self, destination: &V, operation: &str) -> Result<()> {
+        let Some(target) = destination.identity() else {
+            return Ok(());
+        };
+        if self.identity().is_none() {
+            return Ok(());
+        }
+        let mut seen = std::collections::HashSet::new();
+        let mut pending = Vec::new();
+        let mut visit = |v: &V, pending: &mut Vec<V>| -> Result<()> {
+            if let Some(id) = v.identity() {
+                if id == target {
+                    return Err(format!("{operation} would create a cycle"));
+                }
+                if seen.insert(id) {
+                    pending.push(v.clone());
+                }
+            }
+            Ok(())
+        };
+        visit(self, &mut pending)?;
+        while let Some(value) = pending.pop() {
+            match value {
+                Array(a) => {
+                    for child in a.items.borrow().iter() {
+                        visit(child, &mut pending)?
+                    }
+                }
+                Object(o) => {
+                    for (_, child) in o.fields.borrow().iter() {
+                        visit(child, &mut pending)?
+                    }
+                }
+                _ => unreachable!(),
+            }
+        }
+        Ok(())
+    }
+
     pub fn checked(self, expected: &str) -> Result<Self> {
         let ok = match expected {
             "" => true,
             "string" => matches!(self, Text(_)),
             "bool" => matches!(self, Bool(_)),
-            "i32" => matches!(self, Int(_)),
-            "i64" => matches!(self, Long(_)),
-            "f64" => matches!(self, Float(_)),
+            "i32" => match self {
+                Float(n) if n == f64::from(n as i32) => return Ok(Int(n as i32)),
+                Int(_) => true,
+                _ => false,
+            },
+            "i64" => {
+                return match self {
+                    Int(n) => Ok(Long(i64::from(n))),
+                    Long(_) => Ok(self),
+                    _ => Err("expected an in-range i64 integer".into()),
+                };
+            }
+            "f64" => {
+                return match self {
+                    Int(n) => Ok(Float(f64::from(n))),
+                    Float(_) => Ok(self),
+                    Long(_) => Err("i64 and f64 require an explicit conversion".into()),
+                    _ => Err("expected a number".into()),
+                };
+            }
+            "arrayPattern" if !matches!(self, Array(_)) => {
+                return Err("array destructuring requires an array".into());
+            }
+            "objectPattern" if !matches!(self, Object(_)) => {
+                return Err("object destructuring requires an object or struct".into());
+            }
+            "arrayPattern" | "objectPattern" => true,
             "array" => matches!(self, Array(_)),
-            class => matches!(&self, Object(o) if o.class==class),
+            kind if kind.starts_with('[') => {
+                if let Array(a) = &self {
+                    a.bind(kind)?;
+                    true
+                } else {
+                    false
+                }
+            }
+            "object" => matches!(self, Object(_)),
+            class => matches!(&self, Object(o) if o.lineage.split(':').any(|name| name == class)),
         };
         if ok {
             Ok(self)
@@ -61,10 +246,14 @@ impl V {
             Err(format!("expected {expected}"))
         }
     }
-    pub fn integer(&self) -> Result<i32> {
+    pub fn index(&self, invalid: &str) -> Result<i32> {
         match self {
             Int(i) => Ok(*i),
-            _ => Err("expected i32".into()),
+            Float(n) if n.is_finite() && n.fract() == 0.0 => {
+                // The runner never has enough elements for i32::MAX.
+                Ok(*n as i32)
+            }
+            _ => Err(invalid.into()),
         }
     }
     pub fn real(&self) -> Result<f64> {
@@ -89,6 +278,7 @@ impl V {
             return Err("display depth limit".into());
         }
         Ok(match self {
+            Omitted => return Err("missing argument".into()),
             Null => "null".into(),
             Bool(b) => b.to_string(),
             Int(n) => n.to_string(),
@@ -100,22 +290,29 @@ impl V {
                     "Infinity".into()
                 }
             }
+            Float(x) if *x == 0.0 => "0".into(),
             Float(x) => x.to_string(),
             Text(s) => s.to_string(),
             Array(a) => format!(
                 "[{}]",
-                a.borrow()
+                a.items
+                    .borrow()
                     .iter()
                     .map(|v| v.display(depth + 1))
                     .collect::<Result<Vec<_>>>()?
                     .join(", ")
             ),
+            Object(o) if o.callback() => {
+                format!("fn {} {{}}", o.class().rsplit('.').next().unwrap())
+            }
             Object(o) => format!(
-                "{} {{{}}}",
-                o.class.rsplit('.').next().unwrap(),
+                "{}{}{{{}}}",
+                o.class().rsplit('.').next().unwrap(),
+                if o.lineage.is_empty() { "" } else { " " },
                 o.fields
                     .borrow()
                     .iter()
+                    .filter(|(key, _)| o.visible(key))
                     .map(|(k, v)| Ok(format!("{k}: {}", v.display(depth + 1)?)))
                     .collect::<Result<Vec<_>>>()?
                     .join(", ")
@@ -130,6 +327,7 @@ impl V {
             (Array(a), Array(b)) => Rc::ptr_eq(a, b),
             (Object(a), Object(b)) => Rc::ptr_eq(a, b),
             (Long(a), Long(b)) => a == b,
+            (Long(a), Int(b)) | (Int(b), Long(a)) => *a == i64::from(*b),
             (a, b) => matches!((a.real(),b.real()),(Ok(x),Ok(y)) if x==y),
         }
     }
@@ -141,8 +339,9 @@ impl V {
                 .iter()
                 .find(|(k, _)| k == key)
                 .map(|(_, v)| v.clone())
+                .or_else(|| o.lineage.is_empty().then_some(Null))
                 .ok_or_else(|| format!("missing field '{key}'")),
-            Array(a) if key == "length" => Ok(Int(a.borrow().len() as i32)),
+            Array(a) if key == "length" => Ok(Int(a.items.borrow().len() as i32)),
             Text(s) if key == "length" => Ok(Int(s.chars().count() as i32)),
             _ => Err(format!("invalid field '{key}'")),
         }
@@ -150,36 +349,46 @@ impl V {
     pub fn at(&self, index: i32) -> Result<V> {
         let i = index as usize;
         match self {
-            Array(a) => a.borrow().get(i).cloned(),
+            Array(a) => a.items.borrow().get(i).cloned(),
             Text(s) => s.chars().nth(i).map(|ch| text(ch.to_string())),
             _ => None,
         }
-        .ok_or_else(|| format!("invalid index {index}"))
+        .ok_or_else(|| format!("invalid index {index}: index out of bounds"))
     }
     pub fn items(&self) -> Result<V> {
         match self {
             Text(s) => Ok(array(s.chars().map(|ch| text(ch.to_string())).collect())),
-            Array(a) => Ok(array(a.borrow().clone())),
+            Array(_) => Ok(self.clone()),
             _ => Err("expected array or string".into()),
         }
     }
     pub fn method(&self, name: &str, args: &[V]) -> Result<V> {
         Ok(match (self, name, args) {
+            (Array(a), "push" | "pop", _)
+                if a.constraint.get().is_none_or(|t| t.fixed.is_some()) =>
+            {
+                return Err(format!("method '{name}' requires a dynamic array (T[])"));
+            }
             (Array(a), "push", [item]) => {
-                let mut a = a.borrow_mut();
-                a.push(item.clone());
+                item.check_edge(self, "array push")?;
+                let item = a.check_item(item.clone())?;
+                let mut a = a.items.borrow_mut();
+                a.push(item);
                 Int(a.len() as i32)
             }
-            (Array(a), "pop", []) => a.borrow_mut().pop().ok_or("pop from empty array")?,
+            (Array(a), "pop", []) => a.items.borrow_mut().pop().ok_or("pop from empty array")?,
             (Text(s), "indexOf", [Text(part)]) => Int(s
                 .find(&**part)
                 .map_or(-1, |i| s[..i].chars().count() as i32)),
-            (Text(s), "slice", [Int(start), Int(end)])
-                if *start >= 0 && start <= end && (*end as usize) <= s.chars().count() =>
-            {
+            (Text(s), "slice", [start, end]) => {
+                let start = start.index("slice bounds must be integers")?;
+                let end = end.index("slice bounds must be integers")?;
+                if start < 0 || end < start || end as usize > s.chars().count() {
+                    return Err("slice bounds out of range".into());
+                }
                 text(
                     s.chars()
-                        .skip(*start as usize)
+                        .skip(start as usize)
                         .take((end - start) as usize)
                         .collect::<String>(),
                 )
@@ -191,6 +400,7 @@ impl V {
         match (op, self) {
             ("!", Bool(b)) => Ok(Bool(!b)),
             ("~", Int(n)) => Ok(Int(!n)),
+            ("~", Long(n)) => Ok(Long(!n)),
             ("-", Int(n)) => n.checked_neg().map(Int).ok_or("i32 overflow".into()),
             ("-", Long(n)) => n.checked_neg().map(Long).ok_or("i64 overflow".into()),
             ("-", Float(n)) => Ok(Float(-n)),
@@ -198,6 +408,10 @@ impl V {
         }
     }
     pub fn binary(&self, op: &str, b: &V) -> Result<V> {
+        let wide = matches!(self, Long(_)) || matches!(b, Long(_));
+        if wide && (op == "/" || matches!(self, Float(_)) || matches!(b, Float(_))) {
+            return Err("i64 and f64 require an explicit conversion".into());
+        }
         if op == "==" || op == "!=" {
             return Ok(Bool(self.same(b) == (op == "==")));
         }
@@ -231,7 +445,6 @@ impl V {
             }
         };
         let (x, y) = (integral(self)?, integral(b)?);
-        let wide = matches!(self, Long(_)) || matches!(b, Long(_));
         let n = match op {
             "<" => return Ok(Bool(x < y)),
             ">" => return Ok(Bool(x > y)),
@@ -244,11 +457,18 @@ impl V {
             "%" if !wide && x == i64::from(i32::MIN) && y == -1 => {
                 return Err("i32 overflow".into());
             }
+            "%" if wide && y == -1 => Some(0),
             "%" => x.checked_rem(y),
             "&" => Some(x & y),
             "|" => Some(x | y),
             "^" => Some(x ^ y),
-            "<<" | ">>" | ">>>" if !wide && !(0..32).contains(&y) => {
+            "<<" | ">>" | ">>>" if wide && !(0..64).contains(&y) => {
+                return Err("shift count must be in 0..63".into());
+            }
+            "<<" if wide => Some(x << y),
+            ">>" if wide => Some(x >> y),
+            ">>>" if wide => Some(((x as u64) >> y) as i64),
+            "<<" | ">>" | ">>>" if !(0..32).contains(&y) => {
                 return Err("shift count must be in 0..31".into());
             }
             "<<" if !wide => return Ok(Int((x as i32).wrapping_shl(y as u32))),

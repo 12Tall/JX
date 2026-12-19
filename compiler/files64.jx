@@ -1,7 +1,7 @@
-// The selector is part of the read_text.S ABI. The adapter converts byte
-// and scalar counts without writing into the read-only literal pool.
+// Selectors 0..6 use the shared read_text.S ABI. Selector 7 has its own
+// three-string entry point and shares the write-result convention.
 import { Image } from "./elf"
-import { fileServices } from "./tables"
+import { fileServices, replaceService } from "./tables"
 import { failure } from "./print64"
 
 export fn selector(key: string): i32 {
@@ -11,6 +11,7 @@ export fn selector(key: string): i32 {
     if key == "@writeTextNew 2" { return 4 }
     if key == "@writeStdout 1" { return 5 }
     if key == "@writeStderr 1" { return 6 }
+    if key == "@replaceTextIfUnchanged 3" { return 7 }
     return -1
 }
 
@@ -31,7 +32,11 @@ export fn processCall(a: Image, key: string, offset: i32) {
     }
 }
 
-export fn services(a: Image) {
+export fn services(a: Image, save: bool) {
+    if save {
+        a.label("!replaceFile")
+        replaceService(a)
+    }
     a.label("!fileService")
     fileServices(a)
 
@@ -51,10 +56,17 @@ export fn services(a: Image) {
     a.bytes("48ba0000000002000000c3")
 
     a.label("!fileError")
-    const errors = ["InvalidLimit", "InvalidPath", "NotFound", "PermissionDenied", "IoError",
+    const errors: string[] = ["InvalidLimit", "InvalidPath", "NotFound", "PermissionDenied", "IoError",
         "TooLarge", "InvalidUtf8", "AlreadyExists", "ArgOutOfRange", "WouldBlock", "BrokenPipe"]
+    if save {
+        errors.push("source changed; refusing to overwrite it")
+        errors.push("expected a regular file with one link and no special mode bits")
+        errors.push("source is read-only")
+        errors.push("cannot preserve ACLs or extended attributes")
+        errors.push("cannot preserve file owner or group")
+    }
     for status, i in errors {
-        a.bytes("83fa"); a.data.push(i + 1)
+        a.bytes("83fa"); a.byte(i + 1)
         const next = "!status" + String(i)
         a.rel("0f85", next)
         a.rel("8d15", a.stringLabel(status))

@@ -17,6 +17,13 @@ export fn join(parts: string[]): string {
     while size > 1 {
         let dst = 0
         let src = 0
+        // A template copies the eight pieces into one result. This avoids
+        // retaining three levels of pairwise concatenations in the arena.
+        while src + 8 <= size {
+            parts[dst] = `${parts[src]}${parts[src + 1]}${parts[src + 2]}${parts[src + 3]}${parts[src + 4]}${parts[src + 5]}${parts[src + 6]}${parts[src + 7]}`
+            src += 8
+            dst++
+        }
         while src < size {
             const left = parts[src]
             parts[dst] = src + 1 == size ? left : left + parts[src + 1]

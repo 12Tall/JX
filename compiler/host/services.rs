@@ -22,6 +22,11 @@ fn pair([data, err]: [Rc<str>; 2], length: bool) -> V {
 
 pub fn call(name: &str, args: &[V]) -> Result<V> {
     Ok(match (name, args) {
+        ("@parse", [Text(input)]) => V::parse(input)?,
+        ("@parse", _) => return Err("JSON.parse expects one string".into()),
+        ("@stringify", [value]) => text(value.json()?),
+        ("@has", [Object(obj), Text(key)]) => Bool(obj.has(key)),
+        ("@has", _) => return Err("JSON.has expects an object and a string key".into()),
         ("@argCount", []) => Int(fs::arg_count()),
         ("@arg", [Int(i)]) => pair(fs::arg(*i), false),
         ("@setExitCode", [Int(n)]) => Int(fs::set_exit_code(*n)?),
@@ -52,14 +57,16 @@ pub fn call(name: &str, args: &[V]) -> Result<V> {
         ("@toLower", [Text(s)]) => text(ops::to_lower(s)?),
         ("@toUpper", [Text(s)]) => text(ops::to_upper(s)?),
         ("@quoteChar", [Text(s)]) => text(ops::quote_char(s)?),
+        ("@hashKey", [Text(s)]) => Int(ops::hash_string(s)),
         ("@utf8Length", [Text(s)]) => Int(s.len() as i32),
         ("@utf8ByteAt", [Text(s), Int(i)]) => Int(ops::byte_at(s, *i)?),
         ("@split", [v @ Text(s), Text(sep)]) => {
-            if sep.is_empty() {
+            let parts = if sep.is_empty() {
                 v.items()?
             } else {
                 array(s.split(&**sep).map(text).collect())
-            }
+            };
+            parts.checked("[]string")?
         }
         ("@replaceAll", [Text(s), Text(needle), Text(replacement)]) => {
             text(s.replace(&**needle, replacement))
@@ -67,8 +74,18 @@ pub fn call(name: &str, args: &[V]) -> Result<V> {
         ("@String", [v]) => text(v.show()?),
         ("@i64", [Int(x)]) => Long(*x as i64),
         ("@i64", [Long(x)]) => Long(*x),
-        ("@i32", [Long(x)]) => Int(i32::try_from(*x).map_err(|_| "i32 overflow")?),
+        ("@i64", [Float(x)])
+            if *x >= i64::MIN as f64 && *x < -(i64::MIN as f64) && x.fract() == 0.0 =>
+        {
+            Long(*x as i64)
+        }
+        ("@i64", _) => return Err("expected an in-range i64 integer".into()),
+        ("@i32", [Long(x)]) => {
+            Int(i32::try_from(*x).map_err(|_| "expected an in-range i32 integer")?)
+        }
         ("@i32", [Int(x)]) => Int(*x),
+        ("@i32", [Float(x)]) if *x == f64::from(*x as i32) => Int(*x as i32),
+        ("@i32", _) => return Err("expected an in-range i32 integer".into()),
         ("@f64", [v]) => Float(v.real()?),
         _ => return Err(format!("invalid host call {name}")),
     })

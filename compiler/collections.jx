@@ -1,0 +1,56 @@
+// Instantiate a trusted standard template in its own module. Only the
+// qualified public class escapes it. No user source enters the parser here.
+import { parse, Tree } from "./parser"
+import { collectionTemplate } from "./tables"
+
+export fn familyName(name: string): string {
+    if name == "HashMap" { return "Map" }
+    if name == "HashSet" { return "Set" }
+    for family in ["Map", "Set", "Queue", "Stack", "Vector"] {
+        if family == name { return name }
+    }
+    return ""
+}
+
+fn hashSource(key: string): string {
+    if key == "bool" { return "fn hashKey(key:bool):i32 => key ? 1 : 0\n" }
+    if key == "i32" { return "fn hashKey(key:i32):i32 => key ^ (key >>> 16)\n" }
+    if key == "i64" {
+        return "fn hashKey(key:i64):i32 {const x=key^(key >>> 32);return i32((x^(x >>> 16)) & 2147483647)}\n"
+    }
+    return ""
+}
+
+export class Collection(family: string, local: string, key: string, value: string) {
+    name(): string => family + "<" + key + (family == "Map" ? "," + value : "") + ">"
+    hashed(): bool => family == "Map" ? true : family == "Set"
+
+    program(): Tree {
+        let source = hashed() ? hashSource(key) : ""
+        if family == "Set" { source += collectionTemplate("Map") }
+        const tree = parse(source + collectionTemplate(family))
+        if tree.message != "" { return tree }
+        // Only full identifiers are substituted. Underscored fields and
+        // methods get names that cannot be written by user code.
+        for token, index in tree.tokens {
+            if token.kind != "Word" { continue }
+            const word = token.value
+            if word == "T" ? true : word == "K" { token.value = key }
+            else if word == "V" { token.value = value }
+            else if word == family { token.value = name() }
+            else if word[0] == "_" {
+                const method = tree.tokens[index + 1].value == "("
+                token.value = (method ? "private#" : "#") + word
+            }
+        }
+        for node in tree.nodes {
+            if node.kind != "Name" { continue }
+            const token = tree.tokens[node.at]
+            if token.value != "EMPTY_SLOT" ? token.value != "EMPTY_VALUE" : false { continue }
+            const t = token.value == "EMPTY_SLOT" ? key : value
+            node.kind = t == "string" ? "Text" : t == "bool" ? "Literal" : "Number"
+            token.value = t == "string" ? "" : t == "bool" ? "false" : t == "f64" ? "0.0" : "0"
+        }
+        return tree
+    }
+}

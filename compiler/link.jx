@@ -1,11 +1,33 @@
 // Symbols use discovery order, independent of the build directory.
-import { parse, Tree } from "./parser"
+import { parse, returnsValue, tooLarge, Tree } from "./parser"
+import { arrange } from "./arguments"
+import { Collection } from "./collections"
+import { specialize } from "./generics"
 import { readText } from "std.fs"
 import { split } from "std.string"
 import { utf8Length } from "std.unicode"
 
 export class Symbol(name: string, target: string, kind: string, visible: bool,
-    required: i32 = 0, total: i32 = 0)
+    required: i32 = 0, total: i32 = 0, annotation: string = "", labels: string[] = [], types: string[] = [],
+    classes: ClassInfo[] = [], node: i32 = -1, literal: string = "", unit: bool = false, complete: bool = false,
+    component: string = "", callback: bool = false, pair: i32 = 0) {
+    constructor(): string {
+        if classes.length > 0 {
+            const info = classes[0]
+            if info.parents.length > 0 ? true : info.components.length > 0 { return "#make" + target }
+        }
+        return target
+    }
+}
+
+// Constructor parameters and stored fields have different orders. Defaults
+// retain their original syntax tree and lexical parameter scope.
+export class Parameter(module: i32, owner: string, node: i32)
+export class ClassInfo(layout: Symbol, params: Parameter[], methods: Symbol[], parents: Symbol[],
+    lineage: string, base: i32 = -1, explicit: bool = false, depth: i32 = 0, visiting: bool = false,
+    components: Symbol[] = [])
+
+fn conflict(a: string, b: string): bool => a == "" ? false : b == "" ? false : a != b
 
 export fn find(table: Symbol[], key: string): i32 {
     let index = table.length
@@ -18,7 +40,7 @@ export fn find(table: Symbol[], key: string): i32 {
 
 export fn inSet(word: string, options: string): bool => options.indexOf(" " + word + " ") >= 0
 
-export class Unit(path: string, tag: string, tree: Tree, names: Symbol[], ready: bool = false, error: string = "") {
+export class Unit(path: string, tag: string, tree: Tree, names: Symbol[], number: i32, ready: bool = false, error: string = "") {
     kind(id: i32): string => tree.nodes[id].kind
     word(id: i32): string => tree.tokens[tree.nodes[id].at].value
     kids(id: i32): i32[] => tree.nodes[id].children
@@ -37,22 +59,550 @@ export class Unit(path: string, tag: string, tree: Tree, names: Symbol[], ready:
         return !inSet(kind(parts[parts.length - 1]), " Type ArrayType FixedArray ")
     }
 
-    signature(id: i32, prefix: string, visible: bool): Symbol {
+    routineParts(id: i32): i32[] {
         const parts = kids(id)
+        if kind(parts[0]) != "Override" { return parts }
+        const rest: i32[] = []
+        for i in 1..parts.length { rest.push(parts[i]) }
+        return rest
+    }
+
+    signature(id: i32, prefix: string, visible: bool): Symbol {
+        const parts = routineParts(id)
         const label = word(parts[0])
         const symbol = Symbol(label, prefix + "." + label, kind(id), visible)
+        symbol.node = id
+        if inSet(kind(id), " Class Interface ") {
+            // Interface identities are nominal, including across import aliases.
+            // An @ entry in a lineage is a type constraint, never a method owner.
+            if kind(id) == "Interface" { symbol.target = "@" + symbol.target }
+            const layout = Symbol(label, symbol.target, kind(id), false)
+            symbol.classes.push(ClassInfo(layout, [], [], [], symbol.target))
+        }
         if parts.length > 1 {
-            if kind(parts[1]) == "TypeArgs" { fail(id, "generic declaration outside bootstrap subset") }
             if kind(parts[1]) == "Params" {
                 for p in kids(parts[1]) {
+                    if kind(p) == "Component" { continue }
                     if kind(p) != "Param" { fail(p, "unsupported parameter"); break }
-                    if kind(kids(p)[0]) != "Name" { fail(p, "unsupported parameter pattern"); break }
+                    const target = kids(p)[0]
+                    // A pattern consumes one position with no public argument name.
+                    symbol.labels.push(kind(target) == "Name" ? word(target) : "")
+                    if kind(id) == "Class" { symbol.classes[0].params.push(Parameter(number, label, p)) }
+                    if inSet(kind(id), " Method Signature Closure ") { symbol.types.push(annotation(kids(p))) }
                     if !optional(p) { symbol.required++ }
                     symbol.total++
                 }
             }
         }
+        if kind(id) == "Struct" {
+            for i in 1..parts.length { symbol.labels.push(word(parts[i])) }
+            symbol.required = symbol.labels.length
+            symbol.total = symbol.required
+        }
         return symbol
+    }
+
+    bindingName(item: i32): i32 => kind(item) == "Alias" ? kids(item)[0] : item
+
+    // Canonical array guards are prefixed with [] or [length]. Class
+    // and struct names carry the defining module, even through an alias.
+    typeName(id: i32): string {
+        const k = kind(id)
+        const parts = kids(id)
+        if k == "ArrayType" { return "[]" + typeName(parts[0]) }
+        if k == "FixedArray" {
+            const digits = word(parts[1])
+            let start = 0
+            while start + 1 < digits.length {
+                if digits[start] != "0" { break }
+                start++
+            }
+            return "[" + digits.slice(start, digits.length) + "]" + typeName(parts[0])
+        }
+        if k != "Type" ? true : parts.length != 1 {
+            fail(id, "unsupported type annotation")
+            return ""
+        }
+        const label = word(id)
+        if inSet(label, " i32 bool string i64 f64 ") { return label }
+        if label == "int32" { return "i32" }
+        if label == "int64" { return "i64" }
+        if label == "float64" { return "f64" }
+        const index = find(names, label)
+        if index < 0 ? true : !inSet(names[index].kind, " Class Struct Interface ") {
+            fail(id, "unknown type '" + label + "'")
+            return ""
+        }
+        return names[index].target
+    }
+
+    annotation(parts: i32[]): string {
+        if parts.length < 2 { return "" }
+        if !inSet(kind(parts[1]), " Type ArrayType FixedArray ") { return "" }
+        return typeName(parts[1])
+    }
+
+    // Resolve annotations after imports, before compiling any function body.
+    annotations() {
+        const nodes: i32[] = []
+        const layouts: Symbol[] = []
+        for wrapper in kids(tree.root) {
+            const id = plain(wrapper)
+            const parts = kids(id)
+            if kind(id) == "Interface" {
+                const s = names[find(names, word(parts[0]))]
+                for i in 1..parts.length {
+                    const method = signature(parts[i], s.target, false)
+                    method.annotation = typeName(kids(parts[i])[2])
+                    s.classes[0].methods.push(method)
+                }
+                continue
+            }
+            if inSet(kind(id), " Function Class Struct ") {
+                const s = names[find(names, word(parts[0]))]
+                if kind(id) == "Function" ? parts.length == 4 : false { s.annotation = typeName(parts[2]) }
+                if kind(id) != "Function" {
+                    nodes.push(id)
+                    layouts.push(s)
+                }
+                if kind(id) == "Struct" {
+                    for i in 1..parts.length { s.types.push(typeName(kids(parts[i])[0])) }
+                } else if parts.length > 1 ? kind(parts[1]) == "Params" : false {
+                    for param in kids(parts[1]) {
+                        if kind(param) == "Param" { s.types.push(annotation(kids(param))) }
+                    }
+                }
+                continue
+            }
+        }
+        if error != "" { return }
+        // Resolve callbacks before compiling any body, including functions
+        // declared above the module-level binding they call.
+        for wrapper in kids(tree.root) {
+            const id = plain(wrapper)
+            if kind(id) != "Define" { continue }
+            const parts = kids(id)
+            if kind(parts[0]) != "Name" { continue }
+            if parts.length == 3 ? kind(parts[1]) == "Name" : false { continue }
+            const s = names[find(names, word(parts[0]))]
+            const t = annotation(parts)
+            if word(id) == "let" { s.annotation = t }
+            if t != "" { s.callback = callbackType(t); continue }
+            const value = parts[parts.length - 1]
+            if kind(value) == "Closure" { s.callback = true; continue }
+            if !inSet(kind(value), " Name Call ") { continue }
+            const source = find(names, word(value))
+            if source < 0 { continue }
+            if kind(value) == "Name" { s.callback = names[source].callback }
+            if kind(value) == "Call" ? names[source].kind == "Function" : false {
+                s.callback = callbackType(names[source].annotation)
+            }
+        }
+        for s, i in layouts {
+            if s.kind != "Class" { continue }
+            linkClass(s, 1)
+            if error != "" { return }
+            layouts[i] = s.classes[0].layout
+        }
+        if layouts.length > 0 { checkLayouts(nodes, layouts) }
+    }
+
+    callbackType(t: string): bool {
+        if t.indexOf("@" + tag + ".") != 0 { return false }
+        const index = find(names, t.slice(tag.length + 2, t.length))
+        if index < 0 ? true : names[index].kind != "Interface" { return false }
+        const methods = names[index].classes[0].methods
+        return methods.length == 1 ? methods[0].name == "call" : false
+    }
+
+    // Resolve forward declarations before checking field cycles. Imported
+    // classes already carry the resolved layout from their declaring unit.
+    linkClass(s: Symbol, depth: i32, composing: bool = false) {
+        const info = s.classes[0]
+        const edge = composing ? "composition" : "inheritance"
+        if info.visiting { fail(s.node, edge + " cycle at '" + s.name + "'"); return }
+        if info.depth > 0 { return }
+        if depth > 64 { fail(s.node, edge + " depth exceeds 64 classes"); return }
+        info.visiting = true
+        const parts = kids(s.node)
+        const interfaces: string[] = []
+        const contracts: Symbol[] = []
+        for part in parts {
+            if kind(part) != "Base" { continue }
+            const index = find(names, word(part))
+            if index >= 0 ? names[index].kind == "Interface" : false {
+                const spec = names[index]
+                if tree.tokens[tree.nodes[part].at + 1].value == "(" {
+                    fail(part, "interface '" + spec.name + "' has no constructor")
+                    return
+                }
+                for key in interfaces {
+                    if key == spec.target { fail(part, "duplicate interface '" + spec.name + "'"); return }
+                }
+                interfaces.push(spec.target)
+                for req in spec.classes[0].methods {
+                    const prior = find(contracts, req.name)
+                    if prior < 0 { contracts.push(req) }
+                    else if !matchesContract(contracts[prior], req) {
+                        fail(part, "incompatible interface signatures for method '" + req.name + "'")
+                        return
+                    }
+                }
+                continue
+            }
+            if info.base >= 0 { fail(part, "a class can have only one parent class"); return }
+            if index < 0 ? true : names[index].kind != "Class" {
+                fail(part, "'" + word(part) + "' is not a parent class")
+                return
+            }
+            const base = names[index]
+            linkClass(base, depth + 1, composing)
+            if error != "" { return }
+            const parent = base.classes[0]
+            if parent.depth >= 64 { fail(part, "inheritance depth exceeds 64 classes"); return }
+            info.depth = parent.depth + 1
+            info.parents.push(base)
+            info.lineage += ":" + parent.lineage
+            info.base = part
+            info.explicit = tree.tokens[tree.nodes[part].at + 1].value == "("
+            for method in parent.methods { info.methods.push(method) }
+            for label, i in parent.layout.labels {
+                info.layout.labels.push(label)
+                info.layout.types.push(parent.layout.types[i])
+            }
+        }
+        if info.base < 0 { info.depth = 1 }
+        for key in interfaces { info.lineage += ":" + key }
+        const forwarded: string[] = []
+        if info.explicit {
+            const base = info.parents[0]
+            const args = kids(info.base)
+            const labels: string[] = []
+            for arg in args { if kind(arg) == "Named" { labels.push(word(arg)) } }
+            const plan = arrange(base.name, base.labels, base.required, args.length - 1, labels)
+            if plan.error != "" { fail(info.base, plan.error); return }
+            for source, i in plan.slots {
+                if source < 0 { continue }
+                let arg = args[source + 1]
+                if kind(arg) == "Named" { arg = kids(arg)[0] }
+                if kind(arg) == "Name" ? word(arg) == base.labels[i] : false { forwarded.push(word(arg)) }
+            }
+        }
+        for label, i in s.labels {
+            let duplicate = -1
+            for inherited, j in info.layout.labels { if inherited == label { duplicate = j; break } }
+            if duplicate >= 0 {
+                let shared = false
+                for name in forwarded { if name == label { shared = true; break } }
+                if !shared { fail(s.node, "duplicate inherited field '" + label + "'"); return }
+                if conflict(s.types[i], info.layout.types[duplicate]) {
+                    fail(s.node, "incompatible forwarded field '" + label + "'")
+                    return
+                }
+                continue
+            }
+            if find(info.methods, label) >= 0 {
+                fail(s.node, "field '" + label + "' conflicts with an inherited method")
+                return
+            }
+            info.layout.labels.push(label)
+            info.layout.types.push(s.types[i])
+        }
+        if parts.length > 1 ? kind(parts[1]) == "Params" : false {
+            let preceding = 0
+            for p in kids(parts[1]) {
+                if kind(p) == "Param" { preceding++; continue }
+                linkComponent(s, info, p, preceding, depth)
+                if error != "" { return }
+            }
+        }
+        info.layout.total = info.layout.labels.length
+        info.layout.required = info.layout.total
+        if info.base >= 0 ? !info.explicit : false { inheritParams(s, info) }
+        for part in parts {
+            if kind(part) == "Method" { linkMethod(part, s, info, contracts) }
+            if error != "" { return }
+        }
+        if info.components.length > 0 {
+            installComponents(s, info)
+            if error != "" { return }
+        }
+        for req in contracts {
+            const index = find(info.methods, req.name)
+            if index < 0 {
+                fail(s.node, "class '" + s.name + "' is missing method '" + req.name + "'")
+                return
+            }
+            const actual = info.methods[index]
+            if !actual.complete ? true : !matchesContract(actual, req) {
+                fail(s.node, "interface signature mismatch for method '" + req.name + "'")
+                return
+            }
+            // An untyped parent method remains usable on the parent. Only
+            // the implementing subclass gets a typed forwarding method.
+            let bridge = actual.annotation == ""
+            for t in actual.types { if t == "" { bridge = true } }
+            if bridge {
+                const forward = Symbol(req.name, s.target + "." + req.name, "Method", false,
+                    req.required, req.total, req.annotation, req.labels, req.types)
+                if actual.target == forward.target { forward.component = actual.component }
+                forward.complete = true
+                info.methods[index] = forward
+            }
+        }
+        info.visiting = false
+    }
+
+    componentArgs(id: i32): i32[] {
+        const args: i32[] = []
+        const parts = kids(id)
+        for i in 1..parts.length {
+            if kind(parts[i]) != "Alias" { args.push(parts[i]) }
+        }
+        return args
+    }
+
+    componentAlias(id: i32): bool {
+        const parts = kids(id)
+        return kind(parts[parts.length - 1]) == "Alias"
+    }
+
+    checkEarlier(id: i32, labels: string[], preceding: i32) {
+        if inSet(kind(id), " Name Call ") {
+            for i in preceding..labels.length {
+                if word(id) == labels[i] { fail(id, "component cannot use later parameter '" + labels[i] + "'"); return }
+            }
+        }
+        for part in kids(id) { checkEarlier(part, labels, preceding) }
+    }
+
+    linkComponent(s: Symbol, info: ClassInfo, id: i32, preceding: i32, depth: i32) {
+        const parts = kids(id)
+        const name = word(parts[0])
+        const index = find(names, name)
+        if index < 0 ? true : names[index].kind != "Class" {
+            fail(id, "'" + name + "' is not a component class")
+            return
+        }
+        const target = names[index]
+        linkClass(target, depth + 1, true)
+        if error != "" { return }
+        const level = target.classes[0].depth + 1
+        if level > 64 { fail(id, "composition depth exceeds 64 classes"); return }
+        if level > info.depth { info.depth = level }
+        const explicit = componentAlias(id)
+        const alias = explicit ? word(bindingName(parts[parts.length - 1])) : name
+        for previous in info.components {
+            if previous.annotation != target.target { continue }
+            if !explicit ? true : !componentAlias(previous.node) {
+                fail(id, "repeated component '" + name + "' requires distinct aliases")
+                return
+            }
+        }
+        if alias == "this" ? true : find(info.components, alias) >= 0 {
+            fail(id, "invalid or duplicate component name '" + alias + "'")
+            return
+        }
+        if preceding < s.total {
+            for arg in componentArgs(id) { checkEarlier(arg, s.labels, preceding) }
+        }
+        const key = "#" + s.target + "." + alias
+        const field = Symbol(alias, key, "Component", false)
+        field.annotation = target.target
+        field.node = id
+        info.components.push(field)
+        info.layout.labels.push(key)
+        info.layout.types.push(target.target)
+    }
+
+    installComponents(s: Symbol, info: ClassInfo) {
+        for field in info.components {
+            const target = names[find(names, word(kids(field.node)[0]))]
+            for m in target.classes[0].methods {
+                const dest = s.target + "." + m.name
+                const prior = find(info.methods, m.name)
+                if prior >= 0 {
+                    const old = info.methods[prior]
+                    if old.target == dest ? old.node >= 0 : false { continue }
+                }
+                let collides = prior >= 0
+                for name in info.layout.labels { if name == m.name { collides = true } }
+                if collides { fail(field.node, "component method conflict for '" + m.name + "'"); return }
+                const forward = Symbol(m.name, dest, "Method", false, m.required, m.total,
+                    m.annotation, m.labels, m.types)
+                forward.component = field.target
+                forward.literal = m.literal
+                forward.unit = m.unit
+                forward.complete = m.complete
+                info.methods.push(forward)
+            }
+        }
+        for field in info.components {
+            let collides = find(info.methods, field.name) >= 0
+            for name in info.layout.labels { if name == field.name { collides = true } }
+            if collides { fail(field.node, "component name '" + field.name + "' conflicts with a member"); return }
+        }
+    }
+
+    matchesContract(method: Symbol, req: Symbol): bool {
+        if method.total != req.total ? true : method.required != req.required { return false }
+        for name, i in req.labels {
+            if method.labels[i] != name ? true : conflict(method.types[i], req.types[i]) { return false }
+        }
+        return !conflict(method.annotation, req.annotation) ? !conflict(method.literal, req.annotation) : false
+    }
+
+    inheritParams(s: Symbol, info: ClassInfo) {
+        const base = info.parents[0]
+        const params: Parameter[] = []
+        const labels: string[] = []
+        const types: string[] = []
+        for optionalGroup in [false, true] {
+            for source in [base, s] {
+                for label, i in source.labels {
+                    if (i >= source.required) != optionalGroup { continue }
+                    params.push(source.classes[0].params[i])
+                    labels.push(label)
+                    types.push(source.types[i])
+                }
+            }
+        }
+        info.params = params
+        s.labels = labels
+        s.types = types
+        s.total = labels.length
+        s.required += base.required
+    }
+
+    // Empty and value returns must agree across overrides.
+    returnKinds(id: i32): i32 {
+        const k = kind(id)
+        if k == "Return" {
+            if kids(id).length == 0 { return 1 }
+            const value = kids(id)[0]
+            if kind(value) == "Literal" ? word(value) == "null" : false { return 1 }
+            return 2
+        }
+        if !inSet(k, " Block If While DoWhile For ForIn Switch Arm ") { return 0 }
+        let flags = 0
+        for child in kids(id) { flags |= returnKinds(child) }
+        return flags
+    }
+
+    literalResult(body: i32, result: string): string {
+        if result != "" { return inSet(result, " i32 i64 bool string ") ? result : "" }
+        let stmt = body
+        if kind(stmt) == "Block" {
+            if kids(stmt).length != 1 { return "" }
+            stmt = kids(stmt)[0]
+        }
+        if kind(stmt) != "Return" ? true : kids(stmt).length == 0 { return "" }
+        const value = kids(stmt)[0]
+        if inSet(kind(value), " Text Template ") { return "string" }
+        if kind(value) == "Literal" ? word(value) != "null" : false { return "bool" }
+        if kind(value) == "RadixInt" { return "i32" }
+        if kind(value) == "Number" {
+            const negative = word(value) == "-"
+            const digits = negative ? tree.tokens[tree.nodes[value].at + 1].value : word(value)
+            if digits.indexOf(".") >= 0 ? true : digits.indexOf("e") >= 0 { return "" }
+            return tooLarge(digits, negative ? "2147483648" : "2147483647") ? "i64" : "i32"
+        }
+        return ""
+    }
+
+    linkMethod(id: i32, s: Symbol, info: ClassInfo, contracts: Symbol[]) {
+        const parts = routineParts(id)
+        const method = signature(id, s.target, false)
+        const body = parts[parts.length - 1]
+        const flags = returnKinds(body)
+        if parts.length == 4 { method.annotation = typeName(parts[2]) }
+        method.unit = method.annotation == "" ? (flags & 2) == 0 : false
+        method.literal = literalResult(body, method.annotation)
+        method.complete = (flags & 1) == 0 ? returnsValue(tree, body) : false
+        const label = method.name
+        if info.base < 0 ? kind(kids(id)[0]) == "Override" : false {
+            fail(id, "'override' requires a parent class")
+            return
+        }
+        const contract = find(contracts, label)
+        if contract >= 0 {
+            const req = contracts[contract]
+            if !method.complete ? true : !matchesContract(method, req) {
+                fail(id, "interface signature mismatch for method '" + label + "'")
+                return
+            }
+            method.types = req.types
+            method.annotation = req.annotation
+            method.literal = literalResult(body, method.annotation)
+        }
+        for field in info.layout.labels {
+            if field == label { fail(id, "method '" + label + "' conflicts with an inherited field"); return }
+        }
+        const index = find(info.methods, label)
+        if index < 0 {
+            if kind(kids(id)[0]) == "Override" { fail(id, "cannot override '" + label + "': no such parent method"); return }
+            info.methods.push(method)
+            return
+        }
+        const old = info.methods[index]
+        const reason = "override signature mismatch for method '" + label + "'"
+        if method.unit != old.unit ? true : method.required != old.required ? true : method.total != old.total {
+            fail(id, reason)
+            return
+        }
+        for name, i in old.labels {
+            if name != method.labels[i] ? true : conflict(old.types[i], method.types[i]) { fail(id, reason); return }
+            if method.types[i] == "" { method.types[i] = old.types[i] }
+        }
+        if conflict(old.annotation, method.annotation) ? true : conflict(old.literal, method.literal) {
+            fail(id, reason)
+            return
+        }
+        if method.annotation == "" {
+            method.annotation = old.annotation
+            method.literal = literalResult(body, method.annotation)
+        }
+        if method.annotation != "" ? !method.complete : false { fail(id, reason); return }
+        info.methods[index] = method
+    }
+
+    // A direct field or a nonempty fixed array needs its element layout
+    // first. Imported layouts are already checked in dependency order.
+    checkLayouts(nodes: i32[], layouts: Symbol[]) {
+        const waiting: i32[] = []
+        const users: i32[][] = []
+        const ready: i32[] = []
+        const prefix = tag + "."
+        for i in 0..layouts.length { users.push([]) }
+        for layout, i in layouts {
+            let count = 0
+            for t in layout.types {
+                let leaf = t
+                while leaf.indexOf("[") == 0 {
+                    if leaf.indexOf("[]") == 0 ? true : leaf.indexOf("[0]") == 0 { break }
+                    leaf = leaf.slice(leaf.indexOf("]") + 1, leaf.length)
+                }
+                if leaf.indexOf(prefix) != 0 { continue }
+                const index = find(layouts, leaf.slice(prefix.length, leaf.length))
+                users[index].push(i)
+                count++
+            }
+            waiting.push(count)
+            if count == 0 { ready.push(i) }
+        }
+        while ready.length > 0 {
+            const index = ready.pop()
+            for i in users[index] {
+                waiting[i]--
+                if waiting[i] == 0 { ready.push(i) }
+            }
+        }
+        for count, i in waiting {
+            if count == 0 { continue }
+            const role = layouts[i].kind == "Class" ? "class" : "struct"
+            fail(nodes[i], role + " '" + layouts[i].name + "' has a required field cycle")
+            return
+        }
     }
 
     collect() {
@@ -60,22 +610,40 @@ export class Unit(path: string, tag: string, tree: Tree, names: Symbol[], ready:
             const id = plain(wrapper)
             const k = kind(id)
             const visible = wrapper != id
-            if inSet(k, " Class Function ") { names.push(signature(id, tag, visible)) }
+            if inSet(k, " Class Function Struct Interface ") { names.push(signature(id, tag, visible)) }
             if k == "Define" {
                 const parts = kids(id)
+                if kind(parts[0]) == "Pattern" {
+                    for item in kids(parts[0]) {
+                        const label = word(bindingName(item))
+                        names.push(Symbol(label, tag + "." + label, word(id), visible))
+                    }
+                    continue
+                }
                 if kind(parts[0]) != "Name" { fail(id, "unsupported binding pattern"); return }
                 const pair = parts.length == 3 ? kind(parts[1]) == "Name" : false
+                if pair ? visible : false { fail(id, "cannot export a fallible binding"); return }
                 for j in 0..(pair ? 2 : 1) {
                     const label = word(parts[j])
                     if pair ? label == "_" : false { continue }
-                    names.push(Symbol(label, tag + "." + label, word(id), visible))
+                    const s = Symbol(label, tag + "." + label, word(id), visible)
+                    if pair { s.pair = j == 0 ? id + 1 : -(id + 1) }
+                    names.push(s)
                 }
             }
         }
     }
 }
 
+export fn jsonArity(name: string): i32 {
+    if name == "has" { return 2 }
+    if name == "parse" { return 1 }
+    if name == "stringify" { return 1 }
+    return -1
+}
+
 fn builtin(module: string, name: string): i32 {
+    if module == "std.json" { return jsonArity(name) }
     if module == "std.ascii" {
         if inSet(name, " isAscii toLower toUpper fromCode ") { return 1 }
         if name == "codeAt" { return 2 }
@@ -130,7 +698,7 @@ fn canonical(path: string): string {
 export class Graph(units: Unit[], order: i32[], error: string = "", bytes: i32 = 0) {
     load(path: string): i32 {
         for item, number in units {
-            if item.path == path {
+            if item.tag[0] == "m" ? item.path == path : false {
                 if !item.ready { error = path + ": cyclic import"; return -1 }
                 return number
             }
@@ -141,12 +709,14 @@ export class Graph(units: Unit[], order: i32[], error: string = "", bytes: i32 =
         bytes += utf8Length(source)
         if bytes > 4194304 { error = "source limit exceeded"; return -1 }
         const tree = parse(source)
+        const collections: Collection[] = []
+        if tree.message == "" { specialize(tree, collections) }
         if tree.message != "" {
             error = `${path}:${tree.line}:${tree.col}: ${tree.message}`
             return -1
         }
         const index = units.length
-        const unit = Unit(path, "m" + String(index), tree, [])
+        const unit = Unit(path, "m" + String(index), tree, [], index)
         units.push(unit)
         unit.collect()
         for id in unit.kids(tree.root) {
@@ -154,14 +724,48 @@ export class Graph(units: Unit[], order: i32[], error: string = "", bytes: i32 =
             if error != "" { return -1 }
             if unit.error != "" { error = unit.error; return -1 }
         }
+        for spec in collections {
+            const target = library(spec)
+            if target < 0 { return -1 }
+            const table = units[target].names
+            const s = table[find(table, spec.name())]
+            unit.names.push(Symbol(spec.local, s.target, "Class", false, classes: s.classes))
+        }
+        unit.annotations()
+        if unit.error != "" { error = unit.error; return -1 }
         unit.ready = true
         order.push(index)
         return index
     }
 
+    // The same specialization has one nominal identity for every import
+    // alias in the whole graph. Keep it separate from filesystem paths.
+    library(spec: Collection): i32 {
+        const path = "std.collections/" + spec.name()
+        for unit, i in units {
+            if unit.tag[0] == "c" ? unit.path == path : false { return i }
+        }
+        if units.length >= 64 { error = path + ": module limit exceeded"; return -1 }
+        const tree = spec.program()
+        if tree.message != "" { error = path + ": " + tree.message; return -1 }
+        const id = units.length
+        const unit = Unit(path, "c" + String(id), tree, [], id)
+        units.push(unit)
+        unit.collect()
+        if spec.hashed() ? spec.key == "string" : false {
+            unit.names.push(Symbol("hashKey", "@hashKey", "Function", false, 1, 1))
+        }
+        unit.annotations()
+        if unit.error != "" { error = unit.error; return -1 }
+        unit.ready = true
+        order.push(id)
+        return id
+    }
+
     link(unit: Unit, id: i32) {
         const parts = unit.kids(id)
         const file = unit.word(parts[parts.length - 1])
+        if file == "std.collections" { return }
         const standard = file.indexOf("std.") == 0
         let dep = -1
         if !standard {
@@ -189,9 +793,25 @@ export class Graph(units: Unit[], order: i32[], error: string = "", bytes: i32 =
                     return
                 }
                 const s = table[slot]
-                unit.names.push(Symbol(local, s.target, s.kind == "let" ? "const" : s.kind, false, s.required, s.total))
+                unit.names.push(Symbol(local, s.target, s.kind == "let" ? "const" : s.kind, false, s.required, s.total, "", s.labels, s.types, s.classes))
             }
         }
+    }
+
+    // A library can declare an interface and call it without any concrete
+    // implementation being linked into this particular program.
+    contractCalls(): string[] {
+        const calls: string[] = []
+        for unit in units {
+            for s in unit.names {
+                if s.kind != "Interface" { continue }
+                if s.target != "@" + unit.tag + "." + s.name { continue }
+                for method in s.classes[0].methods {
+                    calls.push(method.name + " " + String(method.total))
+                }
+            }
+        }
+        return calls
     }
 
     root(path: string): i32 => load(canonical(path))

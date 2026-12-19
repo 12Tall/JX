@@ -4,27 +4,50 @@ import { Image } from "./elf"
 
 export fn failure(a: Image, name: string, reason: string) {
     a.label(name)
+    if a.handlers {
+        a.rel("8d05", a.stringLabel(reason))
+        a.rel("e9", "!raise")
+        return
+    }
     a.rel("488d35", a.stringLabel(reason + "\n"))
     a.bytes("8b56044883c608bf02000000")
     a.rel("e8", "!write")
     a.rel("e9", "!exit1")
 }
 
-export fn helpers(a: Image, arrays: bool, objects: bool) {
+export fn helpers(a: Image, arrays: bool, objects: bool, cleanups: bool) {
     a.label("!write")
+    if cleanups ? !a.handlers : false {
+        // Only runtime diagnostics use fd 2 here. A cleanup may still
+        // print normally or write explicitly through std.io.
+        a.bytes("83ff02")
+        a.rel("0f85", "!writeStart")
+        a.bytes("49837fe800")
+        a.rel("0f85", "!done")
+        a.bytes("49ff47e8")
+        a.label("!writeStart")
+    }
     a.bytes("4885d2") // test rdx, rdx
     a.rel("0f84", "!done")
     a.label("!retry")
     a.bytes("b8010000000f054883f8fc") // write; cmp rax,-EINTR
     a.rel("0f84", "!retry")
     a.bytes("4885c0")
-    a.rel("0f8e", "!exit1")
+    a.rel("0f8e", cleanups ? "!writeFailed" : "!exit1")
     a.bytes("4801c64829c2") // advance rsi and subtract bytes written
     a.rel("0f85", "!retry")
     a.label("!done")
     a.bytes("c3")
 
+    if cleanups {
+        a.label("!writeFailed")
+        a.bytes("83ff02")
+        a.rel("0f84", a.handlers ? "!terminate" : "!exit1")
+        failure(a, "!stdoutError", "stdout write failed")
+    }
     a.label("!exit1")
+    if cleanups { a.rel("e9", "!unwind") }
+    a.label("!terminate")
     a.bytes("bf01000000b83c0000000f05")
     failure(a, "!type", "native scalar type mismatch")
     failure(a, "!overflow", "i32 overflow")
@@ -60,7 +83,7 @@ export fn helpers(a: Image, arrays: bool, objects: bool) {
     a.bytes("89c68b56044883c608") // payload follows scalar count and byte count
     a.rel("e9", "!write")
 
-    // Preserve the sign in r8d, then divide the unsigned magnitude by 10.
+    // Preserve the sign in r8, then divide the unsigned magnitude by 10.
     // This also prints INT_MIN without overflowing a signed division.
     a.label("!decimal")
     a.bytes("4883ec20488d742420")
@@ -68,18 +91,20 @@ export fn helpers(a: Image, arrays: bool, objects: bool) {
     a.rel("e8", "!write")
     a.bytes("4883c420c3")
 
-    // Both print and String(i32) pass one past the end of a scratch buffer.
+    // Both print and String(integer) pass one past the end of a scratch buffer.
     // Return the first byte in rsi and the number of digits and sign in rdx.
     a.label("!format")
-    a.bytes("4989f14189c085c0")
+    a.bytes("4863c0") // sign extend i32
+    a.label("!format64")
+    a.bytes("4989f14989c04885c0")
     a.rel("0f89", "!positive")
-    a.bytes("f7d8")
+    a.bytes("48f7d8")
     a.label("!positive")
     a.bytes("b90a000000")
     a.label("!digit")
-    a.bytes("31d2f7f180c23048ffce881685c0")
+    a.bytes("31d248f7f180c23048ffce88164885c0")
     a.rel("0f85", "!digit")
-    a.bytes("4585c0")
+    a.bytes("4d85c0")
     a.rel("0f89", "!unsigned")
     a.bytes("48ffcec6062d")
     a.label("!unsigned")

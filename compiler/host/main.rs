@@ -1,11 +1,17 @@
 //! Build once with rustc. The executable can also carry a JXB1 image in
 //! an ELF trailer. Only the unbundled runner accepts link/run commands.
 #[allow(dead_code)]
+#[path = "../../src/diagnostic.rs"]
+mod diagnostic;
+#[allow(dead_code)]
 #[path = "../../src/stdlib/file_io.rs"]
 mod file_io;
 #[allow(dead_code)]
 #[path = "../../src/stdlib/fs.rs"]
 mod fs;
+#[allow(dead_code)]
+#[path = "../../src/value/json_syntax.rs"]
+mod json_syntax;
 mod machine;
 #[allow(dead_code)]
 #[path = "../../src/stdlib/ops.rs"]
@@ -27,7 +33,8 @@ use std::{
 type Error = String;
 type Result<T> = std::result::Result<T, Error>;
 const MARKER: &[u8; 8] = b"JXB1END!";
-const MAX: u64 = 16 * 1024 * 1024;
+// The input limit covers the entire file, including JXE1 hex framing.
+const MAX: u64 = fs::MAX_LIMIT as u64;
 
 fn embedded(file: &mut File) -> std::io::Result<Option<String>> {
     let mut buf = [0u8; 16];
@@ -53,8 +60,7 @@ fn native_image(program: &str) -> Result<Vec<u8>> {
         .strip_prefix("JXE1\n")
         .and_then(|s| s.strip_suffix('\n'))
         .ok_or("invalid native image")?;
-    if hex.len() > 2 * 1024 * 1024
-        || hex.len() <= 2 * 176
+    if hex.len() <= 2 * 176
         || !hex.len().is_multiple_of(2)
         || !hex
             .bytes()
