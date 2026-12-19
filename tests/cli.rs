@@ -15,10 +15,16 @@ mod bootstrap;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #[path = "cli/build_backend.rs"]
 mod build_backend;
+#[path = "cli/c_abi.rs"]
+mod c_abi;
 #[path = "cli/classes.rs"]
 mod classes;
 #[path = "cli/cleanup.rs"]
 mod cleanup;
+#[path = "cli/closures.rs"]
+mod closures;
+#[path = "cli/collections.rs"]
+mod collections;
 #[path = "cli/composition.rs"]
 mod composition;
 #[path = "cli/concise.rs"]
@@ -40,6 +46,8 @@ mod diagnostics;
 mod file_tools;
 #[path = "cli/formatter.rs"]
 mod formatter;
+#[path = "cli/generics.rs"]
+mod generics;
 #[path = "cli/handoff.rs"]
 mod handoff;
 #[path = "cli/inference.rs"]
@@ -54,6 +62,8 @@ mod interfaces;
 mod interloan;
 #[path = "cli/iteration.rs"]
 mod iteration;
+#[path = "cli/json.rs"]
+mod json;
 #[path = "cli/kernels.rs"]
 mod kernels;
 #[path = "fixtures/lexer.rs"]

@@ -6,6 +6,7 @@ use std::collections::HashMap;
 
 pub(super) struct MethodSite {
     pub call: CallSite,
+    pub json_target: Option<Box<crate::value::Type>>,
     pub parent: Option<StructId>,
     cache: RefCell<Cache>,
 }
@@ -27,6 +28,7 @@ impl MethodSite {
     pub fn new(call: CallSite, parent: Option<StructId>) -> Self {
         Self {
             call,
+            json_target: None,
             parent,
             cache: RefCell::default(),
         }

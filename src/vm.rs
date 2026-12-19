@@ -10,8 +10,8 @@ use crate::module::{Module, ModuleError, ModuleGraph, ModuleResult};
 use crate::scope::Scope;
 use crate::stdlib::Builtin;
 use crate::syntax::{
-    CallArgs, Expr, Expression, Param, Pattern, PatternKind, Program, RecordKind, Statement, Stmt,
-    SwitchArm, TypeRef, parse,
+    CallArgs, CollectionFamily, Expr, Expression, Param, Pattern, PatternKind, Program, RecordKind,
+    Statement, Stmt, SwitchArm, TypeRef,
 };
 use crate::value::{ArrayConstraintUndo, BinaryOp, Cursor, StructDef, StructId, Type, Value};
 use dispatch::MethodSite;
@@ -77,6 +77,7 @@ fn collect_structs(
             .collect::<Result<_>>()?;
         let mut def = StructDef::new(ids[name.as_str()], (*name).clone(), fields);
         def.is_interface = **kind == crate::syntax::RecordDecl::Interface;
+        def.is_class = **kind == crate::syntax::RecordDecl::Class;
         // Keep the immediate class first for super; interface IDs are cast
         // targets only. Imported definitions include private ancestors.
         let mut interfaces = Vec::new();
@@ -500,6 +501,15 @@ impl Compiler<'_> {
     fn expr_contextual(&mut self, scope: &Scope, expr: &Expr, expected: &Type, tail: bool) {
         let expr = Self::contextual_expr(expr, expected);
         self.expr(scope, &expr, tail);
+        if matches!(
+            expected,
+            Type::Struct(_) | Type::Array(..) | Type::DynArray(_)
+        ) && let Expression::MethodCall { method, .. } = &expr.kind
+            && method == "parse"
+            && let Some((_, Op::MethodCall(site))) = self.code.last_mut()
+        {
+            site.json_target = Some(Box::new(expected.clone()));
+        }
     }
 
     fn emit(&mut self, pos: Pos, op: Op) -> usize {
@@ -1345,6 +1355,7 @@ impl Methods {
 }
 
 pub struct Vm {
+    collections: HashMap<String, CollectionFamily>,
     json: bool,
     jit: Option<Rc<crate::machine::Jit>>,
     modules: Vec<Namespace>,
@@ -1359,6 +1370,7 @@ pub struct Vm {
 impl Default for Vm {
     fn default() -> Self {
         Self {
+            collections: HashMap::new(),
             json: false,
             jit: None,
             modules: vec![Namespace::new("<eval>".into())],
@@ -1488,6 +1500,10 @@ impl<'vm> Runtime<'vm> {
                 Op::Global(site) => {
                     let name = &site.name;
                     let namespace = &self.modules[frame.module];
+                    if name == "JSON" && !namespace.contains(name) {
+                        stack.push(Value::JsonNamespace);
+                        continue;
+                    }
                     let (module, original) = namespace.definition(frame.module, name);
                     let slot = self.modules[module]
                         .global_slots
@@ -1897,7 +1913,25 @@ impl<'vm> Runtime<'vm> {
                             }
                             let args = stack.split_off(base + 1);
                             let target = stack.pop().unwrap();
-                            stack.push(target.call_method(name, args, *pos, undo)?);
+                            if matches!(target, Value::JsonNamespace) {
+                                let result = crate::value::json::call(
+                                    name,
+                                    &args,
+                                    method.json_target.as_deref(),
+                                    *pos,
+                                    undo,
+                                    || {
+                                        self.modules
+                                            .iter()
+                                            .flat_map(|m| m.structs.values())
+                                            .map(|def| (def.id, Rc::clone(def)))
+                                            .collect()
+                                    },
+                                )?;
+                                stack.push(result);
+                            } else {
+                                stack.push(target.call_method(name, args, *pos, undo)?);
+                            }
                             continue;
                         }
                     } else {
@@ -2751,14 +2785,33 @@ impl Vm {
         result
     }
 
+    pub(crate) fn parse_submission(&self, source: &str) -> Result<Program> {
+        crate::syntax::parse_submission(source, &self.collections)
+    }
+
     pub fn execute_submission(
         &mut self,
-        program: Program,
+        mut program: Program,
         source: &str,
         base: &Path,
         echo: bool,
         out: &mut impl Write,
     ) -> ModuleResult<()> {
+        let aliases = std::mem::take(&mut program.collection_aliases);
+        let session = &self.modules[SESSION];
+        for (name, _, pos) in &aliases {
+            if session.contains(name) {
+                return Err(ModuleError::new(
+                    source,
+                    pos.error(format!("'{name}' is already defined")),
+                ));
+            }
+        }
+        // A later REPL submission can reuse a previously linked concrete
+        // collection. Reimporting it would redefine its nominal type.
+        program.imports.retain(|decl| {
+            decl.collection.is_none() || !session.imports.contains_key(&decl.names[0].name)
+        });
         let graph = ModuleGraph::from_program(
             program,
             source,
@@ -2766,11 +2819,16 @@ impl Vm {
             Some(&self.modules[SESSION].loans),
             |path| self.loaded.get(path).map(|&id| &self.modules[id].loans),
         )?;
-        self.execute_graph(graph, echo, out)
+        self.execute_graph(graph, echo, out)?;
+        self.collections
+            .extend(aliases.into_iter().map(|(name, family, _)| (name, family)));
+        Ok(())
     }
 
     pub fn eval(&mut self, source: &str, echo: bool, out: &mut impl Write) -> ModuleResult<()> {
-        let program = parse(source).map_err(|e| ModuleError::new("<eval>", e))?;
+        let program = self
+            .parse_submission(source)
+            .map_err(|e| ModuleError::new("<eval>", e))?;
         let base = if program.imports.is_empty() {
             PathBuf::new()
         } else {
@@ -2786,7 +2844,9 @@ mod tests {
     use crate::module::tests::Fixture;
 
     fn submit(vm: &mut Vm, fixture: &Fixture, source: &str, out: &mut Vec<u8>) -> ModuleResult<()> {
-        let program = parse(source).map_err(|e| ModuleError::new("<repl>", e))?;
+        let program = vm
+            .parse_submission(source)
+            .map_err(|e| ModuleError::new("<repl>", e))?;
         vm.execute_submission(program, "<repl>", &fixture.0, true, out)
     }
 
@@ -2907,6 +2967,41 @@ print(row.push(7),child.rows)
             run(&mut vm, "print(child.n,child.rows)").unwrap(),
             "7 [7]\n"
         );
+    }
+
+    #[test]
+    fn closure_cell_survives_the_factory_and_drops_with_the_last_alias() {
+        let mut vm = Vm::default();
+        run(
+            &mut vm,
+            r#"
+interface Step { call(n:i32):i32 }
+fn counter(start:i32):Step {
+    return fn Step(n) { start+=n; return start }
+}
+let first=counter(10)
+let alias=first
+"#,
+        )
+        .unwrap();
+        let (environment, cell) = {
+            let index = vm.modules[SESSION].global_slots["first"];
+            let callback = vm.globals[SESSION][index].value.as_ref().unwrap();
+            let Value::Object(env) = callback else {
+                panic!("expected closure")
+            };
+            let Value::Object(slot) = callback.field_at(0) else {
+                panic!("expected capture")
+            };
+            (Rc::downgrade(env), Rc::downgrade(&slot))
+        };
+        assert_eq!(
+            run(&mut vm, "first=0; print(alias.call(2))").unwrap(),
+            "12\n"
+        );
+        assert!(environment.upgrade().is_some() && cell.upgrade().is_some());
+        run(&mut vm, "alias=0").unwrap();
+        assert!(environment.upgrade().is_none() && cell.upgrade().is_none());
     }
 
     #[test]

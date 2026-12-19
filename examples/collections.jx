@@ -1,0 +1,20 @@
+import { Map, Set, Queue, Stack } from "std.collections"
+
+const pending = Queue<string>()
+for name in ["梨", "桃", "梨"] {
+    pending.enqueue(name)
+}
+
+const counts = Map<string, i32>()
+const seen = Set<string>()
+const history = Stack<string>()
+while !pending.isEmpty() {
+    const name = pending.dequeue()
+    counts.set(name, counts.getOr(name, 0) + 1)
+    if seen.add(name) { history.push(name) }
+}
+
+for name in seen.values() {
+    print(name, counts.get(name))
+}
+print(history.values())

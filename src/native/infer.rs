@@ -819,6 +819,9 @@ impl Probe<'_, '_> {
             Literal(Value::Text(_)) => Type::String,
             Literal(Value::Undefined) if self.solver.defs.machine => variant(),
             Literal(Value::Number(_)) => Type::Number,
+            Literal(Value::Null | Value::JsonNamespace) => {
+                return Err(pos.error("dynamic JSON values require the VM"));
+            }
             Literal(_) => return Err(pos.error("strict AOT does not support undefined")),
             Name(name) => {
                 if let Some(v) = vars.resolve(name, pos)? {
@@ -841,6 +844,9 @@ impl Probe<'_, '_> {
                         Type::Dynamic
                     }
                 } else {
+                    if name == "JSON" && !self.symbols.contains_key("JSON") {
+                        return Err(pos.error("dynamic JSON operations require the VM"));
+                    }
                     return Err(pos.error(format!("unknown variable '{name}'")));
                 }
             }

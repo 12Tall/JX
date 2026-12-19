@@ -1,0 +1,17 @@
+// One stack tracks page numbers, the other tracks edit history.
+class Stack<T>(items: T[]) {
+    add(value: T): i32 => items.push(value)
+    take(): T => items.pop()
+    size(): i32 => items.length
+}
+
+fn moveTop(from: Stack<i32>, to: Stack<i32>): i32 {
+    return to.add(from.take())
+}
+
+const pages = Stack([3, 7])
+const saved = Stack<i32>([])
+const edits = Stack(["insert", "delete"])
+moveTop(pages, saved)
+edits.add("paste")
+print(pages.take(), saved.take(), edits.take(), edits.size())

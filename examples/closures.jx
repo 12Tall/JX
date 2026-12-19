@@ -1,0 +1,27 @@
+// Two callbacks share one balance. Each account has its own balance.
+interface Change {
+    call(amount: i32): i32
+}
+
+class Account(deposit: Change, withdraw: Change)
+
+fn account(initial: i32): Account {
+    let balance: i32 = initial
+    const deposit = fn Change(amount) {
+        balance += amount
+        return balance
+    }
+    const withdraw = fn Change(amount) {
+        balance -= amount
+        return balance
+    }
+    return Account(deposit, withdraw)
+}
+
+fn apply(change: Change, amount: i32): i32 => change(amount)
+fn twice(n: i32): i32 => n * 2
+
+const fee = fn Change from twice
+const a = account(10)
+const b = account(10)
+print(apply(a.deposit, 5), apply(a.withdraw, fee(2)), apply(b.deposit, 5))

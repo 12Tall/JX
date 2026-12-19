@@ -72,7 +72,12 @@ fn jx_type(ty: &Type, names: &TypeNames<'_>) -> Option<String> {
         Type::Array(elem, len) => format!("[{}; {len}]", jx_type(elem, names)?),
         Type::DynArray(elem) => format!("{}[]", jx_type(elem, names)?),
         // An inaccessible name might refer to a different type in the entry.
-        Type::Struct(id) => names.get(&poly::layout(*id))?.to_string(),
+        Type::Struct(id) => {
+            let name = names.get(&poly::layout(*id))?;
+            crate::value::closure_interface(name)
+                .unwrap_or(name)
+                .to_string()
+        }
         Type::Dynamic
         | Type::Buffer
         | Type::Lease

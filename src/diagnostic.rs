@@ -1,21 +1,24 @@
 //! Shared by the driver, generated Rust programs and the ELF error table.
 //! No runtime dependency or source-file access. Locations count Unicode scalars.
-use std::fmt::Write as _;
-
 pub fn quote(s: &str) -> String {
-    let mut out = String::from("\"");
+    let mut out = String::new();
+    write_quoted(&mut out, s).unwrap();
+    out
+}
+
+pub(crate) fn write_quoted(out: &mut impl std::fmt::Write, s: &str) -> std::fmt::Result {
+    out.write_char('"')?;
     for c in s.chars() {
         match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
+            '"' => out.write_str("\\\"")?,
+            '\\' => out.write_str("\\\\")?,
             c if c.is_control() || matches!(c, '\u{2028}' | '\u{2029}') => {
-                write!(out, "\\u{:04x}", c as u32).unwrap();
+                write!(out, "\\u{:04x}", c as u32)?;
             }
-            c => out.push(c),
+            c => out.write_char(c)?,
         }
     }
-    out.push('"');
-    out
+    out.write_char('"')
 }
 
 // Match whole messages, not substrings of user-supplied identifiers or paths.

@@ -1,5 +1,6 @@
 mod compare;
 mod iter;
+pub(crate) mod json;
 use crate::lexer::{Pos, Result};
 pub(crate) use iter::Cursor;
 use std::{
@@ -111,11 +112,33 @@ pub struct StructId(pub usize);
 
 pub const COMPONENT_PREFIX: &str = "#component:";
 
+// Private fields still participate in reachability, cycle checks and drop.
+// Only the three display paths skip them.
+pub(crate) fn private_field(name: &str) -> bool {
+    name.starts_with(COMPONENT_PREFIX)
+        || name.starts_with("#capture@")
+        || name.starts_with("#collection@")
+}
+
+pub(crate) fn closure_interface(name: &str) -> Option<&str> {
+    name.strip_prefix("Closure@")?
+        .split_once('@')
+        .map(|(interface, _)| interface)
+}
+
+pub(crate) fn record_label(name: &str) -> std::borrow::Cow<'_, str> {
+    match closure_interface(name) {
+        Some(interface) => format!("fn {interface}").into(),
+        None => name.into(),
+    }
+}
+
 #[derive(Debug)]
 pub struct StructDef {
     pub id: StructId,
     pub name: String,
     pub is_interface: bool,
+    pub is_class: bool,
     // Nominal class chain followed by implemented interface IDs (VM casts).
     pub ancestors: Vec<StructId>,
     fields: FieldNames,
@@ -129,6 +152,7 @@ impl StructDef {
             id,
             name,
             is_interface: false,
+            is_class: false,
             ancestors: Vec::new(),
             fields: FieldNames::new(names),
             types,
@@ -293,6 +317,8 @@ impl BinaryOp {
 #[derive(Clone, Debug)]
 pub enum Value {
     Undefined,
+    Null,
+    JsonNamespace,
     Int(i32),
     Long(i64),
     Number(f64),
@@ -359,6 +385,8 @@ impl FieldNames {
 #[derive(Debug)]
 enum ObjectLayout {
     Dynamic(FieldNames),
+    // JSON keys may be arbitrary strings, including non-identifiers.
+    Json(FieldNames),
     Struct(Rc<StructDef>),
 }
 
@@ -371,7 +399,7 @@ pub struct ObjectData {
 impl ObjectData {
     fn fields(&self) -> &FieldNames {
         match &self.layout {
-            ObjectLayout::Dynamic(fields) => fields,
+            ObjectLayout::Dynamic(fields) | ObjectLayout::Json(fields) => fields,
             ObjectLayout::Struct(def) => &def.fields,
         }
     }
@@ -474,6 +502,7 @@ impl PartialEq for Value {
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::Undefined, Self::Undefined) => true,
+            (Self::Null, Self::Null) | (Self::JsonNamespace, Self::JsonNamespace) => true,
             (Self::Int(a), Self::Int(b)) => a == b,
             (Self::Long(a), Self::Long(b)) => a == b,
             (Self::Number(a), Self::Number(b)) => a == b,
@@ -495,6 +524,8 @@ impl fmt::Display for Value {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Undefined => f.write_str("undefined"),
+            Self::Null => f.write_str("null"),
+            Self::JsonNamespace => f.write_str("JSON"),
             Self::Int(n) => write!(f, "{n}"),
             Self::Long(n) => write!(f, "{n}"),
             Self::Number(n) if n.is_infinite() => {
@@ -521,7 +552,7 @@ impl ContainerRef {
             Self::Array(_) => f.write_str("["),
             Self::Object(object) => {
                 if let ObjectLayout::Struct(def) = &object.borrow().layout {
-                    write!(f, "{} ", def.name)?;
+                    write!(f, "{} ", record_label(&def.name))?;
                 }
                 f.write_str("{")
             }
@@ -546,10 +577,7 @@ impl ContainerRef {
         if let Self::Object(object) = self {
             let data = object.borrow();
             let names = &data.fields().names;
-            while names
-                .get(*index)
-                .is_some_and(|n| n.starts_with(COMPONENT_PREFIX))
-            {
+            while names.get(*index).is_some_and(|n| private_field(n)) {
                 *index += 1;
             }
         }
@@ -665,7 +693,7 @@ impl ArrayConstraintUndo {
                     let data = object.borrow();
                     let types = match &data.layout {
                         ObjectLayout::Struct(def) => def.field_types(),
-                        ObjectLayout::Dynamic(_) => &[],
+                        ObjectLayout::Dynamic(_) | ObjectLayout::Json(_) => &[],
                     };
                     pending.extend(data.values.iter().enumerate().filter_map(|(i, child)| {
                         Some((
@@ -1025,7 +1053,21 @@ impl Value {
             .then_some(data.elements.len())
     }
 
+    fn json_key<'a>(&self, idx: &'a Self) -> Option<&'a str> {
+        match (self, idx) {
+            (Self::Object(obj), Self::Text(key))
+                if matches!(obj.borrow().layout, ObjectLayout::Json(_)) =>
+            {
+                Some(key)
+            }
+            _ => None,
+        }
+    }
+
     pub fn index(&self, idx: &Self, pos: Pos) -> Result<Self> {
+        if let Some(key) = self.json_key(idx) {
+            return self.property(key, pos);
+        }
         match self {
             Self::Array(arr) => array_item(arr, idx, pos),
             Self::Text(s) => nonnegative_index(idx, "string index must be an integer", pos)?
@@ -1045,6 +1087,9 @@ impl Value {
     }
 
     pub fn index_for_update(&self, idx: &Self, pos: Pos) -> Result<Self> {
+        if let Some(key) = self.json_key(idx) {
+            return self.property(key, pos);
+        }
         array_item(self.index_assignment_target(pos)?, idx, pos)
     }
 
@@ -1055,6 +1100,9 @@ impl Value {
         pos: Pos,
         undo: &mut ArrayConstraintUndo,
     ) -> Result<()> {
+        if let Some(key) = self.json_key(idx) {
+            return self.set_property(key, val, pos, undo);
+        }
         let arr = self.index_assignment_target(pos)?;
         let i = checked_index(idx, arr.borrow().elements.len(), pos)?;
         let val =
@@ -1112,7 +1160,7 @@ impl Value {
         let data = object.borrow();
         match data.fields().slot(prop) {
             Some(slot) => Ok(data.values[slot].clone()),
-            None if matches!(data.layout, ObjectLayout::Dynamic(_)) => Ok(Self::Undefined),
+            None if !matches!(data.layout, ObjectLayout::Struct(_)) => Ok(Self::Undefined),
             None => Err(Self::missing_property(prop, pos)),
         }
     }
@@ -1162,12 +1210,12 @@ impl Value {
         if let Some(slot) = slot {
             return self.set_field_at(slot, value, pos, undo);
         }
-        if !matches!(object.borrow().layout, ObjectLayout::Dynamic(_)) {
+        if matches!(object.borrow().layout, ObjectLayout::Struct(_)) {
             return Err(Self::missing_property(prop, pos));
         }
         value.check_property_cycle(object, pos)?;
         let mut data = object.borrow_mut();
-        let ObjectLayout::Dynamic(fields) = &mut data.layout else {
+        let (ObjectLayout::Dynamic(fields) | ObjectLayout::Json(fields)) = &mut data.layout else {
             unreachable!()
         };
         fields.append(prop);
@@ -1200,7 +1248,7 @@ impl Value {
         let mut data = object.borrow_mut();
         let value = match &data.layout {
             ObjectLayout::Struct(def) => value.cast(&def.types[slot], pos, undo)?,
-            ObjectLayout::Dynamic(_) => value,
+            ObjectLayout::Dynamic(_) | ObjectLayout::Json(_) => value,
         };
         data.values[slot] = value;
         Ok(())

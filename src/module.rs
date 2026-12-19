@@ -161,8 +161,26 @@ impl Pending {
         FileSource::read(path, source)?.entry()
     }
 
-    fn standard(path: PathBuf, name: String, module: StandardModule) -> ModuleResult<Self> {
+    fn standard(
+        path: PathBuf,
+        name: String,
+        module: StandardModule,
+        collection: Option<crate::syntax::Collection>,
+    ) -> ModuleResult<Self> {
         let (program, builtins) = match module {
+            StandardModule::Collections => {
+                let program = match collection {
+                    Some(spec) => spec.program().map_err(|e| ModuleError::new(&name, e))?,
+                    None => Program::default(),
+                };
+                let builtins: &'static [_] =
+                    if collection.is_some_and(crate::syntax::Collection::uses_string_hash) {
+                        &[crate::stdlib::Builtin::HashString]
+                    } else {
+                        &[]
+                    };
+                (program, builtins)
+            }
             StandardModule::Source(text) => {
                 let program = parse(text).map_err(|e| ModuleError::new(&name, e))?;
                 (program, &[][..])
@@ -352,7 +370,9 @@ impl ModuleGraph {
             // File identities are canonical absolute paths. Only registered
             // standard modules get a relative key, never passed to the OS.
             let standard = crate::stdlib::lookup(&import.path);
-            let target = if standard.is_some() {
+            let target = if let Some(spec) = import.collection {
+                PathBuf::from(format!("std.collections/{}", spec.name()))
+            } else if standard.is_some() {
                 PathBuf::from(&import.path)
             } else if import.path.starts_with("std.") {
                 return Err(ModuleError::new(
@@ -393,7 +413,7 @@ impl ModuleGraph {
                 }
                 None => {
                     let pending = if let Some(module) = standard {
-                        Pending::standard(target.clone(), import.path, module)?
+                        Pending::standard(target.clone(), import.path, module, import.collection)?
                     } else {
                         Pending::file(target.clone(), target.display().to_string())?
                     };

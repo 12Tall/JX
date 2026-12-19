@@ -1165,6 +1165,9 @@ fn lower_with_context(
     let sub = |e: &Expr| lower(e, vars, ctx);
     Ok(match &expr.kind {
         Expression::Literal(v) => match v {
+            Value::Null | Value::JsonNamespace => {
+                return Err(pos.error("dynamic JSON values require the VM"));
+            }
             Value::Undefined => return Err(pos.error("strict AOT does not support undefined")),
             Value::Buffer(_)
             | Value::Lease(_)
@@ -1275,6 +1278,9 @@ fn lower_with_context(
                     format!("get_global(&env.g{id}, {}, {name:?})", ctx.location(pos)),
                 )
             } else {
+                if name == "JSON" && !ctx.symbols.contains_key("JSON") {
+                    return Err(pos.error("dynamic JSON operations require the VM"));
+                }
                 return Err(pos.error(format!("unknown variable '{name}'")));
             }
         }
@@ -2238,7 +2244,7 @@ fn emit_struct(code: &mut String, def: &StructDef) {
         "}}\nimpl Layout for S{id}Data {{\nconst RECORD: Option<&'static str> = Some({:?});\n\
         fn shape(&self) -> (Option<usize>, usize) {{ (Some({id}), {}) }}\n\
         fn item(&self, index: usize) -> Option<(&'static str, Item)> {{ match index {{",
-        def.name,
+        crate::value::record_label(&def.name),
         def.field_types().len()
     )
     .unwrap();
@@ -2246,18 +2252,18 @@ fn emit_struct(code: &mut String, def: &StructDef) {
         .field_names()
         .iter()
         .enumerate()
-        .filter(|(_, name)| !is_component_field(name))
+        .filter(|(_, name)| !crate::value::private_field(name))
         .enumerate()
     {
         writeln!(code, "{index} => Some(({name:?}, self.f{slot}.item())),").unwrap();
     }
     code.push_str("_ => None,\n}}\n");
-    // A display index skips components. Comparison always uses the full
+    // A display index skips private fields. Comparison always uses the full
     // concrete layout, including hidden fields at their original positions.
     if def
         .field_names()
         .iter()
-        .any(|name| is_component_field(name))
+        .any(|name| crate::value::private_field(name))
     {
         code.push_str("fn child(&self, index: usize) -> Option<Item> { match index {\n");
         for slot in 0..def.field_types().len() {
@@ -2703,6 +2709,16 @@ fn report(pos: &str, message: &str) -> String {
     if graph.modules.iter().any(|m| !m.builtins.is_empty()) {
         code.push_str("mod jx_std {\n");
         code.push_str(include_str!("stdlib/ops.rs"));
+        code.push_str("}\n");
+    }
+    #[cfg(feature = "c-abi-probe")]
+    if graph
+        .modules
+        .iter()
+        .any(|m| m.builtins.contains(&crate::stdlib::Builtin::ProbeMix))
+    {
+        code.push_str("mod jx_abi {\n");
+        code.push_str(include_str!("stdlib/abi_probe.rs"));
         code.push_str("}\n");
     }
     let file_tools = graph.modules.iter().flat_map(|m| m.builtins).any(|b| {
@@ -4073,7 +4089,21 @@ pub fn build(code: &str, output: &Path) -> io::Result<()> {
     fs::create_dir(&dir)?;
     let binary = dir.join("program");
     let result = (|| {
-        let mut child = Command::new("rustc")
+        let mut compiler = Command::new("rustc");
+        #[cfg(feature = "c-abi-probe")]
+        {
+            // Use the exact object from this compiler build, independent of
+            // the current directory and of any system library search path.
+            let object = dir.join("probe.o");
+            fs::write(
+                &object,
+                include_bytes!(concat!(env!("OUT_DIR"), "/probe.o")),
+            )?;
+            let mut arg = std::ffi::OsString::from("link-arg=");
+            arg.push(object);
+            compiler.arg("-C").arg(arg);
+        }
+        let mut child = compiler
             .args([
                 "--edition=2021",
                 "--crate-name=jx_program",

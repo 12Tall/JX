@@ -1,0 +1,13 @@
+import { Vector } from "std.collections"
+
+const route = Vector<string>()
+route.reserve(4)
+route.push("东京")
+route.push("大阪")
+route.insert(1, "京都")
+
+const original = route.values()
+route.set(0, "名古屋")
+print(original)
+print(route.remove(1), route.values())
+print(route.size(), route.capacity())

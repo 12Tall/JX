@@ -2,7 +2,7 @@
 //! runs during formatting, so each active ancestor can lend its two graph
 //! words to the printer. Shared subgraphs are printed once per occurrence.
 use super::{Code, Kind, Op, Program, graph, object};
-use crate::value::COMPONENT_PREFIX;
+use crate::value::{private_field, record_label};
 use std::collections::HashSet;
 
 #[derive(Default)]
@@ -184,7 +184,7 @@ impl Code {
             self.emit(&[0x3d]);
             self.emit(&(!(id as u32)).to_le_bytes());
             let other = self.offset(&[0x0f, 0x85]);
-            walk.literal(self, &format!("{} ", layout.name), b'{')?;
+            walk.literal(self, &format!("{} ", record_label(&layout.name)), b'{')?;
             let mut fields = layout
                 .fields
                 .iter()
@@ -193,7 +193,7 @@ impl Code {
                     *offset += if field.1.wide() { 8 } else { 4 };
                     Some((start, field))
                 })
-                .filter(|(_, (name, _))| !name.starts_with(COMPONENT_PREFIX))
+                .filter(|(_, (name, _))| !private_field(name))
                 .peekable();
             if fields.peek().is_none() {
                 self.print_byte(b'}')?;

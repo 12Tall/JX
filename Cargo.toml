@@ -4,3 +4,7 @@ version = "0.3.0"
 edition = "2024"
 rust-version = "1.88"
 publish = false
+
+[features]
+# Fixed test symbols only. Ordinary builds have no C toolchain dependency.
+c-abi-probe = []

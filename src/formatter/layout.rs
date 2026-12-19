@@ -17,6 +17,7 @@ struct Role {
     terminates: bool,
     function: bool,
     unary: bool,
+    generic_angle: bool,
     // Includes the first token of a legacy single-statement body. Its
     // *end* alone cannot distinguish that body from a following statement.
     space_before: bool,
@@ -77,6 +78,7 @@ impl Parsed {
                     terminates: self.marks.ends.contains(&t.pos),
                     function: self.marks.functions.contains(&t.pos),
                     unary: self.marks.unary.contains(&t.pos),
+                    generic_angle: self.marks.generic_angles.contains(&t.pos),
                     space_before: self.marks.space_before.contains(&t.pos),
                 },
             ))
@@ -197,6 +199,7 @@ impl Parsed {
                     &token.kind,
                     self.marks.unary.contains(&p),
                     self.marks.space_before.contains(&p),
+                    self.marks.generic_angles.contains(&p),
                 );
             }
             i = end + 1;
@@ -253,6 +256,7 @@ struct Printer<'a> {
     depth: usize,
     prev: Option<&'a str>,
     tight: bool,
+    type_close: bool,
     decimal: bool,
 }
 
@@ -269,6 +273,7 @@ impl<'a> Printer<'a> {
                 let comment = &gap[..end];
                 self.insert(comment, true);
                 self.tight = false;
+                self.type_close = false;
                 self.decimal = false;
                 gap = &gap[end..];
             } else if let Some(rest) = gap.strip_prefix("\r\n") {
@@ -304,12 +309,22 @@ impl<'a> Printer<'a> {
         self.prev = Some(raw);
     }
 
-    fn token(&mut self, raw: &'a str, kind: &Kind, unary: bool, space_before: bool) {
+    fn token(
+        &mut self,
+        raw: &'a str,
+        kind: &Kind,
+        unary: bool,
+        space_before: bool,
+        generic_angle: bool,
+    ) {
         if matches!(raw, "}" | ")" | "]") {
             self.depth -= 1;
         }
         let space = match (self.prev.unwrap_or(""), raw) {
             _ if space_before => true,
+            // Only parser-recognized brackets bind to a type or constructor.
+            _ if generic_angle => false,
+            (_, "(" | "[") if self.type_close => false,
             ("{", ";") => true,
             ("{", "}") | (_, ":") => false,
             (_, ".") if self.decimal => true, // `1 .field` must not become `1.field`
@@ -334,7 +349,8 @@ impl<'a> Printer<'a> {
             _ => true,
         };
         self.insert(raw, space);
-        self.tight = unary;
+        self.tight = unary || (generic_angle && raw == "<");
+        self.type_close = generic_angle && raw == ">";
         self.decimal = matches!(kind, Kind::Number(s) if !s.contains(['.', 'e']));
         if matches!(raw, "{" | "(" | "[") {
             self.depth += 1;

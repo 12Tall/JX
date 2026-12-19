@@ -1,6 +1,5 @@
 //! Interactive input and paged output for the JX REPL.
 use crate::module::ModuleError;
-use crate::syntax::parse;
 use crate::vm::Vm;
 use std::io::{self, BufRead, IsTerminal, Write};
 
@@ -45,7 +44,10 @@ const HELP: &str = concat!(
     "  import { isNaN, isFinite, isInfinite, isNormal, isSubnormal, isNegativeZero } from \"std.math\"\n",
     "  import { isAscii, toUpper, toLower, codeAt, fromCode } from \"std.ascii\"\n",
     "  isAscii('JX') is true. ASCII codes: 0..127 inclusive. codeAt('JX', 0) is 74.\n",
+    "  JSON.parse(text), JSON.stringify(value)  // dynamic JSON in the VM\n",
     "  import { find, split, replaceAll } from \"std.string\"  // find('甲乙', '乙') is 1\n",
+    "  import { Map, Set, Queue, Stack, Vector } from \"std.collections\"  // const v = Vector<i32>()\n",
+    "  HashMap and HashSet are aliases for Map and Set. Both preserve insertion order.\n",
     "  import { isValidUtf8, readU16BE, toU32LE } from \"std.bytes\"  // readU16BE([1, 2], 0) is 258\n",
     "  import { buffer, borrowRead, borrowWrite, read, write, release, close, tryClose, state } from \"std.resource\"\n",
     "  close(b) stops new leases. tryClose(b) leaves a busy buffer unchanged.\n",
@@ -578,7 +580,7 @@ pub(crate) fn run() -> io::Result<()> {
                 false
             }
         };
-        let result = match parse(&source) {
+        let result = match vm.parse_submission(&source) {
             Err(e) if e.incomplete && !eof => continue,
             Err(e) => Err(ModuleError::new("<repl>", e)),
             Ok(program) if terminal.is_some() => {

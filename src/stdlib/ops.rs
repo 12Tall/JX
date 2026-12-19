@@ -1,3 +1,10 @@
+// Private bucket hash. Keep the wrapping UTF-8 loop in sync with x64.
+pub fn hash_string(s: &str) -> i32 {
+    s.bytes().fold(2166136261u32, |h, byte| {
+        (h ^ u32::from(byte)).wrapping_mul(16777619)
+    }) as i32
+}
+
 pub fn min(a: i32, b: i32) -> i32 {
     a.min(b)
 }

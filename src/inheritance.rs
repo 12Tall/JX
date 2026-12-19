@@ -458,7 +458,11 @@ fn link_class(
         c.complete(class, &mut signatures, names, generated, forwards)?;
     }
     let header = parent.map(|(p, _)| p).or(standalone);
-    if header.is_some() || composition.is_some() {
+    // Closure conversion already resolved every capture. A bare call() in a
+    // closure refers to the lexical function, never to the generated method.
+    if (header.is_some() || composition.is_some())
+        && crate::value::closure_interface(class).is_none()
+    {
         let mut members: HashSet<_> = signatures.keys().cloned().collect();
         if let Some((_, base)) = parent {
             members.extend(base.methods.keys().map(|n| format!("#super.{n}")));

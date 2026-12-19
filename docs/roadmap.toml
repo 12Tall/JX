@@ -2,6 +2,61 @@
 # 键为 tests/cli.rs 中的验收测试名。发布时只计入本次 musl 测试通过的项；
 # 尚未实现的测试名是预留的验收目标。首个未完成阶段的剩余项成为下一步计划。
 
+["v0.4.0 · C ABI 发布边界"]
+"c_abi::ordinary_build_excludes_the_c_test_library" = "默认发行版拒绝测试库导入，同名本地文件不能启用固定签名验证入口"
+
+["v0.4.0 · 原生 JSON"]
+"json::route_binds_nested_structs_and_preserves_integer_ids" = "把线路数据绑定到嵌套结构体并保留大整数标识"
+"json::dynamic_keys_escapes_and_null_round_trip" = "按字符串键读写对象，区分空值与缺失字段，验证转义往返"
+"json::numeric_boundaries_keep_i64_and_finite_float_round_trips" = "验证有符号整数边界、负零、次正规数和浮点极值"
+"json::rejects_malformed_json_at_a_byte_offset_without_echoing_input" = "非法输入按字节定位，错误消息不包含原始文档"
+"json::typed_arrays_validate_fields_and_keep_nominal_boundaries" = "校验结构体数组的名称和字段类型，保留普通赋值约束"
+"json::stringify_rejects_unsupported_values_and_cycle_writes" = "拒绝不支持的值、私有字段和产生循环的写入"
+"json::depth_limits_apply_to_input_and_shared_output" = "限制嵌套深度和共享子树的重复展开"
+
+["v0.4.0 · 通用集合"]
+"collections::example_counts_in_arrival_order_and_reverses_history" = "从队列读取中文名，用映射计数、集合去重和栈倒序输出"
+"collections::updates_deletions_and_snapshots_preserve_insertion_order" = "保留大整数键的高位，覆盖、删除和重插时保持顺序，快照独立"
+"collections::growth_and_mixed_queue_transfers_keep_every_item" = "扩容和交替出入队后逐项核对内容、顺序和空集合默认值"
+"collections::aliases_share_specializations_across_modules_and_formatting" = "跨模块传递同一类型的映射，保留别名和格式化后的类型参数"
+"collections::empty_access_fails_consistently_without_a_fallback" = "三个后端对缺键、空队列和空栈给出一致错误"
+"collections::rejects_bad_arguments_and_incompatible_instances" = "拒绝错误的类型实参、构造参数和不匹配的集合类型"
+"collections::method_types_and_private_storage_are_enforced" = "检查方法参数类型，拒绝直接访问内部数组和辅助方法"
+"collections::displaying_a_collection_keeps_its_storage_private" = "打印集合时隐藏内部数据"
+"collections::floating_values_keep_backend_signature_limits" = "浮点值遵循各后端已有的签名限制"
+"collections::repl_keeps_successful_imports_and_discards_failed_aliases" = "交互模式保留成功的集合导入，失败的别名可重用"
+"collections::vector_example_edits_a_route_without_altering_the_snapshot" = "调整路线时保留修改前的独立快照"
+"collections::vector_grows_reuses_capacity_and_removes_in_both_orders" = "扩容后验证每个下标、两种删除方式以及容量复用与收缩"
+"collections::vector_respects_scalar_types_and_hides_spare_slots" = "验证动态数组的五种标量类型和预留槽边界"
+"collections::vector_invalid_edits_leave_the_live_prefix_untouched" = "动态数组越界操作失败后保留内容和容量"
+"collections::hash_aliases_handle_chain_deletions_and_reinsertions" = "哈希别名共享类型，同桶删除或重插时保留其它键的值和顺序"
+"collections::hash_growth_and_compaction_preserve_every_live_pair" = "逐项验证哈希表扩容、删除压实和再次插入后的结果"
+"collections::hash_string_keys_compare_dynamic_utf8_including_nuls" = "区分空串、中文、非 BMP 字符和包含零字节的动态字符串键"
+
+["v0.4.0 · 函数值与闭包"]
+"closures::escaping_callbacks_share_one_balance_per_factory_call" = "存取款回调在工厂返回后共享余额，不同账户相互独立"
+"closures::parameters_and_outer_writes_use_the_same_cell" = "闭包和外层函数共享可变参数，别名保持身份"
+"closures::callbacks_compose_and_respect_lexical_shadowing" = "具名函数与闭包可以组合，同名绑定遵循词法作用域"
+"closures::imported_factory_retains_captures_and_defining_module" = "跨模块回调保留局部变量与定义模块的全局绑定"
+"closures::malformed_closures_fail_before_execution" = "执行前拒绝不匹配的签名、非法捕获与跨边界跳转"
+"closures::captured_state_keeps_type_checks_and_rejects_reference_cycles" = "检查捕获变量的赋值类型，拒绝循环引用"
+"closures::formatter_preserves_expression_and_block_callbacks" = "格式化后表达式和块体闭包调用结果一致"
+"closures::displaying_callbacks_does_not_reveal_captured_data" = "显示函数值及其数组时隐藏捕获数据"
+
+["v0.4.0 · 泛型类"]
+"generics::inferred_and_explicit_stacks_share_a_type_but_not_storage" = "推断和显式构造的栈可传给同一个类型化函数，独立数组分别保留内容"
+"generics::scalar_instances_substitute_only_type_positions" = "方法参数、返回值和局部类型使用类型实参，保留同名值绑定"
+"generics::explicit_and_inferred_i64_instances_keep_high_bits" = "显式加宽与大整数字面量推断均保留 64 位表达式的高位"
+"generics::named_arguments_bind_by_field_and_run_once_in_source_order" = "按字段匹配命名参数，按源码顺序只求值一次"
+"generics::floating_instances_keep_the_backends_record_layout_limits" = "浮点实例沿用各后端的普通类布局限制"
+"generics::different_type_arguments_create_distinct_nominal_types" = "不同类型实参生成的类不能混用"
+"generics::direct_constructors_report_both_types_before_execution" = "直接构造的实例与声明类型不符时，执行前报告期望类型和实际类型"
+"generics::invalid_instantiations_point_to_the_call_before_any_execution" = "执行前定位空数组、类型冲突和错误的类型参数数量"
+"generics::templates_stay_local_to_their_module" = "拒绝直接导出本地类模板"
+"generics::local_bindings_cannot_silently_redirect_constructor_calls" = "拒绝会遮蔽模板的绑定"
+"generics::imported_base_methods_cannot_shadow_local_generic_constructors" = "导入父类或组件后，拒绝同名成员与泛型构造入口的冲突"
+"generics::formatter_distinguishes_type_arguments_from_comparisons_and_shifts" = "格式化区分泛型尖括号、比较和移位"
+
 ["v0.3.0 · 虚拟机二元运算"]
 "vm_regression::packed_sieve_matches_reference" = "位图素数筛的个数、和与校验值一致"
 "vm_regression::indexed_operations_keep_first_error_and_destination" = "索引、溢出和移位错误保留位置及清理时的数组内容"

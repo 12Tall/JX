@@ -1,0 +1,20 @@
+import { mix, byteSum } from "std.abiProbe"
+import { fromCode } from "std.ascii"
+
+print(mix(-7, 4294967297, 3))
+print(mix(-2147483648, 9223372036854775807, 2147483647))
+print(mix(2147483647, -9223372036854775808, -2147483648))
+
+const data = "A" + fromCode(0) + "梨🎯"
+print(byteSum("", 0))
+print(byteSum(data, 0))
+print(byteSum(data, 3))
+print(byteSum(data, 9))
+print(byteSum(data, -1))
+print(byteSum(data, 10))
+print(byteSum(data, 2147483647))
+
+let wide = "梨"
+for i in 0..22 { wide = wide + wide }
+print(byteSum(wide, 12582912))
+print(byteSum(wide, 12582913))

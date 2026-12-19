@@ -1,0 +1,34 @@
+// Group byte totals by channel and keep invalid lengths out of the totals.
+import { Map, Vector } from "std.collections"
+import { byteSum } from "std.abiProbe"
+
+struct Sample { channel: string, text: string, bytes: i32 }
+interface Measure { call(text: string, bytes: i32): i64 }
+
+fn report(samples: Sample[], measure: Measure): string {
+    const totals = Map<string, i64>()
+    const rejected = Vector<i32>()
+    for sample in samples {
+        const sum = measure(sample.text, sample.bytes)
+        if sum < 0 {
+            rejected.push(i32(sum))
+            continue
+        }
+        const name = sample.channel
+        totals.set(name, totals.getOr(name, 0) + sum)
+    }
+    return JSON.stringify({ channels: totals.keys(), sums: totals.values(), errors: rejected.values() })
+}
+
+const input = '[{"channel":"a","text":"梨","bytes":3},' +
+'{"channel":"b","text":"🎯","bytes":4},' +
+'{"channel":"a","text":"A","bytes":1},' +
+'{"channel":"b","text":"X","bytes":2}]'
+const samples: Sample[] = JSON.parse(input)
+let calls = 0
+const measure = fn Measure(text, bytes) {
+    calls += 1
+    return byteSum(text, bytes)
+}
+print(report(samples, measure))
+print(calls)

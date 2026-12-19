@@ -769,6 +769,45 @@ print(user.name, user.age, user.active, alias == user) // 张三 19 false true
 - 没有父类时，字段顺序就是构造参数顺序，沿用函数的默认值和命名调用规则。每次构造返回新实例，字段集合固定。VM 允许省略字段类型，例如 `class Point(x = 0, y = 0)`；默认值不会锁定字段类型。严格 AOT 目前要求所有字段显式标注受支持的类型。
 - 对象共享引用、字段写入、解构、循环引用检查与 `struct` 一致。也可用 `User { name: "甲", age: 21, active: true }`，这种写法必须给全字段，不计算构造默认值。方法不属于字段，不参与记录构造、打印或解构。
 
+### 泛型类（开发版）
+
+在同一文件中，先声明类和一个类型参数，再调用构造入口。以下示例需要从开发版源码构建的 `jx`。已发布的 v0.3.0 尚不支持这项语法。
+
+```jx
+class Stack<T>(items: T[]) {
+    add(value: T): i32 => items.push(value)
+    take(): T => items.pop()
+}
+
+const pages = Stack([3, 7])
+const saved: Stack<i32> = Stack<i32>([])
+const edits = Stack(["insert", "delete"])
+saved.add(pages.take())
+print(pages.take(), saved.take(), edits.take()) // 3 7 delete
+```
+
+| 写法 | 结果 |
+| --- | --- |
+| `Stack([3, 7])` | 从同类型字面量推断出 `Stack<i32>` |
+| `Stack<i32>([])` | 显式指定空栈的元素类型。类型标注和赋值符之间留空格，避免写成 `>=` |
+| `Stack([])` | 无法推断。即使变量有类型标注，也要在构造调用上提供类型 |
+| `Stack([3, "x"])` | 在冲突的字符串处报错，程序不会执行 |
+| `Stack<i64>([3])` | 根据显式类型将整数加宽到 `i64` |
+
+类型参数可取 `i32`、`i64`、`f64`、`bool`、`string`。构造时从 `T` 的字面量或 `T[]` 数组中的字面量推断。若只有变量或调用结果，请显式指定类型。
+
+同一类的不同类型实参产生不同的名义类型。`Stack<i32>` 和 `Stack<string>` 不能互换。相同类型的两次构造各自创建对象，传入同一数组时遵循现有的引用共享规则。
+
+用户定义的模板仅在当前模块生效，暂不支持导出、继承、组件组合或嵌套泛型。在 REPL 里要把声明和使用写在同一次输入中。
+
+请避开与模板同名的参数、局部变量、字段和方法。若导入的父类或组件也提供同名成员，调用处会报冲突。可改用不同的模板名。
+
+`jx check` 能检查直接构造的泛型实例。例如 `const s: Stack<i32> = Stack(["x"])` 会在构造处报错，指出期望 `Stack<i32>`、实际为 `Stack<string>`。
+
+通过变量或函数返回值赋值时，仍需运行或构建程序来验证类型。完整示例见 [generic_stack.jx](../examples/generic_stack.jx)。
+
+后端沿用普通类的类型限制。VM 和默认 Linux x86-64 后端支持上例的 `Stack<f64>` 浮点数组字段。直接声明单个 `f64` 字段目前仅支持 VM。Rust 严格 AOT 暂不支持这两种浮点签名。
+
 ### 实例方法、`this` 与链式调用
 
 ```typescript
@@ -872,6 +911,49 @@ for member in group {
 - 接口不是构造器，不能写 `Speaker()` 或 `Speaker {}`。即使方法完全相同，未声明实现 `Speaker` 的类也不能当作 `Speaker` 使用。不同模块分别声明的同名接口也是不同类型，导入别名则保留原来的身份。
 - 把实例放入接口或父类变量时不会复制对象。通过不同引用修改的仍是同一实例。需要装入多种类时，一开始就标注 `Speaker[]` 或 `[Speaker; 2]`；已经约束成 `Dog[]` 的数组不能当作 `Speaker[]` 使用，否则原数组就可能被写入 `Cat`。
 - VM 按实际对象选择方法。严格 AOT 在能确定目标时生成直接调用；无法确定具体类但已知接口或父类时，原生程序在运行时选择实现，不调用 VM。跨类型分支建议显式标注共同的接口或父类。
+
+### 函数值与闭包（开发版）
+
+在当前文件声明一个只含 `call` 方法的接口，用它约定回调的参数和返回类型。以下示例需要从开发版源码构建的 `jx`。
+
+```jx
+interface Step {
+    call(n: i32): i32
+}
+
+fn counter(start: i32): Step {
+    return fn Step(n) {
+        start += n
+        return start
+    }
+}
+
+fn apply(f: Step, n: i32): i32 => f(n)
+fn double(x: i32): i32 => x * 2
+
+const add = counter(10)
+const alias = add
+const twice = fn Step from double
+print(add(2), apply(alias, 3), twice(4)) // 12 15 8
+```
+
+`counter` 返回后，`add` 和 `alias` 仍能修改同一个 `start`。再次调用 `counter(10)` 会创建新的计数器。两个闭包共享一份可变状态的写法见[账户示例](../examples/closures.jx)。
+
+| 写法 | 规则 |
+| --- | --- |
+| `fn Step(n) => n + 1` | 表达式结果直接返回。参数名要与接口一致，参数和返回类型可省略 |
+| `fn Step(n) { … }` | 每条路径都要返回值。`break` 和 `continue` 只能用于闭包内部的循环或分支 |
+| `fn Step from double` | 引用同文件的具名函数。参数类型、顺序和返回类型要匹配。目标函数名不能与接口参数同名 |
+| `f(n: 3)` | 普通函数体或模块代码中，能确定本地回调接口的变量或参数可以直接调用 |
+| `obj.handler.call(3)` | 字段、数组元素、导入的回调和动态值用 `.call(...)`。跨模块调用保留定义模块的全局绑定 |
+
+闭包捕获创建时已初始化的局部变量。修改 `let` 或函数参数会影响共享它的所有闭包。捕获 `const` 仍禁止重新赋值，引用指向的对象遵循原有共享规则。
+
+最后一个引用释放后，捕获的状态随之释放。形成循环引用的写入会被拒绝。打印回调只显示接口，例如 `fn Step {}`。
+
+首版不支持嵌套闭包、在类方法或参数默认值中定义闭包，也不支持捕获解构绑定。闭包参数必须是普通必选参数。闭包和局部借用不能出现在同一函数中。
+
+两个 AOT 后端沿用各自的记录布局限制。要编译成独立程序，请给捕获的局部变量和外层函数参数标明类型。后台任务仍只接受既有的封闭标量函数。
 
 ### 普通组合与自动组合
 
@@ -1019,7 +1101,7 @@ JX 内置数学与文本模块 `std.math`、`std.ascii`、`std.string`、`std.by
 
 支持 `import { min as smaller } from "std.math"`，导入名只读。`./std.math.jx` 等本地文件需要显式路径。未知的 `std.*` 模块直接报错，不搜索文件系统。
 
-`std.string` 和 `std.bytes` 使用内嵌的 JX 函数，支持位置参数和命名参数。其余标准模块的内置函数只接受位置参数。
+`std.string` 和 `std.bytes` 使用内嵌的 JX 函数，支持位置参数和命名参数。开发版另有 `std.collections` 泛型类和 `std.json` 模块。其余标准模块的内置函数只接受位置参数。
 
 - `min(a, b)` 和 `max(a, b)`：两个 `i32` 返回 `i32`。整数中含 `i64` 时返回 `i64`。VM 中任一参数为 `f64` 时结果为 `f64`，即使选中的是整数也一样；任一参数为 `NaN` 时返回 `NaN`。比较正负零时最小值取负零，最大值取正零。严格 AOT 只支持整数版本。
 - `isEven(n)` 和 `isOdd(n)`：接收 `i32`，零为偶数，负数也按整除关系判断。不隐式截断浮点数。
@@ -1067,6 +1149,111 @@ print(isNaN(sqrt(-1)))                            // true
 | Windows x64 与 AArch64 实验目标 | 暂不提供这些标准模块调用。 |
 
 默认 ELF 在调用 `abs`、`clamp` 时按动态对象属性的当前数值类型选择运算。延迟调用需在登记时确定宽度。若宽度仅在运行时可知，请写成 `defer abs(i64(obj.x))` 等显式转换。
+
+### JSON（开发版）
+
+在 `jx run`、`jx -e` 和 REPL 中直接使用 `JSON.parse(text)` 和 `JSON.stringify(value)`。当前由 VM 执行。独立 ELF 和严格 Rust AOT 暂不支持动态 JSON。
+
+```jx
+const info = JSON.parse('{"platform-name":"南口","delay":null}')
+print(info["platform-name"], info.delay == null, info.note == undefined)
+info["platform-name"] = "北口"
+print(JSON.stringify(info))
+```
+
+第一行输出 `南口 true true`。第二行输出 `{"platform-name":"北口","delay":null}`。字段缺失返回 `undefined`，显式的 `null` 单独保留。
+
+JSON 解析出的动态对象支持字符串下标，适合空键和带空格、连字符的键。普通对象字面量仍使用点号访问字段。
+
+**类型化读取**　直接用普通结构体或结构体数组标注解析结果。字段顺序可以不同。缺少字段、多出字段、类型不符和定长数组长度不符都会报错。类和接口不能作为对象绑定目标。
+
+```jx
+struct Stop { name: string, minutes: i32 }
+const stops: Stop[] = JSON.parse('[{"minutes":15,"name":"京都"}]')
+stops.push(Stop { name: "大阪", minutes: 30 })
+print(JSON.stringify(stops))
+```
+
+嵌套结构体见[线路示例](../examples/json.jx)。类型化绑定在直接调用 `JSON.parse` 时完成。先存入动态对象再赋给结构体变量仍遵循原有的名义类型检查。
+
+也可用 `import { parse, stringify } from "std.json"` 导入动态读写函数。需要按结构体布局绑定时，请使用带类型标注的 `JSON.parse`。用户自己声明的同名 `JSON` 优先。
+
+| 输入或操作 | 结果与边界 |
+| --- | --- |
+| 整数 | 按范围使用 `i32` 或 `i64`，保留超过 53 位精度的整数。超出有符号 64 位范围报错 |
+| 小数、指数和 `-0` | 使用 `f64`。保留负零。拒绝非有限值以及非零数下溢到零 |
+| 字符串 | 支持 UTF-8、JSON 转义和成对的 UTF-16 代理项。拒绝未转义的控制字符、无效转义和孤立代理项 |
+| 对象 | 解码后键名必须唯一。动态对象保留输入顺序，结构体按声明顺序输出 |
+| 输出 | 生成紧凑 JSON。拒绝 `undefined`、非有限数、资源句柄、闭包和有私有字段的类。标准集合可以先取 `values()` |
+| 解析错误 | 报告 JX 调用位置和 JSON 文本从零开始的字节偏移。不回显输入正文 |
+| 资源上限 | 输入、转义后的输出各限 16 MiB。容器最多嵌套 64 层。每次最多访问 262,144 个值，含根值。共享子树每次输出都计数 |
+
+### `std.collections`（开发版）
+
+先导入类，再显式指定类型并用空参数列表构造。每次构造都得到一个独立的空集合。
+
+```jx
+import { Map as Counter, Set, Queue, Stack } from "std.collections"
+
+const counts = Counter<string, i32>()
+for name in ["梨", "桃", "梨"] {
+    counts.set(name, counts.getOr(name, 0) + 1)
+}
+for name in counts.keys() {
+    print(name, counts.get(name))
+}
+```
+
+程序按首次出现顺序输出 `梨 2` 和 `桃 1`。计数、去重和队列的完整用法见[集合示例](../examples/collections.jx)。
+
+`HashMap` 和 `HashSet` 分别是 `Map` 和 `Set` 的导入别名。两套名字共享类型和实现。原有代码无须修改即可使用哈希索引。
+
+| 类型 | 写入与删除 | 查询与遍历 |
+| --- | --- | --- |
+| `Map<K, V>` | `set(key, value)` 新增时返回 `true`，覆盖时返回 `false`。用 `delete(key)` 删除 | `has(key)`、`get(key)`、`getOr(key, fallback)`。按插入顺序取 `keys()` 和 `values()` |
+| `Set<T>` | `add(value)` 首次加入返回 `true`，重复加入返回 `false`。用 `delete(value)` 删除 | `has(value)` 判断是否存在。`values()` 按插入顺序返回元素 |
+| `Queue<T>` | `enqueue(value)` 返回新长度。`dequeue()` 取出队首 | `peek()` 查看队首。`values()` 按先进先出顺序返回元素 |
+| `Stack<T>` | `push(value)` 返回新长度。`pop()` 取出栈顶 | `peek()` 查看栈顶。`values()` 按后进先出顺序返回元素 |
+| `Vector<T>` | `push(value)` 追加，`pop()` 取出末项。可按位置插入、替换和删除 | `get(index)` 按下标读取。`values()` 按下标递增顺序返回元素 |
+
+五种集合都有 `size()`、`isEmpty()` 和 `clear()`。`clear()` 返回移除的元素数。`delete` 返回是否实际删除了元素。覆盖已有键保留原位置，删除后重新加入会排到末尾。
+
+`keys()` 和 `values()` 返回独立数组。可在遍历这些快照时修改原集合。直接打印集合只显示类型和空花括号。
+
+缺键时 `get` 报越界。空队列或空栈调用 `peek`、`dequeue` 或 `pop` 会报错。若希望返回默认值，可用 `getOr`、`peekOr`、`dequeueOr` 或 `popOr`。默认值实参会在调用前求值。
+
+`Map` 的键和 `Set` 的元素支持 `i32`、`i64`、`bool` 和 `string`。映射的值、队列、栈和动态数组的元素还可用 `f64`。浮点版本支持 VM 和默认 Linux x86-64 后端，Rust 严格 AOT 暂不支持。
+
+不同模块可以用各自的导入别名传递同一类型的集合。REPL 保留成功导入的别名，后续输入可继续使用。
+
+哈希索引按键定位桶，再用 `==` 区分同桶的键。散列均匀时，查询平均为 O(1)，写入和删除平均均摊 O(1)。大量碰撞时最坏为 O(n)。字符串还要按 UTF-8 字节长度计算哈希。
+
+#### Vector 动态数组
+
+普通 `T[]` 已支持下标读写和尾部增删。需要预留容量、按位置插入或选择删除方式时，可用 `Vector<T>`。完整程序见[路线示例](../examples/vector.jx)。
+
+```jx
+import { Vector } from "std.collections"
+
+const v = Vector<i32>()
+v.reserve(8)
+v.push(10)
+v.push(30)
+v.insert(1, 20)
+print(v.size(), v.capacity(), v.values()) // 3 8 [10, 20, 30]
+print(v.swapRemove(0), v.values())        // 10 [30, 20]
+```
+
+| 方法 | 结果 |
+| --- | --- |
+| `capacity()`、`reserve(n)` | 返回可用总槽数。`reserve` 至少预留到 n 个槽，已有容量足够时保持原值。预留不改变长度 |
+| `clear()`、`shrinkToFit()` | 清空时保留容量。收缩时将容量降到当前长度，返回新容量 |
+| `get(i)`、`set(i, x)` | 下标从零开始。读取或替换已有元素，替换返回旧值。耗时 O(1) |
+| `push(x)`、`insert(i, x)` | 返回新长度。插入时将原下标 i 及之后的元素右移。允许在 `size()` 处追加 |
+| `remove(i)`、`swapRemove(i)` | 都返回被删元素。前者保持顺序，最坏 O(n)。后者用末项填补空位，耗时 O(1) |
+| `getOr(i, fallback)`、`popOr(fallback)` | 下标越界或空数组时返回默认值。直接越界访问或对空数组调用 `pop()` 会报错 |
+
+预留槽不能通过下标访问。`capacity()` 表示容器保证可用的槽数，底层分配器可能额外分配空间。预留会逐个初始化新增槽，耗时与新增槽数成正比。
 
 ### `std.string` 文本查找、分割与替换
 
@@ -1144,7 +1331,7 @@ if err == null {
 **如何检查结果**
 
 - 使用 `const data, err = readText(path, limit)`，也可给导入的函数起别名。仅支持双变量声明，不能将整对作为数组使用或直接导出。用 `_` 丢弃不需要的绑定。
-- `null` 目前只用于与配对错误做 `==` 或 `!=` 比较。可在成功分支或三元表达式的成功一侧读取数据，也可在失败分支用 `return`、`break` 或 `continue` 离开后再读。
+- 配对错误用 `== null` 或 `!= null` 判断。可在成功分支或三元表达式的成功一侧读取数据，也可在失败分支用 `return`、`break` 或 `continue` 离开后再读。VM 还支持独立的 JSON 空值。
 - `jx check`、`run --check-safety` 和两种构建后端拒绝未证明成功的读取。仅打印错误、检查另一次调用或丢弃错误都无法证明成功。
 - 普通 VM 实际读取未检查的结果时，成功则每个使用位置警告一次，失败则报运行时错误。JSON 诊断模式省略文本警告。进入函数或在 REPL 新一轮读取时要重新判断。
 - 取得错误类别后正常退出只运行 `defer`。若后续代码或清理报运行时错误，尚待执行的 `errdefer` 也会运行。详见[清理与首错](design.md#可恢复错误与清理)。
@@ -1636,4 +1823,4 @@ jx build answer.jx -o ./answer
 - **约束**：变量推断出的类型不能在之后赋值时改变；三元表达式两支需要统一的类型，可以是共同的父类或显式指定的接口。条件必须是 `bool`，索引与切片端点必须是 `i32`。函数可访问定义模块的顶层绑定。需要反复赋值 `[]` 时应显式标注数组类型，不能只靠先前值的推断类型。对于嵌套数组，`[row]` 中的 `row` 即使是 `i32[]`，也不会自动约束外层数组。若希望 `rows[0] = [1]` 写入可扩容的行，请明确标注 `rows: [i32[]; 1]`，或先把新行声明为 `i32[]` 再写入。严格 AOT 无法证明约束时会拒绝该写入。无待执行清理、可确定目标且返回类型一致的直接或相互尾递归会编译成循环。非尾递归使用原生栈，未使用清理的严格 AOT 程序没有 VM 的 1024 层检查；深层遍历建议用循环。共享对象按每个引用展开显示，打印整个对象图可能产生大量输出。
 - **不支持**：动态对象、浮点签名与数组、显式数值转换外的浮点字面量和内置除法、`undefined`、无法推断出完整静态签名的函数、隐式收窄或隐式字符串拼接。即使代码在未执行的分支里，也要通过静态检查。遇到不支持的代码直接报错，不回退到 VM，不留下残缺的输出文件。
 
-完整 ECMAScript、Node.js API、闭包、异常处理、完整语言的热点 JIT、混合 AOT、挂起帧跨线程迁移与完整标准库不属于当前版本的能力。
+完整 ECMAScript、Node.js API、嵌套闭包、异常处理、完整语言的热点 JIT、混合 AOT、挂起帧跨线程迁移与完整标准库不属于当前版本的能力。

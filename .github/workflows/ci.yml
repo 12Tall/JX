@@ -73,6 +73,8 @@ jobs:
         run: |
           cargo fmt --all --check
           cargo clippy --locked --offline --all-targets -- -D warnings
+          cargo clippy --locked --offline --all-targets --features c-abi-probe -- -D warnings
+          cargo test --locked --offline --features c-abi-probe --test cli -- c_abi::
           cargo test --locked --offline
           python3 -B -m unittest discover -s tools -p 'test_*.py'
       - name: Build and test the release CLI

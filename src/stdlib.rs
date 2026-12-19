@@ -1,4 +1,6 @@
 //! Closed registry of standard modules. File paths cannot match these names.
+#[cfg(feature = "c-abi-probe")]
+mod abi_probe;
 pub(crate) mod compare;
 pub(crate) mod fs;
 mod ops;
@@ -17,6 +19,10 @@ use crate::value::{ArrayConstraintUndo, Type, Value};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Builtin {
+    #[cfg(feature = "c-abi-probe")]
+    ProbeMix,
+    #[cfg(feature = "c-abi-probe")]
+    ProbeSum,
     ReadText,
     WriteTextNew,
     JoinPath,
@@ -49,6 +55,7 @@ pub(crate) enum Builtin {
     Round,
     Sqrt,
     IsAscii,
+    HashString,
     ToUpper,
     ToLower,
     CodeAt,
@@ -94,12 +101,17 @@ pub(crate) enum Builtin {
 pub(crate) enum StandardModule {
     Builtins(&'static [Builtin]),
     Source(&'static str),
+    Collections,
 }
 
 pub(crate) fn lookup(module: &str) -> Option<StandardModule> {
     use Builtin::*;
     use StandardModule::{Builtins, Source};
     Some(match module {
+        #[cfg(feature = "c-abi-probe")]
+        "std.abiProbe" => Builtins(&[ProbeMix, ProbeSum]),
+        "std.collections" => StandardModule::Collections,
+        "std.json" => Source(include_str!("stdlib/json.jx")),
         "std.bytes" => Source(include_str!("stdlib/bytes.jx")),
         "std.string" => Source(include_str!("stdlib/string.jx")),
         "std.fs" => Builtins(&[ReadText, WriteTextNew]),
@@ -195,6 +207,10 @@ impl Builtin {
 
     pub(crate) fn name(self) -> &'static str {
         match self {
+            #[cfg(feature = "c-abi-probe")]
+            Self::ProbeMix => "mix",
+            #[cfg(feature = "c-abi-probe")]
+            Self::ProbeSum => "byteSum",
             Self::ReadText => "readText",
             Self::WriteTextNew => "writeTextNew",
             Self::JoinPath => "joinPath",
@@ -223,6 +239,7 @@ impl Builtin {
             Self::Round => "round",
             Self::Sqrt => "sqrt",
             Self::IsAscii => "isAscii",
+            Self::HashString => "hashKey",
             Self::ToUpper => "toUpper",
             Self::ToLower => "toLower",
             Self::CodeAt => "codeAt",
@@ -311,6 +328,10 @@ impl Builtin {
             Self::SetExitCode => (&[I32], I32),
             // Dynamic here means either argument keeps its own type.
             Self::DeepEqual => (&[Type::Dynamic, Type::Dynamic], Bool),
+            #[cfg(feature = "c-abi-probe")]
+            Self::ProbeMix => (&[I32, I64, I32], I64),
+            #[cfg(feature = "c-abi-probe")]
+            Self::ProbeSum => (&[String, I32], I64),
             Self::Min | Self::Max => (&[I32, I32], I32),
             Self::IsEven | Self::IsOdd => (&[I32], Bool),
             Self::Abs => (&[I32], I32),
@@ -328,6 +349,7 @@ impl Builtin {
                 (&[Number], Number)
             }
             Self::IsAscii => (&[String], Bool),
+            Self::HashString => (&[String], I32),
             Self::ToUpper | Self::ToLower => (&[String], String),
             Self::CodeAt => (&[String, I32], I32),
             Self::FromCode => (&[I32], String),
@@ -388,6 +410,10 @@ impl Builtin {
             Self::WriteStdout | Self::WriteStderr => "a string",
             Self::ArgCount => "no arguments",
             Self::DeepEqual => "two values",
+            #[cfg(feature = "c-abi-probe")]
+            Self::ProbeMix => "an i32, an i64 and an i32",
+            #[cfg(feature = "c-abi-probe")]
+            Self::ProbeSum => "a string and an i32 byte length",
             Self::Min | Self::Max => "two numbers",
             Self::Abs | Self::AbsI64 | Self::AbsF64 => "a number",
             Self::Clamp | Self::ClampI64 | Self::ClampF64 => "three numbers",
@@ -403,7 +429,7 @@ impl Builtin {
             | Self::Round
             | Self::Sqrt => "an f64 or i32",
             Self::IsEven | Self::IsOdd | Self::FromCode => "an i32",
-            Self::IsAscii | Self::ToUpper | Self::ToLower => "a string",
+            Self::IsAscii | Self::ToUpper | Self::ToLower | Self::HashString => "a string",
             Self::CodeAt => "a string and an i32 index",
             Self::Buffer => "an i32 size",
             Self::Slot | Self::CancelGroup | Self::RunPlan => "no arguments",
@@ -473,6 +499,14 @@ impl Builtin {
             _ => Err(self.wrong_type(pos)),
         };
         Ok(match (self, args) {
+            #[cfg(feature = "c-abi-probe")]
+            (Self::ProbeMix, [Int(a), Long(b), Int(c)]) => Long(abi_probe::mix(*a, *b, *c)),
+            #[cfg(feature = "c-abi-probe")]
+            (Self::ProbeMix, [Int(a), Int(b), Int(c)]) => {
+                Long(abi_probe::mix(*a, i64::from(*b), *c))
+            }
+            #[cfg(feature = "c-abi-probe")]
+            (Self::ProbeSum, [Text(text), Int(len)]) => Long(abi_probe::byte_sum(text, *len)),
             (Self::ArgCount, []) => Int(fs::arg_count()),
             (Self::SetExitCode, [Int(code)]) => Int(fs::set_exit_code(*code).map_err(error)?),
             (Self::DeepEqual, [a, b]) => {
@@ -529,6 +563,7 @@ impl Builtin {
             (Self::Round, [x]) => Number(number(x)?.round_ties_even()),
             (Self::Sqrt, [x]) => Number(number(x)?.sqrt()),
             (Self::IsAscii, [Text(s)]) => Bool(ops::is_ascii(s)),
+            (Self::HashString, [Text(s)]) => Int(ops::hash_string(s)),
             (Self::ToUpper, [Text(s)]) => Text(ops::to_upper(s).map_err(error)?.into()),
             (Self::ToLower, [Text(s)]) => Text(ops::to_lower(s).map_err(error)?.into()),
             (Self::CodeAt, [Text(s), Int(i)]) => Int(ops::code_at(s, *i).map_err(error)?),
@@ -634,6 +669,10 @@ impl Builtin {
             Self::Arg => format!("Array::new(jx_fs::arg({a}))"),
             Self::SetExitCode => checked(format!("jx_fs::set_exit_code({a})")),
             Self::DeepEqual => format!("deep_equal({a}, {}, {location})", b()),
+            #[cfg(feature = "c-abi-probe")]
+            Self::ProbeMix => format!("jx_abi::mix({a}, {}, {})", b(), args[2].1),
+            #[cfg(feature = "c-abi-probe")]
+            Self::ProbeSum => format!("jx_abi::byte_sum(&({a}), {})", b()),
             Self::Min => format!("jx_std::min({a}, {})", b()),
             Self::Max => format!("jx_std::max({a}, {})", b()),
             Self::IsEven => format!("jx_std::is_even({a})"),
@@ -656,6 +695,7 @@ impl Builtin {
             Self::Round => format!("f64::round_ties_even({a})"),
             Self::Sqrt => format!("f64::sqrt({a})"),
             Self::IsAscii => format!("jx_std::is_ascii(&({a}))"),
+            Self::HashString => format!("jx_std::hash_string(&({a}))"),
             Self::ToUpper => text(format!("jx_std::to_upper(&({a}))")),
             Self::ToLower => text(format!("jx_std::to_lower(&({a}))")),
             Self::CodeAt => checked(format!("jx_std::code_at(&({a}), {})", b())),

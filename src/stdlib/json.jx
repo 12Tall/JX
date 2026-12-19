@@ -1,0 +1,3 @@
+// Named imports use the same dynamic codec as the global JSON methods.
+export fn parse(text: string) => JSON.parse(text)
+export fn stringify(value): string => JSON.stringify(value)

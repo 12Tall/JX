@@ -15,6 +15,8 @@ impl Code {
     ) -> Result<(), String> {
         use Builtin::*;
         match b {
+            #[cfg(feature = "c-abi-probe")]
+            ProbeMix | ProbeSum => return self.probe_call(dst, b, args),
             ReadText | ReadStdin | JoinPath | WriteTextNew | WriteStdout | WriteStderr | Arg => {
                 return self.file_tools(dst, b, args, pos);
             }
@@ -58,6 +60,22 @@ impl Code {
                 self.finish_text(dst);
                 return Ok(());
             }
+            HashString => {
+                // FNV-1a over the byte count, including embedded NULs.
+                self.load(7, args[0]);
+                self.text_address();
+                self.emit(&[0xb8]);
+                self.emit(&2166136261u32.to_le_bytes());
+                self.emit(&[0x8b, 0x0e, 0x85, 0xc9]); // ecx = bytes
+                let empty = self.offset(&[0x0f, 0x84]);
+                let next = self.bytes.len();
+                self.emit(&[0x32, 0x46, 8, 0x69, 0xc0]); // xor al,[rsi+8]; imul eax,eax,prime
+                self.emit(&16777619u32.to_le_bytes());
+                self.emit(&[0x48, 0xff, 0xc6, 0xff, 0xc9]); // inc rsi; dec ecx
+                let more = self.offset(&[0x0f, 0x85]);
+                self.patch(more, next)?;
+                self.here(empty)?;
+            }
             IsAscii | ToUpper | ToLower | CodeAt => {
                 self.load(7, args[0]);
                 self.text_address();
@@ -86,6 +104,44 @@ impl Code {
             }
             _ => return self.resource(dst, b, args, pos),
         }
+        self.save(0, dst);
+        Ok(())
+    }
+
+    #[cfg(feature = "c-abi-probe")]
+    fn probe_call(&mut self, dst: Slot, builtin: Builtin, args: &[Slot]) -> Result<(), String> {
+        // Save JX locals and arena bounds. RBX is callee-saved under SysV
+        // and holds our exact stack pointer across the aligned C call.
+        self.emit(&[0x53, 0x41, 0x50, 0x41, 0x51, 0x41, 0x52, 0x41, 0x53]);
+        self.emit(&[0x48, 0x89, 0xe3, 0x48, 0x83, 0xe4, 0xf0]);
+        let leaf: &[u8] = if builtin == Builtin::ProbeMix {
+            self.load(7, args[0]); // edi
+            self.load(6, args[1]); // rsi, full i64
+            self.load(2, args[2]); // edx
+            include_bytes!(concat!(env!("OUT_DIR"), "/jx_probe_mix.bin"))
+        } else {
+            self.load(7, args[0]);
+            self.text_address(); // rsi -> byte count, scalar count, bytes
+            self.emit(&[0x48, 0x8d, 0x7e, 8, 0x8b, 0x36]); // rdi = bytes, esi = available
+            self.emit(&[0x85, 0xf6, 0x75, 2, 0x31, 0xff]); // NULL for empty text
+            self.load(2, args[1]); // edx = requested prefix
+            self.emit(&[0x48, 0x83, 0xec, 16, 0x48, 0x89, 0xe1]); // rcx = caller-owned out
+            include_bytes!(concat!(env!("OUT_DIR"), "/jx_probe_sum.bin"))
+        };
+        // The fixture build verifies each leaf starts at zero, has no
+        // relocations and occupies its entire input section.
+        let call = self.offset(&[0xe8]);
+        let resume = self.offset(&[0xe9]);
+        self.here(call)?;
+        self.emit(leaf);
+        self.here(resume)?;
+        if builtin == Builtin::ProbeSum {
+            self.emit(&[0x48, 0x63, 0xc0, 0x85, 0xc0, 0x75, 4]); // sign-extend status
+            self.emit(&[0x48, 0x8b, 4, 0x24]); // read out only on success
+        }
+        self.emit(&[
+            0x48, 0x89, 0xdc, 0x41, 0x5b, 0x41, 0x5a, 0x41, 0x59, 0x41, 0x58, 0x5b,
+        ]);
         self.save(0, dst);
         Ok(())
     }

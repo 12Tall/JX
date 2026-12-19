@@ -1,6 +1,17 @@
 use super::ops::*;
 
 #[test]
+fn collection_hash_folds_each_utf8_byte() {
+    assert_eq!(hash_string("") as u32, 0x811c9dc5);
+    assert_eq!(hash_string("foobar") as u32, 0xbf9cf968);
+    let bytes = [0xe6u8, 0xa2, 0xa8, 0, 0xf0, 0x9f, 0x8e, 0xaf];
+    let expected = bytes.into_iter().fold(0x811c9dc5u32, |h, b| {
+        (h ^ u32::from(b)).wrapping_mul(0x01000193)
+    });
+    assert_eq!(hash_string("梨\0🎯") as u32, expected);
+}
+
+#[test]
 fn integer_operations_at_limits() {
     let values = [
         i32::MIN,

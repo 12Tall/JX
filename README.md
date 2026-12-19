@@ -11,7 +11,19 @@ JX 是一门独立的编程语言，面向系统工具、并发服务和计算�
 
 > **MVP · Linux x86-64**：当前源码只接受 `.jx` 源文件，可用交互式 REPL，并把静态子集编译为独立的 Linux 可执行文件。完整兼容 ECMAScript 或 Node.js 不是设计目标。
 
-**v0.3.0 本地候选**　新增同步文件操作、命令行参数、文本与字节处理、基础数学和无符号范围检查。可用 JX 编写的[源码统计工具](docs/file-tools.md#03-e1-源码统计工具)验证从读取到生成报告的完整流程。
+**开发版**　[泛型栈示例](examples/generic_stack.jx)用同一份类定义存放页码和编辑记录。可从 `Stack([3, 7])` 推断元素类型，空栈写作 `Stack<i32>([])`。详见[泛型类](docs/manual.md#泛型类开发版)。
+
+[账户示例](examples/closures.jx)用两个闭包分别存款和取款，同一个账户共享余额。可把闭包或具名函数交给同一个回调参数。详见[函数值与闭包](docs/manual.md#函数值与闭包开发版)。
+
+[集合示例](examples/collections.jx)用队列逐个取出水果名，用映射计数、集合去重，再用栈倒序列出首次出现的名字。详见 [std.collections](docs/manual.md#stdcollections开发版)。
+
+`Map` 和 `Set` 现在使用哈希索引，也可导入为 `HashMap` 和 `HashSet`。[路线示例](examples/vector.jx)展示了 `Vector<T>` 的容量预留、按位置插入和删除。
+
+VM 和 REPL 内置 `JSON.parse` 和 `JSON.stringify`。[线路示例](examples/json.jx)把 JSON 读入含结构体数组的记录，添加站点后再输出。详见 [JSON 手册](docs/manual.md#json开发版)。
+
+Linux x86-64 的[固定签名 C ABI 验证](docs/linux-c-abi.md)用同一份 C 测试库对照 VM 和两个编译后端。[通道报告](tools/linux_abi/report.jx)串联 JSON、闭包、集合和 C 调用。仅在构建时显式启用。
+
+**[v0.3.0](https://github.com/12Tall/JX/releases/tag/v0.3.0)**　新增同步文件操作、命令行参数、文本与字节处理、基础数学和无符号范围检查。可用 JX 编写的[源码统计工具](docs/file-tools.md#03-e1-源码统计工具)验证从读取到生成报告的完整流程。
 
 文件操作以 `const data, err = readText(path, limit)` 接收结果。先判断 `err == null` 再使用数据，失败时可按错误类别处理。见[操作手册](docs/manual.md#stdfs-限长文本读取)。
 

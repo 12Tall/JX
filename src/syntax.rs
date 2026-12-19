@@ -5,6 +5,13 @@ use std::{
     rc::Rc,
 };
 
+mod closures;
+mod collections;
+pub(crate) use collections::{Collection, Family as CollectionFamily};
+mod generic_scopes;
+#[cfg(test)]
+mod generic_tests;
+mod generics;
 mod methods;
 pub use methods::lower_derived;
 
@@ -533,6 +540,7 @@ pub struct ImportDecl {
     pub pos: Pos,
     pub path: String,
     pub names: Vec<ImportName>,
+    pub(crate) collection: Option<Collection>,
 }
 
 #[derive(Clone)]
@@ -582,6 +590,7 @@ pub struct Composition {
 // execution, and export is metadata on an ordinary declaration.
 #[derive(Default)]
 pub struct Program {
+    pub(crate) collection_aliases: Vec<(String, CollectionFamily, Pos)>,
     pub(crate) recovery_syntax: bool,
     // Imported helpers can introduce loans even in a file with no `&` or
     // `raw`. Lower only after the dependency summaries are available.
@@ -599,6 +608,16 @@ pub fn parse(source: &str) -> Result<Program> {
     Parser::new(&lex(source)?).program()
 }
 
+pub(crate) fn parse_submission(
+    source: &str,
+    collections: &HashMap<String, CollectionFamily>,
+) -> Result<Program> {
+    let tokens = lex(source)?;
+    let mut parser = Parser::new(&tokens);
+    parser.generics.collections.clone_from(collections);
+    parser.program()
+}
+
 // Only the formatter requests these source-level facts. In particular an
 // empty loop body and the two separators in `for (;;)` are NOT trivia.
 #[derive(Default)]
@@ -607,6 +626,7 @@ pub(crate) struct FormatMarks {
     pub empty: HashSet<Pos>, // ignored separators between declarations/statements
     pub protected: HashSet<Pos>, // separators that can disambiguate a legacy if/while
     pub unary: HashSet<Pos>,
+    pub generic_angles: HashSet<Pos>,
     pub functions: HashSet<Pos>,
     pub structs: HashSet<Pos>,
     pub space_before: HashSet<Pos>, // base list, ternary colon or single-statement body
@@ -633,6 +653,8 @@ pub(crate) fn format_marks(tokens: &[Token]) -> Result<FormatMarks> {
 
 struct Parser<'a> {
     tokens: &'a [Token],
+    generics: generics::Generics<'a>,
+    closures: closures::Literals,
     marks: Option<Box<FormatMarks>>,
     last: &'a Token,
     depth: usize,
@@ -670,6 +692,8 @@ impl<'a> Parser<'a> {
     fn new(tokens: &'a [Token]) -> Self {
         Self {
             tokens,
+            generics: Default::default(),
+            closures: Default::default(),
             last: &tokens[0],
             depth: 0,
             stmt_depth: 0,
@@ -824,7 +848,7 @@ impl<'a> Parser<'a> {
             (Type::Array(Box::new(elem_ty), len), height + 1)
         } else {
             let name = self.name()?;
-            let ty = Self::primitive_type(&name).unwrap_or(Type::Named(name));
+            let ty = self.named_type(name, pos)?;
             (ty, 1)
         };
         while self.take("[") {
@@ -912,7 +936,13 @@ impl<'a> Parser<'a> {
                             .pos
                             .error("destructured parameters must be required"));
                     }
+                    let before = self.closures.len();
                     param.default = Some(Box::new(self.expr(0)?));
+                    if before != self.closures.len() {
+                        return Err(param
+                            .pos
+                            .error("closures are not supported in parameter defaults"));
+                    }
                     optional = true;
                 } else if optional {
                     return Err(param
@@ -956,7 +986,7 @@ impl<'a> Parser<'a> {
 
     fn program(&mut self) -> Result<Program> {
         let mut program = Program::default();
-        let mut imports = HashSet::new();
+        let mut imports: HashSet<_> = self.generics.collections.keys().cloned().collect();
         let mut locals = HashSet::new();
         while self.peek().kind != Kind::End {
             if self.skip_empty() {
@@ -964,7 +994,7 @@ impl<'a> Parser<'a> {
             }
             let pos = self.peek().pos;
             if self.take("import") {
-                let decl = self.import(pos)?;
+                let mut decl = self.import(pos)?;
                 for item in &decl.names {
                     if !imports.insert(item.name.clone()) {
                         return Err(item
@@ -976,6 +1006,11 @@ impl<'a> Parser<'a> {
                             .pos
                             .error(format!("'{}' is already defined", item.name)));
                     }
+                }
+                if decl.path == "std.collections" {
+                    // The template names are compile-time bindings. Keep the
+                    // import transaction even before its first specialization.
+                    self.register_collections(&mut decl, &mut program)?;
                 }
                 program.imports.push(decl);
                 continue;
@@ -1005,14 +1040,19 @@ impl<'a> Parser<'a> {
                 }
             }
             let is_class = self.starts_class();
+            let source = self.tokens;
+            let closures = self.closures.len();
             let (stmt, generated) = if is_class {
-                self.class(&mut program.parents, &mut program.components)?
+                self.class(&mut program.parents, &mut program.components, None)?
             } else if self.starts_interface() {
                 (self.interface(&mut program.interfaces)?, Vec::new())
             } else {
                 (self.statement()?, Vec::new())
             };
             if let Some(at) = self.loan_syntax.take() {
+                if self.closures.len() != closures {
+                    return Err(at.error("scoped borrows cannot share a function with closures"));
+                }
                 if is_class {
                     return Err(
                         at.error("scoped borrows are not yet supported in class declarations")
@@ -1036,9 +1076,27 @@ impl<'a> Parser<'a> {
                     return Err(stmt.kind.duplicate_name(name, stmt.pos));
                 }
             }
+            if is_class && self.generics.binding.is_some() {
+                if exported {
+                    return Err(pos.error("generic classes cannot be exported"));
+                }
+                self.register_template(source, &generated);
+                continue;
+            }
             program.body.push(stmt);
             // The constructor shares the class's export; methods are hidden.
             program.body.extend(generated);
+        }
+        if !self.generics.templates.is_empty() {
+            self.instantiate_classes(&mut program)?;
+        }
+        program
+            .imports
+            .append(&mut self.generics.collection_imports);
+        self.closures.lower(&mut program)?;
+        // Closure bodies enter the declaration tree only during lowering.
+        if !self.generics.templates.is_empty() || !self.generics.collections.is_empty() {
+            self.check_generic_scopes(&program)?;
         }
         program.recovery_syntax = self.recovery_syntax;
         Ok(program)
@@ -1048,6 +1106,7 @@ impl<'a> Parser<'a> {
         &mut self,
         parents: &mut HashMap<String, Parent>,
         components: &mut HashMap<String, Composition>,
+        specialization: Option<Type>,
     ) -> Result<(Stmt, Vec<Stmt>)> {
         let pos = self.bump().pos;
         let name_pos = self.peek().pos;
@@ -1055,12 +1114,18 @@ impl<'a> Parser<'a> {
         if Self::primitive_type(&name).is_some() {
             return Err(name_pos.error(format!("'{name}' is a built-in type")));
         }
+        let name = self.class_name(name, specialization)?;
         let mut composition = Composition::default();
         let params = if self.peek().kind == Kind::Symbol("(") {
             self.parameters(Some(&mut composition))?
         } else {
             Vec::new()
         };
+        if self.generics.binding.is_some()
+            && (!composition.items.is_empty() || self.peek().kind == Kind::Symbol(":"))
+        {
+            return Err(self.error("generic classes do not support inheritance or composition"));
+        }
         let mut parent = if self.take(":") {
             if let Some(marks) = &mut self.marks {
                 marks.space_before.insert(self.last.pos);
@@ -1108,7 +1173,16 @@ impl<'a> Parser<'a> {
         if !composition.items.is_empty() {
             components.insert(name.clone(), composition);
         }
+        Ok(Self::class_parts(name, pos, name_pos, params, methods))
+    }
 
+    fn class_parts(
+        name: String,
+        pos: Pos,
+        name_pos: Pos,
+        params: Vec<Param>,
+        methods: Vec<Stmt>,
+    ) -> (Stmt, Vec<Stmt>) {
         let fields = params
             .iter()
             .map(|param| FieldDecl {
@@ -1146,7 +1220,7 @@ impl<'a> Parser<'a> {
             kind: Statement::Function(name, params, result, body),
         });
         generated.extend(methods);
-        Ok((decl, generated))
+        (decl, generated)
     }
 
     fn interface(
@@ -1227,6 +1301,7 @@ impl<'a> Parser<'a> {
             pos,
             path: path.clone(),
             names,
+            collection: None,
         })
     }
 
@@ -1863,7 +1938,9 @@ impl<'a> Parser<'a> {
                 },
             ));
         }
-        Ok(Statement::Define(var, mutable, self.expr(0)?))
+        let value = self.expr(0)?;
+        self.check_generic_initializer(&var.ty, &value)?;
+        Ok(Statement::Define(var, mutable, value))
     }
 
     fn expression_statement(&mut self, context: ExprStmtContext) -> Result<Statement> {
@@ -2268,11 +2345,20 @@ impl<'a> Parser<'a> {
                 height = Self::nest_expr(pos, operand_height)?;
                 Expression::Unary("&", Box::new(operand))
             }
+            Kind::Word(_) if self.starts_declaration("fn") => self.closure(pos)?,
             Kind::Word(_) => {
-                let name = self.name()?;
+                let mut name = self.name()?;
+                if self.generics.collections.contains_key(&name) {
+                    name = self.collection_type(&name, pos)?;
+                    if self.peek().kind != Kind::Symbol("(") {
+                        return Err(self.error("expected '(' after collection type"));
+                    }
+                }
+                let explicit = self.constructor_type(&name, pos)?;
                 if self.take("(") {
                     let (args, args_height) = self.args(Some(&name))?;
                     height = Self::nest_expr(pos, args_height)?;
+                    let name = self.constructor_name(name, explicit, &args, pos)?;
                     Expression::Call(name, Box::new(args))
                 } else if matches!(
                     context,

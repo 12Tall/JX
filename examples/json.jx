@@ -1,0 +1,10 @@
+struct Stop { name: string, minutes: i32 }
+struct Route { id: i64, stops: Stop[] }
+
+const text = '{"stops":[{"name":"京都","minutes":15}],"id":9007199254740993}'
+const route: Route = JSON.parse(text)
+route.stops.push(Stop { name: "大阪", minutes: 30 })
+print(JSON.stringify(route))
+
+const info = JSON.parse('{"platform-name":"南口","delay":null}')
+print(info["platform-name"], info.delay == null, info.note == undefined)

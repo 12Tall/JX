@@ -544,6 +544,17 @@ impl Members<'_> {
                 self.expr(scope, no, depth + 1)?;
             }
             Call(name, args) => {
+                // Imported bases and components expose their members only at
+                // link time. Check the source name before resolving Box<i32>.
+                if let Some((template, _)) = name.split_once('<')
+                    && (self.component(scope, template).is_some()
+                        || self.field(scope, template)
+                        || self.method(scope, template)
+                        || template == "this"
+                        || (self.derived && self.super_receiver(scope, template)))
+                {
+                    return Err(pos.error(format!("member shadows generic class '{template}'")));
+                }
                 if name == "this" {
                     return Err(pos.error("'this' is not callable"));
                 }

@@ -309,6 +309,10 @@ impl Slot {
 
 pub(super) fn supported_builtin(b: Builtin) -> bool {
     use Builtin::*;
+    #[cfg(feature = "c-abi-probe")]
+    if matches!(b, ProbeMix | ProbeSum) {
+        return true;
+    }
     matches!(
         b,
         DeepEqual
@@ -343,6 +347,7 @@ pub(super) fn supported_builtin(b: Builtin) -> bool {
             | Round
             | Sqrt
             | IsAscii
+            | HashString
             | ToUpper
             | ToLower
             | CodeAt

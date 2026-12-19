@@ -35,7 +35,9 @@ impl DeepValue for Value {
                 let b = b.borrow();
                 let right = match &a.layout {
                     ObjectLayout::Struct(_) => index,
-                    ObjectLayout::Dynamic(fields) => b.fields().slot(&fields.names[index])?,
+                    ObjectLayout::Dynamic(fields) | ObjectLayout::Json(fields) => {
+                        b.fields().slot(&fields.names[index])?
+                    }
                 };
                 Some((a.values[index].clone(), b.values[right].clone()))
             }

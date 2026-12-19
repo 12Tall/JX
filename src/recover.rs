@@ -348,7 +348,9 @@ impl Pass {
     fn expr(&mut self, e: &mut Expr) -> Result<Option<Guard>> {
         match &mut e.kind {
             E::Name(name) if name == "#null" => {
-                return Err(e.pos.error("null requires an error comparison"));
+                // Direct comparisons against a fallible binding are handled
+                // below. Everywhere else null is a distinct dynamic value.
+                e.kind = E::Literal(Value::Null);
             }
             E::Name(name) => {
                 if let Role::Data(id, op) = self.role(name)
