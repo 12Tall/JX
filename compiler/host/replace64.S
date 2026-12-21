@@ -342,31 +342,31 @@ jxc_replace:
     lea rdx, [rbp+CHECK]
     mov r10d, 0x100                 // AT_SYMLINK_NOFOLLOW
     retry_nr 262                    // newfstatat
-    js .Lchecked                    // negative return also means ZF=0
+    js .Lreplace_checked                    // negative return also means ZF=0
     mov rsi, r8
     mov rdi, rdx
     mov ecx, 36                     // device, inode, links, mode, uid, gid
     repe cmpsb
-    jne .Lchecked
+    jne .Lreplace_checked
     mov rax, [r8+48]                // size
     cmp [rdx+48], rax
-    jne .Lchecked
+    jne .Lreplace_checked
     lea rsi, [r8+88]                // mtime and ctime including nanoseconds
     lea rdi, [rdx+88]
     mov ecx, 4
     repe cmpsq
-.Lchecked:
+.Lreplace_checked:
     ret
 .Ldecimal:
     mov ecx, 10
-.Ldigit:
+.Lreplace_digit:
     xor edx, edx
     div ecx
     add dl, 48
     dec rsi
     mov [rsi], dl
     test eax, eax
-    jnz .Ldigit
+    jnz .Lreplace_digit
     ret
 .Ldot:
     .asciz "."

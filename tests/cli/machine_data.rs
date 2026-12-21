@@ -22,6 +22,2433 @@ fn compare(p: &Project, expected: &[u8]) {
     assert!(result.stderr.is_empty());
 }
 
+fn check_inferred_elf(name: &str, source: &str, expected: &str) {
+    let p = Project::new(name);
+    let vm = success(p.run(source));
+    assert_eq!(vm, expected);
+    success(isolated(&p, &["build", "main.jx", "-o", "app"]));
+    fs::remove_file(p.0.join("main.jx")).unwrap();
+    assert_eq!(success(p.app()), vm);
+}
+
+#[test]
+fn inferred_returns_and_conditional_arguments_preserve_selected_types() {
+    check_inferred_elf(
+        "jx-choice-returns",
+        r#"fn choose(flag:bool) {
+    if flag {return "hi"}
+    return 4294967296
+}
+fn id(x)=>x
+fn show(flag:bool) {
+    const x=id(choose(flag))
+    const y=id(flag ? false : "ok")
+    print(x,y)
+}
+show(true)
+show(false)
+print(choose(false),choose(true))
+"#,
+        "hi false\n4294967296 ok\n4294967296 hi\n",
+    );
+}
+
+#[test]
+fn nested_conditional_properties_evaluate_only_the_selected_branch() {
+    check_inferred_elf(
+        "jx-choice-lazy",
+        r#"fn mark(x) {print("selected",x);return x}
+fn pick(outer:bool,inner:bool) {
+    const obj={value:outer ? (inner ? mark(7) : mark("ok")) : mark(false)}
+    print("value",obj.value)
+}
+pick(false,true)
+pick(true,false)
+pick(true,true)
+"#,
+        "selected false\nvalue false\nselected ok\nvalue ok\nselected 7\nvalue 7\n",
+    );
+}
+
+#[test]
+fn conditional_inference_handles_later_functions_defaults_and_empty_array_branches() {
+    check_inferred_elf(
+        "jx-choice-late",
+        r#"fn choose(flag:bool)=>flag ? later() : "early"
+fn defaults(flag:bool,value=flag ? 7 : "ok") {print("default",value)}
+fn optional(flag:bool)=>flag ? [] : "skip"
+fn later()=>42
+print(choose(true),choose(false))
+defaults(true)
+defaults(false)
+print(optional(true).length,optional(false))
+"#,
+        "42 early\ndefault 7\ndefault ok\n0 skip\n",
+    );
+}
+
+#[test]
+fn inferred_mixed_arrays_preserve_values_and_indexed_expressions() {
+    check_inferred_elf(
+        "jx-mixed-array-values",
+        r#"const values=[1,"x",false,1.25,4294967296,null]
+print(values,values.length)
+for i in 0..values.length {print(i,values[i])}
+print(values[0]+2,values[1].length,values[3]*2)
+print(["left",7][1],[true,2,"third"][2])
+"#,
+        "[1, x, false, 1.25, 4294967296, null] 6\n\
+         0 1\n1 x\n2 false\n3 1.25\n4 4294967296\n5 null\n3 1 2.5\n7 third\n",
+    );
+}
+
+#[test]
+fn inferred_mixed_arrays_evaluate_once_in_order_per_function_instance() {
+    check_inferred_elf(
+        "jx-mixed-array-calls",
+        r#"fn mark(x) {print("mark",x);return x}
+fn pair(x,y)=>[mark(x),mark(y)]
+const a=pair(40+2,"a"+"b")
+const b=pair(true,1.5)
+const c=pair(3,4)
+print(a,b,c)
+print(a[0]+1,a[1].length,b[0],b[1]+1,c[0]+c[1])
+"#,
+        "mark 42\nmark ab\nmark true\nmark 1.5\nmark 3\nmark 4\n\
+         [42, ab] [true, 1.5] [3, 4]\n43 2 true 2.5 7\n",
+    );
+}
+
+#[test]
+fn inferred_mixed_arrays_keep_nested_empty_arrays_and_shared_writes() {
+    check_inferred_elf(
+        "jx-mixed-array-alias",
+        r#"const row=[1,"two"]
+const rows=[[],row,["end",[]],true]
+const alias=rows[1]
+const old=alias[0]
+alias[0]=false
+row[1]=3
+print(rows,old,rows[0].length,rows[2][1].length)
+rows[1][0]="changed"
+print(row,alias)
+"#,
+        "[[], [false, 3], [end, []], true] 1 0 0\n[changed, 3] [changed, 3]\n",
+    );
+}
+
+#[test]
+fn spread_literals_check_lengths_and_typed_array_boundaries() {
+    check_inferred_elf(
+        "jx-spread-typed",
+        r#"fn extend(items:i32[]):i32[] => [0,...items,3]
+const items=[1,2]
+const fixed:[i32;3]=[0,...items]
+const result=extend([...items])
+result.push(4)
+print(fixed,result)
+try {const short:[i32;3]=[...items];print(short)} catch(e) {print("wrong length")}
+print(JSON.stringify({a:1,...{a:2,b:3},a:4}))
+"#,
+        "[0, 1, 2] [0, 1, 2, 3, 4]\nwrong length\n{\"a\":4,\"b\":3}\n",
+    );
+}
+
+#[test]
+fn spread_literals_arrays_keep_mixed_values_and_empty_inputs() {
+    check_inferred_elf(
+        "jx-spread-arrays",
+        r#"const a=[1,"two",null]
+const b=[false,1.25,4294967296,[4]]
+const values=[0,...a,...[],...b,3]
+print(values.length,JSON.stringify(values))
+print(JSON.stringify([...[]]))
+const [first,second,last]=[...[8,9],...[],10]
+print(first,second,last)
+"#,
+        "9 [0,1,\"two\",null,false,1.25,4294967296,[4],3]\n[]\n8 9 10\n",
+    );
+}
+
+#[test]
+fn spread_literals_objects_overwrite_in_place_in_first_key_order() {
+    check_inferred_elf(
+        "jx-spread-objects",
+        r#"const a={z:1,x:2,keep:true}
+const b={x:null,extra:4,z:false}
+print(JSON.stringify({...a,x:3,...{},...b}))
+print(JSON.stringify({...a,x:3}),JSON.stringify({...{}}))
+print(JSON.stringify(a),JSON.stringify(b))
+"#,
+        concat!(
+            "{\"z\":false,\"x\":null,\"keep\":true,\"extra\":4}\n",
+            "{\"z\":1,\"x\":3,\"keep\":true} {}\n",
+            "{\"z\":1,\"x\":2,\"keep\":true} {\"x\":null,\"extra\":4,\"z\":false}\n",
+        ),
+    );
+}
+
+#[test]
+fn spread_literals_copy_top_level_slots_and_share_children() {
+    check_inferred_elf(
+        "jx-spread-alias",
+        r#"const items=[1,{n:2}]
+const obj={tag:"old",child:[3]}
+const list=[...items]
+const record={...obj}
+list[0]=10
+list[1].n=20
+record.tag="new"
+record.child[0]=30
+print(JSON.stringify(items),JSON.stringify(list))
+print(JSON.stringify(obj),JSON.stringify(record))
+"#,
+        concat!(
+            "[1,{\"n\":20}] [10,{\"n\":20}]\n",
+            "{\"tag\":\"old\",\"child\":[30]} {\"tag\":\"new\",\"child\":[30]}\n",
+        ),
+    );
+}
+
+#[test]
+fn spread_literals_snapshot_each_operand_once_before_the_next_expression() {
+    check_inferred_elf(
+        "jx-spread-order",
+        r#"const items=[1,2]
+const obj={x:3}
+fn readItems() {print("array",items[0]);return items}
+fn readObj() {print("object",obj.x);return obj}
+fn changeItems() {print("change array");items[0]=9;return 0}
+fn changeObj() {print("change object");obj.x=8;obj.y=7;return 4}
+const list=[...readItems(),changeItems(),...readItems()]
+const record={...readObj(),mid:changeObj()}
+print(JSON.stringify(list),JSON.stringify(record),JSON.stringify(obj))
+"#,
+        concat!(
+            "array 1\nchange array\narray 9\nobject 3\nchange object\n",
+            "[1,2,0,9,2] {\"x\":3,\"mid\":4} {\"x\":8,\"y\":7}\n",
+        ),
+    );
+}
+
+#[test]
+fn spread_literals_accept_parsed_arrays_and_non_identifier_object_keys() {
+    check_inferred_elf(
+        "jx-spread-json",
+        r#"const data=JSON.parse('{"items":[1,null,"a"],"obj":{"a-b":2,"x":3,"":false}}')
+const merged={x:0,...data.obj,end:true}
+print(JSON.stringify([false,...data.items,5]))
+print(JSON.has(merged,"a-b"),JSON.stringify(merged))
+"#,
+        "[false,1,null,\"a\",5]\ntrue {\"x\":3,\"a-b\":2,\"\":false,\"end\":true}\n",
+    );
+}
+
+#[test]
+fn spread_literals_failed_operands_skip_later_expressions_and_writes() {
+    check_inferred_elf(
+        "jx-spread-failure",
+        r#"fn later() {print("unexpected");return 1}
+let xs=[9]
+let obj={keep:true}
+try {xs=[0,...JSON.parse("null"),later()]} catch(e) {print("array error")}
+try {obj={first:0,...JSON.parse("[]"),x:later()}} catch(e) {print("object error")}
+print(JSON.stringify(xs),JSON.stringify(obj))
+"#,
+        "array error\nobject error\n[9] {\"keep\":true}\n",
+    );
+}
+
+#[test]
+fn variadic_sum_accepts_zero_direct_and_spread_arguments() {
+    check_inferred_elf(
+        "jx-variadic-sum",
+        r#"fn sum(...values) {
+    let total=0
+    for value in values {total+=value}
+    return total
+}
+const xs=[4,5,6]
+print(sum(),sum(...[]),sum(7),sum(1,2,3),sum(...xs))
+print(sum(1,...xs,2,...JSON.parse("[3,4]"),5))
+"#,
+        "0 0 7 6 15\n30\n",
+    );
+}
+
+#[test]
+fn variadic_prefix_binds_before_collecting_mixed_tail_values() {
+    check_inferred_elf(
+        "jx-variadic-prefix",
+        r#"fn show(first,...tail) {print(first,tail.length,JSON.stringify(tail))}
+show("only")
+show("direct",null,false,1.25,4294967296,[1,2],{n:3})
+const row=JSON.parse('[42,"text",null]')
+show(...[],...row,5)
+"#,
+        concat!(
+            "only 0 []\n",
+            "direct 6 [null,false,1.25,4294967296,[1,2],{\"n\":3}]\n",
+            "42 3 [\"text\",null,5]\n",
+        ),
+    );
+}
+
+#[test]
+fn variadic_spread_fills_fixed_positional_parameters() {
+    check_inferred_elf(
+        "jx-variadic-fixed",
+        r#"fn pair(a,b) => [a,b]
+const xs=[7,8]
+const parsed=JSON.parse('[null,"ok"]')
+print(JSON.stringify(pair(...xs)))
+print(JSON.stringify(pair(...parsed)))
+print(JSON.stringify(pair(...[1],...[],2)))
+print(JSON.stringify(pair(3,...[4])))
+"#,
+        "[7,8]\n[null,\"ok\"]\n[1,2]\n[3,4]\n",
+    );
+}
+
+#[test]
+fn variadic_spreads_snapshot_each_argument_once_in_source_order() {
+    check_inferred_elf(
+        "jx-variadic-order",
+        r#"const xs=[1,2]
+fn read() {print("read",xs[0]);return xs}
+fn change() {print("change");xs[0]=9;return 0}
+fn show(first,...tail) {print("call",first,JSON.stringify(tail))}
+show(...read(),change(),...read(),3)
+"#,
+        "read 1\nchange\nread 9\ncall 1 [2,0,9,2,3]\n",
+    );
+}
+
+#[test]
+fn variadic_rest_copies_argument_slots_and_shares_nested_values() {
+    check_inferred_elf(
+        "jx-variadic-alias",
+        r#"fn edit(...args) {
+    args[0]=10
+    args[1].n=20
+    args[2][0]=30
+    return args
+}
+const xs=[1,{n:2},[3]]
+const result=edit(...xs)
+print(JSON.stringify(xs),JSON.stringify(result))
+"#,
+        "[1,{\"n\":20},[30]] [10,{\"n\":20},[30]]\n",
+    );
+}
+
+#[test]
+fn variadic_invalid_spread_skips_later_arguments_and_callee() {
+    check_inferred_elf(
+        "jx-variadic-failure",
+        r#"fn mark(x) {print("arg",x);return x}
+fn show(...args) {print("call",args.length)}
+try {show(mark(1),...JSON.parse("null"),mark(2))} catch(e) {print("caught")}
+show(mark(3))
+"#,
+        "arg 1\ncaught\narg 3\ncall 1\n",
+    );
+}
+
+#[test]
+fn nullish_nested_properties_handle_missing_and_explicit_null() {
+    check_inferred_elf(
+        "jx-nullish-json",
+        r#"fn name(obj) => obj?.user?.name ?? "guest"
+const row=JSON.parse('{"user":{"name":"Ada"}}')
+const empty=JSON.parse('{}')
+const blank=JSON.parse('{"user":null}')
+print(name(row),name(empty),name(blank),name(null))
+print(JSON.has(empty,"user"),JSON.has(blank,"user"))
+"#,
+        "Ada guest guest guest\nfalse true\n",
+    );
+}
+
+#[test]
+fn nullish_short_circuit_skips_the_whole_continuous_chain() {
+    check_inferred_elf(
+        "jx-nullish-chain",
+        r#"fn index() {print("index");return 0}
+fn read(row) => row?.items[index()].value
+print(null?.a.b,read(JSON.parse("null")))
+print(read(JSON.parse('{"items":[{"value":42}]}')))
+"#,
+        "null null\nindex\n42\n",
+    );
+}
+
+#[test]
+fn nullish_optional_index_skips_keys_but_preserves_bounds_errors() {
+    check_inferred_elf(
+        "jx-nullish-index",
+        r#"fn key(i) {print("key",i);return i}
+const absent=JSON.parse("null")
+const xs=JSON.parse('[7,null]')
+print(absent?.[key(0)] ?? "none")
+print(xs?.[key(0)],xs?.[key(1)] ?? 8)
+try {print(xs?.[key(2)] ?? 9)} catch(e) {print(e)}
+"#,
+        "none\nkey 0\nkey 1\n7 8\nkey 2\nindex out of bounds\n",
+    );
+}
+
+#[test]
+fn nullish_coalescing_keeps_false_zero_and_empty_text() {
+    check_inferred_elf(
+        "jx-nullish-values",
+        r#"const xs=JSON.parse('[false,0,"",null]')
+for value in xs {print(JSON.stringify(value ?? "fallback"))}
+print(false ?? true,0 ?? 7,("" ?? "default").length)
+"#,
+        "false\n0\n\"\"\n\"fallback\"\nfalse 0 0\n",
+    );
+}
+
+#[test]
+fn nullish_operands_run_once_in_order_until_a_value_is_found() {
+    check_inferred_elf(
+        "jx-nullish-order",
+        r#"fn read(id,x) {print("read",id);return x}
+fn fail() {print("unexpected");return 99}
+const row=JSON.parse('{"n":0}')
+print(read(1,row)?.n ?? fail())
+print(read(2,null) ?? read(3,row)?.missing ?? read(4,"ok") ?? fail())
+"#,
+        "read 1\n0\nread 2\nread 3\nread 4\nok\n",
+    );
+}
+
+#[test]
+fn nullish_coalescing_binds_more_tightly_than_the_conditional() {
+    check_inferred_elf(
+        "jx-nullish-precedence",
+        r#"fn label(flag) => flag ?? true ? "on" : "off"
+print(label(false),label(null),label(true))
+print(true ? null : 2 ?? 3)
+print(false ? 1 : null ?? 2+3)
+"#,
+        "off on on\nnull\n5\n",
+    );
+}
+
+#[test]
+fn logic_short_circuits_in_source_order_and_evaluates_each_operand_once() {
+    check_inferred_elf(
+        "jx-logic-order",
+        r#"fn mark(n,b) {print("mark",n);return b}
+print(mark(1,false) && mark(2,true))
+print(mark(3,true) || mark(4,false))
+print(mark(5,true) && mark(6,false) || mark(7,true))
+print(mark(8,false) || mark(9,false) && mark(10,true))
+"#,
+        "mark 1\nfalse\nmark 3\ntrue\nmark 5\nmark 6\nmark 7\ntrue\nmark 8\nmark 9\nfalse\n",
+    );
+}
+
+#[test]
+fn logic_requires_booleans_only_for_operands_that_run() {
+    check_inferred_elf(
+        "jx-logic-bool",
+        r#"const xs=JSON.parse('[0,"",null,true,false]')
+fn rhs() {print("unexpected");return true}
+print(xs[4] && xs[0],xs[3] || xs[1])
+try {print(xs[0] && rhs())} catch(e) {print("left and")}
+try {print(xs[1] || rhs())} catch(e) {print("left or")}
+try {print(xs[3] && xs[2])} catch(e) {print("right and")}
+try {print(xs[4] || xs[0])} catch(e) {print("right or")}
+"#,
+        "false true\nleft and\nleft or\nright and\nright or\n",
+    );
+}
+
+#[test]
+fn logic_precedence_orders_comparisons_and_or_coalescing_and_conditionals() {
+    check_inferred_elf(
+        "jx-logic-precedence",
+        r#"print(true || false && false,(true || false) && false)
+print(1 < 2 && 2 == 2,(1 | 2) == 3 && true)
+print(false ?? true || true,null ?? false || true)
+print(true || false ? "yes" : "no",false && true ? 1 : 2)
+"#,
+        "true false\ntrue true\nfalse true\nyes 2\n",
+    );
+}
+
+#[test]
+fn logic_coalescing_assignment_preserves_non_null_bindings() {
+    check_inferred_elf(
+        "jx-logic-binding",
+        r#"fn make() {print("make");return 42}
+fn fill(x) {
+    let local=x
+    local ??= make()
+    local ??= make()
+    print(JSON.stringify(local))
+}
+let value=null
+value ??= false
+value ??= make()
+print(value)
+fill(null)
+fill(0)
+fill("")
+fill(false)
+"#,
+        "false\nmake\n42\n0\n\"\"\nfalse\n",
+    );
+}
+
+#[test]
+fn logic_coalescing_field_assignment_keeps_the_original_receiver() {
+    check_inferred_elf(
+        "jx-logic-field",
+        r#"const holder={row:{flag:false,score:null}}
+const alias=holder.row
+fn target() {print("target");return holder.row}
+fn change() {print("change");holder.row={score:9};return 7}
+target().flag ??= change()
+target().score ??= change()
+print(alias.flag,alias.score,holder.row.score)
+print(JSON.has(alias,"newKey"))
+alias.newKey ??= 0
+alias.newKey ??= change()
+print(JSON.has(alias,"newKey"),alias.newKey)
+"#,
+        "target\ntarget\nchange\nfalse 7 9\nfalse\ntrue 0\n",
+    );
+}
+
+#[test]
+fn logic_coalescing_index_assignment_checks_bounds_before_rhs_and_preserves_failures() {
+    check_inferred_elf(
+        "jx-logic-index",
+        r#"const xs=JSON.parse('[null,0,null]')
+const alias=xs
+fn target() {print("target");return xs}
+fn key(i) {print("key",i);return i}
+fn fill() {print("fill");alias[0]=99;return 5}
+fn fail() {print("fail");throw "stop"}
+target()[key(0)] ??= fill()
+target()[key(1)] ??= fill()
+try {target()[key(3)] ??= fill()} catch(e) {print(e)}
+try {target()[key(2)] ??= fail()} catch(e) {print(e)}
+print(JSON.stringify(xs))
+"#,
+        concat!(
+            "target\nkey 0\nfill\ntarget\nkey 1\ntarget\nkey 3\nindex out of bounds\n",
+            "target\nkey 2\nfail\nstop\n[5,0,null]\n",
+        ),
+    );
+}
+
+#[test]
+fn boolean_assignments_short_circuit_global_and_local_bindings() {
+    check_inferred_elf(
+        "jx-boolassign-binding",
+        r#"fn mark(id,v) {print("mark",id);return v}
+fn update(flag:bool) {
+    let local:bool=flag
+    local &&= mark(1,false)
+    local &&= mark(2,true)
+    local ||= mark(3,true)
+    local ||= mark(4,false)
+    print(local)
+}
+let value=false
+value &&= mark(5,true)
+value ||= mark(6,true) && false
+print(value)
+update(true)
+update(false)
+"#,
+        "mark 6\nfalse\nmark 1\nmark 3\ntrue\nmark 3\ntrue\n",
+    );
+}
+
+#[test]
+fn boolean_field_assignments_capture_the_receiver_before_rhs_rebinding() {
+    check_inferred_elf(
+        "jx-boolassign-field",
+        r#"const holder={row:{flag:true}}
+const original=holder.row
+fn target() {print("target");return holder.row}
+fn replace() {print("replace");holder.row={flag:true};return false}
+target().flag ||= replace()
+target().flag &&= replace()
+print(original.flag,holder.row.flag)
+original.flag ||= true
+print(original.flag)
+"#,
+        "target\ntarget\nreplace\nfalse true\ntrue\n",
+    );
+}
+
+#[test]
+fn boolean_index_assignments_capture_array_and_index_once_in_order() {
+    check_inferred_elf(
+        "jx-boolassign-index",
+        r#"const holder={items:[false,true]}
+const alias=holder.items
+let position=0
+fn target() {print("target");return holder.items}
+fn key() {print("key",position);return position}
+fn change() {print("change");position=1;holder.items=[false,false];return true}
+target()[key()] &&= change()
+target()[key()] ||= change()
+print(JSON.stringify(alias),JSON.stringify(holder.items))
+alias[key()] &&= false
+print(JSON.stringify(alias))
+"#,
+        concat!(
+            "target\nkey 0\ntarget\nkey 0\nchange\n",
+            "[true,true] [false,false]\nkey 1\n[true,false]\n",
+        ),
+    );
+}
+
+#[test]
+fn boolean_assignments_reject_non_boolean_targets_before_running_rhs() {
+    check_inferred_elf(
+        "jx-boolassign-left",
+        r#"const row=JSON.parse('{"count":0,"items":[""]}')
+fn rhs() {print("unexpected");return true}
+try {row.count &&= rhs()} catch(e) {print("number")}
+try {row.items[0] ||= rhs()} catch(e) {print("text")}
+try {row.missing ||= rhs()} catch(e) {print("missing")}
+print(row.count,JSON.stringify(row.items),JSON.has(row,"missing"))
+"#,
+        "number\ntext\nmissing\n0 [\"\"] false\n",
+    );
+}
+
+#[test]
+fn boolean_assignments_validate_only_selected_rhs_before_writing() {
+    check_inferred_elf(
+        "jx-boolassign-right",
+        r#"const xs=JSON.parse('[true,false,0,null]')
+let flag=xs[0]
+flag ||= xs[2]
+xs[1] &&= xs[3]
+try {flag &&= xs[2]} catch(e) {print("bad and")}
+try {xs[1] ||= xs[3]} catch(e) {print("bad or")}
+print(flag,JSON.stringify(xs))
+"#,
+        "bad and\nbad or\ntrue [true,false,0,null]\n",
+    );
+}
+
+#[test]
+fn boolean_assignments_check_bounds_and_preserve_rhs_effects_on_error() {
+    check_inferred_elf(
+        "jx-boolassign-failure",
+        r#"const row={ready:true,items:[false],calls:0}
+fn fail() {row.calls++;throw "stop"}
+try {row.items[1] ||= fail()} catch(e) {print(e,row.calls)}
+try {row.ready &&= fail()} catch(e) {print(e,row.ready,row.calls)}
+try {row.items[0] ||= fail()} catch(e) {print(e,row.items[0],row.calls)}
+"#,
+        "index out of bounds 0\nstop true 1\nstop false 2\n",
+    );
+}
+
+#[test]
+fn nullable_i32_narrows_in_then_and_can_return_null() {
+    check_inferred_elf(
+        "jx-nullable-then",
+        r#"fn next(x:?i32):?i32 {
+    if x != null {return x+1}
+    return null
+}
+print(next(null),next(0),next(41))
+"#,
+        "null 1 42\n",
+    );
+}
+
+#[test]
+fn nullable_wide_scalars_narrow_after_early_return() {
+    check_inferred_elf(
+        "jx-nullable-return",
+        r#"fn increment(n:?i64):i64 {
+    if n == null {return 0}
+    return n+1
+}
+fn scale(x:?f64):f64 {
+    if x == null {return 0.5}
+    return x*2.0
+}
+print(increment(null),increment(4294967296),scale(null),scale(1.25))
+"#,
+        "0 4294967297 0.5 2.5\n",
+    );
+}
+
+#[test]
+fn nullable_short_circuit_guards_narrow_only_the_selected_operand() {
+    check_inferred_elf(
+        "jx-nullable-guards",
+        r#"fn nonempty(text:?string):bool => text != null && text.length > 0
+fn disabled(flag:?bool):bool => flag == null || !flag
+print(nonempty(null),nonempty(""),nonempty("ok"))
+print(disabled(null),disabled(false),disabled(true))
+"#,
+        "false false true\ntrue true false\n",
+    );
+}
+
+#[test]
+fn nullable_local_coalesces_without_mutation_then_narrows_after_fill() {
+    check_inferred_elf(
+        "jx-nullable-fill",
+        r#"fn fill(value:?i32) {
+    let local:?i32=value
+    print(local ?? 7,local == null)
+    local ??= 10
+    print(local+1)
+}
+fill(null)
+fill(0)
+"#,
+        "7 true\n11\n0 false\n1\n",
+    );
+}
+
+#[test]
+fn nullable_check_rejects_unguarded_reassigned_and_shadowed_values() {
+    let p = Project::new("jx-check-nullable");
+    p.write("main.jx", "fn add(x:?i32) {if x != null {print(x+1)}}");
+    success(p.jx(&["check", "main.jx"]));
+    for source in [
+        "fn add(x:?i32) {print(x+1)}",
+        "fn add(x:?i32) {print((x ?? null)+1)}",
+        "fn add(x:?i32) {if x!=null && x>0 {print(x)};print(x+1)}",
+        "fn add(x:?i32):i32 => x",
+        "fn add(x:?string) {print(x.length)}",
+        "fn add(x:?bool) {if x {print(x)}}",
+        "fn add(x:?i32) {let a=x;print(a+1)}",
+        "fn add(x:?i32) {if x!=null {if x>0 {x=null};print(x+1)}}",
+        "fn next():?i32=>null;print(next()+1)",
+        "fn add(x:?i32) {if x != null {x=null;print(x+1)}}",
+        "fn add(x:?i32) {if x != null {let x:?i32=null;print(x+1)}}",
+    ] {
+        p.write("main.jx", source);
+        let out = p.jx(&["check", "main.jx"]);
+        assert_eq!(out.status.code(), Some(1), "{source}: {out:?}");
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("null check"),
+            "{source}: {out:?}"
+        );
+    }
+}
+
+fn nullable_imports(name: &str) -> Project {
+    let p = Project::new(name);
+    p.write(
+        "values.jx",
+        r#"export fn lookup(found:bool):?i32 {
+    if found {return 41}
+    return null
+}
+export const base:?i32=lookup(true)
+export fn add(value:i32,extra:?i32):i32 => value+(extra ?? 1)
+"#,
+    );
+    p
+}
+
+#[test]
+fn nullable_imports_narrow_in_unannotated_callers() {
+    let p = nullable_imports("jx-nullable-imports");
+    p.write(
+        "main.jx",
+        r#"import {lookup as read,base as start,add} from "./values"
+fn show(found) {
+    const value=read(found)
+    let other=read(false)
+    print(other ?? 7)
+    if value==null {return}
+    print(add(extra:other,value:value))
+}
+show(false)
+show(true)
+if start!=null {print(start+2)}
+"#,
+    );
+    success(p.jx(&["check", "main.jx"]));
+    let vm = success(p.jx(&["run", "main.jx"]));
+    assert_eq!(vm, "7\n7\n42\n43\n");
+    success(compile(&p));
+    assert_eq!(success(p.app()), vm);
+}
+
+#[test]
+fn nullable_imports_reject_unguarded_reads_and_calls() {
+    let p = nullable_imports("jx-nullable-import-check");
+    for body in [
+        "print(read(true)+1)",
+        "let value=read(false);print(value+1)",
+        "print(start+1)",
+        "print(add(read(true),1))",
+        "print(add(extra:1,value:read(true)))",
+    ] {
+        p.write(
+            "main.jx",
+            &format!("import {{lookup as read,base as start,add}} from './values'\n{body}"),
+        );
+        failure(p.jx(&["check", "main.jx"]), "null check");
+    }
+}
+
+fn nullable_relays(name: &str) -> Project {
+    let p = nullable_imports(name);
+    p.write(
+        "relay.jx",
+        r#"import {lookup as fetch} from "./values"
+export fn forward(found:bool) => pick(found)
+export fn filled(found:bool) => forward(found) ?? 7
+fn pick(found:bool) {
+    if found {return 41}
+    const candidate=fetch(found)
+    return candidate
+}
+"#,
+    );
+    p
+}
+
+#[test]
+fn nullable_inferred_returns_narrow_across_forward_calls_and_imports() {
+    let p = nullable_relays("jx-nullable-relays");
+    p.write(
+        "main.jx",
+        r#"import {forward as read,filled} from "./relay"
+fn adjusted(ok:bool) {
+    const sample=read(ok)
+    if sample==null {return 0}
+    return sample+1
+}
+print(adjusted(false),adjusted(true),filled(false)+1,filled(true)+1)
+"#,
+    );
+    success(p.jx(&["check", "main.jx"]));
+    let vm = success(p.jx(&["run", "main.jx"]));
+    assert_eq!(vm, "0 42 8 42\n");
+    success(compile(&p));
+    assert_eq!(success(p.app()), vm);
+}
+
+#[test]
+fn nullable_inferred_returns_reject_unguarded_imported_results() {
+    let p = nullable_relays("jx-nullable-relay-check");
+    for body in [
+        "print(read(false)+1)",
+        "const sample=read(true);print(sample+1)",
+        "fn required(ok:bool):i32 => read(ok)",
+    ] {
+        p.write(
+            "main.jx",
+            &format!("import {{forward as read}} from './relay'\n{body}"),
+        );
+        failure(p.jx(&["check", "main.jx"]), "null check");
+    }
+}
+
+fn check_nullable_results(p: &Project, source: &str, guarded: &str, expected: &str, bad: &[&str]) {
+    p.write("main.jx", &format!("{source}{guarded}"));
+    success(p.jx(&["check", "main.jx"]));
+    let vm = success(p.jx(&["run", "main.jx"]));
+    assert_eq!(vm, expected);
+    success(compile(p));
+    assert_eq!(success(p.app()), vm);
+    for expr in bad {
+        p.write("main.jx", &format!("{source}print({expr}+1)"));
+        let out = p.jx(&["check", "main.jx"]);
+        assert!(!out.status.success(), "accepted unguarded {expr}");
+        failure(out, "null check");
+    }
+}
+
+#[test]
+fn nullable_callback_results_follow_aliases_factories_and_imports() {
+    let p = Project::new("jx-nullable-callbacks");
+    p.write(
+        "relay.jx",
+        r#"interface Read {call(n:i32):?i32}
+const read=fn Read(n)=>n>0?n:null
+export fn forward(n:i32)=>read(n)
+"#,
+    );
+    let source = r#"import {forward} from "./relay"
+interface Read {call(n:i32):?i32}
+const read=fn Read(n)=>n>0?n:null
+const alias=read
+fn make():Read {return fn Read(n)=>n>0?n:null}
+const made=make()
+fn apply(f:Read,n:i32)=>f(n)
+"#;
+    check_nullable_results(
+        &p,
+        source,
+        "const value=apply(alias,41)
+if value!=null {print(value+1)}
+print(read(0) ?? 7,alias.call(1) ?? 8,made(0) ?? 9,forward(2) ?? 0)",
+        "42\n7 1 9 2\n",
+        &[
+            "read(1)",
+            "read.call(0)",
+            "alias(1)",
+            "made(0)",
+            "apply(alias,1)",
+            "forward(0)",
+        ],
+    );
+}
+
+#[test]
+fn nullable_array_elements_follow_aliases_returns_and_imports() {
+    let p = nullable_imports("jx-nullable-elements");
+    p.write(
+        "relay.jx",
+        r#"import {lookup} from "./values"
+export fn samples(ok:bool)=>[lookup(ok),1]
+export fn first(ok:bool)=>samples(ok)[0]
+"#,
+    );
+    let source = r#"import {lookup} from "./values"
+import {samples,first} from "./relay"
+const xs=[lookup(true),1]
+const alias=xs
+fn local(n:?i32)=>[n,1]
+"#;
+    check_nullable_results(
+        &p,
+        source,
+        "const value=alias[0]
+if value!=null {print(value+1)}
+print(local(0)[0] ?? 7,samples(false)[0] ?? 8,first(true) ?? 9)",
+        "42\n0 8 41\n",
+        &[
+            "[lookup(false),1][0]",
+            "xs[0]",
+            "alias[0]",
+            "local(null)[0]",
+            "samples(true)[0]",
+            "first(false)",
+        ],
+    );
+}
+
+#[test]
+fn nullable_array_writes_follow_aliases_until_rebinding() {
+    let p = nullable_imports("jx-nullable-writes");
+    p.write(
+        "relay.jx",
+        r#"import {toU16BE} from "std.bytes"
+export fn append(n:?i32) {
+    const xs=toU16BE(2)
+    const alias=xs
+    alias.push(n ?? 8)
+    return xs
+}
+export fn write(xs,n:?i32) {
+    const alias=xs
+    alias.push(n)
+    return xs
+}
+"#,
+    );
+    let source = r#"import {lookup} from "./values"
+import {append,write} from "./relay"
+const seed=1
+const xs=[seed,"x"]
+const independent=[seed,"y"]
+const alias=xs
+alias[0]=lookup(true)
+let current=[2,"x"]
+const old=current
+current=[3,"x"]
+current[0]=lookup(false)
+const saved=append(0)
+"#;
+    check_nullable_results(
+        &p,
+        source,
+        "const value=xs[0]
+if value!=null {print(value+1)}
+print(old[0]+1,current.length,current[0] ?? 7,write(saved,0).pop() ?? 8,independent[0]+1)",
+        "42\n3 2 7 0 2\n",
+        &[
+            "xs[0]",
+            "alias[0]",
+            "current[0]",
+            "write(saved,1)[2]",
+            "write(saved,1).pop()",
+        ],
+    );
+    p.write(
+        "main.jx",
+        r#"import {toU16BE} from "std.bytes"
+fn bad(n:?i32) {const a=toU16BE(2);const alias=a;alias.push(n)}"#,
+    );
+    failure(p.jx(&["check", "main.jx"]), "null check");
+    for write in ["a[0]=n", "a.push(n)"] {
+        p.write(
+            "main.jx",
+            &format!("fn store(n:?i32) {{const a:i32[]=[1];{write}}}"),
+        );
+        failure(p.jx(&["check", "main.jx"]), "null check");
+    }
+}
+
+#[test]
+fn nullable_nested_array_reads_follow_inner_aliases_and_imports() {
+    let p = nullable_imports("jx-nullable-nested");
+    p.write(
+        "relay.jx",
+        r#"import {lookup} from "./values"
+export fn rows(ok:bool)=>[[lookup(ok)]]
+export fn first(ok:bool)=>rows(ok)[0][0]
+"#,
+    );
+    let source = r#"import {lookup} from "./values"
+import {rows,first} from "./relay"
+const grid=[[1,"x"]]
+const row=grid[0]
+row[0]=lookup(false)
+const saved=rows(true)[0]
+"#;
+    check_nullable_results(
+        &p,
+        source,
+        "const value=saved[0]
+if value!=null {print(value+1)}
+print(grid.length,grid[0].length,grid[0][0] ?? 7,first(false) ?? 8)",
+        "42\n1 2 7 8\n",
+        &[
+            "grid[0][0]",
+            "row[0]",
+            "saved[0]",
+            "rows(false)[0][0]",
+            "first(true)",
+        ],
+    );
+}
+
+#[test]
+fn nullable_array_call_writes_follow_named_arguments_and_rebinding() {
+    let p = Project::new("jx-nullable-array-call");
+    let source = r#"fn store(dst,other,n:?i32):i32 {
+    const slot=dst
+    slot[0]=n
+    return other.length
+}
+fn detach(dst,n:?i32) {
+    dst=[3,"local"]
+    dst[0]=n
+}
+const xs=[1,"x"]
+const alias=xs
+const other=[2,"y"]
+const before=xs[0]
+detach(other,41)
+const count=store(n:41,other:other,dst:alias)
+"#;
+    check_nullable_results(
+        &p,
+        source,
+        "const value=xs[0]
+if value!=null {print(value+1)}
+print(alias[0] ?? 0,other[0]+1,before+1,count+1)",
+        "42\n41 3 2 3\n",
+        &["xs[0]", "alias[0]"],
+    );
+}
+
+#[test]
+fn nullable_array_call_writes_preserve_typed_element_checks() {
+    let p = Project::new("jx-nullable-typed-call");
+    let source = "fn save(a,n:?i32){a.push(n)}
+fn src():?i32=>null
+const a:i32[]=[0]
+const alias=a
+save(alias,1)
+";
+    for bad in ["a.push(src())", "alias[0]=src()", "print(a.pop()+1)"] {
+        p.write("main.jx", &format!("{source}{bad}"));
+        failure(p.jx(&["check", "main.jx"]), "null check");
+    }
+    p.write("main.jx", &format!("{source}a.push(src() ?? 0)"));
+    success(p.jx(&["check", "main.jx"]));
+}
+
+#[test]
+fn nullable_array_call_writes_follow_deferred_storage_on_scope_exit() {
+    let p = Project::new("jx-nullable-call-cleanup");
+    let source = r#"fn store(a,n:?i32) {a[0]=n}
+fn snapshot() {
+    const xs=[3,"x"]
+    defer store(xs,null)
+    return xs[0]
+}
+fn shared() {
+    const xs=[3,"x"]
+    defer store(xs,null)
+    return xs
+}
+fn schedule(a) {defer store(a,null)}
+const row=[1,"x"]
+let dest=row
+{
+    defer store(dest,null)
+    print(row[0]+1)
+    dest=[2,"y"]
+}
+const other=[1,"z"]
+schedule(other)
+"#;
+    check_nullable_results(
+        &p,
+        source,
+        "print(snapshot()+1,dest[0]+1,row[0] ?? 7,shared()[0] ?? 8,other[0] ?? 9)",
+        "2\n4 3 7 8 9\n",
+        &["row[0]", "shared()[0]", "other[0]"],
+    );
+}
+
+#[test]
+fn nullable_array_call_writes_reach_nested_aliases_across_imports() {
+    let p = nullable_imports("jx-nullable-array-call-import");
+    p.write(
+        "store.jx",
+        r#"import {lookup} from "./values"
+export fn store(row,ok:bool) {row[0]=lookup(ok)}
+"#,
+    );
+    p.write(
+        "relay.jx",
+        r#"import {store as write} from "./store"
+export fn relay(grid,ok:bool) {forward(grid[0],ok)}
+fn forward(row,ok:bool) {write(row,ok)}
+"#,
+    );
+    let source = r#"import {relay as update} from "./relay"
+const grid=[[1,"x"]]
+const row=grid[0]
+update(grid,false)
+"#;
+    check_nullable_results(
+        &p,
+        source,
+        "print(grid.length,grid[0].length,row[0] ?? 7,grid[0][0] ?? 8)",
+        "1 2 7 8\n",
+        &["grid[0][0]", "row[0]"],
+    );
+}
+
+#[test]
+fn nullable_dynamic_writes_use_the_actual_argument_at_each_call() {
+    let p = nullable_imports("jx-nullable-dynamic-write");
+    let source = r#"import {lookup} from "./values"
+fn copy(dst,x) {dst[0]=x}
+const risky=[0,"x"]
+const alias=risky
+const safe=[1,"y"]
+const value=lookup(true)
+copy(alias,value)
+copy(safe,41)
+"#;
+    check_nullable_results(
+        &p,
+        source,
+        r#"print(safe[0]+1,risky[0] ?? 7)
+if value!=null {
+    const row=[1,"x"]
+    copy(row,value)
+    print(row[0]+1)
+}"#,
+        "42 41\n42\n",
+        &["alias[0]", "risky[0]"],
+    );
+}
+
+#[test]
+fn nullable_dynamic_writes_follow_named_arguments_across_untyped_modules() {
+    let p = nullable_imports("jx-nullable-dynamic-import");
+    p.write("store.jx", "export fn copy(dst,x) {dst[0]=x}");
+    p.write(
+        "relay.jx",
+        r#"import {copy as write} from "./store"
+export fn relay(value,grid) {write(x:value,dst:grid[0])}
+"#,
+    );
+    let source = r#"import {lookup} from "./values"
+import {relay as update} from "./relay"
+const grid=[[1,"x"]]
+const row=grid[0]
+const safe=[[2,"y"]]
+update(grid:grid,value:lookup(false))
+update(41,safe)
+"#;
+    check_nullable_results(
+        &p,
+        source,
+        "print(grid[0].length,row[0] ?? 7,grid[0][0] ?? 8,safe[0][0]+1)",
+        "2 7 8 42\n",
+        &["row[0]", "grid[0][0]"],
+    );
+}
+
+#[test]
+fn nullable_dynamic_writes_respect_callee_guards_and_track_push() {
+    let p = nullable_imports("jx-nullable-dynamic-guards");
+    let source = r#"import {lookup} from "./values"
+fn guarded(a,x) {if x!=null {a[0]=x}}
+fn fill(a,x) {a[0]=x ?? 7}
+fn append(a,x) {a.push(x)}
+const first=[1,"x"]
+const second=[2,"y"]
+const xs:i32[]=[0]
+guarded(first,lookup(false))
+fill(second,lookup(false))
+append(xs,lookup(true))
+"#;
+    check_nullable_results(
+        &p,
+        source,
+        "print(first[0]+1,second[0]+1,xs.pop() ?? 0)",
+        "2 8 41\n",
+        &["xs.pop()", "xs[0]"],
+    );
+}
+
+#[test]
+fn nullable_rest_writes_only_reach_selected_shared_rows() {
+    let p = nullable_imports("jx-nullable-rest-row");
+    p.write(
+        "store.jx",
+        r#"export fn put(x,...rows) {const alias=rows;const second=alias[1];second[0]=x}
+export fn safe(x,...rows) {rows[0][0]=x ?? 41}
+export fn replace(x,...rows) {rows[0]=x}
+"#,
+    );
+    let source = r#"import {lookup} from "./values"
+import {put as write,safe,replace} from "./store"
+const a=[1,"a"]
+const b=[2,"b"]
+const c=[3,"c"]
+write(lookup(false),a,b,c)
+safe(null,a)
+replace(lookup(false),c)
+write(40,a,c,b)
+"#;
+    check_nullable_results(
+        &p,
+        source,
+        "print(a[0]+1,b[0] ?? 7,c[0]+1)",
+        "42 7 41\n",
+        &["b[0]"],
+    );
+}
+
+#[test]
+fn nullable_rest_writes_follow_spreads_deferred_aliases_and_dynamic_indexes() {
+    let p = nullable_imports("jx-nullable-rest-spread");
+    let source = r#"import {lookup} from "./values"
+fn store(row,x) {row[0]=x}
+fn put(x,...rows) {store(rows[0],x)}
+fn choose(i:i32,x,...rows) {rows[i][0]=x}
+const a=[1,"a"]
+const b=[2,"b"]
+const c=[3,"c"]
+const grid=[[4,"d"]]
+const inner=grid[0]
+const old=[5,"e"]
+let dst=old
+{
+    defer put(...[null,dst,c])
+    print(old[0]+1)
+    dst=[6,"f"]
+}
+put(lookup(false),...grid)
+choose(1,null,a,b)
+"#;
+    check_nullable_results(
+        &p,
+        source,
+        "print(a[0] ?? 7,b[0] ?? 8,c[0]+1,inner[0] ?? 9,old[0] ?? 10,dst[0]+1)",
+        "6\n1 8 4 9 10 7\n",
+        &["a[0]", "b[0]", "grid[0][0]", "inner[0]", "old[0]"],
+    );
+}
+
+#[test]
+fn nullable_rest_writes_distinguish_slot_replacement_and_saved_children() {
+    let p = nullable_imports("jx-nullable-rest-replace");
+    let source = r#"import {lookup} from "./values"
+fn detached(...rows) {rows[0]=[0,"new"];rows[0][0]=lookup(false)}
+fn update(...rows) {const old=rows[0];rows[0]=[1,"new"];old[0]=lookup(false)}
+fn write(...rows) {rows[0][0]=lookup(false)}
+fn move(...rows) {rows[0]=rows[1];rows[0][0]=lookup(false)}
+fn keep(...rows) {rows[0]=rows[0];rows[0][0]=lookup(false)}
+fn other(dst,...rows) {rows[0]=dst;rows[1][0]=lookup(false)}
+const a=[1,"a"]
+const b=[2,"b"]
+const c=[3,"c"]
+const d=[4,"d"]
+const e=[5,"e"]
+const f=[6,"f"]
+detached(a)
+update(b)
+write(c)
+move(a,d)
+keep(e)
+other(a,b,f)
+"#;
+    check_nullable_results(
+        &p,
+        source,
+        "print(a[0]+1,b[0] ?? 7,c[0] ?? 8,d[0] ?? 9,e[0] ?? 10,f[0] ?? 11)",
+        "2 7 8 9 10 11\n",
+        &["b[0]", "c[0]", "d[0]", "e[0]", "f[0]"],
+    );
+}
+
+#[test]
+fn nullable_rest_writes_forward_replaced_and_original_arguments() {
+    let p = nullable_imports("jx-nullable-rest-relay");
+    let source = r#"fn put(x,...rows) {rows[1][0]=x}
+fn relay(x,...rows) {put(x,...rows)}
+fn redirect(x,dst,...rows) {rows[1]=dst;put(x,...rows)}
+fn first(row,x) {row[0]=x}
+fn forward(...rows) {first(...rows,null)}
+const a=[1,"a"]
+const b=[2,"b"]
+const c=[3,"c"]
+const d=[4,"d"]
+const e=[5,"e"]
+relay(null,a,b)
+redirect(null,d,a,c)
+forward(e)
+"#;
+    check_nullable_results(
+        &p,
+        source,
+        "print(a[0]+1,b[0] ?? 7,c[0]+1,d[0] ?? 8,e[0] ?? 9)",
+        "2 7 4 8 9\n",
+        &["b[0]", "d[0]", "e[0]"],
+    );
+}
+
+#[test]
+fn nullable_rest_sources_select_scalars_across_imports_and_guards() {
+    let p = nullable_imports("jx-nullable-tail-scalars");
+    p.write(
+        "copy.jx",
+        r#"export fn copy(dst,...values) {const alias=values;dst[0]=alias[1]}
+export fn safe(dst,...values) {dst[0]=values[0] ?? 41}
+export fn guarded(dst,...values) {const x=values[0];if x==null {return};dst[0]=x}
+"#,
+    );
+    let source = r#"import {copy as write,safe,guarded} from "./copy"
+import {lookup} from "./values"
+const a=[1,"a"]
+const b=[2,"b"]
+const c=[3,"c"]
+const d=[4,"d"]
+const e=[5,"e"]
+write(a,41,null)
+write(b,null,41)
+write(c,...[0,lookup(false)])
+safe(d,null)
+guarded(e,null)
+"#;
+    check_nullable_results(
+        &p,
+        source,
+        "print(a[0] ?? 7,b[0]+1,c[0] ?? 8,d[0]+1,e[0]+1)",
+        "7 42 8 42 6\n",
+        &["a[0]", "c[0]"],
+    );
+}
+
+#[test]
+fn nullable_rest_sources_share_a_pack_with_destinations() {
+    let p = Project::new("jx-nullable-tail-pair");
+    let source = r#"fn pair(...xs) {xs[0][0]=xs[1]}
+fn relay(...xs) {pair(...xs)}
+fn store(dst,x) {dst[0]=x}
+fn forward(...xs) {store(...xs)}
+fn saved(...xs) {const old=xs[1];xs[1]=41;xs[0][0]=old}
+fn reset(...xs) {xs[1]=41;xs[0][0]=xs[1]}
+fn shift(dst,...xs) {xs[0]=xs[1];dst[0]=xs[2]}
+fn swap(...xs) {xs[1]=xs[2];pair(...xs)}
+const a=[1,"a"]
+const b=[2,"b"]
+const c=[3,"c"]
+const d=[4,"d"]
+const e=[5,"e"]
+const f=[6,"f"]
+const g=[7,"g"]
+const h=[8,"h"]
+pair(a,null)
+relay(b,41,null)
+relay(c,null,41)
+forward(d,null)
+saved(e,null)
+reset(f,null)
+shift(g,1,null,41)
+swap(h,1,null)
+"#;
+    check_nullable_results(
+        &p,
+        source,
+        "print(a[0] ?? 7,b[0]+1,c[0] ?? 8,d[0] ?? 9,e[0] ?? 10,f[0]+1,g[0]+1,h[0] ?? 11)",
+        "7 42 8 9 10 42 42 11\n",
+        &["a[0]", "c[0]", "d[0]", "e[0]", "h[0]"],
+    );
+}
+
+#[test]
+fn nullable_rest_sources_track_dynamic_positions_and_deferred_scalars() {
+    let p = nullable_imports("jx-nullable-tail-defer");
+    let source = r#"import {lookup} from "./values"
+fn choose(dst,k:i32,...xs) {dst[0]=xs[k]}
+fn second(dst,...xs) {dst[0]=xs[1]}
+const a=[1,"a"]
+const b=[2,"b"]
+const c=[3,"c"]
+const d=[4,"d"]
+const e=[5,"e"]
+choose(a,0,41,null)
+choose(b,1,40,41)
+const gap=JSON.parse("[]")
+second(c,...gap,41,null)
+const xs=[lookup(false)]
+second(d,41,...xs)
+let x=lookup(false)
+{
+    defer second(e,1,x)
+    x=41
+    print(e[0]+1)
+}
+"#;
+    check_nullable_results(
+        &p,
+        source,
+        "print(a[0] ?? 7,b[0]+1,c[0] ?? 8,d[0] ?? 9,e[0] ?? 10)",
+        "6\n41 42 8 9 10\n",
+        &["a[0]", "c[0]", "d[0]", "e[0]"],
+    );
+}
+
+#[test]
+fn nullable_spreads_match_literal_elements_and_omitted_defaults() {
+    let p = nullable_imports("jx-nullable-spread-elements");
+    p.write(
+        "store.jx",
+        "export fn copy(dst,x=null) {dst[0]=x}\nexport fn put(dst,x) {copy(...[dst,x])}",
+    );
+    let source = r#"import {lookup} from "./values"
+import {copy as write,put} from "./store"
+const a=[1,"a"]
+const b=[2,"b"]
+const c=[3,"c"]
+const d=[4,"d"]
+const safe=[5,"e"]
+write(...[a],...[])
+write(...[...[b],lookup(false)])
+put(...[],c,...[null])
+write(...[d,null])
+write(...[safe],...[],lookup(false) ?? 41)
+"#;
+    check_nullable_results(
+        &p,
+        source,
+        "print(a[0] ?? 1,b[0] ?? 2,c[0] ?? 3,d[0] ?? 4,safe[0]+1)",
+        "1 2 3 4 42\n",
+        &["a[0]", "b[0]", "c[0]", "d[0]"],
+    );
+}
+
+#[test]
+fn nullable_spreads_bound_dynamic_positions_and_follow_shared_rows() {
+    let p = nullable_imports("jx-nullable-spread-positions");
+    let source = r#"import {lookup} from "./values"
+fn put(dst,x=null) {dst[0]=x}
+fn save(dst,x=0,...tail) {dst[0]=x}
+const row=[1,"a"]
+const grid=[row]
+const input=[lookup(false)]
+const a=[0,"b"]
+const b=[0,"c"]
+const safe=[0,"d"]
+const fixed:[i32;1]=[41]
+const fixedDst=[0,"e"]
+const empty:i32[]=[]
+put(...grid,lookup(false))
+put(a,...empty)
+save(b,...input,1)
+put(...empty,safe,41)
+put(fixedDst,...fixed)
+"#;
+    check_nullable_results(
+        &p,
+        source,
+        "print(row[0] ?? 1,a[0] ?? 2,b[0] ?? 3,safe[0]+1,fixedDst[0]+1)",
+        "1 2 3 42 42\n",
+        &["row[0]", "grid[0][0]", "a[0]", "b[0]"],
+    );
+}
+
+#[test]
+fn nullable_spreads_preserve_fresh_lengths_and_forget_resized_aliases() {
+    let p = nullable_imports("jx-nullable-spread-length");
+    let source = r#"import {lookup} from "./values"
+fn write(dst,x=null) {dst[0]=x}
+fn shrink(xs:i32[]) {xs.pop()}
+const safe=[0,"s"]
+const rows=[safe]
+write(...rows,41)
+const a=[0,"a"]
+const b=[0,"b"]
+const xs:i32[]=[1]
+const alias=xs
+shrink(alias)
+write(a,...xs)
+const readings=[lookup(false)]
+const copied=[...readings]
+write(b,...copied)
+"#;
+    check_nullable_results(
+        &p,
+        source,
+        "print(safe[0]+1,a[0] ?? 2,b[0] ?? 3)",
+        "42 2 3\n",
+        &["a[0]", "b[0]", "copied[0]"],
+    );
+}
+
+#[test]
+fn nullable_spreads_reject_values_bound_to_non_nullable_parameters() {
+    let p = nullable_imports("jx-nullable-spread-typed");
+    let source = r#"import {lookup} from "./values"
+fn take(x:i32):i32=>x
+fn pair(x:i32,y:i32):i32=>x+y
+const xs=[lookup(false)]
+const empty=JSON.parse("[]")
+"#;
+    check_nullable_results(
+        &p,
+        source,
+        "print(take(...[lookup(false) ?? 41]),pair(...empty,1,2))",
+        "41 3\n",
+        &[
+            "take(...[lookup(true)])",
+            "take(...xs)",
+            "pair(...empty,lookup(false),2)",
+        ],
+    );
+}
+
+#[test]
+fn nullable_spreads_capture_each_value_before_later_mutations_and_cleanup() {
+    let p = nullable_imports("jx-nullable-spread-order");
+    let source = r#"import {lookup} from "./values"
+fn put(dst,x,k=0) {dst[0]=x;return 0}
+const a=[41,"a"]
+const b=[0,"b"]
+const old=[3,"c"]
+let dst=old
+put(...[b,a[0],put(a,lookup(false))])
+{
+    defer put(...[dst],...[a[0]])
+    print(old[0]+1)
+    dst=[4,"d"]
+}
+"#;
+    check_nullable_results(
+        &p,
+        source,
+        "print(a[0] ?? 1,b[0]+1,old[0] ?? 2,dst[0]+1)",
+        "4\n1 42 2 5\n",
+        &["a[0]", "old[0]"],
+    );
+}
+
+#[test]
+fn nullable_defaults_follow_omissions_and_named_overrides_across_modules() {
+    let p = nullable_imports("jx-nullable-defaults");
+    p.write(
+        "store.jx",
+        r#"import {lookup} from "./values"
+export fn copy(dst,x=read(),tag="a") {dst[0]=x}
+fn read()=>lookup(false)
+export fn relay(dst) {copy(dst,tag:"b")}
+export fn fill(dst,x=read() ?? 40) {dst[0]=x}
+"#,
+    );
+    let source = r#"import {copy as set,relay,fill} from "./store"
+const grid=[[0,"a"]]
+const row=grid[0]
+const fixed=[0,"b"]
+const supplied=[0,"c"]
+const safe=[0,"d"]
+relay(row)
+set(tag:"e",x:41,dst:fixed)
+set(supplied,0)
+fill(safe)
+"#;
+    check_nullable_results(
+        &p,
+        source,
+        "print(row[0] ?? 7,fixed[0]+1,supplied[0]+1,safe[0]+1)",
+        "7 42 1 41\n",
+        &["row[0]", "grid[0][0]"],
+    );
+}
+
+#[test]
+fn nullable_defaults_resolve_earlier_parameters_in_declaration_order() {
+    let p = Project::new("jx-nullable-default-chain");
+    let source = r#"fn copy(dst,first=null,second=first,last=second) {dst[0]=last}
+fn safe(dst,x=null,y=x ?? 40) {dst[0]=y}
+const missing=[0,"a"]
+const implicit=[0,"b"]
+const fixed=[0,"c"]
+const guarded=[0,"d"]
+copy(missing)
+copy(implicit,41,second:null)
+copy(fixed,second:41)
+safe(guarded)
+"#;
+    check_nullable_results(
+        &p,
+        source,
+        "print(missing[0] ?? 7,implicit[0] ?? 8,fixed[0]+1,guarded[0]+1)",
+        "7 8 42 41\n",
+        &["missing[0]", "implicit[0]"],
+    );
+}
+
+#[test]
+fn nullable_defaults_read_shared_arrays_after_argument_evaluation() {
+    let p = nullable_imports("jx-nullable-default-read");
+    p.write(
+        "copy.jx",
+        r#"export fn copy(dst,grid,row=grid[0],x=row[0]) {dst[0]=x}
+export fn put(a,x) {a[0]=x;return 0}
+export fn load(dst,a,k=put(a,null),x=a[0]) {dst[0]=x}
+"#,
+    );
+    let source = r#"import {lookup} from "./values"
+import {copy,put,load} from "./copy"
+const src=[[lookup(false),"a"]]
+const first=[0,"b"]
+const second=[0,"c"]
+const third=[0,"d"]
+const fixed=[0,"e"]
+const safe=[0,"f"]
+const a=[1,"g"]
+const b=[2,"h"]
+copy(first,src)
+copy(fixed,src,x:41)
+load(second,a)
+load(third,b,put(b,null))
+load(safe,[3,"i"],0)
+"#;
+    check_nullable_results(
+        &p,
+        source,
+        "print(first[0] ?? 7,second[0] ?? 8,third[0] ?? 9,fixed[0]+1,safe[0]+1)",
+        "7 8 9 42 4\n",
+        &["first[0]", "second[0]", "third[0]"],
+    );
+}
+
+#[test]
+fn nullable_defaults_apply_writes_only_when_evaluated() {
+    let p = Project::new("jx-nullable-default-effects");
+    let source = r#"fn put(dst,x) {dst[0]=x;return 0}
+fn save(dst,x=null,flag=put(dst,x)) {}
+fn write(grid,row=grid[0],x=null) {row[0]=x}
+const skipped=[1,"a"]
+const later=[2,"b"]
+const grid=[[3,"c"]]
+const other=[[4,"d"]]
+const spare=[5,"e"]
+save(skipped,flag:0)
+{
+    defer save(later)
+    print(later[0]+1)
+}
+write(grid)
+write(other,spare)
+"#;
+    check_nullable_results(
+        &p,
+        source,
+        "print(skipped[0]+1,later[0] ?? 7,grid[0][0] ?? 8,other[0][0]+1,spare[0] ?? 9)",
+        "3\n2 7 8 5 9\n",
+        &["later[0]", "grid[0][0]", "spare[0]"],
+    );
+}
+
+#[test]
+fn nullable_repl_retains_import_contracts_across_submissions() {
+    let p = nullable_imports("jx-nullable-import-session");
+    let mut child = Command::new(JX)
+        .arg("repl")
+        .current_dir(&p.0)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(
+            br#"import {lookup as read} from "./values"
+print(read(true)+1)
+fn relay()=>read(true)
+print(relay()+1)
+import {lookup as other} from "./values"
+const value=other(true)
+print(value+1)
+if value!=null {print(value+1)}
+.exit
+"#,
+        )
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    let err = String::from_utf8(out.stderr).unwrap();
+    assert!(out.status.success(), "{err}");
+    assert_eq!(out.stdout, b"42\n", "{err}");
+    assert_eq!(err.matches("null check").count(), 3, "{err}");
+}
+
+#[test]
+fn inferred_mixed_arrays_preserve_i32_overflow() {
+    check_inferred_elf(
+        "jx-mixed-array-overflow",
+        r#"const a=[2147483647,1.5,4294967296]
+try {print(a[0]+1)} catch(e) {print(e)}
+try {print(["s",2147483647+1])} catch(e) {print(e)}
+print(a[0],a[1]+1,a[2]+1)
+"#,
+        "i32 overflow\ni32 overflow\n2147483647 2.5 4294967297\n",
+    );
+}
+
+#[test]
+fn mixed_array_updates_snapshot_before_rhs_and_register_new_layouts() {
+    check_inferred_elf(
+        "jx-mixed-array-update",
+        r#"let n=0
+fn index() {n+=1;return 0}
+const a=[42,"ok"]
+fn change() {a[0]="mutated";return 2}
+a[index()]+=change()
+a[1]+="!"
+print(a,n)
+try {a[3]+=change()} catch(e) {print(a,e)}
+try {a[1]=a} catch(e) {print(a,e)}
+a[0]=[42,21]
+a[1]=[]
+print(a[0][1],a[1].length)
+"#,
+        "[44, ok!] 1\n[44, ok!] index out of bounds\n[44, ok!] array assignment would create a cycle\n21 0\n",
+    );
+}
+
+#[test]
+fn mixed_array_literals_still_require_compatible_explicit_types() {
+    let p = Project::new("jx-mixed-array-reject");
+    for source in [
+        "const a:i32[]=[1,\"x\"]\nprint(a)",
+        "const a:[i32;2]=[1,\"x\"]\nprint(a)",
+        "fn take(a:i32[]){print(a)}\ntake([1,\"x\"])",
+        "fn make():i32[]=>[1,\"x\"]\nprint(make())",
+    ] {
+        failure(p.run(source), "expected an in-range i32 integer");
+        failure(
+            isolated(&p, &["build", "main.jx", "-o", "app"]),
+            "expected i32, got string",
+        );
+        assert!(!p.0.join("app").exists());
+    }
+}
+
+#[test]
+fn straight_line_scalar_reassignments_do_not_require_a_heap() {
+    let p = Project::new("jx-scalar-heap");
+    // The Linux x86-64 heap allocator issues mmap via mov eax,9; syscall.
+    // Check a managed program too, so a changed encoding can't pass silently.
+    let links_allocator = |file: &str| {
+        let elf = fs::read(p.0.join(file)).unwrap();
+        let mmap = [0xb8, 9, 0, 0, 0, 0x0f, 0x05];
+        elf.windows(mmap.len()).any(|bytes| bytes == mmap)
+    };
+    p.write("managed.jx", "const a=[1,\"x\"]\nprint(a)");
+    success(isolated(&p, &["build", "managed.jx", "-o", "managed"]));
+    assert!(links_allocator("managed"));
+    p.write(
+        "main.jx",
+        r#"let x=3
+print(x)
+x=true
+print(x)
+x=4294967296
+print(x)
+fn change(n) {
+    let local=n+1
+    print(n,local)
+    n=false
+    local=true
+    print(n,local)
+    n=4294967297
+    local=4294967298
+    print(n,local)
+}
+change(7)
+"#,
+    );
+    success(compile(&p));
+    assert!(!links_allocator("app"));
+    assert_eq!(
+        success(p.app()),
+        "3\ntrue\n4294967296\n7 8\nfalse true\n4294967297 4294967298\n"
+    );
+}
+
+#[test]
+fn inferred_reassignments_preserve_prior_global_local_and_parameter_values() {
+    check_inferred_elf(
+        "jx-assign-linear",
+        r#"let value=7
+const first=value
+value="global"
+const second=value
+value=[3,4]
+print(first+1,second.length,value[1])
+fn change(arg) {
+    const original=arg
+    arg="parameter"
+    let local=arg
+    const saved=local
+    local={x:13}
+    arg=true
+    print(original+1,arg,saved,local.x)
+    local=1.5
+    return local
+}
+print(change(41))
+print(first,second,value)
+"#,
+        "8 6 4\n42 true parameter 13\n1.5\n7 global [3, 4]\n",
+    );
+}
+
+#[test]
+fn parallel_reassignment_reads_both_values_before_changing_types() {
+    check_inferred_elf(
+        "jx-assign-swap",
+        r#"let x=1
+let y="abc";
+[x,y]=[y,x]
+print(x,y)
+"#,
+        "abc 1\n",
+    );
+}
+
+#[test]
+fn lazy_local_tdz_skips_unselected_read_in_shadowing_array_pattern() {
+    check_inferred_elf(
+        "jx-lazy-local-tdz-shadow",
+        r#"const a=17
+fn show() {
+    let [a]=true ? [55] : [a]
+    print(a)
+}
+show()
+print(a)
+"#,
+        "55\n17\n",
+    );
+}
+
+#[test]
+fn lazy_local_tdz_preserves_effects_until_the_selected_read() {
+    check_inferred_elf(
+        "jx-lazy-local-tdz-branch",
+        r#"const a=17
+fn mark(x) {print("mark",x);return x}
+fn choose(flag:bool) {
+    try {
+        let [a]=flag ? [mark(1),a,mark(2)] : [mark(42)]
+        print("value",a)
+    } catch(e) {print(e)}
+    print("outer",a)
+}
+choose(false)
+choose(true)
+"#,
+        "mark 42\nvalue 42\nouter 17\nmark 1\n\
+         cannot access 'a' before initialization\nouter 17\n",
+    );
+}
+
+#[test]
+fn lazy_local_tdz_short_circuits_boolean_conditions() {
+    check_inferred_elf(
+        "jx-lazy-local-tdz-logic",
+        r#"fn check(flag:bool) {
+    try {let a=flag ? a : false;print(a)} catch(e) {print(e)}
+    try {const b=flag ? true : b;print(b)} catch(e) {print(e)}
+}
+check(false)
+check(true)
+"#,
+        "false\ncannot access 'b' before initialization\n\
+         cannot access 'a' before initialization\ntrue\n",
+    );
+}
+
+#[test]
+fn lazy_local_tdz_never_falls_back_to_a_shadowed_function() {
+    check_inferred_elf(
+        "jx-lazy-local-tdz-call",
+        r#"fn value() {print("outer");return 99}
+fn choose(flag:bool) {
+    try {
+        let value=flag ? value() : 42
+        print(value)
+    } catch(e) {print(e)}
+}
+choose(false)
+choose(true)
+print(value())
+"#,
+        "42\ncannot access 'value' before initialization\nouter\n99\n",
+    );
+}
+
+#[test]
+fn dynamic_array_pattern_declaration_evaluates_once_and_shares_nested_arrays() {
+    check_inferred_elf(
+        "jx-dynamic-pattern-decl",
+        r#"fn read(value) {print("read");return value}
+fn run(flag:bool) {
+    const row=[1]
+    let source="pending"
+    if flag {source=[row,"ok",0]}
+    try {
+        const [alias,label]=read(source)
+        alias[0]=42
+        print(row,label)
+    } catch(e) {print(e)}
+}
+run(true)
+run(false)
+"#,
+        "read\n[42] ok\nread\narray destructuring requires an array\n",
+    );
+}
+
+#[test]
+fn dynamic_array_pattern_reads_all_elements_before_overwriting_the_source() {
+    check_inferred_elf(
+        "jx-dynamic-pattern-assign",
+        r#"fn replace(n:i32) {
+    let x=[7,"ok"]
+    if n==1 {x=[42]}
+    if n==2 {x="ab"}
+    if n==3 {x=null}
+    let y=false
+    try {[x,y]=x} catch(e) {print(e)}
+    print(x,y)
+}
+for n in 0..4 {replace(n)}
+"#,
+        "7 ok\nindex out of bounds\n[42] false\n\
+         array destructuring requires an array\nab false\n\
+         array destructuring requires an array\nnull false\n",
+    );
+}
+
+#[test]
+fn dynamic_array_pattern_parameter_binds_before_later_defaults() {
+    check_inferred_elf(
+        "jx-dynamic-pattern-param",
+        r#"fn show([a,b],copy=b) {print(a,b,copy)}
+fn call(flag:bool) {
+    let value=null
+    if flag {value=[2,"ok"]}
+    try {show(value)} catch(e) {print(e)}
+}
+call(true)
+call(false)
+"#,
+        "2 ok ok\narray destructuring requires an array\n",
+    );
+}
+
+#[test]
+fn dynamic_array_pattern_loop_checks_each_element_before_entering_the_body() {
+    check_inferred_elf(
+        "jx-dynamic-pattern-loop",
+        r#"try {
+    for [a,b],i in [[1,"x"],[true,2],"ab"] {print(i,a,b)}
+} catch(e) {print(e)}
+"#,
+        "0 1 x\n1 true 2\narray destructuring requires an array\n",
+    );
+}
+
+#[test]
+fn dynamic_array_pattern_checks_the_source_even_without_bindings() {
+    check_inferred_elf(
+        "jx-dynamic-pattern-empty",
+        r#"fn empty(flag:bool) {
+    let value="ab"
+    if flag {value=[1]}
+    try {const []=value;print("valid")} catch(e) {print(e)}
+}
+empty(true)
+empty(false)
+"#,
+        "valid\narray destructuring requires an array\n",
+    );
+}
+
+#[test]
+fn dynamic_array_pattern_rechecks_loop_forward_and_captured_arguments() {
+    check_inferred_elf(
+        "jx-dynamic-pattern-recheck",
+        r#"fn sum([a,b])=>a+b
+fn call(pair)=>sum(pair)
+fn run() {
+    let value=7
+    for i in 0..2 {
+        try {print(call(value))} catch(e) {print(e)}
+        value=[2,3]
+    }
+}
+run()
+let shared=0
+fn publish() {shared=[4,5]}
+publish()
+print(call(shared),call([10,11]))
+fn delayed() {
+    let value=false
+    if true {value=make()}
+    print(call(value))
+}
+fn make()=>[20,22]
+delayed()
+"#,
+        "array destructuring requires an array\n5\n9 21\n42\n",
+    );
+}
+
+#[test]
+fn dynamic_array_pattern_rejects_non_arrays_when_no_layout_can_match() {
+    check_inferred_elf(
+        "jx-dynamic-pattern-noarray",
+        r#"fn read(b:bool){
+    let x=1
+    if b {x="hi"}
+    try {const [a]=x;print(a)} catch(e) {print(e)}
+}
+read(false)
+read(true)
+try {const [v]=null;print(v)} catch(e) {print(e)}
+"#,
+        "array destructuring requires an array\narray destructuring requires an array\narray destructuring requires an array\n",
+    );
+}
+
+#[test]
+fn dynamic_array_pattern_keeps_a_still_called_invalid_specialization() {
+    let p = Project::new("jx-dynamic-pattern-required");
+    let source = r#"fn sum([a,b]):i32=>a+b
+let shared=0
+fn publish() {shared=[4,5]}
+publish()
+print(sum(shared))
+print(sum(1))
+"#;
+    let error = "main.jx:1:8: array destructuring requires an array";
+    failure(p.run(source), error);
+    failure(isolated(&p, &["build", "main.jx", "-o", "app"]), error);
+    assert!(!p.0.join("app").exists());
+}
+
+#[test]
+fn dynamic_array_pattern_errors_point_at_the_pattern_or_first_missing_element() {
+    for (source, error) in [
+        (
+            "const [v]=null;print(v)",
+            "main.jx:1:7: array destructuring requires an array",
+        ),
+        (
+            "let src=null\nif true {src=[1]}\nconst [a,b]=src\nprint(a,b)",
+            "main.jx:3:10: index out of bounds",
+        ),
+    ] {
+        let p = Project::new("jx-dynamic-pattern-pos");
+        failure(p.run(source), error);
+        success(isolated(&p, &["build", "main.jx", "-o", "app"]));
+        failure(p.app(), error);
+    }
+}
+
+#[test]
+fn nested_pattern_depth_is_checked_for_empty_and_named_leaves() {
+    let p = Project::new("jx-pattern-depth");
+    for leaf in ["", "x"] {
+        let source = |n| format!("let {}{leaf}{} = null", "[".repeat(n), "]".repeat(n));
+        p.write("main.jx", &source(64));
+        success(p.jx(&["check", "main.jx"]));
+        p.write("main.jx", &source(65));
+        failure(
+            p.jx(&["check", "main.jx"]),
+            "pattern nesting limit exceeded",
+        );
+        failure(compile(&p), "pattern nesting limit exceeded");
+        assert!(!p.0.join("app").exists());
+    }
+}
+
+#[test]
+fn nested_pattern_declarations_read_once_and_preserve_references() {
+    check_inferred_elf(
+        "jx-nested-pattern-declare",
+        r#"fn read(value) {print("read");return value}
+let [a,[b,c]]=read([1,[2,3]])
+print(a,b,c)
+const row=[4]
+const item={id:5}
+const data={user:{name:"Ada"},items:[row,item]}
+const {user:{name:n},items:[x,y]}=read(data)
+x[0]=42
+y.id=6
+const {user:{missing}}=data
+print(n,row,item.id,missing,data.user)
+"#,
+        "read\n1 2 3\nread\nAda [42] 6 null {name: Ada}\n",
+    );
+}
+
+#[test]
+fn nested_pattern_parameters_bind_before_later_defaults() {
+    check_inferred_elf(
+        "jx-nested-pattern-parameter",
+        r#"fn copy(value) {print("copy");return value}
+fn show([{name:n},[x,y]],label=copy(n),sum=x+y) {print(label,sum)}
+show([{name:"Ada"},[2,3]])
+show([{name:"Bob"},[6,7]],"override")
+try {show([{name:"bad"},[1]])} catch(e) {print(e)}
+"#,
+        "copy\nAda 5\noverride 13\nindex out of bounds\n",
+    );
+}
+
+#[test]
+fn nested_pattern_loop_checks_each_row_before_entering_the_body() {
+    check_inferred_elf(
+        "jx-nested-pattern-loop",
+        r#"try {
+    for {pair:[a,b]},i in [{pair:[1,"x"]},{pair:[true,2]},{pair:"ab"}] {
+        print(i,a,b)
+    }
+} catch(e) {print(e)}
+"#,
+        "0 1 x\n1 true 2\narray destructuring requires an array\n",
+    );
+}
+
+#[test]
+fn nested_pattern_assignment_finishes_all_reads_before_writing() {
+    check_inferred_elf(
+        "jx-nested-pattern-assign",
+        r#"let value={head:7,pair:[8,9]}
+let x=0
+let y=0;
+({head:value,pair:[x,y]}=value)
+print(value,x,y)
+try {[value,[x,y]]=[10,[11]]} catch(e) {print(e)}
+print(value,x,y)
+try {({head:value,pair:[x,y]}={head:12})} catch(e) {print(e)}
+print(value,x,y)
+"#,
+        "7 8 9\nindex out of bounds\n7 8 9\narray destructuring requires an array\n7 8 9\n",
+    );
+}
+
+#[test]
+fn nested_pattern_empty_arrays_are_distinct_from_missing_properties() {
+    check_inferred_elf(
+        "jx-nested-pattern-fields",
+        r#"const row={items:[]}
+const {items:[],missing}=row
+print(missing,row.items.length)
+row.other=[]
+try {const {other:[first]}=row;print(first)} catch(e) {print(e)}
+try {const {missing:[]}=row} catch(e) {print(e)}
+"#,
+        "null 0\nindex out of bounds\narray destructuring requires an array\n",
+    );
+}
+
+#[test]
+fn nested_pattern_checks_dynamic_objects_and_empty_children_in_order() {
+    check_inferred_elf(
+        "jx-nested-pattern-empty",
+        r#"fn check(i:i32) {
+    let value={length:42}
+    if i==1 {value="ab"}
+    if i==2 {value=[1,2]}
+    try {const {length}=value;print(length)} catch(e) {print(e)}
+    try {const [{}]=[value];print("object")} catch(e) {print(e)}
+    try {const {data:[]}={data:value};print("array")} catch(e) {print(e)}
+}
+for i in 0..3 {check(i)}
+try {const [{},last]=["bad"];print(last)} catch(e) {print(e)}
+"#,
+        concat!(
+            "42\nobject\narray destructuring requires an array\n",
+            "object destructuring requires an object or struct\n",
+            "object destructuring requires an object or struct\n",
+            "array destructuring requires an array\n",
+            "object destructuring requires an object or struct\n",
+            "object destructuring requires an object or struct\n",
+            "array\nobject destructuring requires an object or struct\n",
+        ),
+    );
+}
+
+#[test]
+fn pattern_options_evaluate_defaults_once_only_for_missing_values() {
+    check_inferred_elf(
+        "jx-pattern-options-lazy",
+        r#"fn mark(n) {print("default",n);return n}
+fn show(row,obj) {
+    const [first=mark(2)+1,...tail]=row
+    const {old:x=mark(7),...rest}=obj
+    print(first,x,JSON.stringify(tail),JSON.stringify(rest))
+}
+show([null],{old:null})
+show([false,1],{old:0,a:2})
+show([],{})
+"#,
+        "null null [] {}\nfalse 0 [1] {\"a\":2}\ndefault 2\ndefault 7\n3 7 [] {}\n",
+    );
+}
+
+#[test]
+fn pattern_options_array_rest_copies_slots_and_shares_nested_values() {
+    check_inferred_elf(
+        "jx-pattern-options-array",
+        r#"const source=[1,2,[3]]
+const [head=0,...tail]=source
+tail[0]=20
+tail[1][0]=30
+try {tail.push(0)} catch(e) {print(e)}
+try {tail.pop()} catch(e) {print(e)}
+print(head,JSON.stringify(source),JSON.stringify(tail))
+"#,
+        "method 'push' requires a dynamic array (T[])\nmethod 'pop' requires a dynamic array (T[])\n1 [1,2,[30]] [20,[30]]\n",
+    );
+}
+
+#[test]
+fn pattern_options_object_rest_excludes_source_keys_and_preserves_order() {
+    check_inferred_elf(
+        "jx-pattern-options-object",
+        r#"const source={z:{n:1},old:2,x:3}
+source.a=null
+const {old:x=7,...rest}=source
+rest.x=30
+rest.z.n=10
+print(x,JSON.stringify(source),JSON.stringify(rest))
+"#,
+        "2 {\"z\":{\"n\":10},\"old\":2,\"x\":3,\"a\":null} {\"z\":{\"n\":10},\"x\":30,\"a\":null}\n",
+    );
+}
+
+#[test]
+fn pattern_options_nested_parameters_bind_before_later_defaults() {
+    check_inferred_elf(
+        "jx-pattern-options-parameters",
+        r#"fn show({items:[x=1,...tail],...rest},copy=x) {
+    print(copy,JSON.stringify(tail),JSON.stringify(rest))
+}
+show({items:[]})
+show({items:[null,2],tag:true})
+"#,
+        "1 [] {}\nnull [2] {\"tag\":true}\n",
+    );
+}
+
+#[test]
+fn pattern_options_parameter_defaults_observe_declaration_order() {
+    check_inferred_elf(
+        "jx-pattern-options-shadow",
+        r#"const y=8
+fn show({x=y,y=1},[a=x,b=a+1]) {print(x,y,a,b)}
+show({x:3},[])
+try {show({},[])} catch(e) {print(e)}
+print(y)
+"#,
+        "3 1 3 4\ncannot access 'y' before initialization\n8\n",
+    );
+}
+
+#[test]
+fn pattern_options_loop_checks_each_row_for_missing_keys_and_items() {
+    check_inferred_elf(
+        "jx-pattern-options-loop",
+        r#"for [{old:x=7,...rest},y=1,...tail],i in [[{old:null},null,3],[{a:2}],[{old:4},5]] {
+    print(i,x,y,JSON.stringify(rest),JSON.stringify(tail))
+}
+"#,
+        "0 null null {} [3]\n1 7 1 {\"a\":2} []\n2 4 5 {} []\n",
+    );
+}
+
+#[test]
+fn pattern_options_assignment_commits_only_after_all_reads_and_defaults_succeed() {
+    check_inferred_elf(
+        "jx-pattern-options-assignment",
+        r#"fn fail() {throw "failed"}
+let x={a:1}
+let rest={}
+let y=0;
+({old:x=7,...rest}=x)
+print(x,JSON.stringify(rest),y)
+try {[x,{...rest},y=fail()]=[8,{b:2}]} catch(e) {print(e)}
+print(x,JSON.stringify(rest),y)
+try {[x,y,...rest]=[9]} catch(e) {print(e)}
+print(x,JSON.stringify(rest),y)
+"#,
+        "7 {\"a\":1} 0\nfailed\n7 {\"a\":1} 0\nindex out of bounds\n7 {\"a\":1} 0\n",
+    );
+}
+
+#[test]
+fn module_reassignment_is_visible_to_other_functions_without_changing_snapshots() {
+    check_inferred_elf(
+        "jx-assign-captured",
+        r#"let z=1
+fn set() {z="ok"}
+fn get()=>z
+const old=get()
+set()
+print(old,z,get())
+"#,
+        "1 ok ok\n",
+    );
+}
+
+#[test]
+fn long_assignment_chain_keeps_the_last_value_on_an_untaken_type_change() {
+    use std::fmt::Write as _;
+
+    let mut source = String::from("fn f(flag:bool){\nlet x=0\n");
+    for value in 1..=3200 {
+        writeln!(source, "x={value}").unwrap();
+    }
+    source.push_str("if flag {x=\"end\"}\nprint(x)\n}\nf(true)\nf(false)\n");
+    check_inferred_elf("jx-assign-chain", &source, "end\n3200\n");
+}
+
+#[test]
+fn inferred_assignments_follow_branches_shadowing_and_loop_backedges() {
+    check_inferred_elf(
+        "jx-assign-flow",
+        r#"fn pick(flag:bool) {
+    let x=8
+    if flag {x="yes"} else {x=4294967296}
+    const saved=x
+    {let x=false;x="inner";print(x)}
+    if flag {x=false}
+    print(saved,x)
+}
+pick(true)
+pick(false)
+fn cycle(n:i32) {
+    let x=5
+    for i in 0..n {
+        const old=x
+        if i==0 {x="one"} else {x=false}
+        print(i,old,x)
+    }
+    print("end",x)
+}
+cycle(0)
+cycle(2)
+"#,
+        "inner\nyes false\ninner\n4294967296 4294967296\nend 5\n0 5 one\n1 one false\nend false\n",
+    );
+}
+
+#[test]
+fn inferred_assignments_commit_only_after_the_selected_expression_succeeds() {
+    check_inferred_elf(
+        "jx-assign-fault",
+        r#"fn fail() {print("rhs");throw "failed"}
+fn replace(flag:bool) {
+    let x=42
+    try {x=flag ? "ok" : fail()} catch(e) {print("caught",e,x)}
+    print("after",x)
+    try {x=2147483647+1} catch(e) {print(e,x)}
+    print("final",x)
+}
+replace(true)
+replace(false)
+"#,
+        "after ok\ni32 overflow ok\nfinal ok\nrhs\ncaught failed 42\nafter 42\ni32 overflow 42\nfinal 42\n",
+    );
+}
+
+#[test]
+fn reassignment_preserves_explicit_types_and_const_restrictions() {
+    let p = Project::new("jx-assign-reject");
+    for (source, vm_error, build_error) in [
+        (
+            "let x:i32=4\nx=\"bad\"\nprint(x)",
+            "expected an in-range i32 integer",
+            "expected i32, got string",
+        ),
+        (
+            "fn f(x:i32){x=\"bad\";print(x)}\nf(1)",
+            "expected an in-range i32 integer",
+            "expected i32, got string",
+        ),
+        (
+            "const x=4\nx=\"bad\"\nprint(x)",
+            "cannot assign to const 'x'",
+            "cannot assign to const 'x'",
+        ),
+    ] {
+        failure(p.run(source), vm_error);
+        failure(
+            isolated(&p, &["build", "main.jx", "-o", "app"]),
+            build_error,
+        );
+        assert!(!p.0.join("app").exists());
+    }
+}
+
 #[test]
 fn switch_uses_strict_values_lazy_labels_and_loop_continue() {
     let p = Project::new("jx-switch");
@@ -2456,9 +4883,21 @@ fn standalone_frames_and_modules_exceed_256_functions_slots_packs_and_params() {
 
 #[test]
 fn unsupported_allocations_are_never_reused_or_reinterpreted() {
+    check_inferred_elf(
+        "jx-array-reassigned",
+        "let outer=[1]\nconst before=outer\n\
+         for i in 0..2 {const next=[i,i];outer=next}\nprint(outer,before)",
+        "[1, 1] [1]\n",
+    );
+    let p = Project::new("jx-array-fixed-reassignment");
+    let source = "let outer:[i32;1]=[1];for i in 0..2 {const next=[i,i];outer=next}";
+    let reason = "expected array of length 1, got 2";
+    failure(p.run(source), reason);
+    failure(isolated(&p, &["build", "main.jx", "-o", "app"]), reason);
+    assert!(!p.0.join("app").exists());
+
     for source in [
         "const a:i32[]=[]\na.push(true)",
-        "let outer=[1];for i in 0..2 {const next=[i,i];outer=next}",
         "const a=[1,2]; a.push(3)",
         "const a:[i32;2]=[1]",
         "fn f(n:i32):[i32;2] {const a=[n];return a}\nprint(f(0)[0])",

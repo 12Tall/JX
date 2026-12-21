@@ -105,6 +105,9 @@ jxc_json:
 // keys (0), dynamic objects interleave keys and values (1), and classes
 // store only values, with key names in a table of relative displacements.
 .Ljs_container:
+    mov eax, -8                  // opaque value
+    cmp edx, 65539
+    ja .Ljs_return
     cmp edx, 65538
     jb .Ljs_composite
     mov edi, edi

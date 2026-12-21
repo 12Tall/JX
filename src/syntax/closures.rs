@@ -28,6 +28,7 @@ fn variable(name: &str, pos: Pos) -> Expr {
 
 fn param(name: String, ty: Type, pos: Pos) -> Param {
     Param {
+        rest: false,
         name,
         ty,
         pos,
@@ -41,6 +42,7 @@ fn call(name: String, values: Vec<Expr>) -> Expression {
     Expression::Call(
         name,
         Box::new(CallArgs {
+            spreads: Vec::new(),
             values,
             named: Vec::new(),
         }),
@@ -48,15 +50,41 @@ fn call(name: String, values: Vec<Expr>) -> Expression {
 }
 
 impl Parser<'_> {
-    pub(super) fn closure(&mut self, pos: Pos) -> Result<Expression> {
+    // Recognize only a parameter list followed by an arrow. In particular,
+    // don't consume a group or run the parameter parser speculatively.
+    pub(super) fn starts_lambda(&self) -> bool {
+        let end =
+            if self.peek().kind == Kind::Symbol("(") {
+                let Some(index) = self.tokens.iter().skip(1).position(|t| {
+                    matches!(t.kind, Kind::Symbol("(" | ")" | "=>" | ";" | "{" | "}"))
+                }) else {
+                    return false;
+                };
+                if self.tokens[index + 1].kind != Kind::Symbol(")") {
+                    return false;
+                }
+                index + 1
+            } else {
+                0
+            };
+        self.tokens.get(end + 1).is_some_and(|t| {
+            t.kind == Kind::Symbol("=>") && t.pos.line == self.tokens[end].pos.line
+        })
+    }
+
+    pub(super) fn closure(&mut self, pos: Pos, lambda: bool) -> Result<Expression> {
         if self.closures.inside || self.method_updates.is_some() || self.generics.binding.is_some()
         {
             return Err(pos.error("closures cannot be nested in closures or class bodies"));
         }
-        self.bump();
-        let interface = self.name()?;
+        let interface = if lambda {
+            String::new()
+        } else {
+            self.bump();
+            self.name()?
+        };
         self.closures.inside = true;
-        let literal = if self.take("from") {
+        let literal = if !lambda && self.take("from") {
             Literal {
                 pos,
                 interface,
@@ -66,17 +94,31 @@ impl Parser<'_> {
                 body: vec![],
             }
         } else {
-            let args = self.parameters(None)?;
+            let args = if lambda && matches!(self.peek().kind, Kind::Word(_)) {
+                vec![param(self.name()?, Type::Dynamic, pos)]
+            } else {
+                self.parameters(None)?
+            };
             if let Some(p) = args
                 .iter()
-                .find(|p| p.pattern.is_some() || p.default.is_some())
+                .find(|p| p.pattern.is_some() || p.default.is_some() || p.rest)
             {
                 return Err(p
                     .pos
                     .error("closure parameters must be simple required names"));
             }
-            let result = self.annotation()?;
-            let body = if self.take("=>") {
+            let result = if lambda {
+                Type::Dynamic
+            } else {
+                self.annotation()?
+            };
+            let expression = if lambda {
+                self.expect("=>")?;
+                self.peek().kind != Kind::Symbol("{")
+            } else {
+                self.take("=>")
+            };
+            let body = if expression {
                 let value = self.expr(0)?;
                 vec![Stmt {
                     pos: value.pos,
@@ -95,6 +137,9 @@ impl Parser<'_> {
                 self.switches = switches;
                 body?
             };
+            if lambda && !returns_on_all_paths(&body) {
+                return Err(pos.error("lambda must return on all paths"));
+            }
             Literal {
                 pos,
                 interface,
@@ -108,7 +153,8 @@ impl Parser<'_> {
         if self.loan_syntax.is_some() {
             return Err(pos.error("closures cannot capture scoped borrows"));
         }
-        let class = format!("Closure@{}@{pos}", literal.interface);
+        let label = if lambda { "lambda" } else { &literal.interface };
+        let class = format!("Closure@{label}@{pos}");
         self.closures.sites.insert(class.clone(), literal);
         Ok(call(class, vec![]))
     }
@@ -120,7 +166,13 @@ impl Literals {
     }
 
     pub(super) fn lower(&mut self, program: &mut Program) -> Result<()> {
-        if self.sites.is_empty() && !program.interfaces.values().any(|s| callback(s).is_some()) {
+        if self.sites.is_empty()
+            && !program.interfaces.values().any(|s| callback(s).is_some())
+            && !program.body.iter().any(|stmt| {
+                matches!(&stmt.kind, Statement::Function(name, args, _, _) if !name.starts_with('#')
+                    && args.iter().any(|p| p.ty == Type::Dynamic))
+            })
+        {
             return Ok(());
         }
         let mut sites = std::mem::take(&mut self.sites);
@@ -155,18 +207,20 @@ impl Literal {
             pos,
             kind: Statement::Function(format!("#{class}.call"), self.args, self.result, self.body),
         };
-        parents.insert(
-            class.clone(),
-            Parent {
-                name: self.interface,
-                pos,
-                args: None,
-                others: vec![],
-                overrides: HashMap::new(),
-                bridges: HashSet::new(),
-                updates: HashSet::new(),
-            },
-        );
+        if !self.interface.is_empty() {
+            parents.insert(
+                class.clone(),
+                Parent {
+                    name: self.interface,
+                    pos,
+                    args: None,
+                    others: vec![],
+                    overrides: HashMap::new(),
+                    bridges: HashSet::new(),
+                    updates: HashSet::new(),
+                },
+            );
+        }
         let (decl, functions) = Parser::class_parts(class, pos, pos, fields, vec![method]);
         generated.push(decl);
         generated.extend(functions);

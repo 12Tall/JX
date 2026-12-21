@@ -1,8 +1,8 @@
-use super::Value;
-use crate::tty::Size;
+extern crate alloc;
+use self::alloc::{borrow::ToOwned, string::String};
 
 #[derive(Debug, PartialEq)]
-pub(super) struct Event {
+pub(crate) struct Event {
     pub kind: &'static str,
     pub key: String,
     pub x: i32,
@@ -20,27 +20,10 @@ impl Event {
             button: -1,
         }
     }
-    pub fn value(self, size: Size) -> Value {
-        use Value::{Int, Text};
-        Value::object(
-            ["kind", "key", "x", "y", "button", "cols", "rows"]
-                .map(str::to_owned)
-                .into(),
-            vec![
-                Text(self.kind.into()),
-                Text(self.key.into()),
-                Int(self.x),
-                Int(self.y),
-                Int(self.button),
-                Int(size.cols as i32),
-                Int(size.rows as i32),
-            ],
-        )
-    }
 }
 
 fn mouse(data: &[u8], press: bool) -> Option<Event> {
-    let mut fields = std::str::from_utf8(data).ok()?.split(';');
+    let mut fields = core::str::from_utf8(data).ok()?.split(';');
     let mut next = || {
         let s = fields.next()?;
         if !s.bytes().all(|c| c.is_ascii_digit()) {
@@ -135,7 +118,7 @@ pub(super) fn decode(s: &[u8], expired: bool, allow_mouse: bool) -> Option<(Even
                 240..=244 => 4,
                 _ => return unknown(1),
             };
-            match std::str::from_utf8(&s[..n.min(s.len())]) {
+            match core::str::from_utf8(&s[..n.min(s.len())]) {
                 Ok(t) if !t.chars().any(char::is_control) => Some((Event::new("key", t), n)),
                 Err(e) if e.error_len().is_none() && !expired => None,
                 _ => unknown(1),

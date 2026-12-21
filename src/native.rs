@@ -32,6 +32,46 @@ struct FunctionDecl<'a> {
     pos: Pos,
 }
 
+impl<'a> FunctionDecl<'a> {
+    // A test at entry reads the parameter before any possible reassignment.
+    // Both exits must be single returns, with no fallthrough or cleanup.
+    fn array_exits(&self) -> Option<(&'a str, &'a [Stmt], &'a [Stmt])> {
+        let (first, tail) = self.body.split_first()?;
+        let Statement::If(test, yes, no) = &first.kind else {
+            return None;
+        };
+        let Expression::Name(name) = &test.kind else {
+            return None;
+        };
+        let other = match (no.is_empty(), tail.is_empty()) {
+            (true, false) => tail,
+            (false, true) => no,
+            _ => return None,
+        };
+        for arm in [yes.as_slice(), other] {
+            let [stmt] = arm else { return None };
+            let Statement::Return(Expr {
+                kind: Expression::Array(_),
+                ..
+            }) = &stmt.kind
+            else {
+                return None;
+            };
+        }
+        Some((name, yes, other))
+    }
+
+    fn instance_body(&self, branch: Option<bool>) -> &'a [Stmt] {
+        match branch {
+            None => self.body,
+            Some(taken) => {
+                let (_, yes, no) = self.array_exits().expect("specialized array exits");
+                if taken { yes } else { no }
+            }
+        }
+    }
+}
+
 // Inherited defaults from different files can have identical positions in
 // the same body. Use AST identity (never dereferenced), plus the instance.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -44,11 +84,14 @@ type Sites = HashMap<(Owner, *const Expr), usize>;
 
 #[derive(Clone)]
 struct Signature {
+    rest: bool,
     module: usize,
     decl: usize,
     // The declaring class stays fixed when the receiver is specialized.
     method_of: Option<StructId>,
     template: bool,
+    // Only a literal boolean at the call site may select a single exit.
+    array_branch: Option<bool>,
     // Supplied unannotated optional arguments need not match their defaults.
     supplied: HashSet<usize>,
     // A reassigned nominal parameter keeps its declared bound instead of
@@ -104,13 +147,11 @@ struct Scope<'a> {
     drop_cursor: Option<usize>,
 }
 
-// Dropping the last lease permits closing; dropping the last task slot
-// discards its queued payload. Both effects are visible to a tail callee.
-fn observable_drop(mut ty: &Type) -> bool {
+fn element_leaf(mut ty: &Type) -> &Type {
     while let Type::Array(inner, _) | Type::DynArray(inner) = ty {
         ty = inner;
     }
-    matches!(ty, Type::Lease | Type::TaskSlot)
+    ty
 }
 
 impl<'a> Scope<'a> {
@@ -137,8 +178,15 @@ impl<'a> Scope<'a> {
         drops
     }
 
-    fn define(&mut self, name: &'a str, ty: Type, mutable: bool, annotated: bool) -> usize {
-        if observable_drop(&ty) {
+    fn define(
+        &mut self,
+        defs: &Definitions,
+        name: &'a str,
+        ty: Type,
+        mutable: bool,
+        annotated: bool,
+    ) -> usize {
+        if defs.observable_drop(&ty) {
             self.drop_slots.push(self.layout.slots);
         }
         let index = self.layout.define(name, ty, mutable);
@@ -194,6 +242,13 @@ struct Definitions {
     machine: bool,
     // Possible receivers of a chained property access, in discovery order.
     dynamic_layouts: Vec<Type>,
+    // Stable AST name addresses, like expression addresses in `sites`.
+    // An assignment can start a new version. Only versions shared by
+    // paths carrying different layouts need a tagged storage slot.
+    fresh_slots: HashSet<(Owner, *const str)>,
+    boxed_slots: HashSet<(Owner, *const str)>,
+    // A conditional or an array literal can need tags in just one specialization.
+    boxed_exprs: HashSet<(Owner, *const Expr)>,
     resources: bool,
     tasks: bool,
     cleanup: bool,
@@ -214,6 +269,12 @@ struct Definitions {
     tail_groups: Vec<Vec<usize>>,
     // IDs index the entire graph, not the spelling or the importing module.
     structs: Vec<StructDef>,
+    // Only synthetic cells and closure environments can omit field types.
+    // One literal has one layout, even in a specialized factory.
+    capture_fields: std::collections::BTreeMap<(usize, usize), (usize, Pos)>,
+    // An inferred capture does not impose a VM array constraint.
+    capture_reads: HashSet<*const Expr>,
+    scoped_records: HashSet<StructId>,
     // An entry even for a class with no methods; plain structs keep their
     // existing builtin-method diagnostics.
     class_methods: HashMap<usize, HashMap<String, usize>>,
@@ -331,6 +392,9 @@ fn resolve_type(symbols: &Symbols, ty: &Type, pos: Pos) -> Result<Type> {
         },
         Type::Array(elem, len) => Type::Array(Box::new(resolve_type(symbols, elem, pos)?), *len),
         Type::DynArray(elem) => Type::DynArray(Box::new(resolve_type(symbols, elem, pos)?)),
+        Type::Nullable(_) => {
+            return Err(pos.error("nullable scalars require the VM or JX machine backend"));
+        }
         Type::Dynamic | Type::Number => {
             return Err(pos.error(
                 "strict AOT requires an i32, i64, bool, string, array or struct signature",
@@ -431,6 +495,7 @@ fn type_label(ty: &Type) -> String {
         Type::Array(elem, len) => format!("Array({}, {len})", type_label(elem)),
         Type::DynArray(elem) => format!("DynArray({})", type_label(elem)),
         Type::Struct(_) => "struct".into(),
+        Type::Nullable(inner) => format!("?{}", type_label(inner)),
         Type::Dynamic => "Dynamic".into(),
         Type::Named(name) => name.clone(),
     }
@@ -677,10 +742,16 @@ fn lower_pattern(
     vars: &Scope,
     ctx: &Context,
 ) -> Result<(Vec<Type>, String)> {
+    if pattern.options() {
+        return Err(pattern
+            .pos
+            .error("destructuring defaults and rest require the default Linux backend"));
+    }
     // For exact-size literal assignments, the fresh outer array cannot escape.
     // Lower its elements to a tuple so each retains its own target annotation
     // (including T[]), with all RHS evaluations still preceding all writes.
     if let (PatternKind::Array, Expression::Array(items)) = (pattern.kind, &rhs.kind)
+        && !pattern.nested()
         && items.len() == pattern.bindings.len()
         && pattern
             .bindings
@@ -720,29 +791,56 @@ fn lower_pattern(
         return Ok((types, text));
     }
     let (ty, target) = lower(rhs, vars, ctx)?;
-    if !matches!(
-        (pattern.kind, &ty),
-        (PatternKind::Array, Type::Array(..) | Type::DynArray(_))
-            | (PatternKind::Object, Type::Struct(_))
-    ) {
-        return Err(pattern.pos.error(pattern.kind.expected()));
-    }
-    // The tuple carries only the selected values out of the RHS's scope.
-    let mut text = format!("{{\nlet target = {target};\n(");
-    let mut types = Vec::with_capacity(pattern.bindings.len());
-    for (i, binding) in pattern.bindings.iter().enumerate() {
-        let target = (&ty, "target");
-        let (ty, read) = if let Some(field) = &binding.field {
-            lower_property(target, field, binding.pos, ctx)?
+    let validate = |kind: PatternKind, ty: &Type, at: Pos| {
+        if matches!(
+            (kind, ty),
+            (PatternKind::Array, Type::Array(..) | Type::DynArray(_))
+                | (PatternKind::Object, Type::Struct(_))
+        ) {
+            Ok(())
         } else {
-            lower_index(target, &format!("{i}i32"), rhs.pos, binding.pos, ctx)?
-        };
+            Err(at.error(kind.expected()))
+        }
+    };
+    validate(pattern.kind, &ty, pattern.pos)?;
+    // Give each read its own temporary. This includes empty subpatterns,
+    // whose parent lookup can fail even though no leaf consumes the value.
+    let mut text = format!("{{\nlet target = {target};\n");
+    let mut next = 0usize;
+    let leaves = crate::syntax::PatternRead::select(
+        &pattern.reads,
+        (ty, String::from("target")),
+        |(parent, name), step| {
+            let target = (parent, name.as_str());
+            let (ty, read) = if let Some(field) = &step.field {
+                lower_property(target, field, step.pos, ctx)?
+            } else {
+                lower_index(
+                    target,
+                    &format!("{}i32", step.index),
+                    rhs.pos,
+                    step.pos,
+                    ctx,
+                )?
+            };
+            if let Some((kind, at)) = step.nested {
+                validate(kind, &ty, at)?;
+            }
+            let name = format!("part_{next}");
+            next += 1;
+            writeln!(text, "let {name} = {read};").unwrap();
+            Ok((ty, name))
+        },
+    )?;
+    text.push('(');
+    let mut types = Vec::with_capacity(leaves.len());
+    for (i, (ty, name)) in leaves.into_iter().enumerate() {
         if i == 0 && pattern.fallible == Some(crate::syntax::PairValue::ByteLength) {
             types.push(Type::I32);
-            write!(text, "({read}).len() as i32,").unwrap();
+            write!(text, "{name}.len() as i32,").unwrap();
         } else {
             types.push(ty);
-            write!(text, "{read},").unwrap();
+            write!(text, "{name},").unwrap();
         }
     }
     text.push_str(")\n}");
@@ -965,7 +1063,7 @@ fn constrained_target(expr: &Expr, vars: &Scope, ctx: &Context) -> Result<bool> 
                 Some(Symbol::Global(id)) if ctx.defs.globals[id].annotated
                     || ctx.defs.globals[id].constrained_alias),
         },
-        Expression::Property(..) => true, // Strict record fields always have types.
+        Expression::Property(..) => !ctx.defs.capture_reads.contains(&(expr as *const Expr)),
         Expression::Call(name, _) => ctx
             .target(name, expr)
             .is_some_and(|id| !ctx.defs.functions[id].inferred_result),
@@ -1321,6 +1419,11 @@ fn lower_with_context(
                 return Err(pos.error(format!("unknown variable '{name}'")));
             }
         }
+        Expression::Unary("#bool", value) => {
+            let (ty, text) = lower(value, vars, ctx)?;
+            require(&ty, &Type::Bool, value.pos)?;
+            (ty, text)
+        }
         Expression::Unary(op, e) => {
             let hint = if *op == "!" {
                 Some(&Type::Bool)
@@ -1367,6 +1470,18 @@ fn lower_with_context(
             } else {
                 (ty, call)
             }
+        }
+        Expression::ShortCircuit(op @ ("&&" | "||"), left, right) => {
+            let (a, lhs) = lower(left, vars, ctx)?;
+            let (b, rhs) = lower(right, vars, ctx)?;
+            require(&a, &Type::Bool, left.pos)?;
+            require(&b, &Type::Bool, right.pos)?;
+            (Type::Bool, format!("(({lhs}) {op} ({rhs}))"))
+        }
+        Expression::ShortCircuit(..) => {
+            return Err(expr
+                .pos
+                .error("nullish expressions require the default Linux backend"));
         }
         Expression::Binary(op, ..) | Expression::Arithmetic(op, _) => {
             let (lhs, rhs) = expr.kind.operands();
@@ -1619,6 +1734,11 @@ fn lower_with_context(
                 )
             })?;
             (f.result.clone(), text)
+        }
+        Expression::Spread(..) => {
+            return Err(expr
+                .pos
+                .error("literal spread requires the default Linux backend"));
         }
         Expression::Array(elements) => {
             let len = elements.len();
@@ -2332,14 +2452,17 @@ pub(crate) fn prepare_machine(graph: &ModuleGraph) -> ModuleResult<Prepared<'_>>
 fn prepare_for(graph: &ModuleGraph, machine: bool) -> ModuleResult<Prepared<'_>> {
     for module in &graph.modules {
         if let Some(import) = module.imports.iter().find(|item| {
-            matches!(
-                item.target.to_str(),
-                Some("std.net" | "std.regex" | "std.numeric" | "std.tui")
-            ) || item
-                .target
-                .to_str()
-                .and_then(crate::stdlib::industrial::lookup)
-                .is_some()
+            item.target.to_str() == Some("std.net")
+                || (!machine
+                    && matches!(
+                        item.target.to_str(),
+                        Some("std.tui" | "std.numeric" | "std.regex")
+                    ))
+                || item
+                    .target
+                    .to_str()
+                    .and_then(crate::stdlib::industrial::lookup)
+                    .is_some()
         }) {
             return Err(ModuleError::new(
                 &module.source,
@@ -2431,6 +2554,9 @@ fn prepare_for(graph: &ModuleGraph, machine: bool) -> ModuleResult<Prepared<'_>>
     // An importing module may request a new specialization in a dependency.
     // Resolve the whole graph before computing tail cycles or emitting bodies.
     infer::resolve(&mut defs, &modules, &declarations)?;
+    if defs.resources && !defs.capture_fields.is_empty() {
+        defs.find_scoped_records();
+    }
     // The native IR checks every initializer in order and links its own tail
     // edges. Do not run the Rust expression emitter to infer machine globals.
     if !machine {
@@ -2497,6 +2623,31 @@ pub(crate) struct Instance<'a> {
 }
 
 impl Prepared<'_> {
+    pub(crate) fn boxed_expr(&self, module: usize, caller: Option<usize>, e: &Expr) -> bool {
+        let owner = caller.map_or(Owner::Module(module), Owner::Function);
+        self.defs.boxed_exprs.contains(&(owner, e))
+    }
+
+    pub(crate) fn fresh_slot(
+        &self,
+        module: usize,
+        caller: Option<usize>,
+        assignment: &str,
+    ) -> bool {
+        let owner = caller.map_or(Owner::Module(module), Owner::Function);
+        self.defs.fresh_slots.contains(&(owner, assignment))
+    }
+
+    pub(crate) fn boxed_slot(
+        &self,
+        module: usize,
+        caller: Option<usize>,
+        declaration: &str,
+    ) -> bool {
+        let owner = caller.map_or(Owner::Module(module), Owner::Function);
+        self.defs.boxed_slots.contains(&(owner, declaration))
+    }
+
     pub(crate) fn instances(&self) -> impl Iterator<Item = Instance<'_>> {
         self.defs
             .functions
@@ -2513,7 +2664,7 @@ impl Prepared<'_> {
                     result: &sig.result,
                     unit: sig.unit,
                     inferred_result: sig.inferred_result,
-                    body: decl.body,
+                    body: decl.instance_body(sig.array_branch),
                     pos: decl.pos,
                 }
             })
@@ -2645,6 +2796,15 @@ impl Prepared<'_> {
     pub(crate) fn accepts_record(&self, actual: StructId, expected: StructId) -> bool {
         self.defs
             .accepts(&Type::Struct(actual), &Type::Struct(expected))
+    }
+    pub(crate) fn scoped_record(&self, id: StructId) -> bool {
+        self.defs.scoped_records.contains(&poly::layout(id))
+    }
+    pub(crate) fn inferred_capture_read(&self, expr: &Expr) -> bool {
+        self.defs.capture_reads.contains(&(expr as *const Expr))
+    }
+    pub(crate) fn inferred_field(&self, id: StructId, slot: usize) -> bool {
+        self.defs.capture_fields.contains_key(&(id.0, slot))
     }
     pub(crate) fn record_id(&self, module: usize, name: &str) -> Option<StructId> {
         match self.modules[module].symbols.get(name)?.symbol {
@@ -2968,9 +3128,55 @@ impl Linked<'_> {
 }
 
 impl Definitions {
+    // Dropping the last lease permits closing; dropping the last task slot
+    // discards its queued payload. Both effects are visible to a tail callee.
+    fn observable_drop(&self, ty: &Type) -> bool {
+        match element_leaf(ty) {
+            Type::Lease | Type::TaskSlot => true,
+            Type::Struct(id) => self.scoped_records.contains(&poly::layout(*id)),
+            _ => false,
+        }
+    }
+
+    fn capture_field(&self, id: StructId, name: &str) -> Option<(usize, Pos)> {
+        if self.capture_fields.is_empty() || !name.starts_with('#') {
+            return None;
+        }
+        let id = poly::layout(id);
+        let slot = self.structs[id.0].slot(name)?;
+        let &(_, pos) = self.capture_fields.get(&(id.0, slot))?;
+        Some((slot, pos))
+    }
+
+    // Propagate observable drops through arrays, captured cells, containing
+    // records and nominal views. Cyclic type graphs need only one visit.
+    fn find_scoped_records(&mut self) {
+        let mut owners = vec![Vec::new(); self.structs.len()];
+        let mut pending = Vec::new();
+        for def in &self.structs {
+            for ty in def.field_types() {
+                match element_leaf(ty) {
+                    Type::Lease | Type::TaskSlot => pending.push(def.id),
+                    Type::Struct(id) => owners[poly::layout(*id).0].push(def.id),
+                    _ => {}
+                }
+            }
+            owners[def.id.0].extend(self.parents.get(&def.id).copied());
+            if let Some(interfaces) = self.implements.get(&def.id) {
+                owners[def.id.0].extend(interfaces);
+            }
+        }
+        while let Some(id) = pending.pop() {
+            if self.scoped_records.insert(id) {
+                pending.extend_from_slice(&owners[id.0]);
+            }
+        }
+    }
+
     fn scalar_annotation(&self, symbols: &Symbols, ty: &Type, pos: Pos) -> Result<Type> {
         if self.machine {
             match ty {
+                Type::Nullable(_) => return Ok(Type::Named("#variant".into())),
                 Type::Number => return Ok(Type::Number),
                 Type::Array(elem, len) => {
                     return Ok(Type::Array(
@@ -3088,9 +3294,15 @@ impl Definitions {
         self.link_parents(module, &symbols)?;
         self.link_interfaces(module, &symbols, index)?;
         for (i, (name, fields, _, kind)) in structs.iter().enumerate() {
+            let id = StructId(first_struct + i);
             let fields = fields
                 .iter()
-                .map(|field| {
+                .enumerate()
+                .map(|(slot, field)| {
+                    if field.ty == Type::Dynamic && crate::value::capture_layout(name) {
+                        self.capture_fields.insert((id.0, slot), (index, field.pos));
+                        return Ok((field.name.clone(), Type::Dynamic));
+                    }
                     if *kind == RecordDecl::Class && field.ty == Type::Dynamic {
                         return Err(field.pos.error(format!(
                             "strict AOT requires explicit types for all fields of class '{name}'"
@@ -3100,7 +3312,6 @@ impl Definitions {
                     Ok((field.name.clone(), ty))
                 })
                 .collect::<Result<_>>()?;
-            let id = StructId(first_struct + i);
             if let Some(forwards) = module.forwards.get(*name) {
                 self.forwards.insert(id, forwards.clone());
             }
@@ -3155,16 +3366,18 @@ impl Definitions {
                 None
             };
             self.functions.push(Signature {
+                rest: params.last().is_some_and(|p| p.rest),
                 module: index,
                 decl: id,
                 method_of,
                 template: types.contains(&Type::Dynamic),
+                array_branch: None,
                 supplied: HashSet::new(),
                 rebound: poly::rebound_params(params, body),
                 inferred_result: result == Type::Dynamic && !unit,
                 unit,
                 params: types,
-                param_names: params.iter().map(|p| p.name.clone()).collect(),
+                param_names: params.iter().map(|p| p.label().to_owned()).collect(),
                 required: Param::required_count(params),
                 result,
                 result_bound: None,
@@ -3195,13 +3408,13 @@ impl Definitions {
             match &e.kind {
                 Expression::Literal(_) | Expression::Name(_) => {}
                 Expression::Unary(_, a) | Expression::Property(a, _) => stack.push(a),
-                Expression::Binary(_, a, b) | Expression::Index(a, b) => {
-                    stack.extend([b.as_ref(), a.as_ref()])
-                }
+                Expression::ShortCircuit(_, a, b)
+                | Expression::Binary(_, a, b)
+                | Expression::Index(a, b) => stack.extend([b.as_ref(), a.as_ref()]),
                 Expression::Choose(t, a, b) => stack.extend([b.as_ref(), a.as_ref(), t.as_ref()]),
-                Expression::Array(values) | Expression::Template(values) => {
-                    stack.extend(values.iter().rev())
-                }
+                Expression::Spread(_, values)
+                | Expression::Array(values)
+                | Expression::Template(values) => stack.extend(values.iter().rev()),
                 Expression::Call(_, args)
                 | Expression::MethodCall { args, .. }
                 | Expression::Arithmetic(_, args) => {
@@ -3393,13 +3606,17 @@ fn visit_type_dependencies(expr: &Expr, ctx: &Context, mut visit: impl FnMut(&st
             | Expression::Record(..)
             | Expression::Template(..) => {}
             Expression::Unary(_, e) | Expression::Property(e, _) => pending.push(e),
-            Expression::Binary(_, lhs, rhs) | Expression::Index(lhs, rhs) => {
+            Expression::ShortCircuit(_, lhs, rhs)
+            | Expression::Binary(_, lhs, rhs)
+            | Expression::Index(lhs, rhs) => {
                 pending.extend([lhs.as_ref(), rhs.as_ref()]);
             }
             Expression::Choose(test, yes, no) => {
                 pending.extend([test.as_ref(), yes.as_ref(), no.as_ref()]);
             }
-            Expression::Array(elements) => pending.extend(elements),
+            Expression::Array(elements) | Expression::Spread(_, elements) => {
+                pending.extend(elements)
+            }
             Expression::MethodCall { args, .. } | Expression::Arithmetic(_, args) => {
                 // Resolved method signatures suffice during type inference.
                 // Builtins still inspect the receiver and argument types.
@@ -3465,7 +3682,7 @@ fn emit_function(
         ..Scope::default()
     };
     for (i, p) in params.iter().enumerate() {
-        if observable_drop(&sig.params[i]) {
+        if ctx.defs.observable_drop(&sig.params[i]) {
             param_scope.drop_slots.push(i);
         }
         if p.ty == Type::Dynamic {
@@ -3659,7 +3876,7 @@ fn protected_block(
         }
     }
     let mut header = Scope::new(Some(vars), &[]);
-    let slot = header.define("#caught", Type::String, false, false);
+    let slot = header.define(ctx.defs, "#caught", Type::String, false, false);
     writeln!(code, "Ok(_) => unreachable!(), Err(v{slot}) =>").unwrap();
     block(code, ctx, &header, handler, result)?;
     code.push_str("}\n");
@@ -3728,7 +3945,7 @@ fn for_in_scope<'a>(
             Type::Array(elem, _) | Type::DynArray(elem) => {
                 // Range captures the initial length. Clone just the current
                 // element, dropping the RefCell borrow before the body runs.
-                let source = if observable_drop(&elem) {
+                let source = if ctx.defs.observable_drop(&elem) {
                     let slot = vars.layout.slots;
                     iteration.drop_cursor = Some(slot);
                     writeln!(code, "let cursor{slot} = iter_source;").unwrap();
@@ -3748,10 +3965,10 @@ fn for_in_scope<'a>(
         }
     };
 
-    let slot = iteration.define("#item", item_ty, false, false);
+    let slot = iteration.define(ctx.defs, "#item", item_ty, false, false);
     writeln!(code, "let v{slot} = {item};").unwrap();
     if indexed {
-        let slot = iteration.define("#index", Type::I32, false, false);
+        let slot = iteration.define(ctx.defs, "#index", Type::I32, false, false);
         writeln!(
             code,
             "let v{slot} = i32::try_from(iter_index).unwrap_or_else(|_| fail({}, \"iteration index exceeds i32\"));",
@@ -3785,7 +4002,7 @@ fn define_pattern<'a>(
     let (types, text) = lower_pattern(pattern, rhs, vars, ctx)?;
     code.push_str("let (");
     for (binding, ty) in pattern.bindings.iter().zip(types) {
-        let index = vars.define(&binding.name, ty, mutable, false);
+        let index = vars.define(ctx.defs, &binding.name, ty, mutable, false);
         write!(code, "mut v{index},").unwrap();
     }
     writeln!(code, ") = {text};").unwrap();
@@ -3900,7 +4117,7 @@ fn statement<'a>(
             }
             let constrained =
                 expected.is_some() || !*mutable && constrained_i64_alias(&ty, expr, vars, ctx)?;
-            let index = vars.define(&param.name, ty, *mutable, constrained);
+            let index = vars.define(ctx.defs, &param.name, ty, *mutable, constrained);
             code.push_str(&format!("let mut v{index} = {text};\n"));
         }
         Statement::DefinePattern(pattern, mutable, rhs) => {
@@ -3973,14 +4190,18 @@ fn statement<'a>(
                 return Err(missing_property(name, *access_pos));
             };
             let (slot, field_ty) = ctx.field(id, name, *access_pos)?;
-            let value = lower_with_context(
-                rhs,
-                vars,
-                ctx,
-                Some(field_ty),
-                Some(*access_pos),
-                LiteralContext::Write,
-            )?;
+            let value = if ctx.defs.capture_fields.contains_key(&(id.0, slot)) {
+                lower(rhs, vars, ctx)?
+            } else {
+                lower_with_context(
+                    rhs,
+                    vars,
+                    ctx,
+                    Some(field_ty),
+                    Some(*access_pos),
+                    LiteralContext::Write,
+                )?
+            };
             writeln!(code, "{{\nlet target = {target_str};").unwrap();
             let (ty, text) = if let Some((op, at)) = update {
                 // Clone the old field and release the borrow before the RHS runs.

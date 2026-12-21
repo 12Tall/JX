@@ -7,7 +7,7 @@ export fn registerAction(a: Image, target: string, count: i32, onError: bool) {
     // Arguments are already on the stack. Link the record only once all
     // expressions have completed. The low bits encode error-only and print.
     const flags = (onError ? 1 : 0) + (target.indexOf("#print") == 0 ? 2 : 0)
-    a.bytes("68"); a.word(8 * count + flags)
+    a.bytes("68"); a.word(target.indexOf("#group") == 0 ? -8 : 8 * count + flags)
     a.rel("488d05", target)
     a.bytes("5041ff77f041ff77f8498967f8") // target, depth, prev; head = rsp
 }
@@ -49,7 +49,7 @@ fn exceptions(a: Image) {
     a.bytes("41ffe3") // jmp r11
 }
 
-export fn cleanupHelpers(a: Image) {
+export fn cleanupHelpers(a: Image, tasks: bool, registry: i32) {
     if a.handlers { exceptions(a) }
     // A normal exit consumes exactly one record, then resumes at the
     // instruction following the call. The compiler emits one call per pop.
@@ -63,10 +63,19 @@ export fn cleanupHelpers(a: Image) {
     a.bytes("49837ff800")
     a.rel("0f84", a.handlers ? "!uncaught" : "!terminate")
     a.bytes("498b67f84531d2") // rsp = head; reset display depth
+    if tasks {
+        a.bytes("6a0c6a006a006a00498dbf"); a.word(registry)
+        a.rel("e8", "!scan")
+        a.bytes("4883c4204531d2")
+    }
     a.rel("4c8d1d", "!unwind")
     a.bytes("ba01000000")
     a.label("!takeAction")
     a.bytes("418f47f859585f") // unlink; pop depth, target, size with flags
+    if tasks {
+        // Undo the private marker before normal cleanup dispatch.
+        a.bytes("83fff8750231ff")
+    }
     if a.handlers {
         a.bytes("40f6c704")
         a.rel("0f85", "!handler")

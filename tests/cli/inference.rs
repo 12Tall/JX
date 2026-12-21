@@ -237,3 +237,176 @@ fn inferred_calls_keep_runtime_diagnostics_in_the_defining_module() {
     );
     failure(p.backends(), "cannot access 'b' before initialization");
 }
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn only_unused_private_forwarding_cycles_can_skip_inference() {
+    let p = Project::new("infer-unused-cycle");
+    let cycle = "fn ping(x)=>pong(x)\nfn pong(y)=>ping(y)";
+    p.write("main.jx", &format!("{cycle}\nprint(42)"));
+    p.rejects_build("cannot infer signature");
+    check_elf_only(&p.0, "main.jx", "42\n", "unused-cycle");
+    p.write(
+        "main.jx",
+        "fn a(x,y)=>b(y,x)\nfn b(u,v)=>c(u,v)\nfn c(i,j)=>a(i,j)\nprint(7)",
+    );
+    check_elf_only(&p.0, "main.jx", "7\n", "unused-permutation");
+
+    p.write("main.jx", &format!("{cycle}\nprint(ping(1))"));
+    failure(machine::compile(&p), "cannot infer return type of 'ping'");
+    assert!(!p.0.join("app").exists());
+    for source in [
+        "fn id(x)=>x".to_owned(),
+        format!("export {cycle}"),
+        "fn ping(x)=>pong(x,x)\nfn pong(y)=>ping(y)".to_owned(),
+        "fn ping(x)=>pong(x+1)\nfn pong(y)=>ping(y)".to_owned(),
+        "fn ping(x,y)=>pong(x,x)\nfn pong(a,b)=>ping(a,b)".to_owned(),
+        "fn ping(x){print(x);return pong(x)}\nfn pong(y)=>ping(y)".to_owned(),
+        "fn ping(x)=>pong(x)\nfn pong(y)=>ping(y)\nfn outer(x)=>ping(x)".to_owned(),
+        "fn ping(pong)=>pong(pong)\nfn pong(y)=>ping(y)".to_owned(),
+    ] {
+        p.write("main.jx", &source);
+        failure(machine::compile(&p), "cannot infer signature");
+        assert!(!p.0.join("app").exists());
+    }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn literal_boolean_specializations_keep_distinct_lease_array_shapes() {
+    let p = Project::new("infer-lease-depth");
+    p.write(
+        "lib.jx",
+        r#"
+import {borrowRead as share} from "std.resource"
+export fn pick(a,r,c){if c{return [[share(a)]]};return [r]}
+"#,
+    );
+    let import = r#"import {pick as choose} from "./lib""#;
+    let setup = r#"
+import {buffer,borrowRead,read,release,tryClose} from "std.resource"
+const a=buffer(1)
+const b=buffer(1)
+const r=borrowRead(b)
+"#;
+    p.write(
+        "main.jx",
+        &format!(
+            r#"{import}
+{setup}
+{{const nested=choose(c:true,r:r,a:a);print(read(nested[0][0],0),tryClose(a))}}
+{{const flat=choose(a,r,false);print(read(flat[0],0))}}
+print(tryClose(a),tryClose(b),read(r,0),release(r),tryClose(b))
+"#
+        ),
+    );
+    check_elf_only(
+        &p.0,
+        "main.jx",
+        "0 false\n0\ntrue false 0 true true\n",
+        "lease-depth",
+    );
+
+    // Both arguments are evaluated even if the chosen exit uses just one.
+    // The unused arm must not try to acquire the write-locked buffer.
+    p.write(
+        "main.jx",
+        &format!(
+            r#"{setup}
+import {{borrowWrite}} from "std.resource"
+fn mark(v,x){{print(v);return x}}
+fn select(x,y,flag:bool){{if flag{{return [[borrowRead(x)]]}}else{{return [y]}}}}
+{{const w=borrowWrite(a)
+const v=select(y:mark(1,r),flag:false,x:mark(2,a))
+print(read(v[0],0),release(w))}}
+{{const v=select(a,r,true);print(read(v[0][0],0))}}
+print(tryClose(a),tryClose(b))
+"#
+        ),
+    );
+    check_elf_only(
+        &p.0,
+        "main.jx",
+        "1\n2\n0 true\n0\ntrue false\n",
+        "lease-order",
+    );
+
+    // A dynamic call cannot reuse the preceding literal's layout.
+    p.write(
+        "main.jx",
+        &format!(
+            "import {{argCount}} from 'std.process'\n{import}\n{setup}\n\
+             const flat=choose(a,r,false)\n\
+             {{const v=choose(a,r,argCount()==0)\nprint(v.length,v[0].length,read(v[0][0],0))}}\n\
+             print(tryClose(a),tryClose(b),read(flat[0],0))"
+        ),
+    );
+    check_elf_only(&p.0, "main.jx", "1 1 0\ntrue false 0\n", "lease-runtime");
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn runtime_lease_array_projections_unwind_without_releasing_borrowed_values() {
+    let p = Project::new("infer-lease-exits");
+    p.write(
+        "main.jx",
+        r#"
+import {buffer,borrowRead,borrowWrite,write,read,release,tryClose} from "std.resource"
+import {argCount} from "std.process"
+fn pick(a,r,c){if c{return [[borrowRead(a)]]};return [r]}
+fn wrap(c,r,a){const v=pick(a,r,c);return v}
+fn mark(){print("index");return 0}
+const a=buffer(1)
+const b=buffer(1)
+const r=borrowRead(b)
+const deep=argCount()==0
+try {const v=wrap(deep,r,a);print(read(v[1][0],0))} catch(e){print(e)}
+try {const v=wrap(deep,r,a);print(read(v[0],mark()))} catch(e){print(e)}
+try {const v=wrap(!deep,r,a);print(read(v[0][0],0))} catch(e){print(e)}
+for i in 0..4096 {
+    {const w=borrowWrite(a);write(w,0,i)}
+    const v=wrap(i%2==0,r,a)
+    if i%2==0 {if read(v[0][0],0)!=i {print("wrong")}}
+    else {if read(v[0],0)!=0 {print("wrong")}}
+}
+print(tryClose(a),tryClose(b),read(r,0),release(r),tryClose(b))
+"#,
+    );
+    check_elf_only(
+        &p.0,
+        "main.jx",
+        "index out of bounds\nindex\nread expects a buffer lease and an i32 index\n\
+         cannot index non-array\ntrue false 0 true true\n",
+        "lease-exits",
+    );
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn compatible_lease_arrays_keep_runtime_selection_after_literal_calls() {
+    let p = Project::new("infer-lease-condition");
+    p.write(
+        "main.jx",
+        r#"
+import {buffer,borrowRead,borrowWrite,write,read,tryClose} from "std.resource"
+fn pick(a,b,c){if c{return [borrowRead(a)]};return [borrowRead(b)]}
+const a=buffer(1)
+const b=buffer(1)
+{const w=borrowWrite(a);write(w,0,11)}
+{const w=borrowWrite(b);write(w,0,22)}
+{const v=pick(a,b,true);print(read(v[0],0))}
+{const v=pick(a,b,false);print(read(v[0],0))}
+for i in 0..4 {
+    const v=pick(c:i%2==0,b:b,a:a)
+    print(read(v[0],0))
+}
+print(tryClose(a),tryClose(b))
+"#,
+    );
+    check_elf_only(
+        &p.0,
+        "main.jx",
+        "11\n22\n11\n22\n11\n22\ntrue true\n",
+        "lease-condition",
+    );
+}

@@ -12,6 +12,7 @@ use std::{
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Type {
+    Nullable(Box<Type>),
     Dynamic,
     I32,
     I64,
@@ -129,6 +130,10 @@ pub(crate) fn closure_interface(name: &str) -> Option<&str> {
         .map(|(interface, _)| interface)
 }
 
+pub(crate) fn capture_layout(name: &str) -> bool {
+    name.starts_with("Cell@") || closure_interface(name).is_some()
+}
+
 pub(crate) fn record_label(name: &str) -> std::borrow::Cow<'_, str> {
     match closure_interface(name) {
         Some(interface) => format!("fn {interface}").into(),
@@ -177,6 +182,11 @@ impl StructDef {
     pub fn field_types(&self) -> &[Type] {
         &self.types
     }
+
+    pub(crate) fn resolve_capture(&mut self, slot: usize, ty: Type) {
+        debug_assert_eq!(self.types[slot], Type::Dynamic);
+        self.types[slot] = ty;
+    }
 }
 
 pub enum ArrayMethod {
@@ -201,6 +211,7 @@ impl BuiltinMethod {
             "pop" => (Self::Array(ArrayMethod::Pop), 0),
             "slice" => (Self::String(StringMethod::Slice), 2),
             "indexOf" => (Self::String(StringMethod::IndexOf), 1),
+            "call" => return Err(pos.error("value is not callable")),
             _ => return Err(pos.error(format!("method '{name}' not found"))),
         };
         if argc != expected {
@@ -740,6 +751,8 @@ enum CastPlan {
 impl CastPlan {
     fn convert(&mut self, value: Value, ty: &Type, pos: Pos) -> Result<Value> {
         match (ty, value) {
+            (Type::Nullable(_), Value::Null) => Ok(Value::Null),
+            (Type::Nullable(inner), v) => self.convert(v, inner, pos),
             (Type::Dynamic, v)
             | (Type::I32, v @ Value::Int(_))
             | (Type::I64, v @ Value::Long(_))
@@ -906,6 +919,89 @@ impl Value {
     #[cfg(test)]
     fn array(elements: Vec<Self>) -> Self {
         ArrayConstraintUndo::default().array(elements)
+    }
+
+    // Only used while the result is still private to the literal. Its
+    // operands cannot refer back to it, so copying an edge cannot cycle.
+    pub(crate) fn array_part(&self, value: Self, spread: bool, pos: Pos) -> Result<()> {
+        let Self::Array(dst) = self else {
+            unreachable!()
+        };
+        let items = &mut dst.borrow_mut().elements;
+        if spread {
+            let src = value
+                .array_elements()
+                .ok_or_else(|| pos.error("array spread requires an array"))?;
+            items.extend_from_slice(&src);
+        } else {
+            items.push(value);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn object_part(&self, key: Option<&str>, value: Self, pos: Pos) -> Result<()> {
+        let Self::Object(dst) = self else {
+            unreachable!()
+        };
+        let mut data = dst.borrow_mut();
+        let ObjectData {
+            layout: ObjectLayout::Dynamic(fields),
+            values,
+        } = &mut *data
+        else {
+            unreachable!()
+        };
+        let mut insert = |key: &str, value| {
+            if let Some(i) = fields.slot(key) {
+                values[i] = value;
+            } else {
+                fields.append(key);
+                values.push(value);
+            }
+        };
+        if let Some(key) = key {
+            insert(key, value);
+        } else {
+            let error = || pos.error("object spread requires a dynamic object");
+            let Self::Object(src) = value else {
+                return Err(error());
+            };
+            let src = src.borrow();
+            if matches!(src.layout, ObjectLayout::Struct(_)) {
+                return Err(error());
+            }
+            for (key, v) in src.fields().names.iter().zip(&src.values) {
+                insert(key, v.clone());
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn pattern_has(&self, field: Option<&str>, index: usize) -> bool {
+        match (self, field) {
+            (Self::Object(obj), Some(key)) => obj.borrow().fields().slot(key).is_some(),
+            (Self::Array(arr), None) => index < arr.borrow().elements.len(),
+            _ => unreachable!("pattern parent already checked"),
+        }
+    }
+
+    pub(crate) fn object_rest(&self, excluded: &[String], pos: Pos) -> Result<Self> {
+        let Self::Object(obj) = self else {
+            unreachable!()
+        };
+        let data = obj.borrow();
+        if matches!(data.layout, ObjectLayout::Struct(_)) {
+            return Err(pos.error("object rest requires a dynamic object"));
+        }
+        let (keys, values) = data
+            .fields()
+            .names
+            .iter()
+            .zip(&data.values)
+            .filter(|(key, _)| !excluded.contains(key))
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .unzip();
+        Ok(Self::object(keys, values))
     }
 
     pub fn object(names: Vec<String>, values: Vec<Self>) -> Self {

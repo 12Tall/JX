@@ -156,6 +156,8 @@ jx build examples/safety.jx --check-safety -o target/checked-demo
 
 例如 `const a = [0]; const b = a; b[0] = a` 会同时指出写入位置和数组来源。检查器还可以跨模块追踪实时绑定、函数返回引用、部分方法调用和数组遍历。检查的是**如果执行到这里，写入是否会形成循环引用**，不是所有路径都会执行该语句。无法静态判断时仍保留运行时检查。默认执行和编译不启用此项；这也不是完整的并发借用检查器。详见[操作手册](docs/manual.md)。
 
+[Rattle 与 JX 的对照研究](docs/rattle-jx.md)记录了四条执行路径中的越界异常差异、复现实验，以及借用检查和函数摘要的后续建议。
+
 ## 局部安全借用
 
 ```jx
@@ -170,6 +172,10 @@ jx build examples/safety.jx --check-safety -o target/checked-demo
 写入 `p[0]` 使这次借用独占；如果把 `print(x)` 移到递增之前，编译器会报告冲突。只读借用可以同时存在。对 `i32[]` 和 `[i32; N]`，可用 `&a[i]` 借用单个元素，也可用 `const p = &a[2..5]` 借用下标 2、3、4。`p.length` 是 3，`raw p[0]` 访问 `a[2]`。不重叠的区间可以分别写入；无法静态判断时按实际数组和范围检查。编译器会自动省去已证明多余的区间重叠和循环下标检查。见[相邻区间交换](examples/ranges.jx)。借用检查**始终启用**，与可选的容器成环检查分开。
 
 小型函数可以接收借用，或返回调用者数组元素、数组区间、结构体 `i32` 字段的借用。用 `export fn add(p, n: i32) { raw p[0] += n }` 导出后，其他文件可按别名导入并调用。检查仍在调用处进行，不传递 C 地址，也不允许跨线程共享。见[交换元素](examples/borrows.jx)、[跨函数借用](examples/borrow_calls.jx)、[跨模块发货](examples/bench/dispatch/main.jx)和[手册](docs/manual.md)。
+
+Linux 自举原生版与 JXB1 也支持[作用域借用子集](docs/selfhost.md#作用域借用与区间)，包括 `p.length`、相对下标检查、区间重叠和[跨轮借用与数组扩容检查](docs/selfhost.md#循环中的最后一次使用)。可运行[交换区间示例](examples/ranges.jx)。
+
+两种自举后端都支持[动态标量与解构检查](docs/selfhost.md#动态标量与解构)，可通过别名导入借用辅助函数，并核对[结构体类型与字段冲突](docs/selfhost.md#字段借用和类型身份)。见[调用规则](docs/selfhost.md#跨模块借用与函数调用)和[跨模块发货示例](examples/bench/dispatch/main.jx)。
 
 ## 块级清理
 
@@ -240,6 +246,62 @@ function even(n: i32): bool {
 
 console.log(even(1000000));
 ```
+
+### 逻辑短路和空值合并赋值（开发版）
+
+`ready && send()` 只在 `ready` 为真时调用 `send()`。`cached || load()` 只在 `cached` 为假时调用 `load()`。逻辑运算要求布尔值。
+
+`config.port ??= 80` 只在属性缺失或值为 `null` 时设置端口，已有的 `0` 会保留。见[示例](examples/logic.jx)和[求值规则](docs/manual.md#逻辑短路和空值合并赋值)。
+
+`enabled &&= allowed()` 仅在当前值为真时调用并写入。`enabled ||= retry()` 仅在当前值为假时调用并写入。
+
+### 可空标量（开发版）
+
+`?i32` 可以保存整数或 `null`。直接用可空参数做加法会得到编译错误。先判空，或用 `??` 提供默认值。
+
+```jx
+fn next(value: ?i32): ?i32 {
+    if value == null { return null }
+    return value + 1
+}
+```
+
+顶层函数省略返回类型时，JX 也能识别可能返回 `null` 的路径。经其他函数转发或用 `as` 改名导入后，调用方仍须判空。
+
+回调接口的 `call` 返回 `?T` 时，调用结果也需要判空。用这些结果初始化数组后，读取元素时可以先保存为局部变量，也可以用 `??` 提供后备值。
+
+见[基础示例](examples/nullable.jx)、[跨模块读数](examples/modules/nullable.jx)和[回调与数组](examples/nullable_reads.jx)。
+
+[数组写入示例](examples/nullable_writes.jx)展示了别名和嵌套下标如何传递判空要求。向 `i32[]` 追加可空整数前，需要先判空或提供后备值。
+
+[跨函数写入示例](examples/nullable_calls.jx)通过命名实参更新一行读数。调用前保存的数值仍可直接使用，调用后重新读取需要判空。
+
+[无类型形参示例](examples/nullable_copy.jx)中，`copy(xs, 41)` 不增加判空要求。传入可空读数时，编辑器会提示你先处理空值再使用读数。
+
+[收窄规则](docs/manual.md#可空标量)说明哪些判断可以消除判空要求。
+
+### 可选链和空值合并（开发版）
+
+`row?.user?.name ?? "guest"` 在用户或姓名缺失时返回 `"guest"`。`??` 只替换 `null`，会保留 `0`、`false` 和空字符串。
+
+见[JSON 读取示例](examples/nullish.jx)和[求值规则](docs/manual.md#可选链和空值合并)。
+
+### 剩余参数和调用展开（开发版）
+
+`...` 在形参列表末尾收集剩余的位置参数，在调用处展开数组。下面的函数也可以接受零个参数。
+
+```typescript
+fn sum(...values: i32[]) {
+    let total = 0
+    for value in values { total += value }
+    return total
+}
+
+const xs = [2, 3]
+print(sum(), sum(1, ...xs, 4)) // 0 10
+```
+
+[可运行示例](examples/variadic.jx)展示了如何组合默认参数、JSON 数组和多次展开。详见[调用规则](docs/manual.md#函数剩余参数和调用展开)。
 
 ### 结构体与多文件模块
 
@@ -392,9 +454,13 @@ parallel {
 
 运行 [`jx examples/elementary.jx`](examples/elementary.jx) 可计算方向角，并用 `log1p` 和 `expm1` 保留微小变化。详见[三角、指数与对数](docs/elementary.md)。
 
-开发版 VM 的 [`std.numeric`](docs/numeric.md) 支持统计、矩阵、频谱和采样计算。运行 [`jx run examples/numeric.jx`](examples/numeric.jx) 查看示例。
+开发版 VM 和 Linux x86-64 默认 `jx build` 的 [`std.numeric`](docs/numeric.md) 支持统计、矩阵、频谱和采样计算。运行 [`jx run examples/numeric.jx`](examples/numeric.jx) 查看示例。
 
-运行 [`jx run examples/tui.jx`](examples/tui.jx) 打开[终端仪表盘](docs/tui.md)。按 `b` 切换折线与柱状图，用方向键或鼠标拖动旋转三维线框，按 `q` 退出。重定向时只输出一帧纯文本。
+Linux x86-64 可以用 `jx build examples/tui_snapshot.jx -o snapshot` 生成[独立仪表盘](examples/tui_snapshot.jx)。运行 `./snapshot` 可输出折线图、三维线框和平均负载进度条。
+
+运行 [`jx run examples/tui.jx`](examples/tui.jx) 打开[终端仪表盘](docs/tui.md)。在 Linux x86-64 上也可用 `jx build examples/tui.jx -o dashboard` 编译，直接运行 `./dashboard`。[两种自举后端](docs/selfhost.md#终端绘图)也支持交互。
+
+按 `b` 切换折线与柱状图，用方向键或鼠标拖动旋转三维线框，按 `q` 退出。重定向时只输出一帧纯文本。
 
 开发版 VM 可以[离线读取模拟寄存器](examples/registers.jx)。运行 `jx run examples/registers.jx` 查看 Modbus/TCP 读数和 JSON 日志，无需接线或联网。
 
@@ -414,7 +480,7 @@ print(codeAt("JX", 0), fromCode(88)) // 74 X
 
 [文本与字节示例](examples/text_bytes.jx)用 `std.string` 查找、分割和替换文本，用 `std.bytes` 校验 UTF-8 并转换 32 位整数的字节序。
 
-开发版 VM 支持 [`std.regex`](docs/regex.md)。运行 [`jx run examples/regex.jx`](examples/regex.jx) 可从中文和表情混排的文本中提取车票编号，再用捕获组改写编号。
+开发版 VM 和 Linux x86-64 默认 `jx build` 支持 [`std.regex`](docs/regex.md)。运行 [`jx run examples/regex.jx`](examples/regex.jx) 可从中文和表情混排的文本中提取车票编号，再用捕获组改写编号。
 
 运行 `jx run examples/file_lines.jx -- input.jx report.txt` 可[统计行数](docs/file-tools.md)。示例最多读取 26 字节，已有报告不会被覆盖。
 
@@ -441,6 +507,14 @@ printf '%s\n' '{ "delay": null }' > "$work/input.json"
 
 [均值示例](examples/json_mean.jx)接收非空 JSON 数组并输出样本数和均值。[类字面量示例](docs/selfhost.md#类的全字段字面量)演示如何跳过构造器的默认值计算。
 
+两种自举后端都支持 [`std.math` 的 32 个函数](docs/selfhost.md#数学函数)。可用[摇杆力度](examples/math.jx)和[角度与对数](examples/elementary.jx)验证舍入和浮点运算。
+
+[文本与字节示例](examples/text_bytes.jx)也能用两种自举后端运行，涵盖 Unicode 查找、[UTF-8 校验与大小端读写](docs/selfhost.md#字节序和-utf-8-校验)。
+
+两个自举后端还支持 [正则与数值计算](docs/selfhost.md#正则与数值计算)。可运行 [regex.jx](examples/regex.jx) 提取车票编号，或用 [numeric.jx](examples/numeric.jx) 验证矩阵求解和频谱往返。
+
+[时间与随机数](docs/selfhost.md#时间与随机数)和[深比较](docs/selfhost.md#深比较)也已覆盖两个后端。可运行 [time_random.jx](examples/time_random.jx) 和 [deep-equal.jx](examples/deep-equal.jx) 核对行为。
+
 两种自举后端都支持[单继承与方法重写](docs/selfhost.md#单继承与方法重写)、[接口与动态分派](docs/selfhost.md#接口与动态分派)和[运行时引用环检查](docs/selfhost.md#运行时引用环检查)。
 
 [函数值与闭包](docs/selfhost.md#函数值与闭包)支持多个回调共享状态，见[账户示例](examples/closures.jx)。[泛型类](docs/selfhost.md#泛型类)支持五种标量类型，见[泛型栈](examples/generic_stack.jx)。
@@ -457,7 +531,7 @@ printf '%s\n' '{ "delay": null }' > "$work/input.json"
 
 [计量示例](examples/bench/meters.jx)演示通过接口数组调用三种计量器。[电价计算示例](examples/bench/tariffs.jx)用三种计费规则处理 65,536 条用电记录。
 
-[迭代示例](examples/iteration.jx)演示[单层解构](docs/selfhost.md#单层解构和具名实参)，[计数器](examples/methods.jx)演示[动态方法的具名实参](docs/selfhost.md#动态方法的具名实参)。
+[迭代示例](examples/iteration.jx)演示[解构](docs/selfhost.md#嵌套解构和具名实参)，[计数器](examples/methods.jx)演示[动态方法的具名实参](docs/selfhost.md#动态方法的具名实参)。
 
 三代编译器生成相同的独立格式化程序 `fmt`、[JSON 编码示例](examples/json_encode.jx) `report` 和[文件解析示例](examples/json_read.jx) `read-json`。
 
@@ -552,7 +626,7 @@ class Car(power: i32, ...Engine(power))
 print(Car(200).start()) // 启动 200 kW
 ```
 
-`for in` 遍历数组、字符串或整数区间；先写元素，需要索引时再加一个名字。单层解构也可以直接用在循环和函数参数中。见[遍历示例](examples/iteration.jx)。
+`for in` 遍历数组、字符串或整数区间；先写元素，需要索引时再加一个名字。[嵌套解构](examples/nested_patterns.jx)也可以直接用在循环和函数参数中。见[遍历示例](examples/iteration.jx)。
 
 ```typescript
 for n, i in 10..13 { print(i, n) } // 0 10，1 11，2 12

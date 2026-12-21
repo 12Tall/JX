@@ -1,0 +1,20 @@
+fn record(reading: ?i32) {
+    const rows = [[0, "outdoor"]]
+    const row = rows[0]
+    row[0] = reading
+
+    const sample = rows[0][0]
+    if sample == null {
+        print(row[1], "missing")
+    } else {
+        print(row[1], sample + 1)
+    }
+
+    const history: i32[] = []
+    const alias = history
+    alias.push(reading ?? -1)
+    print("saved", history.pop())
+}
+
+record(null)
+record(0)

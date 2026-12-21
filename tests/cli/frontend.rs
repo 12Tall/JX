@@ -184,6 +184,27 @@ fn selfhost_rebuilds_and_runs_without_the_seed() {
     assert!(report.contains("Stage 1/2/3 identical"));
     assert!(report.contains("Native 1/2/3 identical"));
     assert!(report.contains("Native and bytecode compilers agree"));
+    assert!(report.contains("Resource leases, transfers and synchronous task slots verified"));
+    assert!(
+        report.contains("Lexical handle aliases, temporary consumption and tail cleanup verified")
+    );
+    assert!(report.contains("Replaced leases, shared aliases and task slot cleanup verified"));
+    assert!(report.contains("Live handle imports and shared callback cells verified"));
+    assert!(report.contains("Returned handle arrays and callback cleanup verified"));
+    assert!(report.contains("Branch return cleanup and borrowed alternatives verified"));
+    assert!(report.contains("Forwarded factory values, aliases and escaping callers verified"));
+    assert!(report.contains("Lambda syntax, captures, higher-order calls and cleanup verified"));
+    assert!(
+        report.contains("Background scan, timed join, cancellation and group cleanup verified")
+    );
+    assert!(
+        report.contains(
+            "Closed map kernels, fast failure, deadlines and group cancellation verified"
+        )
+    );
+    assert!(report.contains(
+        "Plan batches, dependency diagnostics, shared reads and range writeback verified"
+    ));
     assert!(report.contains(
         "Native paths, directory operations, environment, PID and child status verified"
     ));
@@ -196,7 +217,72 @@ fn selfhost_rebuilds_and_runs_without_the_seed() {
     assert!(report.contains("Native cycle traversal restores 90000 nodes and reuses scratch"));
     assert!(report.contains("Native parser matches the seed"));
     assert!(report.contains("Native f64 arithmetic, JSON and process arguments verified"));
+    assert!(report.contains(
+        "Native std.math widths, signed zeros, rounding, NaN and caught errors verified"
+    ));
+    assert!(report.contains(
+        "Three native and bytecode compiler generations agree on all 32 std.math functions"
+    ));
+    assert!(report.contains(
+        "Native UTF-8 validation, Unicode search, byte order and unsigned bounds verified"
+    ));
+    assert!(report.contains(
+        "Three native and bytecode compiler generations agree on std.bytes, find and u8/u16/u32"
+    ));
+    assert!(report.contains(
+        "Native regex captures, replacements, stable statistics, matrix and FFT results verified"
+    ));
+    assert!(report.contains(
+        "Three native and bytecode compiler generations agree on std.regex and std.numeric"
+    ));
+    assert!(
+        report.contains("Native std.tui layout, controls, charts and rotated wireframes verified")
+    );
+    assert!(report.contains(
+        "Three native and bytecode compiler generations agree on all six std.tui renderers"
+    ));
+    assert!(
+        report.contains(
+            "Native std.tui keyboard, mouse, dashboard and terminal restoration verified"
+        )
+    );
+    assert!(
+        report.contains(
+            "Three native and bytecode compiler generations agree on interactive std.tui"
+        )
+    );
+    assert!(
+        report.contains(
+            "Native UTC, clocks, RandomV1, secureI32 and bounded deep comparison verified"
+        )
+    );
+    assert!(report.contains(
+        "Three native and bytecode compiler generations verified std.time, std.random and std.compare"
+    ));
     assert!(report.contains("Native structs, nested typed arrays and JSON binding match the seed"));
+    assert!(report.contains("Native scoped borrows and borrow-call helpers verified"));
+    assert!(
+        report.contains("Native borrow admission, relative bounds and dynamic overlap verified")
+    );
+    assert!(report.contains(
+        "Three native and bytecode compiler generations agree on scoped borrows and ranges"
+    ));
+    assert!(report.contains("Native loop borrows and array resize guards verified"));
+    assert!(report.contains(
+        "Three native and bytecode compiler generations agree on loop borrows and array resizing"
+    ));
+    assert!(report.contains("Native imported borrow helpers, aliases and projections verified"));
+    assert!(report.contains(
+        "Three native and bytecode compiler generations agree on imported borrow helpers"
+    ));
+    assert!(report.contains("Native nominal field and array projections verified"));
+    assert!(report.contains(
+        "Three native and bytecode compiler generations agree on nominal field and array projections"
+    ));
+    assert!(report.contains("Native dynamic borrow checks and pattern bindings verified"));
+    assert!(report.contains(
+        "Three native and bytecode compiler generations agree on dynamic borrows and pattern bindings"
+    ));
     assert!(report.contains(
         "Native loop and parameter patterns, named arguments and defaults match the seed"
     ));

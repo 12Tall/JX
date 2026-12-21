@@ -29,12 +29,25 @@ fn display(a: Image, shape: Shape, id: i32) {
     const next = "!showNext" + String(id)
     a.bytes("81fa"); a.word(id)
     a.rel("0f85", next)
+    const dot = shape.name.indexOf(".")
+    const name = shape.name.slice(dot + 1, shape.name.length)
+    if shape.name[0] == "s" {
+        const label = name == "Buffer" ? "<buffer>" : name == "Lease" ? "<lease>" :
+            name == "Slot" ? "<task slot>" : name == "Ticket" ? "<ticket>" : name == "Work" ? "<work>" : ""
+        if label != "" {
+            a.rel("8d05", a.stringLabel(label))
+            // String(handle) needs a tagged string even though print only
+            // uses the low word as a pointer.
+            a.rel("e9", "!tagText")
+            a.label(next)
+            return
+        }
+    }
     a.bytes("41ffc24183fa40") // inc r10d; cmp r10d,64
     a.rel("0f87", "!nesting")
     a.bytes("4189c0") // r8d = fields base
-    const dot = shape.name.indexOf(".")
     const prefix = shape.name.indexOf("#fn") == 0 ? "fn " : ""
-    literal(a, prefix + shape.name.slice(dot + 1, shape.name.length) + " {")
+    literal(a, prefix + name + " {")
     let count = 0
     for key, i in shape.fields {
         if key[0] == "#" { continue }
@@ -126,7 +139,7 @@ fn dynamicDisplay(a: Image) {
 }
 
 export class Layout(shapes: Shape[], keys: string[], dynamic: bool = false, presence: bool = false,
-    reading: bool = false, wide: bool = false, floating: bool = false) {
+    reading: bool = false, wide: bool = false, floating: bool = false, pattern: bool = false, net: bool = false, rest: bool = false) {
     // Literal (65536) and parsed (65537) objects share dot access,
     // display and presence tests. Only parsed objects allow string indices.
     dynamicTag(a: Image) {
@@ -134,7 +147,7 @@ export class Layout(shapes: Shape[], keys: string[], dynamic: bool = false, pres
         a.bytes("81fa00000100")
     }
 
-    active(): bool => wide ? true : dynamic ? true : presence ? true : shapes.length > 0
+    active(): bool => wide ? true : dynamic ? true : presence ? true : net ? true : shapes.length > 0
 
     hasField(key: string): bool {
         for item in keys { if key == item { return true } }
@@ -263,7 +276,36 @@ export class Layout(shapes: Shape[], keys: string[], dynamic: bool = false, pres
         a.bytes("498d442401c3") // true
     }
 
+    // RAX holds the source, RCX the exclusion object. Compact a snapshot
+    // in insertion order so the source remains untouched on every path.
+    objectRest(a: Image) {
+        failure(a, "!restType", "object rest requires a dynamic object")
+        a.label("!objectRest")
+        a.bytes("4889c248c1ea20")
+        dynamicTag(a)
+        a.rel("0f85", "!restType")
+        a.bytes("51")
+        a.rel("e8", "!snapshot")
+        a.bytes("50c7442404000001005389c04c8b40088b08c70000000000")
+        a.bytes("498d1cc8") // r8 = read cursor, rbx = end
+        a.label("!restNext")
+        a.bytes("4939d8")
+        a.rel("0f84", "!restDone")
+        a.bytes("8b442410418b08")
+        a.rel("e8", "!lookup")
+        a.bytes("4d85db")
+        a.rel("0f85", "!restSkip")
+        a.bytes("8b7c24088b0f488b5708830702") // append two words
+        a.bytes("498b00488904ca498b4008488944ca08")
+        a.label("!restSkip")
+        a.bytes("4983c010")
+        a.rel("e9", "!restNext")
+        a.label("!restDone")
+        a.bytes("5b584883c408c3")
+    }
+
     helpers(a: Image) {
+        if rest { objectRest(a) }
         if dynamic { dynamicFields(a); dynamicDisplay(a) }
         if presence { contains(a) }
         failure(a, "!fieldError", "missing or uninitialized field")
@@ -273,6 +315,20 @@ export class Layout(shapes: Shape[], keys: string[], dynamic: bool = false, pres
         a.bytes("bf01000000")
         a.rel("e9", "!text")
         a.label("!showObject")
+        if pattern {
+            a.bytes("81fa04000100")
+            a.rel("0f85", "!notPattern")
+            a.rel("8d05", a.stringLabel("<regex>"))
+            a.bytes("c3")
+            a.label("!notPattern")
+        }
+        if net {
+            a.bytes("81fa05000100")
+            a.rel("0f85", "!notNet")
+            a.rel("8d05", a.stringLabel("<socket>"))
+            a.bytes("c3")
+            a.label("!notNet")
+        }
         if wide {
             a.bytes("81fa02000100")
             a.rel("0f85", "!notLong")

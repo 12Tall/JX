@@ -429,10 +429,16 @@ print(f(2,false))
         "242\n231\n",
         2,
     );
+    let p = Project::new("scalar-reassigned");
+    let vm = success(p.run("fn f() {let a=1;const before=a;a=true;print(a,before)}\nf()"));
+    assert_eq!(vm, "true 1\n");
+    success(compile(&p));
+    assert_eq!(success(p.app()), vm);
+
     let p = Project::new("scalar-readonly");
     for code in [
         "const a=1; a=2",
-        "let a=1; a=true",
+        "let a:i32=1; a=true",
         "a=1; let a=2",
         "let a=a",
     ] {

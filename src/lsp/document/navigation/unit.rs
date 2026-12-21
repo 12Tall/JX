@@ -217,7 +217,9 @@ impl Unit {
         };
         self.bodies.insert(open, owner);
         for i in self.direct_children(open) {
-            if self.word(i) && matches!(self.prev(i), "(" | ",") {
+            if self.word(i)
+                && (matches!(self.prev(i), "(" | ",") || !class && self.prev(i) == "...")
+            {
                 if class {
                     self.member(owner, i, Role::Field);
                 } else {

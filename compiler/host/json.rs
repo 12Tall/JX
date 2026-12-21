@@ -50,6 +50,7 @@ impl Writer {
             Float(n) if n.is_finite() => write!(self, "{n:?}"),
             Float(_) => return Err("JSON.stringify expects finite numbers".into()),
             Text(text) => write_quoted(self, text),
+            Regex(_) | Socket(_) => return Err("JSON.stringify unsupported value".into()),
             Array(_) | Object(_) if depth >= MAX_DEPTH => {
                 return Err("JSON.stringify nesting limit exceeded".into());
             }

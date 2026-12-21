@@ -1,0 +1,16 @@
+import { latest, record, take as read } from "./readings"
+
+fn report() {
+    const sample = read()
+    if sample == null {
+        print("no reading")
+        return
+    }
+    print("adjusted", sample + 1)
+}
+
+report()
+record(0)
+if latest != null { print("latest", latest) }
+report()
+print("remaining", latest ?? -1)

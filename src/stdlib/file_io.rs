@@ -46,19 +46,19 @@ pub fn close(file: File) -> io::Result<()> {
 
 pub fn read(fd: i32, buf: &mut [u8]) -> io::Result<usize> {
     unsafe extern "C" {
-        fn read(fd: i32, buf: *mut u8, count: usize) -> isize;
+        fn read(fd: i32, buf: *mut std::ffi::c_void, count: usize) -> isize;
     }
     // SAFETY: the slice remains writable throughout the call.
-    let n = unsafe { read(fd, buf.as_mut_ptr(), buf.len()) };
+    let n = unsafe { read(fd, buf.as_mut_ptr().cast(), buf.len()) };
     usize::try_from(n).map_err(|_| io::Error::last_os_error())
 }
 
 pub fn write(fd: i32, buf: &[u8]) -> io::Result<usize> {
     unsafe extern "C" {
-        fn write(fd: i32, buf: *const u8, count: usize) -> isize;
+        fn write(fd: i32, buf: *const std::ffi::c_void, count: usize) -> isize;
     }
     // SAFETY: the slice remains readable throughout the call.
-    let n = unsafe { write(fd, buf.as_ptr(), buf.len()) };
+    let n = unsafe { write(fd, buf.as_ptr().cast(), buf.len()) };
     usize::try_from(n).map_err(|_| io::Error::last_os_error())
 }
 

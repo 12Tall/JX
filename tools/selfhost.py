@@ -6,10 +6,12 @@ import json
 import os
 from pathlib import Path
 import resource
+import runpy
 import shutil
 import signal
 import subprocess
 from tempfile import TemporaryDirectory
+import time
 
 ROOT = Path(__file__).resolve().parents[1]
 DRIVER = "compiler/compile.jx"
@@ -19,7 +21,11 @@ SAMPLES = ("answer", "scalar", "scalar_loop", "scalar_bits", "recursion",
            "control_flow", "loop", "tail", "inference", "operators", "ordering", "lexer", "json",
            "iteration", "modules/unpack", "bench/routes", "methods", "bench/inventory", "modules/users",
            "inheritance", "bench/tariffs", "interfaces", "bench/meters", "cleanup", "bench/cleanup",
-           "composition", "bench/fleet", "closures", "generic_stack", "collections", "vector", "read_text")
+           "composition", "bench/fleet", "closures", "generic_stack", "collections", "vector", "read_text",
+           "resources", "ownership", "handoff", "workers", "parallel", "kernels", "deadline",
+           "bench/workers", "bench/parallel", "bench/kernels", "bench/deadline",
+           "audit", "waits", "read_scan", "mixed_ranges", "runtime", "write_map",
+           "bench/audit", "bench/waits")
 UNICODE = r'''import {isAlphabetic, isAlphanumeric, isWhitespace, quoteChar} from "std.unicode"
 for s in ["", "a", "文π𐐀", "字２", "ᛮ", "a1", " ", "\r\n\t　", "字 ", "🙂"] {
     print(isAlphabetic(s), isAlphanumeric(s), isWhitespace(s))
@@ -64,6 +70,558 @@ else {
     if e != null { print(e) }
     setExitCode(37)
 }
+'''
+
+# Fixed VM results let a pre-exception release seed bootstrap the compiler
+# without having to parse try/catch or provide the new math entry points.
+MATH = '''import {min as least,max,isEven,isOdd,abs as absolute,clamp as bound} from "std.math"
+import {isNaN,isFinite,isInfinite,isNormal,isSubnormal,isNegativeZero as neg} from "std.math"
+import {floor,ceil,trunc,round,sqrt} from "std.math"
+import {sin as sine,cos,tan,asin,acos,atan,atan2 as direction} from "std.math"
+import {exp,exp2,expm1,log,log2,log10,log1p,ln} from "std.math"
+fn min(a:i32,b:i32):i32 => a+b
+fn mark(x:i32):i32 {print("arg",x);return x}
+fn classify(x:f64) {
+    print(isFinite(x),isNormal(x),isSubnormal(x),isInfinite(x),isNaN(x),neg(x))
+}
+fn delayed() {
+    let x:i64=-9223372036854775808
+    errdefer print("cleanup")
+    defer absolute(x)
+    x=3
+}
+print(min(2,3),least(2,3),max(-5,-7),isEven(-2147483648),isOdd(-3),isOdd(0))
+print(bound(mark(7),mark(-1),mark(3)))
+print(direction(mark(0),mark(-1)))
+print(true ? absolute(mark(-8)) : absolute(-2147483648))
+print(least(-9223372036854775808,0),max(0,9223372036854775807),absolute(i64(-2147483648)))
+print(bound(1,i64(0),5)<<32,bound(2,0,i64(3))<<32,least(1,i64(2))<<32)
+print(bound(-9,0,2),bound(8,3,3),bound(2,0,0.25),absolute(-0.5))
+const nan=0.0/0.0
+const inf=1.0/0.0
+print(isNaN(least(nan,1)),isNaN(max(2,nan)),isNaN(bound(nan,-1,1)),bound(inf,-1,2))
+print(neg(least(0,-0.0)),neg(least(-0.0,0)),neg(max(-0.0,0)),neg(max(0,-0.0)))
+print(neg(sqrt(-0.0)),neg(absolute(-0.0)),neg(bound(-0.0,0.0,1)),neg(bound(0.0,-1,-0.0)))
+classify(-0.0)
+classify(-5e-324)
+classify(2.2250738585072014e-308)
+classify(-inf)
+classify(nan)
+print(floor(-2.1),ceil(-2.1),trunc(-2.1),round(-2.5),round(1.5),round(2.5))
+print(round(0.49999999999999994),round(0.5000000000000001),round(4503599627370495.5))
+print(neg(ceil(-0.5)),neg(round(-0.5)),neg(trunc(-5e-324)),neg(floor(-0.0)))
+print(sqrt(2),isNaN(sqrt(-1)),sqrt(inf),round(bound(sqrt(25)/8,0,1)*100))
+print(sine(0.5),cos(0.5),tan(0.5),asin(0.5))
+print(acos(0.5),atan(0.5),direction(0.5,0.25))
+print(exp(0.5),exp2(0.5),expm1(0.5),log(0.5))
+print(log2(0.5),log10(0.5),log1p(0.5),ln(0.5))
+const angle=direction(1,0)
+print(angle,sine(angle),cos(0),tan(0),asin(1),acos(1),atan(0))
+print(exp(0),exp2(10),expm1(log1p(1e-20)),log(1),log2(1024),log10(1000),ln(f64(i64(1))))
+print(neg(sine(-0.0)),neg(direction(-0.0,1)),neg(expm1(-0.0)),neg(log1p(-0.0)))
+print(isNaN(sine(inf)),isNaN(asin(2)),isNaN(log(-1)),isInfinite(exp(1000)))
+try {print(absolute(-2147483648))} catch(e) {print(e)}
+try {delayed()} catch(e) {print(e)}
+try {print(bound(0,4,3))} catch(e) {print(e)}
+try {print(bound(0,4294967296,1))} catch(e) {print(e)}
+try {print(bound(0,nan,1))} catch(e) {print(e)}
+try {print(bound(0,1,nan))} catch(e) {print(e)}
+try {print(least(i64(2),0.5))} catch(e) {print(e)}
+try {print(bound(2.0,0,i64(3)))} catch(e) {print(e)}
+try {print(sqrt(i64(4)))} catch(e) {print(e)}
+try {print(direction(0,i64(4)))} catch(e) {print(e)}
+const bad = JSON.parse('{"x":false}')
+try {print(absolute(bad.x))} catch(e) {print(e)}
+try {print(least(0,bad.x))} catch(e) {print(e)}
+try {print(isEven(bad.x))} catch(e) {print(e)}
+try {print(sqrt(bad.x))} catch(e) {print(e)}
+try {print(bound(2,bad.x,3))} catch(e) {print(e)}
+try {print(direction(0,bad.x))} catch(e) {print(e)}
+print("done")
+'''
+MATH_OUTPUT = b'''5 2 -5 true true false
+arg 7
+arg -1
+arg 3
+3
+arg 0
+arg -1
+3.141592653589793
+arg -8
+8
+-9223372036854775808 9223372036854775807 2147483648
+4294967296 8589934592 4294967296
+0 3 0.25 0.5
+true true true 2
+true true false false
+true false true false
+true false false false false true
+true false true false false false
+true true false false false false
+false false false true false false
+false false false false true false
+-3 -2 -2 -2 2 2
+0 1 4503599627370496
+true true true true
+1.4142135623730951 true Infinity 62
+0.479425538604203 0.8775825618903728 0.5463024898437905 0.5235987755982989
+1.0471975511965979 0.4636476090008061 1.1071487177940904
+1.6487212707001282 1.4142135623730951 0.6487212707001282 -0.6931471805599453
+-1 -0.3010299956639812 0.4054651081081644 -0.6931471805599453
+1.5707963267948966 1 1 0 1.5707963267948966 0 0
+1 1024 0.00000000000000000001 0 10 3 0
+true true true true
+true true true true
+i32 overflow
+cleanup
+i64 overflow
+invalid clamp bounds
+invalid clamp bounds
+invalid clamp bounds
+invalid clamp bounds
+i64 and f64 require an explicit conversion
+i64 and f64 require an explicit conversion
+i64 and f64 require an explicit conversion
+i64 and f64 require an explicit conversion
+abs expects a number
+min expects two numbers
+isEven expects an i32
+sqrt expects an f64 or i32
+clamp expects three numbers
+atan2 expects two f64 or i32 arguments
+done
+'''
+
+LOCAL_BYTES = 'export fn isValidUtf8(bytes:i32[]):bool => false\n'
+BYTES = '''import {find as locate} from "std.string"
+import {isValidUtf8 as valid,readU16BE as be16,readU16LE,toU16BE,toU16LE} from "std.bytes"
+import {readU32BE,readU32LE as le32,toU32BE,toU32LE} from "std.bytes"
+import {isValidUtf8 as local} from "./std.bytes.jx"
+fn mark(n:i32):i32 {print("mark",n);return n}
+print(local([0]),valid([0]),valid([]))
+const text="中🙂乙🙂乙"
+print(locate(text,"乙🙂"),locate(text,"丙"),locate(text,""),locate("",""),locate("abababac","ababac"))
+print(locate(needle:"🙂",text:"1🙂2"))
+const badNeedle = JSON.parse('{"key":0}')
+try {print(locate(text,badNeedle.key))} catch(e) {print(e)}
+print(valid([0,127,194,128,223,191,224,160,128,237,159,191,238,128,128,239,191,191]))
+print(valid([240,144,128,128,244,143,191,191]),valid([244,144,128,128]),valid([245,128,128,128]))
+print(valid([128]),valid([192,128]),valid([224,159,191]),valid([237,160,128]),valid([240,143,191,191]))
+print(valid([194]),valid([228,184]),valid([240,144,128]),valid([240,144,88,128]))
+print(valid([-1]),valid([256]),valid([194,384]))
+const frame:i32[]=[0,137,171,205,239]
+print(be16(frame,1),readU16LE(frame,3),readU32BE(frame,1),le32(frame,1),frame)
+print(toU16BE(35243),toU16LE(35243),toU32BE(2309737967),toU32LE(2309737967))
+print(be16(toU16BE(0),0),readU16LE(toU16LE(65535),0))
+print(readU32BE(toU32BE(4294967295),0),le32(toU32LE(2147483648),0))
+print(u8(-0.0),u16(65535.0),u32(4294967295.0),u8(u32(255)),u16(i64(65535)))
+print(u8(1)<<31,u16(1)<<31,u32(1)<<32,u32(4294967295)+1)
+print(true ? u8(mark(42)) : u8(mark(-1)))
+try {print(u8(mark(256)))} catch(e) {print(e)}
+try {print(u8(4294967297))} catch(e) {print(e)}
+try {print(u8(0.5))} catch(e) {print(e)}
+try {print(u16(-1))} catch(e) {print(e)}
+try {print(u16(1.0/0.0))} catch(e) {print(e)}
+try {print(u32(0.0/0.0))} catch(e) {print(e)}
+try {print(u32(4294967296.0))} catch(e) {print(e)}
+try {print(toU16BE(65536))} catch(e) {print(e)}
+try {print(toU32LE(4294967296))} catch(e) {print(e)}
+try {print(be16([0,256],0))} catch(e) {print(e)}
+try {print(le32([0,0,0,-1],0))} catch(e) {print(e)}
+try {print(readU16LE(frame,-1))} catch(e) {print(e)}
+try {print(readU32BE(frame,2))} catch(e) {print(e)}
+'''
+BYTES_OUTPUT = b'''false true true
+2 -1 0 0 2
+1
+expected string
+true
+true false false
+false false false false false
+false false false false
+false false false
+35243 61389 2309737967 4023233417 [0, 137, 171, 205, 239]
+[137, 171] [171, 137] [137, 171, 205, 239] [239, 205, 171, 137]
+0 65535
+4294967295 2147483648
+0 65535 4294967295 255 65535
+-2147483648 -2147483648 4294967296 4294967296
+mark 42
+42
+mark 256
+expected an in-range u8 integer
+expected an in-range u8 integer
+expected an in-range u8 integer
+expected an in-range u16 integer
+expected an in-range u16 integer
+expected an in-range u32 integer
+expected an in-range u32 integer
+expected an in-range u16 integer
+expected an in-range u32 integer
+expected an in-range u8 integer
+expected an in-range u8 integer
+index out of bounds
+index out of bounds
+'''
+
+# The old seed does not need to parse the exception handlers below.
+REGEX = r'''import {compile as pattern,test as matches,find as first,findAll,replace,replaceAll as sub} from "std.regex"
+import {find as locate,replaceAll as literal} from "std.string"
+const re=pattern("(a)?(😀+)")
+const alias=re
+print(re,re==alias,re==pattern("(a)?(😀+)"))
+const text="中😀a😀😀"
+const hits=findAll(alias,text)
+print(hits.length,hits[0].start,hits[0].end,hits[0].groups,hits[0].spans)
+print(hits[1].text,hits[1].groups,hits[1].spans)
+hits[0].groups[2]="edit"
+hits[0].spans[2][1]=9
+const again=first(re,"😀")
+print(again.groups[2],again.spans[2],first(re,"aa")==null,matches(alias,"😀"))
+print(locate(text,"a"),literal("a.b",".","-"),sub(".","a.b","-"))
+print(first("(ab|a)+b","aab").groups,first("a|ab","ab").text,first("a+?","aaa").text)
+print(first("(a)()","a").spans[2],findAll("","").length,findAll("a*","aab").length)
+print(sub("","甲😀","|"),sub("^|$","甲😀","|"),sub("a*","aab","#"))
+print(sub("([A-Z])(\\d)?","R Q9","$$($&,$0,$1,$2)"))
+print(replace(re,text,"<$2>"),sub(alias,text,"<$2>"),sub("x",text,"-"))
+print(matches("^.$","🚆"),matches("^\\d+$","４２"),matches("^[^0-9\\s]+$","猫　"))
+try {pattern("😀)")} catch(e) {print(e)}
+try {first("[x","")} catch(e) {print(e)}
+try {replace("z","a","$1")} catch(e) {print(e)}
+try {sub("z","a","$")} catch(e) {print(e)}
+try {pattern("a{1001}")} catch(e) {print(e)}
+let repeated="a"
+for i in 0..12 {repeated+=repeated}
+try {findAll("",repeated)} catch(e) {print(e)}
+print(matches(re,"a😀"),first(re,text).text)
+'''
+REGEX_OUTPUT = '''<regex> true false
+2 1 2 [😀, null, 😀] [[1, 2], null, [1, 2]]
+a😀😀 [a😀😀, a, 😀😀] [[2, 5], [2, 3], [3, 5]]
+😀 [0, 1] true true
+2 a-b ---
+[aab, a] a a
+[1, 1] 1 3
+|甲|😀| |甲😀| ##b#
+$(R,R,R,) $(Q9,Q9,Q,9)
+中<😀>a😀😀 中<😀><😀😀> 中😀a😀😀
+true false false
+invalid regex at scalar 1: unmatched ')'
+invalid regex at scalar 2: unclosed character class
+invalid regex replacement group
+invalid regex replacement, use $$ for a literal dollar
+invalid regex at scalar 5: repeat count exceeds 1000
+regex match count exceeds 4096
+true 😀
+'''.encode()
+
+NUMERIC = '''import {sum as total,dot,mean,variance,stddev,matmul as product,solve,fft,ifft,interpolate,trapezoid} from "std.numeric"
+fn near(x:f64,y:f64):bool {
+    const d=x-y
+    return d<5e-12 ? d> -5e-12 : false
+}
+const big=[1e16,1,-1e16]
+print(total(big),dot(big,[1,1,1]),total([]),dot([],[]))
+const values=[2,4,4,4,5,5,7,9]
+print(mean(values),variance(values,0),stddev(values,0),variance([1,2,3],1))
+print(variance([1e16,10000000000000002.0],0),variance([1e16,10000000000000002.0],1))
+print(mean([1e308,1e308])==1e308,stddev([1e308,-1e308],0)==1e308,stddev([1e-300,-1e-300],0)==1e-300)
+print(product([1,2,3,4,5,6],[7,8,9,10,11,12],2,3,2))
+const a:i32[]=[0,1,1,2]
+const alias=a
+const rhs=[2,5]
+const x=solve(a,rhs)
+const c=product(a,alias,2,2,2)
+print(x,c,product(alias,x,2,2,1))
+c[0]=42
+x[1]=9
+print(a,alias,rhs)
+const z=fft([0,1,0,0],[0,0,0,0])
+print(z.real,z.imag,ifft(z.real,z.imag).real)
+for n in [3,31,97] {
+    const real:f64[]=[]
+    const imag:f64[]=[]
+    for i in 0..n {real.push(i==1 ? 1 : 0);imag.push(i==1 ? 2 : 0)}
+    const f=fft(real,imag)
+    const y=ifft(f.real,f.imag)
+    const power=near(dot(y.real,y.real),1)
+    print(f.real.length,f.imag.length,near(y.real[1],1),near(y.imag[1],2),power,near(dot(y.imag,y.imag),4))
+    f.real[0]=42
+    print(real[1],imag[1],near(f.imag[0],2),near(y.real[1],1))
+}
+const grid=[-1,0,2,5]
+const data=[-1,1,5,11]
+print(trapezoid(grid,data),interpolate(grid,data,-1),interpolate(grid,data,5),interpolate(grid,data,0.5))
+print(interpolate([-1e308,1e308],[-1e308,1e308],0),trapezoid([0,1],[1e308,1e308])==1e308)
+try {mean([])} catch(e) {print(e)}
+try {dot([1],[])} catch(e) {print(e)}
+try {variance([1],1)} catch(e) {print(e)}
+try {total([i64(2)])} catch(e) {print(e)}
+try {mean([0.0/0.0])} catch(e) {print(e)}
+try {total([1e308,1e308])} catch(e) {print(e)}
+try {product([1],[1],2,1,1)} catch(e) {print(e)}
+try {solve([1,2,2,4],[3,6])} catch(e) {print(e)}
+try {fft([],[])} catch(e) {print(e)}
+try {ifft([0],[0,1])} catch(e) {print(e)}
+try {interpolate([1,2],[4,5],3)} catch(e) {print(e)}
+try {trapezoid([2,1],[0,1])} catch(e) {print(e)}
+print(total([f64(i64(5))]))
+'''
+NUMERIC_OUTPUT = b'''1 1 0 0
+5 4 2 1
+1 2
+true true true
+[58, 64, 139, 154]
+[1, 2] [1, 2, 2, 5] [2, 5]
+[0, 1, 1, 2] [0, 1, 1, 2] [2, 5]
+[1, 0, -1, 0] [0, -1, 0, 1] [0, 1, 0, 0]
+3 3 true true true true
+1 2 true true
+31 31 true true true true
+1 2 true true
+97 97 true true true true
+1 2 true true
+30 -1 11 2
+0 true
+mean: expected a nonempty sample
+dot: expected equal array lengths
+variance: expected 0 <= ddof < sample length
+sum: i64 requires explicit f64 conversion
+mean: expected finite f64 or i32 values
+sum: non-finite numeric result
+matmul: matrix dimensions do not match array lengths
+solve: singular matrix
+fft: expected equal real and imaginary lengths in 1..65536
+ifft: expected equal real and imaginary lengths in 1..65536
+interpolate: interpolation point outside the grid
+trapezoid: expected equal lengths >= 2 and strictly increasing x
+5
+'''
+
+REGEX_NUMERIC_CASES = [
+    # Exercise opaque regex handles in the presence of boxed numbers, deep
+    # comparison and recursive JSON output, including a caught failure.
+    ("mixed-library", '''import {compile,test,find} from "std.regex"
+import {sum} from "std.numeric"
+import {deepEqual} from "std.compare"
+fn again(p) { return p }
+const p=compile("😀")
+const q=again(p)
+print(q,q==p,q==compile("😀"),deepEqual([p],[q]),deepEqual(p,compile("😀")))
+print(sum(find(q,"甲😀").spans[0]),test(q,"😀"))
+try {print(JSON.stringify([p]))} catch(e) {print(e)}
+print(JSON.stringify([sum([1,2])]),test(q,"😀"))
+''', b"<regex> true false true false\n3 true\nJSON.stringify unsupported value\n[3.0] true\n"),
+    ("regex-contract", REGEX, REGEX_OUTPUT),
+    ("numeric-contract", NUMERIC, NUMERIC_OUTPUT),
+    ("regex", (ROOT / "examples/regex.jx").read_text(),
+     "4 9 JX-42\nJX 42 [7, 9]\ntrue 2\n发车🚆 JX#42 和 RX#7\n".encode()),
+    ("numeric", (ROOT / "examples/numeric.jx").read_text(),
+     b"2 1 20\n[1, 2] [2, 5]\n[8, 0, -4, 0] [0, 0, 0, 0]\n[1, 3, 1, 3]\n3 7\n"),
+]
+
+# Keep padding inside a frame so every terminal cell is checked, including
+# the spaces on the right edge of charts and rotated geometry.
+TUI = '''import {panel as frame, beside as pair, menu as pick, gauge as meter, chart as graph, wireframe as mesh} from "std.tui"
+const names=["A\\nB\x1b[2J", "启🙂动", "e\u0301\\tZ"]
+print(frame("热",pick(names,1,10),12,5,true))
+print(frame("ok","x中y",4,3,false))
+print(frame("",pair("a\\n中","x",1),6,4,false))
+print(meter(0,8),meter(0.5,10),meter(1,8))
+const data=[-2,0.0,2]
+print(frame("plot",pair(graph(data,"line",5,3),graph(data,"bar",6,3),1),14,5,true))
+const xyz=[-1,0.0,0,1,0,0,0,1,1.0]
+const edges=[0,1,1,2,2,0]
+const front=mesh(xyz,edges,0,0,9,5)
+const tilted=mesh(xyz,edges,1.1,0.5,9,5)
+print(frame("3D",pair(front,tilted,1),21,7,false))
+print(data,xyz,edges)
+try {frame("a","b",4,-1,true)} catch(e) {print(e)}
+try {pair("x","y",239)} catch(e) {print(e)}
+try {pick(["a"],1,8)} catch(e) {print(e)}
+try {meter(1.01,12)} catch(e) {print(e)}
+try {graph([1],"pie",5,3)} catch(e) {print(e)}
+try {graph([0.0/0.0],"line",5,3)} catch(e) {print(e)}
+try {mesh(xyz,[0,3],0,0,9,5)} catch(e) {print(e)}
+try {mesh([0,0,0],[0,0],0,0,9,5)} catch(e) {print(e)}
+print(meter(0.5,11))
+'''
+TUI_OUTPUT = '''+ 热 ======+
+|  A B [2J |
+|> 启🙂动  |
+|  e Z     |
++==========+
++ o+
+|x |
++--+
++  --+
+|a  x|
+|中  |
++----+
+[-]   0% [##-]  50% [#] 100%
++ plot ======+
+|    *     # |
+|--**- #---#-|
+|**    #     |
++============+
++ 3D ---------------+
+|                   |
+|    o          #o  |
+|  ++ ++      #o.   |
+| o.....o   o#      |
+|                   |
++-------------------+
+[-2, 0, 2] [-1, 0, 0, 1, 0, 0, 0, 1, 1] [0, 1, 1, 2, 2, 0]
+panel: invalid size or index
+beside: layout exceeds 240x100 cells
+menu: invalid size or index
+gauge: expected ratio in 0..1
+chart: expected line or bar
+chart: expected finite i32 or f64
+wireframe: edge index outside model
+wireframe: model has no extent
+[##--]  50%
+'''.encode()
+
+TUI_REDIRECTED = '''import {terminalInfo as info,openScreen as open,closeScreen as close,drawFrame as draw,drawStyled as styled,readEvent as read} from "std.tui"
+const t=info()
+print(t.interactive,t.cols,t.rows,t.color)
+print(open(true),open(false),close(),close())
+try {draw("plain")} catch(e) {print(e)}
+try {styled("x",[17])} catch(e) {print(e)}
+try {read(60001)} catch(e) {print(e)}
+try {read(0)} catch(e) {print(e)}
+print(close(),info().interactive)
+'''
+TUI_REDIRECTED_OUTPUT = b'''false 80 24 false
+false false false false
+drawFrame: screen is not open
+drawStyled: expected row color in 0..16
+readEvent: timeout must be 0..60000 ms
+readEvent: screen is not open
+false false
+'''
+
+TIME_RANDOM = '''import {formatUtc as utc} from "std.time"
+import {RandomV1 as Stream} from "std.random"
+print(utc(-62135596800001)=="",utc(253402300800000)=="")
+print(utc(-62135596800000),utc(253402300799999))
+print(utc(-2203891200001),utc(-2203891200000))
+print(utc(-1),utc(0),utc(1))
+print(utc(951782400000),utc(978307199999),utc(978307200000))
+print(utc(1709210096789),utc(4107542399999),utc(4107542400000),utc(13574563200000))
+const a=Stream(0)
+const b=Stream(1)
+const c=Stream(-1)
+for i in 0..6 {print(a.nextI32(),b.nextI32(),c.nextI32())}
+print(a.nextF64(),a.nextI32())
+const replay=Stream(0)
+for i in 0..6 {replay.nextI32()}
+print(replay.nextF64(),replay.nextI32())
+'''
+TIME_RANDOM_OUTPUT = b'''true true
+0001-01-01T00:00:00.000Z 9999-12-31T23:59:59.999Z
+1900-02-28T23:59:59.999Z 1900-03-01T00:00:00.000Z
+1969-12-31T23:59:59.999Z 1970-01-01T00:00:00.000Z 1970-01-01T00:00:00.001Z
+2000-02-29T00:00:00.000Z 2000-12-31T23:59:59.999Z 2001-01-01T00:00:00.000Z
+2024-02-29T12:34:56.789Z 2100-02-28T23:59:59.999Z 2100-03-01T00:00:00.000Z 2400-02-29T00:00:00.000Z
+-638953872 -638953871 638957168
+504890837 504890836 -504890838
+-1873192400 -1873192399 1873197616
+-1873196997 -1873199053 1873195068
+462149014 462149015 -460640882
+-983347809 -983349865 979611039
+0.623795023187995 -973890428
+0.623795023187995 -973890428
+'''
+
+CLOCKS = '''import {unixMillis as now,monotonicNanos as tick} from "std.time"
+import {secureI32 as sample} from "std.random"
+const wall=now()
+const start=tick()
+let last=start
+for i in 0..16 {
+    const value:i32=sample()
+    if (value^value)!=0 {print("invalid")}
+    const next=tick()
+    if next<last {print("backwards")}
+    last=next
+}
+print(wall,start,last)
+'''
+
+DEEP = '''import {deepEqual as same} from "std.compare"
+class Rank(n:i32) {equals(other:Rank):bool {print("unexpected");return false}}
+class Other(n:i32)
+struct Link {n:i32,kids:Link[]}
+fn grow(leaf:Link):Link {
+    let node=leaf
+    for i in 0..40 {node=Link{n:i,kids:[node,node]}}
+    return node
+}
+fn mark(x:i32):Rank {print("arg",x);return Rank(7)}
+print(same(mark(1),mark(2)),same(Rank(1),Other(1)),same(Rank(1),{n:1}))
+print(same(1,1.0),same(-0.0,0),same(i64(-1),-1),same(i64(1),1.0),same(1,true),same("1",1))
+print(same([1,2],[2,1]),same(null,null),same(1/0,1/0),same(0/0,0/0))
+const nan=[0/0]
+print(same(nan,nan))
+const shared={x:1,y:"京都"}
+const a={rows:[shared,shared],ok:true}
+const b={ok:true,rows:[{y:"京"+"都",x:1},{x:1,y:"京都"}]}
+print(same(a,b),same(b,a),same(a.rows,b.rows))
+b.rows[1].x=2
+print(same(a,b),same(b,a),same(a,a))
+const doc=JSON.parse('{"a":null,"row":[1,2]}')
+const key="读"+"数"
+doc[key]=JSON.parse('{"b":2,"c":[false,"京都",null]}')
+const obj={读数:{c:[false,"京都",null],b:2},row:[1,2],a:null}
+print(same(doc,obj),same(obj,doc),same(doc[key],JSON.parse('{"d":[false,"京都",null],"b":2}')))
+print(same({x:null},{}),same({x:null},{y:null}),same({x:null},{x:null}))
+const left=Link{n:1,kids:[]}
+const right=Link{n:1,kids:[]}
+const l=grow(left)
+const r=grow(right)
+print(same(l,r),l.kids[0]==l.kids[1])
+right.n=2
+print(same(l,r),same(r,l),r.kids[0]==r.kids[1])
+'''
+DEEP_OUTPUT = b'''arg 1
+arg 2
+true false false
+true true true false false false
+false true true false
+false
+true true true
+false false true
+true true false
+false false true
+true true
+false false true
+'''
+
+DEEP_LIMIT = '''import {deepEqual as same} from "std.compare"
+const a:i32[]=[]
+const b:i32[]=[]
+for i in 0..65535 {a.push(i);b.push(i)}
+print(same(a,b))
+a.push(7)
+print(same(a,b))
+b.push(7)
+b[0]=1
+print(same(a,b))
+b[0]=0
+try {
+    errdefer print("cleanup")
+    print(same(a,b))
+} catch(e) {print(e)}
+print(a.length,b.length,same([1],[1]))
+'''
+DEEP_LIMIT_OUTPUT = b'''true
+false
+false
+cleanup
+deep comparison limit exceeded
+65536 65536 true
 '''
 
 PLATFORM = '''import {joinPath as join} from "std.path"
@@ -135,6 +693,830 @@ export fn clean(n:i32):i32 {
     return 1%n
 }
 '''
+BORROW_BOUNDS = '''fn unused(a:i32[],i:i32) {
+    const p=&a[i]
+    print("element",i)
+}
+fn span(a:i32[],lo:i32,hi:i32) {
+    const p=&a[lo..hi]
+    print("span",lo,hi)
+}
+fn update(a:i32[],i:i32) {
+    const p=&a[1..3]
+    raw p[i]+=10
+    print("updated",i,p.length,raw p[i])
+}
+fn mark(i:i32):i32 {print("mark",i);return i}
+const a:i32[]=[10,20,30,40]
+for i in [-1,3,4] {
+    try {unused(a,i)} catch(e) {print("element",i,e)}
+}
+try {span(a,-1,1)} catch(e) {print("negative",e)}
+try {span(a,3,2)} catch(e) {print("reversed",e)}
+try {span(a,2,5)} catch(e) {print("past",e)}
+try {span(a,5,5)} catch(e) {print("outside",e)}
+span(a,4,4)
+{
+    const empty=&a[2..2]
+    print("empty",empty.length)
+    try {print(raw empty[0])} catch(e) {print("empty",e)}
+}
+try {
+    const p=&a[mark(1)..mark(3)]
+    print("read",raw p[-1])
+} catch(e) {print("read",e)}
+for i in [-1,0,1,2] {
+    try {update(a,i)} catch(e) {print("updated",i,e)}
+}
+print(a)
+try {
+    try {
+        const p=&a[1..3]
+        errdefer print("cleanup")
+        raw p[p.length]=99
+    } catch(e) {print("inner",e);throw e}
+} catch(e) {print("outer",e,a)}
+{
+    const q=&a[2]
+    raw q[0]++
+    print(raw q[0])
+}
+print(a)
+try {const p=&a[1..3];raw p[2147483647]++} catch(e) {print("maximum",e)}
+try {const p=&a[1..3];print(raw p[true])} catch(e) {print("boolean",e)}
+print(a)
+'''
+BORROW_BOUNDS_OUTPUT = b'''element -1 index out of bounds
+element 3
+element 4 index out of bounds
+negative borrow range out of bounds: expected 0 <= start <= end <= length
+reversed borrow range out of bounds: expected 0 <= start <= end <= length
+past borrow range out of bounds: expected 0 <= start <= end <= length
+outside borrow range out of bounds: expected 0 <= start <= end <= length
+span 4 4
+empty 0
+empty borrow range index out of bounds
+mark 1
+mark 3
+read borrow range index out of bounds
+updated -1 borrow range index out of bounds
+updated 0 2 30
+updated 1 2 40
+updated 2 borrow range index out of bounds
+[10, 30, 40, 40]
+cleanup
+inner borrow range index out of bounds
+outer borrow range index out of bounds [10, 30, 40, 40]
+41
+[10, 30, 41, 40]
+maximum borrow range index out of bounds
+boolean loan index must be i32
+[10, 30, 41, 40]
+'''
+
+# Caller arguments decide storage identity and overlap. A caught conflict
+# must identify the first borrow, including its original binding position.
+BORROW_CONFLICTS = '''fn elem(a:i32[],b:i32[],i:i32,j:i32):i32 {
+    const p=&a[i]
+    const q=&b[j]
+    raw p[0]+=raw q[0]
+    return raw p[0]
+}
+fn ranges(a:i32[],b:i32[],i:i32,j:i32):i32 {
+    const p=&a[0..i]
+    const q=&b[j..4]
+    raw p[0]+=raw q[0]
+    return raw p[0]
+}
+fn shared(a:i32[],b:i32[],i:i32,j:i32):i32 {
+    const p=&a[0..i]
+    const q=&b[j..4]
+    return raw p[0]+raw q[0]
+}
+fn mixed(a:i32[],b:i32[],i:i32,j:i32):i32 {
+    const p=&a[0..i]
+    const q=&b[j]
+    raw q[0]+=raw p[0]
+    return raw q[0]
+}
+fn gap(a:i32[],b:i32[],i:i32):i32 {
+    const p=&a[0..4]
+    const q=&b[i..i]
+    raw p[0]+=q.length
+    return raw p[0]
+}
+const a:i32[]=[1,2,3,4]
+const b:i32[]=[1,2,3,4]
+print("elements",elem(a,b,0,0),elem(a,a,1,0))
+try {print(elem(a,a,1,1))} catch(e) {print(e)}
+print("ranges",ranges(a,b,2,1),ranges(a,a,2,2))
+try {print(ranges(a,a,2,1))} catch(e) {print(e)}
+print("shared",shared(a,a,2,1),a,b)
+print("mixed",mixed(a,a,2,2))
+try {print(mixed(a,a,2,1))} catch(e) {print(e)}
+print("empty",gap(a,a,1),gap(a,a,4),a)
+{
+    const p=&a[1]
+    const q=&a[1]
+    print("read",raw p[0],raw q[0])
+}
+{
+    const p=&a[0..3]
+    const q=&a[1..1]
+    raw p[0]+=q.length
+    print("gap",raw p[0])
+}
+fn ordinaryRead(a:i32[],b:i32[],i:i32) {
+    const p=&a[0..2]
+    print("read",b[i])
+    raw p[0]++
+}
+fn ordinaryWrite(a:i32[],b:i32[],i:i32) {
+    const p=&a[1]
+    b[i]=99
+    print("write",raw p[0])
+}
+ordinaryRead(a,b,1)
+ordinaryRead(a,a,2)
+try {ordinaryRead(a,a,1)} catch(e) {print(e)}
+ordinaryWrite(a,b,1)
+ordinaryWrite(a,a,2)
+try {ordinaryWrite(a,a,1)} catch(e) {print(e)}
+print(a,b)
+{
+    const p=&a[0..2]
+    {
+        print(raw p[1])
+        const q=&a[1]
+        raw q[0]++
+    }
+    print(a)
+}
+'''
+BORROW_CONFLICTS_OUTPUT = b'''elements 2 4
+borrow conflict: element read conflicts with exclusive write borrow of 'a' at 2:13
+ranges 4 7
+borrow conflict: element read conflicts with exclusive write borrow of 'a' at 8:13
+shared 11 [7, 4, 3, 4] [1, 2, 3, 4]
+mixed 10
+borrow conflict: element write conflicts with shared read borrow of 'a' at 19:13
+empty 7 7 [7, 4, 10, 4]
+read 4 4
+gap 7
+read 2
+read 10
+borrow conflict: element read conflicts with exclusive write borrow of 'a' at 52:13
+write 4
+write 4
+borrow conflict: element write conflicts with shared read borrow of 'a' at 57:13
+[9, 4, 99, 4] [1, 99, 3, 4]
+4
+[9, 5, 99, 4]
+'''
+
+# The resize guard must run before evaluating a push argument. A rejected
+# call leaves args untouched and takes priority over a failing remainder.
+BORROW_RESIZE = '''fn grow(a:i32[],b:i32[],args:i32[],i:i32) {
+    const p=&a[i]
+    print("pushed",b.push(args.pop()))
+    raw p[0]++
+}
+fn shrink(a:i32[],b:i32[],i:i32) {
+    const p=&a[0..i]
+    print("popped",b.pop())
+    print("length",p.length)
+}
+fn failArg(a:i32[],b:i32[],d:i32) {
+    const p=&a[0]
+    b.push(2%d)
+    print(raw p[0])
+}
+const a:i32[]=[1,2]
+const b:i32[]=[1,2]
+const args:i32[]=[9,8]
+try {grow(a,a,args,0)} catch(e) {print("grow",e,a,args)}
+grow(a,b,args,0)
+print(a,b,args)
+try {shrink(a,a,2)} catch(e) {print("shrink",e,a)}
+try {shrink(a,a,0)} catch(e) {print("empty",e,a)}
+shrink(a,b,0)
+print(a,b)
+try {failArg(a,a,0)} catch(e) {print("rhs",e,a)}
+try {failArg(a,b,0)} catch(e) {print("different",e,b)}
+const empty:i32[]=[]
+try {shrink(empty,empty,0)} catch(e) {print("empty array",e,empty)}
+'''
+BORROW_RESIZE_OUTPUT = b'''grow borrow conflict: array resize conflicts with exclusive write borrow of 'a' at 2:13 [1, 2] [9, 8]
+pushed 3
+[2, 2] [1, 2, 8] [9]
+shrink borrow conflict: array resize conflicts with shared read borrow of 'a' at 7:13 [2, 2]
+empty borrow conflict: array resize conflicts with shared read borrow of 'a' at 7:13 [2, 2]
+popped 8
+length 0
+[2, 2] [1, 2]
+rhs borrow conflict: array resize conflicts with shared read borrow of 'a' at 12:13 [2, 2]
+different remainder by zero [1, 2]
+empty array borrow conflict: array resize conflicts with shared read borrow of 'a' at 7:13 []
+'''
+
+# An outer borrow is still needed by the next iteration. A borrow created
+# inside restart's loop ends after its last use in the current iteration.
+BORROW_LOOPS = '''fn cycle(a:i32[],b:i32[],enabled:bool) {
+    const p=&a[0..2]
+    for i in 0..2 {
+        print("read",i,raw p[i])
+        if !enabled {continue}
+        if i==0 {b.push(7);continue}
+        print("popped",b.pop())
+    }
+    print("after",a.push(8))
+}
+fn nested(a:i32[],b:i32[]) {
+    const p=&a[0]
+    for i in 0..2 {
+        for j in 0..2 {
+            if j==0 {continue}
+            raw p[0]++
+            if i==0 {print("pop",b.pop())}
+        }
+    }
+    print("done",a.push(9))
+}
+const a:i32[]=[1,2]
+const b:i32[]=[1,2]
+try {cycle(a,a,true)} catch(e) {print("cycle",e,a)}
+cycle(a,b,true)
+cycle(a,a,false)
+print(a,b)
+try {nested(a,a)} catch(e) {print("nested",e,a)}
+nested(a,b)
+print(a,b)
+{
+    const p=&a[0..2]
+    if a.length>1 {
+        print("last",raw p[1])
+        const q=&a[1]
+        raw q[0]++
+        print("reborrow",a.push(10))
+    }
+    print(a)
+}
+fn repeat(a:i32[],b:i32[]) {
+    const p=&a[0]
+    let remaining=2
+    while remaining>0 {
+        remaining--
+        print("while",raw p[0])
+        if remaining>0 {b.pop();continue}
+    }
+    print("exit",a.push(5))
+}
+try {repeat(a,a)} catch(e) {print(e,a)}
+repeat(a,b)
+print(a,b)
+fn restart(a:i32[]) {
+    for i in 0..3 {
+        const p=&a[0]
+        if i==1 {continue}
+        print("use",raw p[0])
+        const q=&a[0]
+        raw q[0]++
+        a.push(i)
+    }
+}
+const data:i32[]=[1]
+restart(data)
+print(data)
+'''
+BORROW_LOOPS_OUTPUT = b'''read 0 1
+cycle borrow conflict: array resize conflicts with shared read borrow of 'a' at 2:13 [1, 2]
+read 0 1
+read 1 2
+popped 7
+after 3
+read 0 1
+read 1 2
+after 4
+[1, 2, 8, 8] [1, 2]
+nested borrow conflict: array resize conflicts with exclusive write borrow of 'a' at 12:13 [2, 2, 8, 8]
+pop 2
+done 5
+[4, 2, 8, 8, 9] [1]
+last 2
+reborrow 6
+[4, 3, 8, 8, 9, 10]
+while 4
+borrow conflict: array resize conflicts with shared read borrow of 'a' at 42:13 [4, 3, 8, 8, 9, 10]
+while 4
+while 4
+exit 7
+[4, 3, 8, 8, 9, 10, 5] []
+use 1
+use 2
+[3, 0, 2]
+'''
+
+# break and a single counted iteration cannot revisit the borrow. In contrast,
+# continue in a classic for still runs its step before the next condition.
+BORROW_CONTROL = '''fn early(a:i32[]) {
+    const p=&a[0]
+    for i in 0..3 {
+        print("break",raw p[0])
+        a.push(7)
+        break
+    }
+}
+fn once(a:i32[]) {
+    const p=&a[1]
+    for i in 4..5 {
+        print("once",i,raw p[0])
+        a.push(7)
+    }
+}
+fn steps(a:i32[],b:i32[]) {
+    const p=&a[0]
+    for(let i=0;i<2;i+=raw p[0]) {
+        if i==0 {b.push(7);continue}
+        print("step",i)
+    }
+    print("exit",a.push(8))
+}
+fn repeat(a:i32[],b:i32[]) {
+    const p=&a[0]
+    let i=0
+    do {
+        i++
+        print("do",i,raw p[0])
+        if i==1 {b.pop();continue}
+    } while (i<2)
+    print("exit",a.push(9))
+}
+const values:i32[]=[1,2]
+const other:i32[]=[1,2]
+early(values)
+once(values)
+print(values)
+try {steps(values,values)} catch(e) {print("step",e,values)}
+steps(values,other)
+print(values,other)
+try {repeat(values,values)} catch(e) {print("do",e,values)}
+repeat(values,other)
+print(values,other)
+{
+    const a:i32[]=[1,2]
+    const p=&a[0]
+    {const a:i32[]=[9];a.push(4)}
+    print("outer",raw p[0])
+}
+'''
+BORROW_CONTROL_OUTPUT = b'''break 1
+once 4 2
+[1, 2, 7, 7]
+step borrow conflict: array resize conflicts with shared read borrow of 'a' at 17:13 [1, 2, 7, 7]
+step 1
+exit 5
+[1, 2, 7, 7, 8] [1, 2, 7]
+do 1 1
+do borrow conflict: array resize conflicts with shared read borrow of 'a' at 25:13 [1, 2, 7, 7, 8]
+do 1 1
+do 2 1
+exit 6
+[1, 2, 7, 7, 8, 9] [1, 2]
+outer 1
+'''
+
+# Loading the same module through two paths must initialize it only once.
+# The second module deliberately gives add a different effect.
+BORROW_OPS = '''print("loaded ops")
+export fn add(p,n:i32) {raw p[0]+=n}
+export fn read(p)=>raw p[0]
+export fn at(a:i32[],i:i32)=>&a[i]
+export fn window(a:i32[],lo:i32,hi:i32)=>&a[lo..hi]
+export fn twice(n:i32):i32=>n+n
+export struct Pair { x:i32,y:i32 }
+export fn first(pair:Pair)=>&pair.x
+fn hidden(p)=>raw p[0]
+'''
+BORROW_OTHER = '''export fn add(p,n:i32) {raw p[0]-=n}
+'''
+BORROW_IMPORTS = '''import {add as bump,read as get,at as item,window as part,twice} from "./borrow-ops"
+import {Pair,first} from "./borrow-ops.jx"
+import {add as sub} from "./borrow-other"
+fn tick(i:i32):i32 {print("arg",i);return i}
+fn local():i32 {
+    let x=40
+    bump(&x,tick(5))
+    const p=&x
+    sub(p,tick(3))
+    return get(p)
+}
+print("local",local(),twice(6))
+{
+    const values:i32[]=[1,2,3,4]
+    const p=item(values,tick(1))
+    bump(p,8)
+    print("point",get(p))
+    print(values)
+    sub(&values[0],1)
+    const span=part(values,tick(1),tick(3))
+    bump(span,2)
+    raw span[1]+=get(span)
+    print("range",span.length,get(span))
+    print(values)
+}
+{
+    const pair:Pair=Pair{x:4,y:5}
+    const x=first(pair)
+    bump(x,6)
+    sub(&pair.y,2)
+    print("fields",get(x))
+    print(pair.x,pair.y)
+}
+'''
+BORROW_IMPORTS_OUTPUT = b'''loaded ops
+arg 5
+arg 3
+local 42 12
+arg 1
+point 10
+[1, 10, 3, 4]
+arg 1
+arg 3
+range 2 12
+[0, 12, 15, 4]
+fields 10
+10 3
+'''
+
+# An importer can use the projections without any explicit & or raw syntax.
+# Dynamic guards must refer to the binding in the caller, not the helper.
+BORROW_IMPORTED_GUARDS = '''import {add,read,at,window} from "./borrow-ops"
+fn update(a:i32[],b:i32[],i:i32,j:i32):i32 {
+    const p=at(a,i)
+    const q=at(b,j)
+    add(p,read(q))
+    return read(p)
+}
+fn change(a:i32[],b:i32[],i:i32) {
+    const p=window(a,1,3)
+    b[i]=8
+    add(p,1)
+}
+const a:i32[]=[1,2,3]
+const b:i32[]=[1,2,3]
+print(update(a,b,0,0),update(a,a,1,0))
+try {print(update(a,a,1,1))} catch(e) {print(e)}
+change(a,b,1)
+change(a,a,0)
+try {change(a,a,2)} catch(e) {print(e)}
+try {const bad=at(a,3);print("unexpected")} catch(e) {print(e)}
+try {const bad=window(a,0,4);print("unexpected")} catch(e) {print(e)}
+print(a,b)
+'''
+BORROW_IMPORTED_GUARDS_OUTPUT = b'''loaded ops
+2 4
+borrow conflict: element read conflicts with exclusive write borrow of 'a' at 3:13
+borrow conflict: element write conflicts with exclusive write borrow of 'a' at 9:13
+index out of bounds
+borrow range out of bounds: expected 0 <= start <= end <= length
+[8, 6, 3] [1, 8, 3]
+'''
+
+# The scalar argument of each helper must run once despite two references.
+BORROW_EFFECTS = '''struct Box {value:i32}
+let shared:i32=6
+let calls=0
+fn tick(n:i32):i32 {calls++;print("arg",n);return n}
+fn twice(p,n:i32) {raw p[0]+=n+n}
+fn formula(p,n:i32)=>raw p[0]+n*n
+fn ordinary() {shared++;print("call",shared)}
+fn local() {
+    let x:i32=5
+    const p=&x
+    ordinary()
+    twice(n:tick(3),p:p)
+    print("formula",formula(p,tick(4)))
+    print("local",x,calls)
+}
+fn released() {
+    const a:i32[]=[2,3]
+    const p=&a[0]
+    raw p[0]++
+    ordinary()
+    const b:Box=Box{value:7}
+    const q=&b.value
+    raw q[0]+=2
+    ordinary()
+    print("after",a,b.value,shared)
+}
+local()
+released()
+{
+    const r=&shared
+    raw r[0]++
+    ordinary()
+    print("global",shared)
+}
+'''
+BORROW_EFFECTS_OUTPUT = b'''call 7
+arg 3
+arg 4
+formula 27
+local 11 2
+call 8
+call 9
+after [3, 3] 9 9
+call 11
+global 11
+'''
+
+# The API, its client and the entry point see one Pair through different
+# aliases. The twin has the same spelling and fields but a different owner.
+BORROW_NOMINAL_MODULES = {
+    "borrow-types.jx": '''print("types")
+export struct Pair {x:i32,y:i32}
+export struct Label {x:string}
+''',
+    "borrow-twin.jx": '''export struct Pair {x:i32,y:i32}
+''',
+    "borrow-api.jx": '''import {Pair as Row} from "./borrow-types"
+export fn left(v:Row)=>&v.x
+export fn add(p,q){raw p[0]+=raw q[0]}
+export fn point(a:i32[],i:i32)=>&a[i]
+export fn fixed(a:[i32;2])=>&a[0..2]
+export fn inc(p){raw p[0]++}
+''',
+    "borrow-client.jx": '''import {Pair as Item} from "./borrow-types.jx"
+import {left as first,add} from "./borrow-api"
+fn right(v:Item)=>&v.y
+export fn update(v:Item):i32 {
+    const p=first(v)
+    const q=right(v)
+    add(p,q)
+    return v.x
+}
+''',
+}
+BORROW_NOMINAL = '''import {Pair as Box} from "./borrow-types"
+import {Pair as Alias} from "./borrow-types.jx"
+import {Pair as Twin} from "./borrow-twin"
+import {update} from "./borrow-client"
+import {left,point,fixed} from "./borrow-api"
+{
+    const v=Box{x:12,y:30}
+    print(update(v),v.x)
+    {const v=Twin{x:4,y:6};print(v.x,v.y)}
+    const p=left(v)
+    raw p[0]++
+    const w:Alias=Alias{x:1,y:2}
+    const q=left(w)
+    raw q[0]+=3
+    print(v.x,w.x)
+}
+{
+    const a:i32[]=[11,22]
+    {
+        const a:[i32;2]=[3,4]
+        const span=fixed(a)
+        raw span[1]+=raw span[0]
+        print(span.length)
+        print(a)
+    }
+    const p=point(a,1)
+    raw p[0]+=5
+    print(a)
+}
+{
+    let x:i32=3
+    const p=&x
+    {const p=8;print(p)}
+    raw p[0]+=2
+    print(raw p[0])
+}
+'''
+BORROW_NOMINAL_OUTPUT = b'''types
+42 42
+4 6
+43 4
+2
+[3, 7]
+[11, 27]
+8
+5
+'''
+
+BORROW_FIELD_GUARDS = '''import {Pair as A} from "./borrow-types"
+import {Pair as B} from "./borrow-types.jx"
+import {left,inc} from "./borrow-api"
+fn read(a:A,b:B){
+    const p=left(a)
+    print("read",b.x)
+    inc(p)
+}
+fn write(a:A,b:B){
+    const p=left(a)
+    b.x++
+    inc(p)
+}
+fn both(a:A,b:B){
+    const p=left(a)
+    const q=left(b)
+    raw p[0]+=raw q[0]
+}
+fn other(a:A,b:B){
+    const p=left(a)
+    b.y++
+    inc(p)
+}
+const v=A{x:1,y:10}
+const w=B{x:1,y:10}
+read(v,w)
+print(v.x,w.x)
+write(v,w)
+print(v.x,w.x)
+both(v,w)
+print(v.x,w.x)
+try {read(v,v)} catch(e) {print(e)}
+try {write(v,v)} catch(e) {print(e)}
+try {both(v,v)} catch(e) {print(e)}
+print(v.x,w.x)
+other(v,v)
+print(v.x,v.y)
+{
+    const a=A{x:1,y:2}
+    const p=left(a)
+    raw p[0]++
+    a.x=raw p[0]+1
+    print(a.x)
+}
+'''
+BORROW_FIELD_GUARDS_OUTPUT = b'''types
+read 1
+2 1
+3 2
+5 2
+borrow conflict: field read conflicts with exclusive write borrow of 'a.x' at 5:13
+borrow conflict: field write conflicts with exclusive write borrow of 'a.x' at 10:13
+borrow conflict: read borrow conflicts with exclusive write borrow of 'a.x' at 15:13
+5 2
+6 11
+3
+'''
+
+# Admission and each store check the current value before changing the slot.
+SCALAR_LOAN_ERROR = "slot borrow requires a scalar value; use &array[index] for elements"
+BORROW_DYNAMIC = '''fn replace(x,value) {
+    try {
+        const p=&x
+        print("read",raw p[0])
+        raw p[0]=value
+        print("wrote",raw p[0])
+    } catch(e) {print("replace",e)}
+    print("after",x)
+}
+replace(7,9)
+replace(1.25,4294967296)
+replace(4294967296,0.5)
+replace(null,3)
+replace(4,null)
+replace("text",true)
+replace(8,[99])
+replace(6,{n:42})
+replace([4],3)
+replace({n:5},2)
+fn admit(x) {const p=&x;print("unexpected")}
+try {admit([1])} catch(e) {print("unused",e)}
+{
+    let n=2147483647
+    try {const p=&n;raw p[0]++} catch(e) {print(e)}
+    print(n)
+}
+fn typed(a:i32[],value) {
+    let x:i32=4
+    try {const p=&a[0];x=value;raw p[0]++} catch(e){print(e)}
+    print(x,a)
+}
+typed([7],1.5)
+typed([7],9.0)
+'''
+BORROW_DYNAMIC_OUTPUT = f'''read 7
+wrote 9
+after 9
+read 1.25
+wrote 4294967296
+after 4294967296
+read 4294967296
+wrote 0.5
+after 0.5
+replace {SCALAR_LOAN_ERROR}
+after null
+read 4
+replace {SCALAR_LOAN_ERROR}
+after 4
+read text
+wrote true
+after true
+read 8
+replace {SCALAR_LOAN_ERROR}
+after 8
+read 6
+replace {SCALAR_LOAN_ERROR}
+after 6
+replace {SCALAR_LOAN_ERROR}
+after [4]
+replace {SCALAR_LOAN_ERROR}
+after {{n: 5}}
+unused {SCALAR_LOAN_ERROR}
+i32 overflow
+2147483647
+expected an in-range i32 integer
+4 [7]
+9 [8]
+'''.encode()
+
+BORROW_NESTED = '''struct Cell {x:i32}
+fn element(a:i32[],value,show:bool) {
+    const p=&a[0]
+    print("element",show ? value : "skip")
+    raw p[0]++
+}
+fn field(a:Cell,value,show:bool) {
+    const p=&a.x
+    print("field",show ? value : "skip")
+    raw p[0]++
+}
+const a:i32[]=[10]
+const box=Cell{x:20}
+element(a,7,true)
+element(a,{inner:[a]},false)
+try {element(a,{inner:[a]},true)} catch(e) {print("blocked",e)}
+field(box,"text",true)
+field(box,[{inner:box}],false)
+try {field(box,[{inner:box}],true)} catch(e) {print("blocked",e)}
+print("after",a,box.x)
+fn shared(a:i32[],value) {
+    const p=&a[0]
+    print("shared",value,raw p[0])
+}
+shared(a,[a])
+fn index(a:i32[],b:i32[],i) {
+    const p=&a[0]
+    print(b[i])
+    raw p[0]++
+}
+try {index(a,a,[0])} catch(e){print(e)}
+fn offset(a:i32[],i) {const p=&a[0..1];raw p[i]++}
+try {offset(a,[1])} catch(e) {print(e)}
+print(a)
+fn property(a:Cell,b) {
+    const p=&a.x
+    print("property",b.v)
+    raw p[0]++
+}
+property(box,{v:8})
+try {property(box,{v:[box]})} catch(e) {print(e)}
+print(box.x)
+'''
+BORROW_NESTED_OUTPUT = f'''element 7
+element skip
+blocked {SCALAR_LOAN_ERROR}
+field text
+field skip
+blocked {SCALAR_LOAN_ERROR}
+after [12] 22
+shared [[12]] 12
+loan index must be i32
+loan index must be i32
+[12]
+property 8
+{SCALAR_LOAN_ERROR}
+23
+'''.encode()
+
+BORROW_PATTERNS = '''fn show([n],{value:m}) {
+    let x=n
+    const p=&x
+    {const [p]=[m];print("array",p)}
+    raw p[0]+=m
+    {const {value:p}={value:12};print("object",p)}
+    {const [x]=[13];print("owner",x)}
+    {const {value:x}={value:14};print("owner",x)}
+    for {x:p} in [{x:2}] {print("loop",p)}
+    print("restored",raw p[0])
+}
+show([3],{value:4})
+for n in [1,2] {const p=&n;print(raw p[0])}
+'''
+BORROW_PATTERNS_OUTPUT = b'''array 4
+object 12
+owner 13
+owner 14
+loop 2
+restored 7
+1
+2
+'''
+
 STEP = "interface Step {call(n:i32):i32}\n"
 # Only jxc supports exception syntax. Check explicit output independently
 # of the seed, including messages that must not appear on stderr.
@@ -217,6 +1599,23 @@ fn guarded(n:i32) {
     try {return} catch(err) {print("stale handler")}
 }
 try {guarded(1);guarded(0)} catch(err) {print(err)}
+const bounds:i32[]=[3,7]
+for i in [-1,2] {
+    try {print(bounds[i])} catch(e) {print("read",i,e)}
+    try {print("甲🙂"[i])} catch(e) {print("text",i,e)}
+    try {bounds[i]+=bounds.pop()} catch(e) {print("update",i,e,bounds)}
+}
+fn shrink(a:i32[]) {a.pop()}
+fn before(a:i32[]):i32 {defer shrink(a);return a.length}
+const pair:i32[]=[3,7]
+print(before(pair),pair)
+const empty:i32[]=[]
+try {print(before(empty))} catch(e) {print(e)}
+try {
+    errdefer print("cleanup continued")
+    defer shrink(empty)
+    throw "original"
+} catch(e) {print(e)}
 print("end")
 '''
 CAUGHT = '''first
@@ -243,6 +1642,16 @@ i32 overflow
 call
 payload
 outer
+read -1 index out of bounds
+text -1 index out of bounds
+update -1 index out of bounds [3, 7]
+read 2 index out of bounds
+text 2 index out of bounds
+update 2 index out of bounds [3, 7]
+2 [3]
+cannot pop an empty array
+cleanup continued
+original
 end
 '''.encode()
 SHELF = '''import { HashMap as Table } from "std.collections"
@@ -903,6 +2312,15 @@ const pack = Packet()
 print(pack.pair(b:pack.pair(a:7),a:pack.pair(b:null,a:false)))
 '''
 PATTERNS = '''import {score as calc} from "./scores"
+const {user:{name:nick},values:[first,[second,third]]}={user:{name:"name"},values:[1,[2,3]]}
+fn nested({left:[one,two]},sum=one+two) {print(nick,first,second,third,sum)}
+nested({left:[4,5]})
+let one=0
+let two=0
+try {[one,{key:[two]}]=[9,{key:[]}]}catch(e){print(e,one,two)}
+for {row:[val,{}]},ix in [{row:[5,{}]}] {print(ix,val)}
+({pair:[one,two]}={pair:[7,8]})
+print(one,two)
 let calls = 0
 fn read() { calls++; return [calls, calls + 1, 9] }
 let [a, b,] = read();
@@ -1056,7 +2474,181 @@ print()
 COLLECTION_IMPORT = 'import {Map,Set,Queue,Stack,Vector} from "std.collections"\n'
 READ_IMPORT = 'import {readText as load} from "std.fs"\n'
 PAIR_SOURCE = READ_IMPORT + 'const data,err=load("known.input",16)\n'
+PROJECTION_OWNER = "returned borrow needs the same known owner type as its parameter"
+PROJECTION_FIELD = "returned borrow requires an i32 element or a named i32 field"
 CHECK_ERRORS = {
+    "borrow-const-write": (
+        "{const x=2;const p=&x;raw p[0]++}",
+        "1:27: cannot write through read-only borrow of 'x' at 1:20"),
+    "borrow-module-address": (
+        "let x=1;const p=&x;print(raw p[0])",
+        "1:17: a scoped borrow must be local; use a block { ... } or function"),
+    "borrow-typed-address": (
+        "{let x=1;const p:i32=&x;print(raw p[0])}",
+        "1:22: a scoped borrow requires an inferred binding"),
+    "borrow-pattern-store": (
+        "{let x=4;const p=&x;[x]=[3];print(raw p[0])}",
+        "1:22: borrow conflict: write conflicts with shared read borrow of 'x' at 1:18"),
+    "borrow-pattern-array": (
+        "{let [n]=[7];const p=&n;print(raw p[0])}",
+        "1:22: unsupported borrow target"),
+    "borrow-pattern-object": (
+        "{const {value:n}={value:7};const p=&n;print(raw p[0])}",
+        "1:36: unsupported borrow target"),
+    "borrow-param-array": (
+        "fn f([n]) {const p=&n;print(raw p[0])}",
+        "1:20: unsupported borrow target"),
+    "borrow-param-object": (
+        "fn f({value:n}) {const p=&n;print(raw p[0])}",
+        "1:26: unsupported borrow target"),
+    "borrow-shadow-pattern-array": (
+        "{let x=3;const p=&x;{const [p]=[6];print(raw p[0])}}",
+        "1:46: raw access requires a scoped borrow"),
+    "borrow-shadow-pattern-object": (
+        "{let x=3;const p=&x;{const {v:p}={v:6};print(raw p[0])}}",
+        "1:50: raw access requires a scoped borrow"),
+    "borrow-aggregate-alias": (
+        "{const a:i32[]=[1,2];const b=a;const p=&a[0];print(b);raw p[0]++}",
+        "1:52: cannot prove aggregate read is disjoint from an exclusive element borrow"),
+    "borrow-unknown-index": (
+        "fn f(a:i32[],b) {const p=&a[0];print(b[1]);raw p[0]++}",
+        "1:38: while an element is borrowed, access arrays through an i32[] or [i32; N] binding"),
+    "borrow-unstable-index": (
+        "let a:i32[]=[1]\nfn next(){a=[2];return 0}\n{const p=&a[next()];print(raw p[0])}",
+        "3:13: capture the index separately before borrowing a mutable module array"),
+    "borrow-alias-read": (
+        "{const a:i32[]=[1,2];const b=a;const p=&a[0];print(b[0]);raw p[0]++}",
+        "1:55: borrow conflict: element read conflicts with exclusive write borrow of 'a' at 1:40"),
+    "borrow-pattern-owner": (
+        "{let x=3;const p=&x;{const [x]=[8];print(raw p[0])}}",
+        "1:46: cannot shadow 'x' when accessing its borrow at 1:18"),
+    "borrow-field-update": (
+        'import {Pair as A} from "./borrow-types"\n'
+        'import {left} from "./borrow-api"\n'
+        '{const a=A{x:1,y:2};const p=left(a);raw p[0]++;a.x+=raw p[0]}',
+        "3:50: borrow conflict: field read for update conflicts with exclusive write borrow of 'a.x' at 3:29"),
+    "borrow-whole-read": (
+        'import {Pair as A} from "./borrow-types"\n'
+        'import {left} from "./borrow-api"\n'
+        '{const a=A{x:1,y:2};const p=left(a);raw p[0]++;print(a);raw p[0]++}',
+        "3:54: cannot read a whole object while a field is exclusively borrowed"),
+    "borrow-shadow-raw": (
+        "{let x:i32=3;const p=&x;{const p=8;print(raw p[0])}}",
+        "1:46: raw access requires a scoped borrow"),
+    "borrow-pick-scalar": (
+        "fn pick(a)=>&a[0]\n{let x:i32=5;const p=pick(x);print(raw p[0])}",
+        "2:22: element borrow requires an i32[] or [i32; N] binding"),
+    "borrow-direct-field": (
+        'struct Label {x:string}\n{const a=Label{x:"text"};const p=&a.x;print(raw p[0])}',
+        "2:34: field borrow requires an i32 field of a named struct binding"),
+    "borrow-field-alias": (
+        'import {Pair as A} from "./borrow-types"\n'
+        'import {Pair as B} from "./borrow-types.jx"\n'
+        'import {left,inc} from "./borrow-api"\n'
+        '{const a=A{x:1,y:2};const b=a;const p=left(a);b.x++;inc(p)}',
+        "4:49: borrow conflict: field write conflicts with exclusive write borrow of 'a.x' at 4:39"),
+    "borrow-shadow-helper": (
+        'import {inc} from "./borrow-api"\n'
+        '{let x=1;const p=&x;{let inc=1;inc(p)}}',
+        "2:36: scoped borrow 'p' cannot be rebound, copied or escape; use raw p[0]"),
+    "borrow-twin-field": (
+        'import {Pair as Row} from "./borrow-twin"\n'
+        'import {left} from "./borrow-api"\n'
+        '{const a=Row{x:1,y:2};const p=left(a)}',
+        "3:36: " + PROJECTION_OWNER),
+    "borrow-shadow-field": (
+        'import {Pair} from "./borrow-types"\n'
+        'import {Pair as Twin} from "./borrow-twin"\n'
+        'import {left} from "./borrow-api"\n'
+        '{const v=Pair{x:1,y:2};{const v=Twin{x:3,y:4};const p=left(v)}}',
+        "4:60: " + PROJECTION_OWNER),
+    "borrow-bad-field": (
+        'import {Label} from "./borrow-types"\n'
+        'export fn bad(a:Label)=>&a.x',
+        "2:8: " + PROJECTION_FIELD),
+    "borrow-missing-field": (
+        'import {Pair} from "./borrow-types"\n'
+        'export fn bad(a:Pair)=>&a.z',
+        "2:8: " + PROJECTION_FIELD),
+    "borrow-dynamic-fixed": (
+        'import {point} from "./borrow-api"\n'
+        '{const a:[i32;2]=[1,2];const p=point(a,0)}',
+        "2:38: " + PROJECTION_OWNER),
+    "borrow-fixed-dynamic": (
+        'import {fixed} from "./borrow-api"\n'
+        '{const a:i32[]=[1,2];const p=fixed(a)}',
+        "2:36: " + PROJECTION_OWNER),
+    "borrow-fixed-size": (
+        'import {fixed} from "./borrow-api"\n'
+        '{const a:[i32;3]=[1,2,3];const p=fixed(a)}',
+        "2:40: " + PROJECTION_OWNER),
+    "borrow-shadow-array": (
+        'import {fixed} from "./borrow-api"\n'
+        '{const a:[i32;2]=[1,2];{const a:i32[]=[1,2];const p=fixed(a)}}',
+        "2:59: " + PROJECTION_OWNER),
+    "borrow-call-point": (
+        "fn touch(a:i32[]) {a.pop()}\n"
+        "fn f(a:i32[]) {const p=&a[0];touch(a);print(raw p[0])}",
+        "2:30: cannot prove call effects while 'a' is borrowed at 2:24"),
+    "borrow-call-field": (
+        "struct Box {value:i32}\nfn touch(a:Box) {a.value++}\n"
+        "fn f(a:Box) {const p=&a.value;touch(a);print(raw p[0])}",
+        "3:31: cannot prove call effects while 'a' is borrowed at 3:22"),
+    "borrow-call-global": (
+        "let x:i32=1\nfn touch() {x++}\n{const p=&x;touch();print(raw p[0])}",
+        "3:13: cannot prove call effects while 'x' is borrowed at 3:10"),
+    "borrow-conflict-args": (
+        "fn add(p,q) {raw p[0]+=raw q[0]}\n{let x=1;const p=&x;add(p,p)}",
+        "2:25: borrow conflict: the same loan cannot be both reader and writer arguments"),
+    "borrow-reversed": (
+        "fn reversed(a:i32[],lo:i32,hi:i32)=>&a[hi..lo]",
+        "1:46: an address cannot escape; only a field or element of a caller parameter may be returned"),
+    "borrow-return-owner": (
+        "fn at(i:i32,a:i32[])=>&a[i]",
+        "1:27: an address cannot escape; only a field or element of a caller parameter may be returned"),
+    "borrow-write-value": (
+        "fn add(p,n:i32){raw p[0]+=n}\n{let x=1;const p=&x;const y=add(p,4);print(y)}",
+        "2:29: a writing borrow helper must be a standalone statement"),
+    "borrow-import-point": (
+        'import {at as item,add as bump} from "./borrow-ops"\n'
+        '{const a:i32[]=[1,2];const p=item(a,0);print(a[0]);bump(p,1)}',
+        "2:49: borrow conflict: element read conflicts with exclusive write borrow of 'a' at 2:30"),
+    "borrow-import-resize": (
+        'import {window as part,read} from "./borrow-ops"\n'
+        '{const a:i32[]=[1,2];const p=part(a,0,2);a.push(3);print(read(p))}',
+        "2:44: borrow conflict: array resize conflicts with shared read borrow of 'a' at 2:30"),
+    "borrow-import-private": ('import {hidden} from "./borrow-ops"', "does not export"),
+    "borrow-catch": (
+        "{const a:i32[]=[1,2];const p=&a[0];try {a.push(7)} catch(e) {raw p[0]++}}",
+        "1:36: cannot prove call effects while 'a' is borrowed at 1:30"),
+    "borrow-select-push": (
+        "{const a:i32[]=[1,2];const p=&a[0];(true?a:a).push(7);print(raw p[0])}",
+        "1:36: while an element is borrowed, access arrays through an i32[] or [i32; N] binding"),
+    "borrow-index-pop": (
+        "{const a:i32[]=[1,2];const p=&a[0];[a][0].pop();print(raw p[0])}",
+        "1:41: while an element is borrowed, access arrays through an i32[] or [i32; N] binding"),
+    "borrow-shadow": (
+        "{const a:i32[]=[1,2];const p=&a[0];{const a:i32[]=[9];print(raw p[0])}}",
+        "1:65: cannot shadow 'a' when accessing its borrow at 1:30"),
+    "borrow-push": ("{const a:i32[]=[1,2];const p=&a[0];a.push(7);print(raw p[0])}",
+                    "1:38: borrow conflict: array resize conflicts with shared read borrow of 'a' at 1:30"),
+    "borrow-alias-pop": ("{const a:i32[]=[1,2];const b=a;const p=&a[1..1];b.pop();print(p.length)}",
+                         "1:51: borrow conflict: array resize conflicts with shared read borrow of 'a' at 1:40"),
+    "borrow-loop-push": (
+        "{const a:i32[]=[1,2];const p=&a[0..2];for i in 0..2 {print(raw p[i]);a.push(9);continue}}",
+        "1:72: borrow conflict: array resize conflicts with shared read borrow of 'a' at 1:30"),
+    "borrow-loop-pop": (
+        "{const a:i32[]=[1,2];const p=&a[0];for i in 0..2 {raw p[0]++;if i==0 {a.pop()}}}",
+        "1:73: borrow conflict: array resize conflicts with exclusive write borrow of 'a' at 1:30"),
+    "borrow-loop-reborrow": (
+        "{const a:i32[]=[1,2];const p=&a[0];for i in 0..2 {print(raw p[0]);const q=&a[0];raw q[0]++}}",
+        "1:75: borrow conflict: element write conflicts with shared read borrow of 'a' at 1:30"),
+    "borrow-ordinary-write": ("{const a:i32[]=[1,2,3];const p=&a[0..2];a[1]=9;print(raw p[0])}",
+                              "borrow conflict"),
+    "borrow-points": ("{const a:i32[]=[1,2,3];const p=&a[1];const q=&a[1];raw p[0]+=raw q[0]}",
+                      "borrow conflict"),
+    "borrow-point-range": ("{const a:i32[]=[1,2,3];const p=&a[1];const q=&a[0..2];raw p[0]+=raw q[0]}",
+                           "borrow conflict"),
     "os-arity": ('import {currentDir} from "std.os"\nconst path,e=currentDir(1)', "currentDir expects no arguments"),
     "os-drop": ('import {runProcess as launch} from "std.os"\nconst code,_=launch("/bin/true",[])\nprint(code)',
                 "unchecked result 'code'"),
@@ -1117,6 +2709,14 @@ CLASS_ERRORS = {
     "generic-nested": ("class A<T>(value:T)\nclass B<T>(value:A<T>)", "nested generic classes"),
     "generic-shadow-inner": (STEP + "class Box<T>(x:T)\nconst f=fn Step(n){const Box=42;return Box(1).x}",
                              "shadows generic class 'Box'"),
+    "lambda-nested": ("const f=x=>y=>x+y", "cannot be nested"),
+    "lambda-duplicate": ("const f=(a,a)=>a", "duplicate parameter"),
+    "lambda-missing": ("const f=x=>{if x>0{return x}}", "lambda must return on all paths"),
+    "lambda-default": ("const f=(a=1)=>a", "simple required names"),
+    "lambda-empty": ("const f=()=>", "expected expression"),
+    "lambda-newline": ("const f=(x)\n=>x", "expected expression"),
+    "lambda-break": ("while false {const f=x=>{break;return x}}", "break outside"),
+    "lambda-class": ("class C { get()=>x=>x }", "class bodies"),
     "closure-interface": ("const f=fn Missing(n)=>n", "single 'call' method"),
     "closure-arg": (STEP + "const f=fn Step(n:bool)=>1", "interface signature mismatch"),
     "closure-result": (STEP + "const f=fn Step(n)=>false", "interface signature mismatch"),
@@ -1219,6 +2819,22 @@ CLASS_ERRORS = {
 ERRORS = {
     **CLASS_ERRORS,
     **CHECK_ERRORS,
+    "regex-arity": ('import {test as matches} from "std.regex"\nmatches("x")', "test expects two arguments"),
+    "numeric-arity": ('import {matmul as product} from "std.numeric"\nproduct([])', "matmul expects five arguments"),
+    "numeric-named": ('import {sum as total} from "std.numeric"\ntotal(x:[1])', "sum does not accept named arguments"),
+    "tui-arity": ('import {wireframe as mesh} from "std.tui"\nmesh([],[],0,0,10)', "wireframe expects six arguments"),
+    "tui-named": ('import {gauge as meter} from "std.tui"\nmeter(x:1,w:10)', "gauge does not accept named arguments"),
+    "tui-read": ('import {readEvent as read} from "std.tui"\nread()', "readEvent expects one argument"),
+    "tui-open": ('import {openScreen as open} from "std.tui"\nopen()', "openScreen expects one argument"),
+    "deep-arity": ('import {deepEqual as same} from "std.compare"\nsame(1)', "deepEqual expects two arguments"),
+    "clock-arity": ('import {unixMillis as now} from "std.time"\nnow(1)', "unixMillis expects no arguments"),
+    "random-arity": ('import {secureI32 as draw} from "std.random"\ndraw(1)', "secureI32 expects no arguments"),
+    "bytes-private": ('import {find} from "std.bytes"', "unsupported import std.bytes.find"),
+    "find-arity": ('import {find as locate} from "std.string"\nlocate("x")', "find expects two arguments"),
+    "unsigned-named": ("print(u32(x:1))", "u32 does not accept named arguments"),
+    "math-named": ('import {abs as mag} from "std.math"\nmag(x:1)', "abs does not accept named arguments"),
+    "math-arity": ('import {atan2 as angle} from "std.math"\nangle(1)', "atan2 expects two arguments"),
+    "math-bounds": ('import {clamp as limit} from "std.math"\nlimit(1,2)', "clamp expects three arguments"),
     "try-missing": ("try {print(1)}", "expected 'catch'"),
     "catch-missing": ("try {} catch () {}", "expected identifier"),
     "catch-body": ("try {} catch (err) print(err)", "expected '{'"),
@@ -1232,6 +2848,8 @@ ERRORS = {
     "catch-return": ("fn f():i32 {try {return 1} catch(e) {print(e)}}", "typed function must return on all paths"),
     "try-proof": ("import {readText} from \"std.fs\"\nconst x,e=readText(\"x\",10)\ntry {if e!=null {throw e}} catch(err) {print(err)}\nprint(x)", "unchecked result 'x'"),
     "method-repeat": ("class C { f(a)=>a }\nC().f(a:1,a:2)", "duplicate argument 'a'"),
+    "pattern-nested-duplicate": ("fn f([x,{y:[x]}])=>x", "duplicate parameter 'x'"),
+    "pattern-too-deep": ("let " + "[" * 65 + "x" + "]" * 65 + "=null", "pattern nesting limit exceeded"),
     "pattern-duplicate": ("fn f([a], {x:a})=>a", "duplicate parameter 'a'"),
     "pattern-arg": ("fn f([x], x)=>x", "duplicate parameter 'x'"),
     "pattern-default": ("fn f([x]=[1])=>x", "destructured parameters must be required"),
@@ -1273,7 +2891,6 @@ ERRORS = {
     "private": ('import {hidden} from "./fixture"', "does not export hidden"),
     "absent": ('import {bad} from "./missing"', "missing.jx: NotFound"),
     "cycle": ('import {bad} from "./dir/../cycle"', "cyclic import"),
-    "unsupported": ('import {chart} from "std.tui"', "unsupported import"),
 }
 EXTRA = '''import {Counter as C, bump} from "./fixture"
 import {get} from "./fixture.jx"
@@ -1370,6 +2987,16 @@ print(xs.length, xs[3], xs[4], xs[65536], alias.pop(), xs.length, keep, saved, l
     exe = standalone(out, native, source)
     require(run(out, [exe], address_mib=16) == run(out, [seed, "run", source.name]),
             "array and template storage")
+    # Check both lexer paths across escapes and interpolation. Offsets
+    # count Unicode scalars, including the prefix before the first quote.
+    source = out / "literal-runs.jx"
+    lines = ['const prefix = "甲🙂"']
+    for size in (127, 128, 129, 8192):
+        chunk = "乙" * (size - 1) + "🙂"
+        lines.append(f'print("{chunk}\\n{chunk}", `{chunk}${{prefix}}{chunk}\\t{chunk}`)')
+    source.write_text("\n".join(lines))
+    exe = standalone(out, native, source)
+    require(run(out, [exe]) == run(out, [seed, "run", source.name]), "literal runs")
     print("Native array growth and template scratch reuse match the seed")
 
 
@@ -1399,6 +3026,30 @@ if readError == null {
     expected = f"null {len(data)} null 300042 300042 true\n".encode()
     require(run(out, [exe], address_mib=64) == (expected, b"")
             and (out / "big-output.json").read_bytes() == data, "arena growth across services")
+
+    # A short file with a large limit must fit in a small address space.
+    # Cross the first growth boundary mid-scalar and probe the exact limit.
+    source = out / "read-growth.jx"
+    source.write_text('''import {readText} from "std.fs"
+fn read(limit:i32) {
+    const text,err=readText("chunk.txt",limit)
+    if err==null { print(text.length,text[text.length-1]) }
+    else { print(err) }
+}
+read(16777216)
+read(65538)
+read(65537)
+''')
+    exe = standalone(out, native, source)
+    (out / "chunk.txt").write_text("x" * 65535 + "甲")
+    require(run(out, [exe], address_mib=8) ==
+            ("65536 甲\n65536 甲\nTooLarge\n".encode(), b""), "bounded file scratch growth")
+
+    # Keep enough headroom to rebuild even with embedded service code.
+    bounded = out / "bounded.jxe"
+    require(run(out, [native[-1], DRIVER, bounded, "--native"], address_mib=128) == (b"", b""),
+            "native compiler must rebuild within 128 MiB")
+    compare([bounded, out / "native3.jxe"])
 
     # An actual compile must fail before publication under memory pressure.
     dest = out / "no-space.jxe"
@@ -1532,6 +3183,34 @@ def standalone(out, native, source):
     exe = out / source.stem
     decode_native(objects[0], exe)
     return exe
+
+
+def check_tui(out, compile_program):
+    # Isolated Python (-I) excludes the tools directory from sys.path.
+    probe = runpy.run_path(str(ROOT / "tools/tui_probe.py"))
+    commands = {}
+
+    def launch(name, source=None, *, env=None, error=False, exit_code=0):
+        if name not in commands:
+            path = out / f"{name}.jx"
+            if source is None:
+                shutil.copyfile(ROOT / "examples/tui.jx", path)
+            else:
+                path.write_text(source)
+            commands[name] = compile_program(path)
+            path.unlink()
+            if source is None:
+                frame, _ = run(out, commands[name])
+                require(len(frame.splitlines()) == 23 and b"\x1b" not in frame
+                        and b"RPM 3300 / line" in frame and b"3D / housing" in frame,
+                        f"redirected dashboard: {commands[name]}")
+        return probe["terminal"](commands[name], out, env, error, exit_code)
+
+    # Compare compiler outputs before opening a PTY, then replay inputs only
+    # once per backend. The two TERM settings share the same dashboard binary.
+    probe["events"](launch)
+    probe["dashboard"](launch)
+    probe["reopen"](launch)
 
 
 def native_json(seed, out, native):
@@ -1709,6 +3388,22 @@ attempt("", "", "")
             and not list(case.glob(".jx-*")), "replacement ABI or stale cleanup")
 
 
+def check_clocks(out, command):
+    # Linux CLOCK_MONOTONIC has the same origin in parent and child. Check
+    # the actual units, not just the order, without pinning a random value.
+    before_ms = time.time_ns() // 1_000_000
+    before_ns = time.monotonic_ns()
+    stdout, _ = run(out, command)
+    after_ns = time.monotonic_ns()
+    after_ms = time.time_ns() // 1_000_000
+    fields = stdout.split()
+    require(len(fields) == 3 and all(n.isdigit() for n in fields),
+            f"invalid clock or random sample from {command}: {stdout!r}")
+    wall, start, end = map(int, fields)
+    require(before_ms <= wall <= after_ms and before_ns <= start < end <= after_ns,
+            f"clocks outside runtime for {command}: {stdout!r}")
+
+
 def check_platform(out, command):
     # Directory order is unspecified. The program accepts either ordering
     # but checks the NUL separator and the exact UTF-8 byte budget.
@@ -1867,7 +3562,2309 @@ def typed_failures(seed, out, host, stages):
     print(f"{len(cases)} typed failures confirmed on seed, bytecode and native")
 
 
+def literal_spread(seed, out, host, stages):
+    path = "spread.jx"
+    (out / path).write_text('''const xs=[1,2]
+fn change() {xs[0]=9;return 0}
+const result=[...xs,change(),...xs]
+const input=JSON.parse('{"a":3,"a-b":null,"items":[1,2]}')
+const obj={a:1,...input,a:4}
+obj.items[0]=10
+print(JSON.stringify(result),JSON.stringify(obj),input.a,input.items[0])
+const fixed:[i32;3]=[0,...xs]
+print(fixed)
+try {print([...null,change()])} catch(e) {print(e)}
+try {print({...xs})} catch(e) {print(e)}
+''')
+    expected = b'''[1,2,0,9,2] {"a":4,"a-b":null,"items":[10,2]} 3 10
+[0, 9, 2]
+array spread requires an array
+object spread requires a dynamic object
+'''
+    obj = out / "spread.jxb"
+    run(out, [stages[0], path, obj])
+    run(out, [seed, "build", path, "-o", "spread-production"])
+    commands = [[seed, "run", path], [out / "spread-production"], [host, "run", obj]]
+    commands.extend([exe] for exe in native_build(out, host, stages, path, "spread"))
+    for cmd in commands:
+        require(run(out, cmd) == (expected, b""), f"literal spread: {cmd}")
+
+
+def variadic_calls(seed, out, host, stages):
+    path = "variadic.jx"
+    (out / "collect.jx").write_text('''export fn show(first=7,...xs) {print(first,JSON.stringify(xs))}
+export fn typed(first:i32,...xs:i32[]) {print(first,JSON.stringify(xs))}
+''')
+    (out / path).write_text('''import {show as log,typed} from "./collect.jx"
+class Point(x:i32,y:i32=1) { total():i32 => x+y }
+fn pair(a,b=3) {print(a,b)}
+fn change(xs) {xs[0]=9;return 0}
+const row=JSON.parse('[1,2]')
+print(Point(...row).total(),Point(...[4]).total())
+log(...[])
+log(first:4)
+log(null,...row,change(row),...row)
+typed(...row,3)
+try {typed(1,...JSON.parse('[false]'))} catch(e) {print("bad type")}
+try {pair(...[])} catch(e) {print(e)}
+try {pair(...row,3)} catch(e) {print(e)}
+pair(...[4])
+try {log(...null,change(row))} catch(e) {print(e)}
+fn later() {
+    const xs=[1,2,3]
+    defer log(...xs)
+    defer log(4,5,6)
+    xs[0]=9
+}
+later()
+fn mismatch() {defer pair(...[]);print("before arity")}
+fn invalid() {defer typed(1,...JSON.parse('[false]'));print("before type")}
+try {mismatch()} catch(e) {print(e)}
+try {invalid()} catch(e) {print("bad type")}
+''')
+    expected = b'''3 5
+7 []
+4 []
+null [1,2,0,9,2]
+9 [2,3]
+bad type
+wrong argument count for 'pair'
+wrong argument count for 'pair'
+4 3
+array spread requires an array
+4 [5,6]
+1 [2,3]
+before arity
+wrong argument count for 'pair'
+before type
+bad type
+'''
+    obj = out / "variadic.jxb"
+    run(out, [stages[0], path, obj])
+    run(out, [seed, "build", path, "-o", "variadic-production"])
+    commands = [[seed, "run", path], [out / "variadic-production"], [host, "run", obj]]
+    commands.extend([exe] for exe in native_build(out, host, stages, path, "variadic"))
+    for cmd in commands:
+        require(run(out, cmd) == (expected, b""), f"variadic calls: {cmd}")
+
+
+def nullish_calls(seed, out, host, stages):
+    path = "nullish.jx"
+    (out / path).write_text('''class C(n:i32) {add(x:i32):i32=>n+x}
+fn key() {print("key");return 1}
+fn read(x) => x?.add(key()) ?? -1
+const missing=null
+print(missing?.absent.value,missing?.[key()],read(missing))
+print(read(C(4)))
+print([null,0]?.[key()] ?? 9)
+print(false ?? true ? 1 : 2,0 ?? key(),null ?? null ?? "fallback")
+try {print((missing?.field).length)} catch(e) {print("group")}
+try {print([1]?.[key()] ?? 1)} catch(e) {print("bounds")}
+''')
+    expected = b'''null null -1
+key
+5
+key
+0
+2 0 fallback
+group
+key
+bounds
+'''
+    obj = out / "nullish.jxb"
+    run(out, [stages[0], path, obj])
+    run(out, [seed, "build", path, "-o", "nullish-production"])
+    commands = [[seed, "run", path], [out / "nullish-production"], [host, "run", obj]]
+    commands.extend([exe] for exe in native_build(out, host, stages, path, "nullish"))
+    for cmd in commands:
+        require(run(out, cmd) == (expected, b""), f"nullish expressions: {cmd}")
+
+
+def logical_calls(seed, out, host, stages):
+    path = "logic.jx"
+    (out / path).write_text('''fn mark(v) {print("mark",v);return v}
+fn read(row) {
+    let x=row?.flag
+    x ??= mark(false)
+    return x && mark(true) || false
+}
+const row=JSON.parse('{"flag":true,"items":[null,0]}')
+print(false && mark(true),true || mark(false))
+print(read(row),read(null))
+row.items[mark(0)] ??= mark(7)
+row.items[mark(1)] ??= mark(8)
+row.missing ??= mark(9)
+{row.flag ??= later;row.items[0] ??= later;let later=1}
+print(row.missing,JSON.stringify(row.items))
+print(false ?? true || true,true || false && false)
+try {print(true && row.items[0])} catch(e) {print("bad bool")}
+try {row.items[3] ??= mark(1)} catch(e) {print("bounds")}
+''')
+    expected = b'''false true
+mark true
+mark false
+true false
+mark 0
+mark 7
+mark 1
+mark 9
+9 [7,0]
+false true
+bad bool
+bounds
+'''
+    obj = out / "logic.jxb"
+    run(out, [stages[0], path, obj])
+    run(out, [seed, "build", path, "-o", "logic-production"])
+    commands = [[seed, "run", path], [out / "logic-production"], [host, "run", obj]]
+    commands.extend([exe] for exe in native_build(out, host, stages, path, "logic"))
+    for cmd in commands:
+        require(run(out, cmd) == (expected, b""), f"logical operators: {cmd}")
+
+
+def nullable_calls(seed, out, host, stages):
+    path = "nullable.jx"
+    (out / path).write_text('''fn next(x:?i32):?i32 {
+    if x==null {return null}
+    x+=1
+    return x+1
+}
+fn ready(s:?string):bool => s!=null && s.length>0
+fn check(flag:?bool, n:?i64, x:?f64) {
+    flag ??= false
+    flag ||= ready("ok")
+    flag &&= !ready(null)
+    n ??= 0
+    if x==null {return}
+    print(flag,n+1,x*2.0)
+}
+fn mark():bool {print("mark");return true}
+const row={flag:false,items:[true]}
+row.flag &&= mark()
+row.items[0] ||= mark()
+row.flag ||= mark()
+print(row.flag,row.items[0],next(null),next(40))
+check(null,4294967296,1.25)
+check(false,null,0.0)
+''')
+    expected = b"mark\ntrue true null 42\ntrue 4294967297 2.5\ntrue 1 0\n"
+    obj = out / "nullable.jxb"
+    run(out, [stages[0], path, obj])
+    run(out, [seed, "build", path, "-o", "nullable-production"])
+    commands = [[seed, "run", path], [out / "nullable-production"], [host, "run", obj]]
+    commands.extend([exe] for exe in native_build(out, host, stages, path, "nullable"))
+    for cmd in commands:
+        require(run(out, cmd) == (expected, b""), f"nullable scalars: {cmd}")
+    for bad in ("print(x+1)", "if x!=null {x=null;print(x+1)}",
+                "if x!=null {let x:?i32=null;print(x+1)}", "print((x ?? null)+1)"):
+        (out / path).write_text("fn f(x:?i32) {" + bad + "}")
+        for cmd in ([seed, "check", path], [stages[-1], path, "invalid-null.jxb"]):
+            _, err = run(out, cmd, 1)
+            require(b"null check" in err, f"unguarded nullable: {bad} {err!r}")
+
+
+def nullable_imports(seed, out, host, stages):
+    # Only the dependency spells ?T. Its client republishes an inferred alias.
+    (out / "nullable-source.jx").write_text('''export fn lookup(ok:bool):?i32 => ok ? 41 : null
+export let current:?i32=41
+export const fallback:i32=42
+export fn clear():i32 {current=null;return 1}
+''')
+    (out / "nullable-middle.jx").write_text('''import {lookup as get} from "./nullable-source"
+export const cached=get(true)
+export fn add(value:i32,delta:i32):i32 => value+delta
+''')
+    path = "nullable-client.jx"
+    imports = '''import {lookup as read,current,clear,fallback} from "./nullable-source"
+import {cached as start,add} from "./nullable-middle"
+'''
+    (out / path).write_text(imports + '''fn show(ok) {
+    const x=read(ok)
+    if x==null {return}
+    print(add(delta:1,value:x))
+}
+fn change(ok:bool) {
+    let x=0
+    if ok {x=read(true)}
+    if x!=null {print(x+1)}
+}
+fn fill():i32 {let x=read(false);x??=fallback;return x+1}
+show(false)
+show(true)
+if start!=null {print(start+2)}
+change(true)
+print(fill())
+if current!=null {
+    const snapshot=current
+    clear()
+    print(snapshot+1)
+}
+print(current ?? 7)
+''')
+    obj = out / "nullable-client.jxb"
+    run(out, [stages[0], path, obj])
+    run(out, [seed, "build", path, "-o", "nullable-client-production"])
+    commands = [[seed, "run", path], [out / "nullable-client-production"], [host, "run", obj]]
+    commands.extend([exe] for exe in native_build(out, host, stages, path, "nullable-client"))
+    for cmd in commands:
+        require(run(out, cmd) == (b"42\n43\n42\n43\n42\n7\n", b""), f"nullable imports: {cmd}")
+    for bad in ("print(read(true)+1)", "let alias=read(false);print(alias+1)",
+                "print(start+1)", "print(add(delta:1,value:read(false)))",
+                "if current!=null {clear();print(current+1)}",
+                "if current!=null {print(clear()+current)}",
+                "if current!=null {let n=true ? clear() : 1;print(current+1)}",
+                "fn f(){let x=read(true);if x!=null {x=null;print(x+1)}}",
+                "if current!=null && read(false)!=null {print(current+1)}"):
+        (out / path).write_text(imports + bad)
+        for cmd in ([seed, "check", path], [stages[-1], path, "bad-nullable-client.jxb"]):
+            _, err = run(out, cmd, 1)
+            require(b"null check" in err, f"nullable import: {bad} {err!r}")
+
+
+def inferred_returns(seed, out, host, stages):
+    (out / "result-source.jx").write_text('''export fn lookup(found:bool):?i32 => found ? 41 : null
+''')
+    (out / "result-relay.jx").write_text('''import {lookup as fetch} from "./result-source"
+export fn forward(ok:bool) => pick(ok)
+export fn filled(ok:bool) => forward(ok) ?? 7
+export fn guarded(ok:bool) {
+    const x=forward(ok)
+    if x==null {return 0}
+    return x
+}
+fn pick(ok:bool) {
+    if ok {return 41}
+    const candidate=fetch(ok)
+    return candidate
+}
+export const cached=forward(true)
+export fn fromCache()=>resolved
+const resolved=late()
+fn late()=>fetch(false) ?? fallback()
+fn fallback()=>6
+''')
+    (out / "result-plain.jx").write_text('''export fn direct(ok:bool) => ok ? 41 : null
+export fn partial(ok:bool) {if ok {return 5}}
+export fn stored(ok:bool) {let x=null;if ok {x=5};return x}
+export fn first(n:i32) {if n==0 {return 1};return second(n-1)}
+fn second(n:i32) {if n==0 {return null};return first(n-1)}
+''')
+    path = "result-client.jx"
+    imports = '''import {forward as read,filled,guarded,cached,fromCache} from "./result-relay"
+import {direct,partial,first,stored} from "./result-plain"
+'''
+    (out / path).write_text(imports + '''fn use(ok:bool) {
+    const item=read(ok)
+    if item==null {return}
+    print(item+1)
+}
+use(false)
+use(true)
+print(filled(false)+1,guarded(false)+1,guarded(true)+1)
+print(cached ?? 0,direct(false) ?? 9,partial(false) ?? 2,fromCache()+1,stored(false) ?? 0)
+''')
+    obj = out / "result-client.jxb"
+    run(out, [stages[0], path, obj])
+    run(out, [seed, "build", path, "-o", "result-client-production"])
+    commands = [[seed, "run", path], [out / "result-client-production"], [host, "run", obj]]
+    commands.extend([exe] for exe in native_build(out, host, stages, path, "result-client"))
+    for cmd in commands:
+        require(run(out, cmd) == (b"42\n8 1 42\n41 9 2 7 0\n", b""), f"inferred results: {cmd}")
+    for bad in ("print(read(true)+1)", "fn bad():i32=>read(false)", "print(cached+1)",
+                "print(direct(false)+1)", "print(partial(false)+1)", "print(first(1)+1)",
+                "print(stored(false)+1)"):
+        (out / path).write_text(imports + bad)
+        for cmd in ([seed, "check", path], [stages[-1], path, "bad-result.jxb"]):
+            _, err = run(out, cmd, 1)
+            require(b"null check" in err, f"unguarded inferred result: {bad} {err!r}")
+    # No annotations or other nullable functions to activate inference.
+    (out / path).write_text("fn stop(){return}\nprint(stop()+1)")
+    for cmd in ([seed, "check", path], [stages[-1], path, "bad-bare-result.jxb"]):
+        _, err = run(out, cmd, 1)
+        require(b"null check" in err, f"bare return: {err!r}")
+
+
+def nullable_reads(seed, out, host, stages):
+    (out / "nullable-source.jx").write_text("""interface Read {call(n:i32):?i32}
+const read=fn Read(n)=>n>0?n:null
+export fn through(n:i32)=>read(n)
+export fn samples(n:i32)=>[through(n),1]
+export fn first(n:i32)=>samples(n)[0]
+export fn resolved()=>cached[0]
+const cached=[through(0) ?? fallback()]
+fn fallback()=>6
+""")
+    path = "nullable-reads.jx"
+    client = '''import {through,samples,first,resolved} from "./nullable-source"
+interface Read {call(n:i32):?i32}
+fn make():Read => fn Read(n)=>n>0?n:null
+fn apply(f:Read,n:i32)=>f(n)
+fn local(n:?i32)=>[n,1]
+const read=make()
+const alias=read
+const absent=fn Read(n)=>null
+const zero=fn Read(n)=>0
+const values=[through(0),1]
+const copy=values
+'''
+    (out / path).write_text(client + """const result=apply(alias,41)
+if result!=null {print(result+1)}
+print(read(0) ?? 7,alias.call(1) ?? 8,absent(2) ?? 9,zero(2) ?? 4)
+print(copy.length,copy[0] ?? 5,local(0)[0] ?? 6,samples(0)[0] ?? 7,first(3) ?? 8,resolved()+1)
+""")
+    obj = out / "nullable-reads.jxb"
+    run(out, [stages[0], path, obj])
+    run(out, [seed, "build", path, "-o", "nullable-reads-production"])
+    commands = [[seed, "run", path], [out / "nullable-reads-production"], [host, "run", obj]]
+    commands.extend([exe] for exe in native_build(out, host, stages, path, "nullable-reads"))
+    for cmd in commands:
+        require(run(out, cmd) == (b"42\n7 1 9 0\n2 5 0 7 3 7\n", b""), f"nullable reads: {cmd}")
+    for bad in ("through(0)", "alias.call(0)", "read(0)", "make().call(1)", "apply(alias,1)",
+                "absent(1)", "zero(1)", "copy[0]", "values[1]", "local(null)[0]",
+                "[read(0),1][0]", "samples(3)[0]", "first(0)"):
+        (out / path).write_text(client + f"print({bad}+1)")
+        for cmd in ([seed, "check", path], [stages[-1], path, "bad-reads.jxb"]):
+            _, err = run(out, cmd, 1)
+            require(b"null check" in err, f"unguarded read: {bad} {err!r}")
+
+    # Returning either an array or its own indexed result must converge.
+    (out / path).write_text(client + """
+fn mixed(b:bool){if b{return [through(0)]};return mixed(true)[0]}
+print(mixed(false) ?? 0)
+""")
+    for cmd in ([seed, "check", path], [stages[-1], path, "mixed-reads.jxb"]):
+        _, err = run(out, cmd, 1)
+        require(b"null check" in err, f"recursive mixed return: {err!r}")
+
+
+def nullable_writes(seed, out, host, stages):
+    (out / "stored.jx").write_text("""export fn lookup(ok:bool):?i32=>ok?41:null
+export fn rows(ok:bool)=>[[lookup(ok)]]
+export const published=[2,"x"]
+const backing=published
+backing[0]=lookup(false)
+export fn latest()=>published[0]
+export fn write(xs,n:?i32) {
+    const alias=xs
+    alias.push(n)
+    return xs
+}
+export fn store(n:?i32) {
+    const grid=[[1,"x"]]
+    const row=grid[0]
+    row[0]=n
+    return grid
+}
+""")
+    path = "array-writes.jx"
+    source = """import {lookup,rows,write,store,published,latest} from "./stored"
+const seed=1
+const xs=[seed,"x"]
+const independent=[seed,"y"]
+const alias=xs
+alias[0]=lookup(true)
+let current=[2,"x"]
+const old=current
+current=[3,"x"]
+current[0]=lookup(false)
+const grid=store(null)
+const row=grid[0]
+const bytes:i32[]=[1]
+const saved=write(bytes,0)
+fn safe(flag:bool) {
+    const a=[5,"x"]
+    if flag {a[0]=lookup(false);return 2}
+    return a[0]
+}
+fn branch(flag:bool) {
+    const a=[5,"x"]
+    let dest=a
+    if flag {dest=[3,"x"]}
+    dest[0]=lookup(false)
+    return a[0]
+}
+"""
+    (out / path).write_text(source + """const v=xs[0]
+if v!=null {print(v+1)}
+print(old[0]+1,current.length,current[0] ?? 7,saved.pop() ?? 8)
+print(grid.length,row.length,row[0] ?? 9,rows(true)[0][0] ?? 0)
+print(published[0] ?? 5,latest() ?? 6,safe(false)+1,branch(false) ?? 7,independent[0]+1)
+""")
+    obj = out / "array-writes.jxb"
+    run(out, [stages[0], path, obj])
+    run(out, [seed, "build", path, "-o", "array-writes-production"])
+    commands = [[seed, "run", path], [out / "array-writes-production"], [host, "run", obj]]
+    commands.extend([exe] for exe in native_build(out, host, stages, path, "array-writes"))
+    for cmd in commands:
+        require(run(out, cmd) == (b"42\n3 2 7 0\n1 2 9 41\n5 6 6 7 2\n", b""), f"array writes: {cmd}")
+    for bad in ("print(xs[0]+1)", "print(alias[1]+1)", "print(current[0]+1)",
+                "print(saved[0]+1)", "print(saved.pop()+1)", "print(grid[0][0]+1)",
+                "print(row[0]+1)", "print(rows(false)[0][0]+1)", "xs[0]+=1",
+                "print(published[0]+1)", "print(latest()+1)", "print(branch(false)+1)",
+                "bytes.push(lookup(true))", "bytes[0]=lookup(false)"):
+        (out / path).write_text(source + bad)
+        for cmd in ([seed, "check", path], [stages[-1], path, "bad-write.jxb"]):
+            _, err = run(out, cmd, 1)
+            require(b"null check" in err, f"nullable write: {bad} {err!r}")
+
+
+def nullable_call_writes(seed, out, host, stages):
+    path = "call-writes.jx"
+    (out / "call-store.jx").write_text("""export fn store(dst,n:?i32):i32 {
+    const alias=dst
+    alias[0]=n
+    return 4
+}
+export fn append(xs,n:?i32) {xs.push(n)}
+""")
+    (out / "call-relay.jx").write_text("""import {store as write} from "./call-store"
+export fn relay(grid,n:?i32) {later(grid[0],n)}
+fn later(row,n:?i32) {write(n:n,dst:row)}
+""")
+    (out / "call-copy.jx").write_text("""export fn copy(a,x) {a[0]=x}
+export fn update(x,grid) {copy(x:x,a:grid[0])}
+export fn guarded(a,x) {if x==null {return};a[0]=x}
+export fn fill(a,x) {a[0]=x ?? 7}
+export fn save(a,x) {a.push(x)}
+export fn defaults(dst,x=readDefault(),y=x) {dst[0]=y}
+fn readDefault():?i32=>null
+export fn assign(dst,x) {dst[0]=x;return 0}
+export fn saveDefault(dst,x=null,flag=assign(dst,x)) {}
+export fn writeRow(grid,row=grid[0],x=null) {row[0]=x}
+export fn fromGrid(dst,grid,row=grid[0],x=row[0]) {dst[0]=x}
+export fn load(dst,a,k=assign(a,null),x=a[0]) {dst[0]=x}
+""")
+    source = """import {relay} from "./call-relay"
+import {copy,update,guarded,fill,save} from "./call-copy"
+import {defaults as record,saveDefault,writeRow} from "./call-copy"
+import {fromGrid,load,assign} from "./call-copy"
+import {append,store} from "./call-store"
+fn local(n:?i32) {const xs=[1,"y"];store(xs,n);return xs[0]}
+fn detach(dst,n:?i32) {dst=[3,"new"];dst[0]=n}
+fn safe(dst,n:?i32) {dst[0]=n ?? fallback()}
+fn fallback()=>7
+const grid=[[1,"x"]]
+const row=grid[0]
+const before=row[0]
+relay(grid,null)
+const bytes:i32[]=[1]
+const alias=bytes
+append(alias,0)
+const other=[1,"y"]
+detach(other,41)
+safe(other,null)
+fn src():?i32=>null
+fn snapshot() {const a=[3,"x"];defer store(a,null);return a[0]}
+fn shared() {const a=[3,"x"];defer store(a,null);return a}
+fn schedule(a) {defer store(a,null)}
+const old=[1,"x"]
+let dest=old
+{
+    defer store(dest,null)
+    print(old[0]+1)
+    dest=[2,"y"]
+}
+const scheduled=[1,"x"]
+schedule(scheduled)
+const table=[[1,"x"]]
+const first=table[0]
+update(grid:table,x:src())
+let known=null
+known=[2,"y"]
+copy(known,41)
+guarded(known,src())
+const filled=[3,"x"]
+fill(filled,src())
+const history:i32[]=[1]
+save(history,optional())
+fn optional():?i32=>0
+fn put(a,x,k) {a[0]=x}
+const left=[1,"x"]
+const right=[2,"y"]
+put(left,right[0],store(right,null))
+fn relayDefault(row) {record(row)}
+const missing=[0,"a"]
+const overrideValue=[0,"b"]
+const supplied=[0,"c"]
+const skipped=[1,"d"]
+const later=[2,"e"]
+const matrix=[[3,"f"]]
+const otherMatrix=[[4,"g"]]
+const spare=[5,"h"]
+relayDefault(missing)
+record(overrideValue,y:41)
+record(supplied,0)
+saveDefault(skipped,flag:0)
+{
+    defer saveDefault(later)
+    print(later[0]+1)
+}
+writeRow(matrix)
+writeRow(otherMatrix,spare)
+const raw=[[src(),"x"]]
+const loaded=[0,"x"]
+const saved=[0,"y"]
+const changed=[0,"z"]
+const prior=[1,"p"]
+fromGrid(loaded,raw)
+fromGrid(saved,raw,x:41)
+load(changed,prior,assign(prior,null))
+const copied=[0,"a"]
+load(copied,[1,"b"])
+"""
+    (out / path).write_text(source + """print(before+1,grid[0].length,row[0] ?? 8,grid[0][0] ?? 9)
+print(bytes.pop() ?? 5,other[0]+1,local(41) ?? 0)
+print(snapshot()+1,dest[0]+1,old[0] ?? 7,shared()[0] ?? 8,scheduled[0] ?? 9)
+print(first[0] ?? 6,known[0]+1,filled[0]+1,history.pop() ?? 5,left[0]+1)
+print(missing[0] ?? 7,overrideValue[0]+1,supplied[0]+1,skipped[0]+1)
+print(later[0] ?? 8,matrix[0][0] ?? 9,otherMatrix[0][0]+1,spare[0] ?? 10)
+print(loaded[0] ?? 1,saved[0]+1,changed[0] ?? 2,copied[0] ?? 3)
+""")
+    obj = out / "call-writes.jxb"
+    run(out, [stages[0], path, obj])
+    run(out, [seed, "build", path, "-o", "call-writes-production"])
+    commands = [[seed, "run", path], [out / "call-writes-production"], [host, "run", obj]]
+    commands.extend([exe] for exe in native_build(out, host, stages, path, "call-writes"))
+    for cmd in commands:
+        require(run(out, cmd) == (b"2\n3\n2 2 8 9\n0 8 41\n4 3 7 8 9\n6 42 8 0 3\n"
+                                  b"7 42 1 2\n8 9 5 10\n1 42 2 3\n", b""), f"call writes: {cmd}")
+    for bad in ("print(row[0]+1)", "print(grid[0][0]+1)", "print(local(1)+1)",
+                "print(old[0]+1)", "print(shared()[0]+1)", "print(scheduled[0]+1)",
+                "print(first[0]+1)", "print(table[0][0]+1)", "print(history.pop()+1)",
+                "copy(known,null);print(known[0]+1)", "print(right[0]+1)",
+                "put(k:store(known,null),x:known[0],a:left);print(left[0]+1)",
+                "print(missing[0]+1)", "print(later[0]+1)", "print(matrix[0][0]+1)",
+                "print(spare[0]+1)", "record(supplied,null);print(supplied[0]+1)",
+                "print(loaded[0]+1)", "print(changed[0]+1)", "print(copied[0]+1)",
+                "print(bytes.pop()+1)", "alias[0]=src()", "bytes.push(src())"):
+        (out / path).write_text(source + bad)
+        for cmd in ([seed, "check", path], [stages[-1], path, "bad-call-write.jxb"]):
+            _, err = run(out, cmd, 1)
+            require(b"null check" in err, f"nullable call write: {bad} {err!r}")
+
+
+def nullable_spreads(seed, out, host, stages):
+    (out / "spread-store.jx").write_text("""export fn put(dst,x=null) {dst[0]=x}
+export fn relay(a,x) {put(...[a],...[],x)}
+export fn take(x:i32):i32=>x
+""")
+    path = "spread-writes.jx"
+    source = """import {put as write,relay,take} from "./spread-store"
+fn read():?i32=>null
+fn store(a,x,k=0) {a[0]=x;return 0}
+fn save(a,x=1,...tail) {a[0]=x}
+fn shrink(xs:i32[]) {xs.pop()}
+const safe=[1,"a"]
+const rows=[safe]
+write(...rows,41)
+const fixed:[i32;1]=[40]
+const ok=[0,"b"]
+write(ok,...fixed)
+const a=[41,"c"]
+const b=[0,"d"]
+store(...[b,a[0],store(a,read())])
+const old=[3,"e"]
+let dst=old
+{
+    defer store(...[dst],...[a[0]])
+    print(old[0]+1)
+    dst=[4,"f"]
+}
+const grid=[[0,"g"]]
+const row=grid[0]
+relay(...[...[row],read()])
+const missing=[0,"h"]
+write(...[missing],...[])
+const readings=[read()]
+const copied=[...readings]
+const variable=[0,"i"]
+save(variable,...copied,41)
+const empty=JSON.parse("[]")
+const tail=[0,"j"]
+write(...empty,tail,...empty,41)
+const other=[0,"k"]
+const xs:i32[]=[1]
+const alias=xs
+shrink(alias)
+write(other,...xs)
+"""
+    (out / path).write_text(source + """print(safe[0]+1,ok[0]+1,b[0]+1,a[0] ?? 5,old[0] ?? 6,dst[0]+1)
+print(row[0] ?? 7,missing[0] ?? 8,variable[0] ?? 9,tail[0]+1,other[0] ?? 10)
+print(take(...[read() ?? 11]))
+""")
+    obj = out / "spread-writes.jxb"
+    run(out, [stages[0], path, obj])
+    run(out, [seed, "build", path, "-o", "spread-writes-production"])
+    commands = [[seed, "run", path], [out / "spread-writes-production"], [host, "run", obj]]
+    commands.extend([exe] for exe in native_build(out, host, stages, path, "spread-writes"))
+    for cmd in commands:
+        require(run(out, cmd) == (b"4\n42 41 42 5 6 5\n7 8 9 42 10\n11\n", b""), f"spread writes: {cmd}")
+    for expr in ("a[0]", "old[0]", "grid[0][0]", "row[0]", "missing[0]", "variable[0]",
+                 "other[0]", "take(...readings)", "take(...[read()])", "take(...empty,read())"):
+        (out / path).write_text(source + f"print({expr}+1)")
+        for cmd in ([seed, "check", path], [stages[-1], path, "bad-spread-write.jxb"]):
+            _, err = run(out, cmd, 1)
+            require(b"null check" in err, f"nullable spread: {expr} {err!r}")
+
+
+def nullable_rest_writes(seed, out, host, stages):
+    (out / "rest-store.jx").write_text("""export fn put(x,...rows) {const alias=rows;const row=alias[1];row[0]=x}
+export fn safe(x,...rows) {rows[0][0]=x ?? 41}
+export fn replace(x,...rows) {rows[0]=x}
+""")
+    path = "rest-writes.jx"
+    source = """import {put as write,safe,replace} from "./rest-store"
+fn read():?i32=>null
+fn store(row,x) {row[0]=x}
+fn put(x,...rows) {store(rows[0],x)}
+fn choose(i:i32,x,...rows) {rows[i][0]=x}
+fn detached(...rows) {rows[0]=[0,"new"];rows[0][0]=read()}
+fn update(...rows) {const old=rows[0];rows[0]=[1,"new"];old[0]=read()}
+fn move(...rows) {rows[0]=rows[1];rows[0][0]=read()}
+fn keep(...rows) {rows[0]=rows[0];rows[0][0]=read()}
+fn other(dst,...rows) {rows[0]=dst;rows[1][0]=read()}
+fn relay(x,...rows) {write(x,...rows)}
+fn redirect(x,dst,...rows) {rows[1]=dst;write(x,...rows)}
+fn forward(...rows) {store(...rows,null)}
+fn recursive(k:i32,x,...rows) {
+    rows[k][0]=x
+    if k>0 {recursive(k-1,x,rows[0],...rows)}
+}
+const a=[1,"a"]
+const b=[2,"b"]
+const c=[3,"c"]
+const d=[4,"d"]
+const e=[5,"e"]
+const f=[6,"f"]
+const g=[7,"g"]
+const h=[8,"h"]
+const grid=[[9,"i"]]
+const inner=grid[0]
+const old=[10,"j"]
+const left=[12,"l"]
+const right=[13,"r"]
+const redirected=[14,"s"]
+const direct=[15,"t"]
+const shifted=[16,"u"]
+let dst=old
+{
+    defer put(...[null,dst,c])
+    print(old[0]+1)
+    dst=[11,"k"]
+}
+put(read(),...grid)
+write(read(),a,b,c)
+safe(null,a)
+replace(read(),c)
+write(40,a,c,b)
+detached(a)
+update(d)
+move(a,e)
+keep(f)
+other(a,b,g)
+choose(1,null,h,g)
+relay(null,left,right)
+redirect(null,redirected,left,c)
+forward(direct)
+recursive(1,null,shifted,shifted)
+"""
+    (out / path).write_text(source + """print(a[0]+1,b[0] ?? 1,c[0]+1,d[0] ?? 2,e[0] ?? 3,f[0] ?? 4)
+print(g[0] ?? 5,h[0] ?? 6,inner[0] ?? 7,old[0] ?? 8,dst[0]+1)
+print(left[0]+1,right[0] ?? 9,redirected[0] ?? 10,direct[0] ?? 11,shifted[0] ?? 12)
+""")
+    obj = out / "rest-writes.jxb"
+    run(out, [stages[0], path, obj])
+    run(out, [seed, "build", path, "-o", "rest-writes-production"])
+    commands = [[seed, "run", path], [out / "rest-writes-production"], [host, "run", obj]]
+    commands.extend([exe] for exe in native_build(out, host, stages, path, "rest-writes"))
+    for cmd in commands:
+        require(run(out, cmd) == (b"11\n42 1 41 2 3 4\n5 8 7 8 12\n13 9 10 11 12\n", b""), f"rest writes: {cmd}")
+    for expr in ("b[0]", "d[0]", "e[0]", "f[0]", "g[0]", "h[0]", "inner[0]", "grid[0][0]", "old[0]",
+                 "right[0]", "redirected[0]", "direct[0]", "shifted[0]"):
+        (out / path).write_text(source + f"print({expr}+1)")
+        for cmd in ([seed, "check", path], [stages[-1], path, "bad-rest-write.jxb"]):
+            _, err = run(out, cmd, 1)
+            require(b"null check" in err, f"nullable rest: {expr} {err!r}")
+
+
+def nullable_rest_sources(seed, out, host, stages):
+    (out / "rest-scalars.jx").write_text("""export fn copy(dst,...xs) {const alias=xs;dst[0]=alias[1]}
+export fn safe(dst,...xs) {dst[0]=xs[0] ?? 41}
+export fn guarded(dst,...xs) {const x=xs[0];if x==null {return};dst[0]=x}
+""")
+    path = "rest-sources.jx"
+    source = """import {copy as write,safe,guarded} from "./rest-scalars"
+fn read():?i32=>null
+fn choose(dst,k:i32,...xs) {dst[0]=xs[k]}
+fn pair(...xs) {xs[0][0]=xs[1]}
+fn relay(...xs) {pair(...xs)}
+fn store(dst,x) {dst[0]=x}
+fn forward(...xs) {store(...xs)}
+fn saved(...xs) {const old=xs[1];xs[1]=41;xs[0][0]=old}
+fn reset(...xs) {xs[1]=41;xs[0][0]=xs[1]}
+fn shift(dst,...xs) {xs[0]=xs[1];dst[0]=xs[2]}
+fn swap(...xs) {xs[1]=xs[2];pair(...xs)}
+const a=[1,"a"]
+const b=[2,"b"]
+const c=[3,"c"]
+const d=[4,"d"]
+const e=[5,"e"]
+const f=[6,"f"]
+const g=[7,"g"]
+const h=[8,"h"]
+const i=[9,"i"]
+const j=[10,"j"]
+const k=[11,"k"]
+const m=[12,"m"]
+const n=[13,"n"]
+const p=[14,"p"]
+const q=[15,"q"]
+const r=[16,"r"]
+write(a,41,null)
+write(b,null,41)
+write(c,...[0,read()])
+safe(d,null)
+guarded(e,null)
+relay(f,41,null)
+relay(g,null,41)
+forward(h,null)
+saved(i,null)
+reset(j,null)
+shift(k,1,null,41)
+swap(m,1,null)
+choose(n,0,41,null)
+const gap=JSON.parse("[]")
+write(p,...gap,41,null)
+const values=[read()]
+write(q,41,...values)
+let x=read()
+{
+    defer write(r,1,x)
+    x=41
+    print(r[0]+1)
+}
+"""
+    (out / path).write_text(source + """print(a[0] ?? 1,b[0]+1,c[0] ?? 2,d[0]+1,e[0]+1)
+print(f[0]+1,g[0] ?? 3,h[0] ?? 4,i[0] ?? 5,j[0]+1,k[0]+1,m[0] ?? 6)
+print(n[0] ?? 7,p[0] ?? 8,q[0] ?? 9,r[0] ?? 10)
+""")
+    obj = out / "rest-sources.jxb"
+    run(out, [stages[0], path, obj])
+    run(out, [seed, "build", path, "-o", "rest-sources-production"])
+    commands = [[seed, "run", path], [out / "rest-sources-production"], [host, "run", obj]]
+    commands.extend([exe] for exe in native_build(out, host, stages, path, "rest-sources"))
+    for cmd in commands:
+        expected = b"17\n1 42 2 42 6\n42 3 4 5 42 42 6\n41 8 9 10\n"
+        require(run(out, cmd) == (expected, b""), f"rest scalar sources: {cmd}")
+    for name in "acghimnpqr":
+        (out / path).write_text(source + f"print({name}[0]+1)")
+        for cmd in ([seed, "check", path], [stages[-1], path, "bad-rest-source.jxb"]):
+            _, err = run(out, cmd, 1)
+            require(b"null check" in err, f"nullable rest source: {name} {err!r}")
+
+
+def resource_handles(seed, out, host, stages):
+    imports = """import {buffer,borrowRead as share,borrowWrite as lock,read,write as put,
+release,close,tryClose,state,transfer,tryTransfer} from "std.resource"
+import {slot,submit,pending,receive,cancel,status,shutdown} from "std.task"
+"""
+    path = "handle-check.jx"
+    (out / path).write_text(imports + """const q=slot()
+const b=buffer(1)
+const w=lock(b)
+const alias=w
+print(b,w,q,submit(q,b),state(b),tryTransfer(b)==b)
+print(String(b),String(w),String(q),String(submit(q,b)))
+print(put(w,0,42),release(alias),release(w),read(share(b),0))
+const r=share(b)
+print(tryClose(b),close(b),status(submit(q,b)),read(r,0))
+print(release(r),state(b),status(submit(q,b)))
+const original=buffer(1)
+put(lock(original),0,7)
+const next=transfer(original)
+const t=submit(q,next)
+print(state(original),state(next),status(t),status(submit(q,b)))
+const received=receive(q)
+print(read(share(received),0),status(t),close(received))
+const last=submit(q,buffer(0))
+print(cancel(t),pending(q),shutdown(q),shutdown(q),status(last),cancel(last))
+print(status(submit(q,b)),status(submit(slot(),buffer(0))))
+fn inspect(x){print(state(x));return 0}
+fn hold(x){
+    defer inspect(x)
+    const reader=share(x)
+    close(x)
+    defer inspect(x)
+    return read(reader,0)
+}
+fn ticket(){
+    const local=slot()
+    return submit(local,buffer(0))
+}
+fn keep(x){const r=share(x);return r}
+fn keepSlot(){const local=slot();return [local]}
+print(hold(buffer(1)),status(ticket()))
+const x=buffer(1)
+for i in 0..3 {
+    const w=lock(x)
+    put(w,0,i)
+    if i==0 {continue}
+    break
+}
+const saved=keep(x)
+print(read(saved,0),tryClose(x),release(saved),tryClose(x))
+const kept=keepSlot()
+print(status(submit(kept[0],buffer(0))),shutdown(kept[0]))
+""")
+    expected = run(out, [seed, "run", path])
+    require(b"<buffer> <lease> <task slot> <ticket>" in expected[0], "opaque handles")
+    require(expected[0].endswith(b"closing\nclosed\n0 discarded\n1 false true true\nqueued true\n"),
+            "local handle cleanup or escaped handle lifetime")
+    obj = out / "handle-check.jxb"
+    run(out, [stages[0], path, obj])
+    run(out, [seed, "build", path, "-o", "handle-production"])
+    commands = [[out / "handle-production"], [host, "run", obj]]
+    commands.extend([exe] for exe in native_build(out, host, stages, path, "handle-check"))
+    for cmd in commands:
+        require(run(out, cmd) == expected, f"resource or task handle: {cmd}")
+    for i, (body, reason) in enumerate([
+        ("buffer(-1)", "buffer size must be in"),
+        ("buffer(1048577)", "buffer size must be in"),
+        ("read(share(b),1)", "buffer index out of bounds"),
+        ("put(share(b),0,42)", "buffer lease is read-only"),
+        ("const l=share(b);lock(b)", "buffer borrow conflict"),
+        ("const l=lock(b);share(b)", "buffer borrow conflict"),
+        ("const l=share(b);close(b);share(b)", "buffer is closing"),
+        ("close(b);share(b)", "buffer is closed"),
+        ("const l=lock(b);release(l);read(l,0)", "buffer lease already released"),
+        ("const l=lock(b);transfer(b)", "cannot transfer a borrowed buffer"),
+        ("const other=transfer(b);share(b)", "buffer ownership transferred"),
+        ("receive(q)", "task slot is empty"),
+        ("shutdown(q);receive(q)", "task slot is disconnected"),
+    ]):
+        (out / path).write_text(imports + "const b=buffer(1)\nconst q=slot()\n" + body)
+        obj = out / f"handle-error-{i}.jxb"
+        run(out, [stages[-1], path, obj])
+        exe, = native_build(out, host, [stages[-1]], path, f"handle-error-{i}")
+        for cmd in ([seed, "run", path], [host, "run", obj], [exe]):
+            _, err = run(out, cmd, 1)
+            require(reason.encode() in err, f"{body}: {err!r}")
+    print("Resource leases, transfers and synchronous task slots verified")
+
+
+def handle_lifetimes(seed, out, host, stages):
+    imports = """import {buffer,borrowRead as share,borrowWrite as lock,read,write as put,
+release,close,tryClose,state} from "std.resource"
+import {slot,submit,pending,receive,cancel,status,shutdown} from "std.task"
+"""
+    # Observe the exact last-use point without depending on internal slots.
+    cases = [
+        ("""const b=buffer(1)
+{const a=lock(b);const c=a;const d=[c];if true {const e=d[0];put(e,0,42)}}
+print(read(share(b),0),tryClose(b))
+""", ""),
+        ("""const b=buffer(1)
+for i in 0..4 {
+    let w=lock(b)
+    if i==0 {continue}
+    if i>2 {break}
+    put(w,0,i)
+}
+print(read(share(b),0),tryClose(b))
+""", ""),
+        ("""fn build(b) {
+    const q=slot()
+    const a=[[q]]
+    const t=submit(a[0][0],b)
+    if true {print(pending(q),status(t))}
+    return t
+}
+print(status(build(buffer(1))))
+""", ""),
+        ("""fn escape(b) {const a=share(b);const other=a;return [[other]]}
+fn stash(){const q=slot();const a=[q];return a}
+const b=buffer(1)
+const saved=escape(b)
+const q=stash()
+print(tryClose(b),release(saved[0][0]),tryClose(b))
+print(status(submit(q[0],buffer(0))),pending(q[0]),shutdown(q[0]))
+""", ""),
+        ("""const a=buffer(1);print(share(a)==share(a),tryClose(a))
+const b=buffer(1);print(String(share(b)),tryClose(b))
+const c=buffer(1);print([share(c)].length,tryClose(c))
+const d=buffer(1);print(share(d),tryClose(d));print(tryClose(d))
+const e=buffer(1);print(`${share(e)} ${tryClose(e)}`)
+""", ""),
+        ("""fn end(b):bool=>tryClose(b)
+fn tail(b):bool {const r=share(b);return end(b)}
+fn ordinary(b):bool {const r=share(b);defer release(r);return end(b)}
+fn step(b,n:i32):bool {const l=lock(b);return n==0 ? end(b) : step(b,n-1)}
+print(tail(buffer(1)),ordinary(buffer(1)),step(buffer(1),20000))
+""", ""),
+        ("""fn inspect(t):string=>status(t)
+fn tail(b):string {const a=[slot()];return inspect(submit(a[0],b))}
+fn ordinary(b):string {const q=slot();defer shutdown(q);return inspect(submit(q,b))}
+print(tail(buffer(1)),ordinary(buffer(1)))
+""", ""),
+        ("""const b=buffer(1)
+fn step(n:i32){return walk(n)}
+fn walk(n:i32):bool {
+    const l=lock(b)
+    return n>0 ? (n>1 ? step(n-1) : step(0)) : true
+}
+print(walk(20000),tryClose(b))
+""", ""),
+        ("""fn observe(b,x,y){print(x,y);return tryClose(b)}
+fn probe(b){const w=lock(b);return observe(b,put(w,0,7),read(w,0))}
+print(probe(buffer(1)))
+""", ""),
+        ("""const b=buffer(1)
+fn fail():i32 {throw "interrupted"}
+try {print(share(b),fail())} catch(e) {print(e,tryClose(b))}
+""", ""),
+        ("""fn probe(b):bool=>tryClose(b)
+fn scan(b):bool {
+    for item in [share(b),share(b)] {return probe(b)}
+    return false
+}
+fn check(t):string=>status(t)
+fn inspect(b):string {
+    for q in [slot()] {return check(submit(q,b))}
+    return "bad"
+}
+print(scan(buffer(1)),inspect(buffer(1)))
+""", ""),
+        ("""fn fail():i32 {throw "index"}
+const b=buffer(1)
+const c=buffer(1)
+try {read(share(b),fail())} catch(e) {print(e,tryClose(b))}
+try {put(lock(c),0,fail())} catch(e) {print(e,tryClose(c))}
+""", ""),
+        ("""const b=buffer(1)
+const c=buffer(1)
+{defer print(share(b));defer read(share(c),0);print(tryClose(b),tryClose(c))}
+print(tryClose(b),tryClose(c))
+""", ""),
+        ("""const b=buffer(1)
+const c=buffer(1)
+for item in [share(b),share(b)] {print(read(item,0));break}
+for item in [share(c),share(c)] {continue}
+print(tryClose(b),tryClose(c))
+""", ""),
+        ("""const b=buffer(1)
+fn fail():i32 {throw "array"}
+try {const items=[share(b),share(buffer(fail()))]} catch(e) {print(e,tryClose(b))}
+""", ""),
+        ("""const b=buffer(1)
+fn keep(b){for item in [share(b)] {return item};return share(b)}
+const saved=keep(b)
+print(tryClose(b),read(saved,0),release(saved),tryClose(b))
+""", ""),
+        ("""const b=buffer(1)
+{const r=share(b);print(String(r),tryClose(b))}
+print(tryClose(b))
+const c=buffer(1)
+share(c)
+print(tryClose(c))
+""", ""),
+        ("""const b=buffer(1)
+switch (1) { case 1: const r=share(b); print(read(r,0)); break; default: print("wrong") }
+print(tryClose(b))
+""", ""),
+    ]
+    for tail, error in [("return 1", ""), ("return 1%0", "remainder by zero")]:
+        cases.append(("""fn poll(b):i32 {print(state(b));return 0}
+fn work(b):i32 {defer poll(b);const a=[share(b),share(b)];close(b);defer poll(b);""" +
+                      tail + "}\nwork(buffer(1))\n", error))
+    worker_cases(seed, out, host, stages[-1], "lifetime", imports, cases, production=True)
+    print("Lexical handle aliases, temporary consumption and tail cleanup verified")
+
+
+def handle_rebinding(seed, out, host, stages):
+    imports = """import {buffer,borrowRead as share,borrowWrite as lock,read,write,release,tryClose,close,state} from "std.resource"
+import {slot as channel,submit,status,pending,receive,shutdown,cancel} from "std.task"
+"""
+    cases = [
+        """const a=buffer(1)
+let r=share(a)
+fn reset(){r=share(buffer(1));return tryClose(a)}
+print(reset(),tryClose(a))
+let q=channel()
+const t=submit(q,buffer(1))
+fn replace(){q=channel();return status(t)}
+print(replace(),status(t))
+""",
+        """let q=channel()
+const t=submit(q,buffer(1))
+{const aliases=[[q]];q=channel();print(status(t),pending(aliases[0][0]))}
+print(status(t),cancel(t))
+{const unused=submit(q,buffer(0))}
+print(pending(q),state(receive(q)),pending(q))
+""",
+        """let q=channel()
+const t=submit(q,buffer(1))
+if true {defer cancel(t);const keep=q;q=channel()}
+print(status(t))
+const other=submit(q,buffer(1))
+if true {const keep=q;defer cancel(other);q=channel()}
+print(status(other))
+""",
+        """const a=buffer(1)
+const b=buffer(1)
+let r=share(a)
+{const x=r;const y=[r,r];r=share(b);print(close(a),state(a),read(x,0),read(y[1],0))}
+print(state(a),tryClose(b))
+r=share(buffer(1))
+print(tryClose(b))
+""",
+        """const a=buffer(1)
+const b=buffer(1)
+{let w=lock(a);write(w,0,9);w=lock(b);print(tryClose(a),tryClose(b));write(w,0,3)}
+print(read(share(b),0),tryClose(b))
+""",
+        """fn send(b){
+    let q=channel()
+    const t=submit(q,b)
+    {const keep=q;q=channel();print(status(t),pending(keep))}
+    return t
+}
+print(status(send(buffer(1))))
+""",
+        """const a=buffer(1)
+const b=buffer(1)
+let r=share(a)
+{defer read(r,0);r=share(b);print(tryClose(a),tryClose(b))}
+print(tryClose(a),tryClose(b))
+""",
+        """let q=channel()
+const t=submit(q,buffer(1))
+{defer shutdown(q);q=channel();print(status(t),pending(q))}
+print(status(t),pending(q))
+""",
+        """const b=buffer(1)
+let r=share(b)
+r=r
+print(r==r,read(r,0),tryClose(b))
+r=share(buffer(1))
+print(tryClose(b))
+""",
+        """const a=buffer(1)
+let r=share(a)
+fn stop(){throw "stop"}
+try {const copy=[r];r=share(buffer(1));print(tryClose(a));stop()} catch(e) {print(e,tryClose(a))}
+""",
+        """const b=buffer(1)
+let r=share(b)
+fn fail():i32 {throw "abort"}
+try {r=share(buffer(fail()))} catch(e) {print(e,read(r,0),tryClose(b))}
+r=share(buffer(1))
+print(tryClose(b))
+""",
+        """const a=buffer(1)
+let r=share(a)
+fn move():i32 {r=share(buffer(1));print(tryClose(a));return 0}
+print(read(r,move()),tryClose(a))
+""",
+        """let q=channel()
+fn replace(){q=channel();return buffer(1)}
+print(status(submit(q,replace())),pending(q))
+""",
+        """fn run(b){
+    let r=share(b)
+    for i in 0..40 {
+        const copy=r
+        r=share(b)
+        if i%2==0 {continue}
+        print(read(copy,0))
+    }
+}
+const b=buffer(1)
+run(b)
+print(tryClose(b))
+""",
+        """fn keep(b){
+    let r=share(b)
+    const alias=[r]
+    r=share(buffer(1))
+    return alias
+}
+const b=buffer(1)
+const saved=keep(b)
+print(tryClose(b),read(saved[0],0),release(saved[0]),tryClose(b))
+""",
+        """fn make(b) {
+    let q=channel()
+    q=channel()
+    const t=submit(q,b)
+    return q
+}
+const q=make(buffer(1))
+print(pending(q),shutdown(q))
+""",
+        """const a=buffer(1)
+{let w=lock(a);w=w;write(w,0,8)}
+print(read(share(a),0),tryClose(a))
+""",
+        """const a=buffer(1)
+const b=buffer(1)
+const c=buffer(1)
+let r=share(a)
+fn inner(){r=share(b);print(tryClose(a),tryClose(b));return c}
+r=share(inner())
+print(tryClose(b),tryClose(c))
+""",
+        """const a=buffer(1)
+let r=share(a)
+const b=buffer(1)
+{let r=lock(b);write(r,0,6);r=lock(buffer(1));print(tryClose(b),tryClose(a))}
+r=share(buffer(1))
+print(tryClose(a))
+""",
+        """let q=channel()
+const t=submit(q,buffer(1))
+{const first=q;q=channel();const t2=submit(q,buffer(1));q=channel()
+print(status(t),status(t2),pending(first),pending(q))}
+print(status(t))
+""",
+        """const b=buffer(1)
+let r=share(b)
+{const keep=r;print(release(r),release(keep));r=share(buffer(1));print(tryClose(b))}
+print(release(r))
+""",
+        """const a=buffer(1)
+const b=buffer(1)
+let w=lock(a)
+{errdefer release(w);w=lock(b);print(tryClose(a),tryClose(b))}
+print(tryClose(a))
+""",
+        """const a=buffer(1)
+fn probe(b):bool=>tryClose(b)
+fn run(b):bool {
+    let r=share(buffer(1))
+    r=share(b)
+    return probe(b)
+}
+print(run(a))
+""",
+        """let q=channel()
+const t=submit(q,buffer(1))
+try {const x=q;q=channel();throw "aborted"} catch(e) {print(e,status(t))}
+""",
+    ]
+    worker_cases(seed, out, host, stages[-1], "rebind", imports, [(body, "") for body in cases], production=True)
+    print("Replaced leases, shared aliases and task slot cleanup verified")
+
+
+def shared_bindings(seed, out, host, stages):
+    imports = """import {buffer,borrowRead as share,borrowWrite as lock,write,read,release,close,state,tryClose} from "std.resource"
+import {slot as channel,submit,pending,status,cancel,shutdown} from "std.task"
+"""
+    # The import must read the current value on every access. The module,
+    # not its initializer or an importer, owns the replaceable binding.
+    (out / "shared-pool.jx").write_text(imports + """export const source=buffer(1)
+export let r=share(source)
+export let q=channel()
+export const ticket=submit(q,buffer(1))
+export fn rotate(){r=share(buffer(1));q=channel();return status(ticket)}
+export fn reset(){q=channel();return pending(q)}
+export const spare=buffer(1)
+export fn change(){r=share(spare);return read(r,0)}
+""")
+    use = """import {r as reader,q as endpoint,source,ticket,rotate,reset,change,spare} from "./shared-pool"
+"""
+    (out / "reader.jx").write_text(use + """export fn show(){print(reader,endpoint)}
+export fn renew()=>rotate()
+""")
+    cases = [
+        use + """print(read(reader,0),pending(endpoint),status(ticket))
+print(rotate(),tryClose(source),pending(endpoint),status(ticket))
+""",
+        use + """{const old=endpoint;const a=[[reader]];print(rotate(),tryClose(source),read(a[0][0],0),pending(old))}
+print(tryClose(source),status(ticket),pending(endpoint))
+""",
+        use + """{defer read(reader,0);defer shutdown(endpoint);print(rotate(),tryClose(source),status(ticket))}
+print(tryClose(source),status(ticket))
+""",
+        use + """import {show,renew} from "./reader"
+show()
+print(renew(),tryClose(source),status(ticket))
+show()
+""",
+        use + """fn trigger():i32 {print(rotate(),tryClose(source));return 0}
+print(read(reader,trigger()),tryClose(source))
+""",
+        use + """write(lock(spare),0,42)
+print(change(),read(reader,0),tryClose(source))
+print(rotate(),tryClose(spare))
+""",
+        use + """{const endpoint=channel();print(pending(endpoint),reset(),status(ticket))}
+print(pending(endpoint),status(ticket))
+""",
+        use + """const t=submit(endpoint,buffer(1))
+print(status(t),pending(endpoint))
+print(reset(),status(ticket),pending(endpoint))
+""",
+        use + """{const old=[endpoint,endpoint];reset();print(pending(old[0]),status(ticket),cancel(ticket))}
+print(status(ticket),pending(endpoint))
+""",
+        use + """try {const old=reader;rotate();print(tryClose(source));throw "stop"} catch(e){print(e,tryClose(source))}
+""",
+        use + """interface Step {call(i:i32):i32}
+const f=fn Step(i)=>read(reader,i)
+print(f(0),rotate(),tryClose(source),f(0))
+""",
+        use + """fn keep(){const r=reader;return [r]}
+const held=keep()
+print(rotate(),tryClose(source),read(held[0],0),release(held[0]),tryClose(source))
+""",
+    ]
+    worker_cases(seed, out, host, stages[-1], "shared", imports, [(body, "") for body in cases], production=True)
+    callbacks = [
+        """fn run(a,b){
+    let r=share(a)
+    const change=fn Step(i){r=share(b);return read(r,0)+i}
+    print(change(4),tryClose(a),tryClose(b))
+}
+const a=buffer(1);const b=buffer(1)
+run(a,b)
+print(tryClose(b))
+""",
+        """fn run(b){
+    let q=channel()
+    const t=submit(q,b)
+    const change=fn Step(i){q=channel();return i}
+    print(change(3),status(t),pending(q))
+}
+run(buffer(1))
+""",
+        """fn run(a,b){
+    let w=lock(a)
+    const store=fn Step(i)=>write(w,0,i)
+    const load=fn Step(i)=>read(w,i)
+    print(store(3),load(0))
+    w=lock(b)
+    print(store(7),load(0),tryClose(a))
+}
+const b=buffer(1)
+run(buffer(1),b)
+print(read(share(b),0),tryClose(b))
+""",
+        """fn build(a):Step {
+    let r=share(a)
+    return fn Step(i){const v=read(r,0);r=share(buffer(1));return v+i}
+}
+const a=buffer(1)
+write(lock(a),0,42)
+const f=build(a)
+print(tryClose(a),f(1),tryClose(a),f(2))
+""",
+        """fn build(a):Step {
+    let r=share(buffer(1))
+    const use=fn Step(i)=>read(r,i)
+    r=share(a)
+    return use
+}
+const a=buffer(1)
+write(lock(a),0,14)
+const f=build(a)
+print(tryClose(a),f(0))
+""",
+        """fn run(a){
+    let w=lock(a)
+    const store=fn Step(i)=>write(w,0,i)
+    print(store(7))
+}
+const a=buffer(1)
+run(a)
+print(read(share(a),0),tryClose(a))
+""",
+        """fn run(a){
+    let r=share(a)
+    const change=fn Step(i){r=share(buffer(1));return i}
+    {const before=r;print(change(1),tryClose(a),read(before,0))}
+    print(tryClose(a))
+}
+run(buffer(1))
+""",
+        """fn run(a){
+    let w=lock(a)
+    const swap=fn Step(i){w=lock(a);return i}
+    try {swap(1)} catch(e) {print(e,write(w,0,9))}
+}
+const a=buffer(1)
+run(a)
+print(read(share(a),0),tryClose(a))
+""",
+        """fn run(a){
+    let r=share(a)
+    const f=fn Step(i){r=r;return read(r,0)+i}
+    print(f(2),tryClose(a))
+}
+const a=buffer(1)
+run(a)
+print(tryClose(a))
+""",
+        """fn run(a,b){
+    let r=share(a)
+    const f=fn Step(i){r=share(b);return i}
+    print(f(1))
+    throw "exit"
+}
+const a=buffer(1);const b=buffer(1)
+try {run(a,b)} catch(e) {print(e,tryClose(a),tryClose(b))}
+""",
+        """fn build(a):Step {
+    let r=share(a)
+    const f=fn Step(i)=>read(r,i)
+    return fn Step(i)=>f(i)+1
+}
+const a=buffer(1)
+write(lock(a),0,78)
+const g=build(a)
+print(tryClose(a),g(0))
+""",
+        """fn run(a){
+    let q=channel()
+    const send=fn Step(i){print(status(submit(q,a)));return i}
+    const swap=fn Step(i){q=channel();return i}
+    print(send(1),pending(q),swap(2),pending(q))
+}
+run(buffer(1))
+""",
+        """fn make(a):Step {
+    let q=channel()
+    const t=submit(q,a)
+    return fn Step(i){print(status(t),pending(q));q=channel();print(status(t));return i}
+}
+const f=make(buffer(1))
+print(f(9),f(10))
+""",
+        """fn run(a,b){
+    let r=share(a)
+    const change=fn Step(i){r=share(b);return i}
+    {defer read(r,0);print(change(2),tryClose(a))}
+    print(tryClose(a),tryClose(b))
+}
+const b=buffer(1)
+run(buffer(1),b)
+print(tryClose(b))
+""",
+        """fn run(a,b){
+    let r=share(a)
+    const outer=fn Step(i)=>read(r,i)
+    {let r=share(b);const inner=fn Step(i)=>read(r,i);print(inner(0),outer(0))}
+    print(tryClose(b),tryClose(a))
+}
+const a=buffer(1);const b=buffer(1)
+write(lock(a),0,3);write(lock(b),0,8)
+run(a,b)
+print(tryClose(a))
+""",
+        """fn run(a){
+    let r=share(a)
+    const f=fn Step(i){r=share(buffer(1));return i}
+    f(0)
+    return r
+}
+const a=buffer(1)
+const saved=run(a)
+print(tryClose(a),read(saved,0),release(saved))
+""",
+    ]
+    worker_cases(seed, out, host, stages[-1], "captured", imports + "interface Step {call(i:i32):i32}\n",
+                 [(body, "") for body in callbacks], production=True)
+    print("Live handle imports and shared callback cells verified")
+
+
+def returned_handles(seed, out, host, stages):
+    imports = """import {buffer,borrowRead as share,borrowWrite as lock,write,read,release,close,state,tryClose} from "std.resource"
+import {slot,submit,pending,status,cancel,shutdown} from "std.task"
+"""
+    (out / "owner-lib.jx").write_text(imports + """export fn leases(b)=>[[share(b)]]
+""")
+    (out / "owner-callback.jx").write_text(imports + """export interface Step {call(i:i32):i32}
+export fn make(b):Step {
+    let r=share(b)
+    return fn Step(i)=>read(r,i)
+}
+""")
+    arrays = [
+        """fn make(b)=>[[share(b)]]
+const b=buffer(1)
+{const a=make(b);const r=a[0][0];print(read(r,0),tryClose(b))}
+print(tryClose(b))
+""",
+        """fn make(a,b)=>[share(a),share(b)]
+const a=buffer(1);const b=buffer(1)
+{const p=make(a,b);print(close(a),close(b),read(p[1],0))}
+print(state(a),state(b))
+""",
+        """fn make(b){const r=lock(b);return [[r,r]]}
+const b=buffer(1)
+{const a=make(b);print(write(a[0][0],0,37),read(a[0][1],0))}
+print(read(share(b),0),tryClose(b))
+""",
+        """fn make(b){const a=[[share(b)]];return a}
+const b=buffer(1)
+try {const a=make(b);print(tryClose(b));throw "stop"} catch(e){print(e,tryClose(b))}
+""",
+        """fn make()=>[[slot()]]
+fn post(b){const q=make();const t=submit(q[0][0],b);print(status(t));return t}
+print(status(post(buffer(1))))
+""",
+        """fn make(b)=>[share(b)]
+const b=buffer(1)
+print(make(b).length,tryClose(b))
+""",
+        """fn make(b)=>[share(b)]
+fn pass(b){const a=make(b);return a}
+const b=buffer(1)
+const saved=pass(b)
+print(tryClose(b),read(saved[0],0),release(saved[0]),tryClose(b))
+""",
+        """fn keep(r)=>[[r]]
+const b=buffer(1)
+const r=share(b)
+{const a=keep(r);print(read(a[0][0],0))}
+print(tryClose(b),release(r),tryClose(b))
+""",
+        """fn make(b)=>[lock(b)]
+const b=buffer(1)
+for i in 0..8 {
+    const a=make(b)
+    if i==0 {continue}
+    write(a[0],0,i)
+    if i==5 {break}
+}
+print(read(share(b),0),tryClose(b))
+""",
+        """import {leases as make} from "./owner-lib"
+const b=buffer(1)
+{const a=make(b);print(read(a[0][0],0))}
+print(tryClose(b))
+""",
+        """fn make(b)=>share(b)
+const b=buffer(1)
+print(read(make(b),0),tryClose(b))
+""",
+        """fn make(b)=>[share(b)]
+fn inspect(b){print(state(b));return 0}
+const b=buffer(1)
+{defer inspect(b);const a=make(b);close(b);defer inspect(b)}
+""",
+        """const b=buffer(1)
+let saved=share(buffer(1))
+fn save(r){saved=r;return r}
+fn pack(x){const r=share(x);return [r,save(r)]}
+{const a=pack(b);print(read(a[0],0))}
+print(tryClose(b),read(saved,0),release(saved),tryClose(b))
+""",
+        """fn make(a,b)=>[[share(a),share(b)]]
+const a=buffer(1);const b=buffer(1)
+try {const list=make(a,b);print(close(a),close(b));throw "stop"} catch(e){print(e,state(a),state(b))}
+""",
+        """fn acquire(b)=>lock(b)
+const b=buffer(1)
+print(write(acquire(b),0,88),read(share(b),0),tryClose(b))
+""",
+        """fn make(b)=>[share(b)]
+const b=buffer(1)
+{const a=[make(b),make(b)];print(read(a[1][0],0),tryClose(b))}
+print(tryClose(b))
+""",
+    ]
+    worker_cases(seed, out, host, stages[-1], "owned-array", imports, [(body, "") for body in arrays], production=True)
+    callbacks = [
+        """fn make(b):Step {let r=share(b);return fn Step(i)=>read(r,i)}
+const b=buffer(1)
+{const f=make(b);print(f(0),tryClose(b))}
+print(tryClose(b))
+""",
+        """fn make(b):Step {const w=lock(b);return fn Step(i)=>write(w,0,i)}
+const b=buffer(1)
+{const f=make(b);print(f(9),tryClose(b))}
+print(read(share(b),0),tryClose(b))
+""",
+        """fn make(a,b):Step {
+    let r=share(a)
+    return fn Step(i){r=share(b);return read(r,i)}
+}
+const a=buffer(1);const b=buffer(1)
+{const f=make(a,b);print(f(0),tryClose(a),tryClose(b))}
+print(tryClose(b))
+""",
+        """fn make(b):Step {
+    let r=share(b)
+    const use=fn Step(i)=>read(r,i)
+    return use
+}
+const b=buffer(1)
+try {const f=make(b);print(f(0));throw "caught"} catch(e) {print(e,tryClose(b))}
+""",
+        """fn make(b):Step {let r=share(b);return fn Step(i)=>read(r,i)}
+fn wrap(b):Step {const f=make(b);return fn Step(i)=>f(i)+1}
+const b=buffer(1)
+const g=wrap(b)
+print(tryClose(b),g(0))
+""",
+        """fn make(b):Step {let r=share(b);return fn Step(i)=>read(r,i)}
+const b=buffer(1)
+{const f=make(b);const a=f;print(a(0),f(0))}
+print(tryClose(b))
+""",
+        """fn make(a,b):Step {
+    let x=share(a)
+    let y=share(b)
+    return fn Step(i)=>read(x,i)+read(y,i)
+}
+const a=buffer(1);const b=buffer(1)
+{const f=make(a,b);print(f(0),tryClose(a),tryClose(b))}
+print(tryClose(a),tryClose(b))
+""",
+        """fn make(b):Step {let r=share(b);return fn Step(i)=>read(r,i)}
+const b=buffer(1)
+for i in 0..4 {const f=make(b);print(f(0));if i==0 {continue};break}
+print(tryClose(b))
+""",
+        """import {make as build,Step as ImportedStep} from "./owner-callback"
+const b=buffer(1)
+{const f=build(b);print(f.call(0),tryClose(b))}
+print(tryClose(b))
+""",
+        """fn make(b):Step {let r=share(b);return fn Step(i)=>read(r,i)}
+const a=buffer(1);const b=buffer(1)
+{const x=make(a);{const y=make(b);print(x(0),y(0))};print(tryClose(a),tryClose(b))}
+print(tryClose(a))
+""",
+        """fn make(b):Step {const a=[[share(b)]];return fn Step(i)=>read(a[0][0],i)}
+const b=buffer(1)
+{const f=make(b);print(f(0),tryClose(b))}
+print(tryClose(b))
+""",
+        """fn make(b):Step {let a=[lock(b)];return fn Step(i)=>write(a[0],0,i)}
+const b=buffer(1)
+{const f=make(b);print(f(42),tryClose(b))}
+print(read(share(b),0),tryClose(b))
+""",
+        """fn make(b):Step {const r=share(b);return fn Step(i)=>read(r,i)}
+fn pass(b):Step {const f=make(b);return f}
+const b=buffer(1)
+const x=pass(b)
+print(tryClose(b),x(0))
+""",
+        """fn make(b):Step {let r=share(b);return fn Step(i)=>read(r,i)}
+fn wrap(b):Step {const f=make(b);const copy=f;return fn Step(i)=>copy(i)}
+const b=buffer(1)
+const y=wrap(b)
+print(tryClose(b),y(0))
+""",
+    ]
+    worker_cases(seed, out, host, stages[-1], "owned-callback", imports + "interface Step {call(i:i32):i32}\n",
+                 [(body, "") for body in callbacks], production=True)
+    print("Returned handle arrays and callback cleanup verified")
+
+
+def branch_handles(seed, out, host, stages):
+    imports = """import {buffer,borrowRead as share,borrowWrite as lock,write,read,release,close,state,tryClose} from "std.resource"
+import {slot,submit,pending,status,cancel,shutdown} from "std.task"
+"""
+    (out / "branch-lib.jx").write_text(imports + """export fn pick(a,b,c){if c{return [share(a)]};return [share(b)]}
+""")
+    (out / "branch-depth.jx").write_text(imports + """export fn select(a,r,c){if c{return [[r]]}else{return [share(a)]}}
+""")
+    buffers = """const a=buffer(1);const b=buffer(1)
+"""
+    # Exercise both exits on separate buffers. Retaining even one lease
+    # keeps its buffer busy, so a successful read alone would miss the leak.
+    pairs = [
+        "fn make(a,b,c){if c{return [share(a)]};return [share(b)]}",
+        "fn make(a,b,c){if c{return [lock(a)]}else{return [lock(b)]}}",
+        "fn make(a,b,c)=>c?[share(a)]:[share(b)]",
+        "fn make(a,b,c)=>[c?share(a):share(b)]",
+        "fn make(a,b,c){const x=c?share(a):share(b);return [x]}",
+        "fn make(a,b,c){if c{const x=share(a);return [x]};const y=[share(b)];return y}",
+        "fn make(a,b,c){if c{return [share(a)]}else if !c{return [share(b)]}else{return [share(a)]}}",
+        "fn make(a,b,c){if c{if c{return [share(a)]};return [share(b)]};return [share(b)]}",
+        "fn make(a,b,c){if c{return [share(a)]};if !c{return [share(b)]};return [share(a)]}",
+        "fn make(a,b,c){if c{return [lock(a)]};return [share(b)]}",
+        'import {pick as make} from "./branch-lib"',
+    ]
+    arrays = [source + "\n" + buffers + """{const v=make(a,b,true);print(read(v[0],0),tryClose(a))}
+{const v=make(a,b,false);print(read(v[0],0),tryClose(b))}
+print(tryClose(a),tryClose(b))
+""" for source in pairs]
+    arrays += [
+        """fn get(a,b,c)=>c?share(a):share(b)
+""" + buffers + """print(read(get(a,b,true),0),read(get(a,b,false),0))
+print(tryClose(a),tryClose(b))
+""",
+        """fn pick(a,b,c){if c{return [[share(a),share(b)]]};return [[share(b),share(a)]]}
+""" + buffers + """try {const v=pick(a,b,false);print(close(a),close(b));throw "stop"} catch(e){print(e,state(a),state(b))}
+""",
+        """fn pick(a,b,c)=>[[c?lock(a):lock(b)]]
+""" + buffers + """for i in 0..8 {
+    const v=pick(a,b,i%2==0)
+    if i==2 {continue}
+    write(v[0][0],0,i)
+    if i==5 {break}
+}
+print(read(share(a),0),read(share(b),0),tryClose(a),tryClose(b))
+""",
+        """fn make(c){if c{return [slot()]};const q=slot();return [q]}
+fn post(c){const v=make(c);return submit(v[0],buffer(1))}
+print(status(post(true)),status(post(false)))
+""",
+        """fn make(a,b,c){if c{return [share(a)]};return [share(b)]}
+""" + buffers + """print(make(a,b,false).length,tryClose(b))
+""",
+        """fn pick(a,r,c){if c{return [share(a),r]};return [lock(a),r]}
+""" + buffers + """const r=share(b)
+{const v=pick(a,r,false);print(write(v[0],0,5),read(v[1],0))}
+print(tryClose(a),tryClose(b),release(r),tryClose(b))
+""",
+        # A borrowed result must remain live even when a different arm
+        # creates its own lease, or stores it at a different offset.
+        """fn pick(a,r,c){if c{return [share(a)]};return [r]}
+""" + buffers + """const r=share(b)
+{const v=pick(a,r,false);print(read(v[0],0))}
+print(tryClose(b),read(r,0),release(r),tryClose(b))
+""",
+        """fn pick(a,r,c)=>c?[share(a),r]:[r,share(a)]
+""" + buffers + """const r=share(b)
+{const v=pick(a,r,false);print(read(v[0],0),release(v[1]))}
+print(tryClose(b),read(r,0),release(r),tryClose(b))
+""",
+        """fn pick(a,b,c){if c{return [share(a)]};return [share(b)]}
+""" + buffers + """let saved=share(buffer(1))
+{const v=pick(a,b,true);saved=v[0]}
+print(tryClose(a),read(saved,0),release(saved),tryClose(a))
+""",
+        """fn pick(a,b,c){if c{return [share(a)]};return [share(b)]}
+fn pass(a,b){const v=pick(a,b,false);return v}
+""" + buffers + """const v=pass(a,b)
+print(tryClose(b),read(v[0],0),release(v[0]),tryClose(b))
+""",
+        """let saved=share(buffer(1))
+fn save(r){saved=r;return true}
+fn pick(a){const x=share(a);return save(x)?[x]:[x]}
+""" + buffers + """{const v=pick(a);print(read(v[0],0))}
+print(tryClose(a),read(saved,0),release(saved),tryClose(a))
+""",
+        """fn pick(a,b,c){if c{return [[share(a)]]}else{return [[share(b)]]}}
+""" + buffers + """{const v=pick(a,b,true);const r=v[0][0];print(read(r,0),tryClose(a))}
+print(tryClose(a))
+""",
+        """fn pick(a,b,c){if c{return [share(a)]};return [share(b)]}
+fn inspect(a){print(state(a));return 0}
+""" + buffers + """{defer inspect(a);const v=pick(a,b,true);close(a);defer inspect(a)}
+""",
+        """fn pick(a,b,c)=>c?[share(a)]:[share(b)]
+""" + buffers + """{const v=[pick(a,b,true),pick(a,b,false)];print(read(v[1][0],0))}
+print(tryClose(a),tryClose(b))
+""",
+        """fn pick(a,b,i)=>i==0?[share(a)]:i==1?[share(b)]:[lock(a)]
+""" + buffers + """for i in 0..3 {const v=pick(a,b,i);print(read(v[0],0))}
+print(tryClose(a),tryClose(b))
+""",
+        """fn pick(a,r,c)=>[[c?share(a):r]]
+""" + buffers + """const r=share(b)
+{const v=pick(a,r,false);print(read(v[0][0],0))}
+print(tryClose(b),read(r,0),release(r),tryClose(b))
+""",
+        """fn pick(a,r,c){if c{return [[share(a)]]};return [r]}
+""" + buffers + """const r=share(b)
+{const v=pick(a,r,true);print(read(v[0][0],0),tryClose(a))}
+{const v=pick(a,r,false);print(read(v[0],0),tryClose(a),tryClose(b))}
+print(tryClose(b),read(r,0),release(r),tryClose(b))
+""",
+        """import {select as pick} from "./branch-depth"
+""" + buffers + """const r=share(b)
+{const v=pick(c:true,r:r,a:a);print(read(v[0][0],0),tryClose(b))}
+{const v=pick(r:r,a:a,c:false);print(read(v[0],0),tryClose(a))}
+print(tryClose(a),tryClose(b),read(r,0),release(r),tryClose(b))
+""",
+        """fn pick(a,r,c){if c{return [[share(a)]]};return [r]}
+""" + buffers + """const r=share(b)
+for i in 0..4 {
+    const c=i%2==0
+    const v=pick(a,r,c)
+    if c {print(read(v[0][0],0),tryClose(a))} else {print(read(v[0],0),tryClose(b))}
+    try {print(v[0].length)} catch(e){print(e)}
+}
+print(tryClose(a),tryClose(b),read(r,0),release(r),tryClose(b))
+""",
+        """import {select as pick} from "./branch-depth"
+fn relay(c,a,r)=>pick(a,r,c)
+fn wrap(r,c,a){return relay(c,a,r)}
+fn trace(c){print("flag",c);return c}
+""" + buffers + """const r=share(b)
+{const v=wrap(c:trace(true),a:a,r:r);print(read(v[0][0],0),tryClose(b))}
+{const v=wrap(a:a,r:r,c:trace(false));print(read(v[0],0),tryClose(a))}
+print(tryClose(a),tryClose(b),read(r,0),release(r),tryClose(b))
+""",
+        # Cleanup must use the condition at the call, even after reassignment.
+        """fn pick(a,b,c){if c{return [[share(a)]]}else{return [share(b)]}}
+""" + buffers + """let deep=true
+{const v=pick(a,b,deep);deep=false;print(read(v[0][0],0),tryClose(a))}
+{const v=pick(a,b,deep);deep=true;print(read(v[0],0),tryClose(b))}
+print(tryClose(a),tryClose(b))
+""",
+    ]
+    worker_cases(seed, out, host, stages[-1], "branch-array", imports, [(body, "") for body in arrays], production=True)
+    makers = [
+        "if c{const r=share(a);return fn Step(i)=>read(r,i)};const r=share(b);return fn Step(i)=>read(r,i)",
+        "if c{let r=share(a);return fn Step(i)=>read(r,i)}else{let r=share(b);return fn Step(i)=>read(r,i)}",
+        "if c{const r=share(a);const f=fn Step(i)=>read(r,i);return f};const x=share(b);return fn Step(i)=>read(x,i)",
+        "if c{const x=[[share(a)]];return fn Step(i)=>read(x[0][0],i)};const y=[[share(b)]];return fn Step(i)=>read(y[0][0],i)",
+        "const r=share(a);return c?fn Step(i)=>read(r,i):fn Step(i)=>read(r,i)+1",
+    ]
+    callbacks = ["fn make(a,b,c):Step {" + body + "}\n" + buffers + """{const f=make(a,b,true);print(f(0))}
+{const g=make(a,b,false);print(g(0))}
+print(tryClose(a),tryClose(b))
+""" for body in makers]
+    callbacks += [
+        """fn make(a,b,c):Step {
+    if c{let r=share(a);return fn Step(i){r=share(b);return read(r,i)}}
+    let r=share(b);return fn Step(i){r=share(a);return read(r,i)}
+}
+""" + buffers + """try {const f=make(a,b,false);print(f(0),tryClose(b));throw "stop"} catch(e){print(e,tryClose(a))}
+""",
+        """fn make(a,b,c):Step {
+    if c{const r=share(a);return fn Step(i)=>read(r,i)}
+    const r=share(b);return fn Step(i)=>read(r,i)
+}
+fn wrap(a,b):Step {const f=make(a,b,true);return fn Step(i)=>f(i)+1}
+""" + buffers + """const g=wrap(a,b)
+print(tryClose(a),g(0))
+""",
+        """fn make(a,r,c):Step {
+    if c{const x=share(a);return fn Step(i)=>read(x,i)}
+    return fn Step(i)=>read(r,i)
+}
+""" + buffers + """const r=share(b)
+{const f=make(a,r,false);print(f(0))}
+print(tryClose(b),read(r,0),release(r),tryClose(b))
+""",
+    ]
+    worker_cases(seed, out, host, stages[-1], "branch-callback", imports + "interface Step {call(i:i32):i32}\n",
+                 [(body, "") for body in callbacks], production=True)
+    print("Branch return cleanup and borrowed alternatives verified")
+
+
+def lambda_expressions(seed, out, host, stages):
+    (out / "lambda-lib.jx").write_text("""export fn apply(f,x)=>f(x)
+export fn shift(n)=>x=>x+n
+""")
+    cases = [
+        "const f=x=>x+1\nprint(f(2),f.call(3),f)",
+        "const sum=(a,b)=>a+b\nprint(sum(2,3),sum(b:5,a:7))",
+        "const answer=()=>42\nprint(answer())",
+        "const abs=(x:i32)=>{if x<0{return -x};return x}\nprint(abs(-4),abs(7))",
+        "const f=(x)=>\n x*2+1\nprint(f(2))",
+        "print((x=>x+1)(3),((a,b)=>a*b)(3,4),(()=>5)())",
+        "fn apply(f,x)=>f(x)\nprint(apply(v=>v*3,4),apply(n=>n-1,7))",
+        "fn add(n)=>x=>x+n\nprint(add(2)(3))",
+        "fn counter(n)=>x=>{n+=x;return n}\nconst f=counter(1);const g=counter(20)\nprint(f(3),f(4),g(1))",
+        "fn run(n){let x=n;const add=i=>{x+=i;return x};const get=()=>x;return add(2)+get()}\nprint(run(3))",
+        "const f=x=>x*2;const g=f\nprint(g(3),g==f)",
+        "const x=9;const f=x=>x+1\nprint(x,f(1))",
+        "fn legacy()=>{x:7}\nconst f=x=>({x:x+1})\nprint(legacy().x,f(4).x)",
+        "const f=x=>x>1?x:0\nprint(f(0),f(3),(1+2)*4)",
+        "const f=x=>{if x==0{throw \"zero\"};return 12/x}\ntry {print(f(0))} catch(e){print(e)}\nprint(f(3))",
+        "fn run(n){const twice=i=>i*2;const f=x=>twice(x)+n;return f(3)}\nprint(run(1))",
+        "interface Step {call(x:i32):i32}\nconst old=fn Step(x)=>x+1;const f=x=>old(x)*2\nprint(f(2))",
+        "import {apply as run,shift} from \"./lambda-lib\"\nprint(run(n=>n+2,9),shift(4)(2))",
+        "const f=(x:string)=>x+\"!\"\nprint(f(\"你好\"))",
+        "fn apply(f,x)=>f.call(x)\nprint(apply((x:i32)=>{return x+3},4))",
+        """import {buffer,borrowRead as share,read,tryClose} from "std.resource"
+fn make(b){const r=share(b);return i=>read(r,i)}
+const b=buffer(1)
+{const f=make(b);print(f(0),tryClose(b))}
+print(tryClose(b))
+""",
+        """import {buffer,borrowRead as share,read,tryClose} from "std.resource"
+fn make(b){const r=[share(b)];return i=>read(r[0],i)}
+fn relay(b)=>make(b)
+const b=buffer(1)
+try {const f=relay(b);print(f.call(0));throw "exit"} catch(e){print(e,tryClose(b))}
+""",
+    ]
+    worker_cases(seed, out, host, stages[-1], "lambda", "", [(body, "") for body in cases],
+                 production=True)
+    print("Lambda syntax, captures, higher-order calls and cleanup verified")
+
+
+def forwarded_handles(seed, out, host, stages):
+    imports = """import {buffer,borrowRead as share,borrowWrite as lock,write,read,release,close,state,tryClose} from "std.resource"
+import {slot,submit,pending,status,shutdown} from "std.task"
+"""
+    (out / "relay-origin.jx").write_text(imports + "export fn pick(b)=>[share(b)]\n")
+    (out / "relay-middle.jx").write_text("""import {pick as make} from "./relay-origin"
+export fn relay(b){const x=make(b);const y=x;return y}
+""")
+    sources = [
+        "fn make(b)=>[share(b)]\nfn relay(b)=>make(b)",
+        "fn relay(b)=>wrap(b)\nfn wrap(b)=>make(b)\nfn make(b)=>[share(b)]",
+        "fn relay(b){return make(b)}\nfn make(b)=>[share(b)]",
+        "fn make(b)=>[share(b)]\nfn relay(b){const v=make(b);return v}",
+        "fn make(b)=>[share(b)]\nfn relay(b){const x=make(b);const y=x;const z=y;return z}",
+        'import {relay} from "./relay-middle"',
+        'import {pick as acquire} from "./relay-origin"\nfn relay(b)=>acquire(b)',
+        "fn make(b)=>[share(b)]\nfn relay(b){if true{return make(b)};return make(b)}",
+        "fn make(b)=>[share(b)]\nfn relay(b)=>true?make(b):make(b)",
+    ]
+    cases = [source + """
+const b=buffer(1)
+{const v=relay(b);print(read(v[0],0),tryClose(b))}
+print(tryClose(b))
+""" for source in sources]
+    cases += [
+        """fn make(b)=>lock(b)
+fn relay(b)=>make(b)
+const b=buffer(1)
+print(write(relay(b),0,27),read(share(b),0),tryClose(b))
+""",
+        """fn make(b)=>[[share(b)]]
+fn relay(b){const x=make(b);const y=x;return y}
+const b=buffer(1)
+try {const a=relay(b);print(close(b),read(a[0][0],0));throw "stop"} catch(e){print(e,state(b))}
+""",
+        """fn make()=>[slot()]
+fn relay()=>make()
+fn send(b){const a=relay();return submit(a[0],b)}
+print(status(send(buffer(1))))
+""",
+        """fn make(b)=>[lock(b)]
+fn relay(b)=>make(b)
+const b=buffer(1)
+for i in 0..6 {const v=relay(b);if i==1 {continue};write(v[0],0,i)}
+print(read(share(b),0),tryClose(b))
+""",
+        """fn make(b)=>[share(b)]
+fn relay(b)=>make(b)
+const b=buffer(1)
+print(relay(b).length,tryClose(b))
+""",
+        """fn make(b)=>[share(b)]
+fn relay(b)=>make(b)
+const b=buffer(1)
+let saved=share(buffer(1))
+{const x=relay(b);saved=x[0]}
+print(tryClose(b),read(saved,0),release(saved),tryClose(b))
+""",
+        """fn make(b)=>[share(b)]
+fn relay(b,p,c){if c{return make(b)};return p}
+const b=buffer(1);const r=share(b)
+{const a=relay(b,[r],false);print(read(a[0],0))}
+print(tryClose(b),read(r,0),release(r),tryClose(b))
+""",
+        """let saved=share(buffer(1))
+fn make(b)=>[share(b)]
+fn save(x){saved=x[0];return 1}
+fn relay(b){const x=make(b);const y=x;save(x);return y}
+const b=buffer(1)
+{const a=relay(b);print(read(a[0],0))}
+print(tryClose(b),read(saved,0),release(saved),tryClose(b))
+""",
+        """fn make(b)=>[share(b)]
+fn relay(b)=>[make(b)]
+const b=buffer(1)
+{const a=relay(b);print(tryClose(b),read(a[0][0],0),release(a[0][0]))}
+print(tryClose(b))
+""",
+        """fn make(b)=>[share(b)]
+fn relay(b)=>make(b)[0]
+const b=buffer(1)
+{const r=relay(b);print(tryClose(b),read(r,0),release(r))}
+print(tryClose(b))
+""",
+        """fn ping(b)=>pong(b)
+fn pong(b)=>ping(b)
+fn make(b)=>[share(b)]
+fn relay(b)=>make(b)
+const b=buffer(1)
+{const a=relay(b);print(read(a[0],0))}
+print(tryClose(b))
+""",
+        """interface Step {call(i:i32):i32}
+fn make(b):Step {let r=share(b);return fn Step(i)=>read(r,i)}
+fn relay(b):Step {const f=make(b);return f}
+const b=buffer(1)
+{const f=relay(b);print(f(0),tryClose(b))}
+print(tryClose(b))
+""",
+        """interface Step {call(i:i32):i32}
+fn make(b):Step {const r=share(b);return fn Step(i)=>read(r,i)}
+fn relay(b):Step=>make(b)
+fn wrap(b):Step {const f=relay(b);return fn Step(i)=>f(i)+1}
+const b=buffer(1);const g=wrap(b)
+print(tryClose(b),g(0))
+""",
+    ]
+    worker_cases(seed, out, host, stages[-1], "relay", imports, [(body, "") for body in cases], production=True)
+    print("Forwarded factory values, aliases and escaping callers verified")
+
+
+def worker_cases(seed, out, host, compiler, prefix, imports, cases, *, production=False):
+    for i, (body, reason) in enumerate(cases):
+        name = f"{prefix}-case-{i}"
+        path = name + ".jx"
+        (out / path).write_text(imports + body)
+        status = int(bool(reason))
+        expected, error = run(out, [seed, "run", path], status)
+        require(reason.encode() in error and b"wrong" not in expected, f"{name}: {error!r}")
+        if prefix == "scan" and i == 0:
+            require(expected == b"".join(f"{n}\n".encode() for n in range(24)), "scan race")
+        obj = out / (name + ".jxb")
+        run(out, [compiler, path, obj])
+        exe, = native_build(out, host, [compiler], path, name)
+        commands = [[host, "run", obj], [exe]]
+        if production:
+            app = out / f"{name}-production"
+            run(out, [seed, "build", path, "-o", app])
+            commands.append([app])
+        for cmd in commands:
+            stdout, stderr = run(out, cmd, status)
+            require(expected == stdout and reason.encode() in stderr,
+                    f"{cmd}: {stdout!r} {stderr!r}")
+
+
+def scan_workers(seed, out, host, stages):
+    imports = """import {buffer,borrowWrite,borrowRead,write,read,close} from "std.resource"
+import {slot,submit,status,pending,shutdown,startScan,join,joined,joinFor,requestStop,resultBuffer} from "std.task"
+const q=slot()
+"""
+    # Never require one particular winner of the stop/commit race.
+    cases = [
+        ("""parallel all {
+    for i in 0..24 {
+        const b=buffer(513)
+        write(borrowWrite(b),0,i)
+        submit(q,b)
+        const w=startScan(q)
+        const alias=w
+        const stop=requestStop(w)
+        const poll=joinFor(alias,0)
+        if joined(w)!=(poll!="timeout") {print("bad poll")}
+        const end=joinFor(w,5000)
+        if end!=(stop?"cancelled":"completed") {print("bad outcome")}
+        if join(w)!=end {print("unstable")}
+        if requestStop(alias) {print("late stop")}
+        if !stop {print(read(borrowRead(resultBuffer(w)),512)==i?i:i+1)}
+        else {print(i)}
+    }
+}
+""", ""),
+        ("""fn show(items){print(joined(items[0]),joined(items[1]));return 0}
+parallel all {
+    submit(q,buffer(0))
+    const first=startScan(q)
+    const jobs=[first,first]
+    for i in 0..4 {
+        defer show(jobs)
+        parallel all {
+            submit(q,buffer(0))
+            jobs[1]=startScan(q)
+            defer show(jobs)
+            if i==0 {continue}
+            break
+        }
+    }
+    print(join(first))
+}
+""", ""),
+        ("""parallel all {
+    const b=buffer(3)
+    write(borrowWrite(b),0,-7)
+    write(borrowWrite(b),2,3)
+    const t=submit(q,b)
+    const w=startScan(q)
+    print(w,String(w),status(t),pending(q),shutdown(q))
+    const r=resultBuffer(w)
+    print(read(borrowRead(r),2),close(r),join(w))
+    resultBuffer(w)
+}
+""", "worker result already taken"),
+        ("""fn bad(){
+    const b=buffer(2)
+    write(borrowWrite(b),0,2147483647)
+    write(borrowWrite(b),1,1)
+    submit(q,b)
+    return startScan(q)
+}
+errdefer print("outer")
+parallel all {
+    bad()
+    submit(q,buffer(0))
+    startScan(q)
+    bad()
+    defer print("inner")
+}
+""", "parallel all: #1: worker i32 overflow; #3: worker i32 overflow"),
+        ("""fn report(t){print(status(t),pending(q));return 0}
+parallel all {
+    submit(q,buffer(0))
+    const first=startScan(q)
+    for i in 0..15 {submit(q,buffer(0));startScan(q)}
+    print(join(first))
+    parallel all {
+        submit(q,buffer(0))
+        startScan(q)
+        const t=submit(q,buffer(1))
+        errdefer report(t)
+        startScan(q)
+    }
+}
+""", "worker limit exceeded (16 unjoined workers)"),
+        ("startScan(q)", "startScan requires a parallel all block"),
+        ("parallel all {startScan(q)}", "task slot is empty"),
+        ("shutdown(q);parallel all {startScan(q)}", "task slot is disconnected"),
+        ("parallel all {submit(q,buffer(0));joinFor(startScan(q),-1)}",
+         "timeout must be non-negative"),
+    ]
+    worker_cases(seed, out, host, stages[-1], "scan", imports, cases)
+    print("Background scan, timed join, cancellation and group cleanup verified")
+
+
+def map_workers(seed, out, host, stages):
+    imports = """import {slot,submit,status,pending,startMap as go,join,joined,joinFor,
+resultBuffer,setDeadline,cancelGroup} from "std.task"
+import {buffer,borrowRead,read,borrowWrite,write,release} from "std.resource"
+const q=slot()
+"""
+    (out / "map-lib.jx").write_text("""fn hidden(x:i32):i32=>x*3
+export fn transform(x:i32):i32=>hidden(x)+1
+""")
+    cases = [
+        ("""import {transform as adjust} from "./map-lib"
+fn hidden(x:i32):i32=>x+100
+fn f(x:i32):i32 {
+    const y=adjust(x)
+    const neg:bool=x<0
+    if neg {const y=-x;return y<8?y:adjust(y)}
+    {const x=adjust(y); if x>10 {return (x&255)^3}}
+    return x==0 ? 17 : 100%x
+}
+const b=buffer(513)
+const w=borrowWrite(b)
+for i in 0..513 {write(w,i,i-256)}
+release(w)
+submit(q,b)
+parallel {
+    const r=borrowRead(resultBuffer(go(q,f)))
+    for i in 0..513 {if read(r,i)!=f(i-256) {print("wrong",i)}}
+    print(read(r,0),read(r,256),read(r,512))
+}
+""", ""),
+        ("""parallel {
+    print(setDeadline(120000),setDeadline(180000))
+    parallel all {
+        print(setDeadline(200000),setDeadline(60000))
+        parallel {print(setDeadline(90000),setDeadline(30000))}
+    }
+    print(setDeadline(90000))
+}
+""", ""),
+        ("""fn f(x:i32):i32=>1%x
+parallel {
+    submit(q,buffer(0))
+    print(join(go(q,f)))
+    submit(q,buffer(1))
+    go(q,f)
+    defer print("inside")
+}
+""", "parallel: #2: worker remainder by zero"),
+        ("""fn zero(x:i32):i32{const unused=1%x;return x}
+fn ignore(x:i32):i32=>1
+fn over(x:i32):i32=>ignore(2147483647+(x+1))
+parallel all {
+    submit(q,buffer(1));go(q,zero)
+    submit(q,buffer(1));go(q,over)
+}
+""", "parallel all: #1: worker remainder by zero; #2: worker i32 overflow"),
+        ("""fn f(x:i32):i32=>x+19
+parallel {
+    submit(q,buffer(1))
+    const w=go(q,f)
+    print(join(w),cancelGroup(),cancelGroup())
+    print(joinFor(w,0),read(borrowRead(resultBuffer(w)),0))
+}
+""", "task group cancelled"),
+        ("""fn f(x:i32):i32=>x+1
+fn report(t){print(pending(q),status(t));return 0}
+const t=submit(q,buffer(1))
+errdefer report(t)
+parallel all {
+    print(setDeadline(0),cancelGroup(),setDeadline(3000))
+    parallel {go(q,f)}
+}
+""", "task group deadline exceeded"),
+        # The second large allocation must be able to grow the native
+        # arena in place while the first worker still owns its mapping.
+        ("""fn inc(x:i32):i32=>x+1
+parallel all {
+    submit(q,buffer(1048576))
+    const a=go(q,inc)
+    submit(q,buffer(1048576))
+    const b=go(q,inc)
+    print(read(borrowRead(resultBuffer(a)),1048575),read(borrowRead(resultBuffer(b)),1048575))
+}
+""", ""),
+        ("parallel {setDeadline(-1)}", "timeout must be non-negative"),
+        ("cancelGroup()", "task group operation requires"),
+    ]
+    worker_cases(seed, out, host, stages[-1], "map", imports, cases)
+    # These programs must fail before publishing either artifact.
+    for i, decl in enumerate([
+        "const k=7;fn f(x:i32):i32=>x+k",
+        "fn f(x:i32):i32=>f(x)",
+        "fn f(x:i32):i32{print(x);return x}",
+        "fn f(x:i32=2):i32=>x",
+        "fn f(x:i32):i32{const v:bool=x;return x}",
+        "fn f(x:i32):i32{if x>0 {const x=x+1;return x}return x}",
+        "fn f(x:i32):i32=>x" + "+1"*32,
+    ]):
+        (out / "bad-map.jx").write_text(imports + decl + "\nparallel {go(q,f)}")
+        for suffix, flags in (("jxb", []), ("jxe", ["--native"])):
+            dest = out / f"bad-map-{i}.{suffix}"
+            stdout, stderr = run(out, [stages[-1], "bad-map.jx", dest, *flags], 1)
+            require(not stdout and b"startMap requires a named" in stderr and not dest.exists(),
+                    f"invalid map {i}: {stderr!r}")
+    print("Closed map kernels, fast failure, deadlines and group cancellation verified")
+
+
+def plan_workers(seed, out, host, stages):
+    imports = """import {buffer,borrowRead,borrowWrite,write,read,release,close,tryClose,state} from "std.resource"
+import {slot,submit,status,planScan,planMap,planReadScan,planRangeScan,planWriteMap,
+after,afterBoth,afterEither,runPlan,join,joinFor,joined,resultBuffer,requestStop} from "std.task"
+fn make(q){submit(q,buffer(1));return planScan(q)}
+fn inc(x:i32):i32=>x+1
+const q=slot()
+"""
+    # Check the exact rule sites on a blocked choice. On error the draft
+    # must be stopped before the first errdefer can implicitly release it.
+    cycle = """fn observe(w){print(joined(w),join(w));return 0}
+parallel {
+    const a=make(q);const b=make(q);const c=make(q)
+    errdefer observe(c)
+    afterEither(a,b,c)
+    after(b,a)
+    after(c,b)
+}
+"""
+    cases = [
+        (cycle, "task dependency deadlock: #3 at plan-case-0.jx:13:5 -> #2 at "
+                "plan-case-0.jx:12:5 -> #1 at plan-case-0.jx:11:5 -> #3"),
+        ("""parallel all {
+    const a=make(q);const b=make(q)
+    print(afterEither(a,a,b),joinFor(a,60000),runPlan(),joined(b))
+    const c=make(q);const d=make(q)
+    print(join(a),join(b),after(c,d),runPlan(),runPlan(),join(c),join(d))
+    const e=make(q);const f=make(q)
+    print(requestStop(e),join(e),runPlan(),join(f))
+}
+""", ""),
+        ("""parallel all {
+    submit(q,buffer(12289))
+    const w=planMap(q,inc)
+    submit(q,resultBuffer(w))
+    const r=borrowRead(resultBuffer(planScan(q)))
+    print(read(r,0),read(r,4095),read(r,4096),read(r,8192),read(r,12288))
+}
+""", ""),
+        ("""parallel all {
+    const a=make(q);const b=make(q)
+    after(a,b);afterBoth(b,b,a)
+}
+""", "task dependency deadlock"),
+        ("parallel {const a=make(q);parallel {after(make(q),a)}}",
+         "dependencies require workers in the same open plan"),
+        ("parallel {const a=make(q);runPlan();after(make(q),a)}",
+         "dependencies require workers in the same open plan"),
+        ("parallel {const a=make(q);const b=make(q);after(a,b);after(a,b)}",
+         "worker already has a dependency rule"),
+        ("""const b=buffer(4)
+parallel all {
+    const a=planReadScan(b);const c=planReadScan(b)
+    print(join(a),tryClose(b),close(b),state(b),join(c),state(b))
+}
+""", ""),
+        ("""const b=buffer(524289)
+parallel all {
+    const gate=planRangeScan(b,524288,524289)
+    for i in 0..8 {
+        const w=planWriteMap(b,i*65536,(i+1)*65536,inc)
+        after(w,gate)
+    }
+    print(runPlan(),join(gate),status(submit(q,b)))
+}
+const r=borrowRead(b)
+for i in 0..8 {print(read(r,i*65536),read(r,i*65536+65535))}
+print(read(r,524288))
+""", ""),
+        ("""parallel all {
+    for i in 0..64 {
+        const a=make(q);const b=make(q);const c=make(q)
+        afterEither(a,b,c);after(b,a)
+        if i%2==0 {requestStop(c)}
+        if joinFor(b,0)=="timeout" {join(b)}
+        join(a);join(c)
+    }
+}
+print("ok")
+""", ""),
+    ]
+    setup = """fn fail(x:i32):i32=>10%(4-x)
+fn inspect(b){const r=borrowRead(b);print(read(r,0),read(r,1),read(r,2),read(r,3));return 0}
+const b=buffer(4)
+for i in 0..4 {write(borrowWrite(b),i,i+1)}
+const alias=[b]
+errdefer inspect(b)
+parallel all {
+"""
+    for body, reason in [
+        ("planWriteMap(b,0,2,inc);planWriteMap(b,2,4,fail)", "worker remainder by zero"),
+        ("planWriteMap(b,0,3,inc);planWriteMap(alias[0],2,4,inc)", "overlapping buffer write ranges"),
+        ("planRangeScan(b,1,4);planWriteMap(alias[0],2,4,inc)", "buffer borrow conflict"),
+        ("planWriteMap(b,1,3,inc);parallel {planRangeScan(b,2,4)}", "buffer borrow conflict"),
+        ("planRangeScan(b,3,2)", "buffer read range out of bounds"),
+        ("planWriteMap(b,0,5,inc)", "buffer write range out of bounds"),
+        ("resultBuffer(planWriteMap(b,1,3,inc))", "planWriteMap writes back to its input"),
+        ("const a=planWriteMap(b,0,2,inc);const c=planRangeScan(b,2,4);join(a);"
+         "planWriteMap(b,0,2,inc)", "overlapping buffer write ranges"),
+    ]:
+        cases.append((setup + body + "\n}", reason))
+    worker_cases(seed, out, host, stages[-1], "plan", imports, cases)
+    print("Plan batches, dependency diagnostics, shared reads and range writeback verified")
+
+
 def pattern_order(seed, out, host, stages):
+    path = "pattern-options.jx"
+    (out / path).write_text('''fn mark(n) {print("fallback", n);return n}
+fn show({data:[a=mark(3),b=a+2,...tail]=[],old:x=7,...rest},copy=b) {
+    print(a,copy,x,JSON.stringify(tail),JSON.stringify(rest))
+}
+show(JSON.parse('{"keep":null,"old":false,"data":[null,0,8],"z":0}'))
+show({t:true})
+let x=9
+let y=8
+let rest={}
+({x=1,y=x,...rest}={k:0})
+print(x,y,JSON.stringify(rest))
+''')
+    expected = b'''null 0 false [8] {"keep":null,"z":0}
+fallback 3
+3 5 7 [] {"t":true}
+1 9 {"k":0}
+'''
+    obj = out / "pattern-options.jxb"
+    run(out, [stages[0], path, obj])
+    run(out, [seed, "build", path, "-o", "pattern-production"])
+    commands = [[seed, "run", path], [out / "pattern-production"], [host, "run", obj]]
+    commands.extend([exe] for exe in native_build(out, host, stages, path, "pattern-options"))
+    for cmd in commands:
+        require(run(out, cmd) == (expected, b""), f"lazy defaults and rest: {cmd}")
+
     # Explicit arguments run before a failed pattern read. A skipped
     # default must not run until the pattern has succeeded.
     path = "pattern-order.jx"
@@ -2105,7 +6102,7 @@ def native_failures(out, host, stages):
         ("early", "fn f() => x\nprint(f())\nconst x = 42", b"uninitialized global"),
         ("below", "print([1][-1])", b"index out of bounds"),
         ("above", "const xs = [1]\nxs[1] = 2", b"index out of bounds"),
-        ("pop", "const xs: i32[] = []\nprint(xs.pop())", b"pop from empty array"),
+        ("pop", "const xs: i32[] = []\nprint(xs.pop())", b"cannot pop an empty array"),
         ("arraytype", "fn f(xs:i32[])=>xs.length\nprint(f(1))", b"type mismatch"),
         ("arena", "const xs: i32[] = []\nfor i in 0..2000000 { xs.push(i) }",
          b"native arena exhausted"),
@@ -2276,6 +6273,137 @@ def bootstrap(seed, out, native_only=False):
         (root / "子目录/child").touch()
         require(run(root, [counter]) == (b"2\n", b""), "count only immediate entries")
     print("Native paths, directory operations, environment, PID and child status verified")
+    math_cases = [
+        ("math-contract", MATH, MATH_OUTPUT),
+        # No floating-point literals or conversions to enable helpers implicitly.
+        ("math-integers", 'import {abs,isOdd,min} from "std.math"\nprint(abs(-5),isOdd(3),min(-2,1))',
+         b"5 true -2\n"),
+        ("math-promote", 'import {sqrt} from "std.math"\nprint(sqrt(2))', b"1.4142135623730951\n"),
+        ("math", (ROOT / "examples/math.jx").read_text(), b"62 12\n100 0\n"),
+        ("elementary", (ROOT / "examples/elementary.jx").read_text(),
+         b"1.5707963267948966 1 1\n0.00000000000000000001\n10 1024\n"),
+    ]
+    # A relative import must never share the built-in module's identity.
+    (out / "std.bytes.jx").write_text(LOCAL_BYTES)
+    byte_cases = [
+        ("bytes-contract", BYTES, BYTES_OUTPUT),
+        ("text_bytes", (ROOT / "examples/text_bytes.jx").read_text(), "[甲🙂, 乙] 3\n7 true\n".encode()),
+        # Enable wide results and text search without unrelated helpers.
+        ("unsigned-only", "print(u8(1),u16(2),u32(1)<<32)", b"1 2 4294967296\n"),
+        ("find-only", 'import {find} from "std.string"\nprint(find("甲🙂乙","乙"))', b"2\n"),
+    ]
+    library_cases = math_cases + byte_cases + REGEX_NUMERIC_CASES + [
+        ("tui-contract", TUI, TUI_OUTPUT),
+        ("tui-redirected", TUI_REDIRECTED, TUI_REDIRECTED_OUTPUT),
+        # Integer inputs must also work without floating-point literals enabling helpers.
+        ("tui-integers", r'''import {gauge,chart,wireframe} from "std.tui"
+print(gauge(1,8))
+print(chart([1,-1,2,-2],"bar",2,2))
+print(wireframe([-1,0,0,1,0,0],[0,1],0,0,5,3)=="     \no+++o\n     ")
+''', b"[#] 100%\n##\n##\ntrue\n"),
+        ("time-random", TIME_RANDOM, TIME_RANDOM_OUTPUT),
+        ("deep", DEEP, DEEP_OUTPUT),
+        # One root array and 65535 scalar pairs reach the budget exactly.
+        ("deep-limit", DEEP_LIMIT, DEEP_LIMIT_OUTPUT),
+    ]
+    for stem, text, expected in library_cases:
+        source = out / f"{stem}.jx"
+        source.write_text(text)
+        exe = standalone(out, native, source)
+        require(run(out, [exe]) == (expected, b""), f"native standard library: {stem}")
+    print("Native std.math widths, signed zeros, rounding, NaN and caught errors verified")
+    print("Native UTF-8 validation, Unicode search, byte order and unsigned bounds verified")
+    print("Native regex captures, replacements, stable statistics, matrix and FFT results verified")
+    print("Native std.tui layout, controls, charts and rotated wireframes verified")
+    check_tui(out, lambda source: [standalone(out, native, source)])
+    print("Native std.tui keyboard, mouse, dashboard and terminal restoration verified")
+    clocks = out / "clocks.jx"
+    clocks.write_text(CLOCKS)
+    clock_program = standalone(out, native, clocks)
+    check_clocks(out, [clock_program])
+    print("Native UTC, clocks, RandomV1, secureI32 and bounded deep comparison verified")
+    net_src = out / "net-contract.jx"
+    net_src.write_text('''import {
+    resolve, tcpListen, tcpConnect, tcpAccept, tcpSend, tcpReceive,
+    udpBind, udpSendTo, udpReceive, localPort, peerHost, peerPort,
+    tcpShutdownWrite, closeSocket
+} from "std.net"
+print(resolve("127.0.0.1"))
+const listener = tcpListen("127.0.0.1", 0)
+defer closeSocket(listener)
+const port = localPort(listener)
+const client = tcpConnect("127.0.0.1", port, 1000)
+defer closeSocket(client)
+const server = tcpAccept(listener, 1000)
+defer closeSocket(server)
+print(port > 0, listener, client != null, server != null)
+if client != null ? server != null : false {
+    print(peerHost(client), peerPort(client) == port, peerHost(server), peerPort(server) == localPort(client))
+    print(tcpSend(client, [40, 2], 1000), tcpShutdownWrite(client))
+    print(tcpReceive(server, 16, 1000), tcpReceive(server, 16, 1000))
+}
+const u1 = udpBind("127.0.0.1", 0)
+const u2 = udpBind("127.0.0.1", 0)
+defer closeSocket(u1)
+defer closeSocket(u2)
+print(udpSendTo(u2, "127.0.0.1", localPort(u1), [0, 255], 1000))
+const pkt = udpReceive(u1, 16, 1000)
+if pkt != null { print(pkt.host, pkt.port == localPort(u2), pkt.bytes) }
+print(closeSocket(u1), closeSocket(u1))
+''')
+    net_exe = standalone(out, native, net_src)
+    require(run(out, [net_exe]) == run(out, [seed, "run", net_src]), "native std.net")
+    print("Native std.net resolve, TCP and UDP loopback verified")
+    shutil.copyfile(ROOT / "examples/protobuf/route.proto", out / "route.proto")
+    proto_src = out / "proto-contract.jx"
+    shutil.copyfile(ROOT / "examples/protobuf/main.jx", proto_src)
+    proto_exe = standalone(out, native, proto_src)
+    require(run(out, [proto_exe]) == run(out, [seed, "run", proto_src]), "native protobuf")
+    print("Native .proto import and Protobuf codec verified")
+    (out / "borrow-ops.jx").write_text(BORROW_OPS)
+    (out / "borrow-other.jx").write_text(BORROW_OTHER)
+    for filename, text in BORROW_NOMINAL_MODULES.items():
+        (out / filename).write_text(text)
+    borrow_examples = [
+        ("borrows-contract", (ROOT / "examples/borrows.jx").read_text(), b"3 [11, 7, 42] 42\n"),
+        ("borrow_calls-contract", (ROOT / "examples/borrow_calls.jx").read_text(), b"22 15\n42\n"),
+        ("ranges-contract", (ROOT / "examples/ranges.jx").read_text(), b"5 [3, 4, 1, 2, 5]\n"),
+    ]
+    borrow_cases = borrow_examples + [
+        ("borrow-bounds", BORROW_BOUNDS, BORROW_BOUNDS_OUTPUT),
+        ("borrow-conflicts", BORROW_CONFLICTS, BORROW_CONFLICTS_OUTPUT),
+        ("borrow-resize", BORROW_RESIZE, BORROW_RESIZE_OUTPUT),
+        ("borrow-loops", BORROW_LOOPS, BORROW_LOOPS_OUTPUT),
+        ("borrow-control", BORROW_CONTROL, BORROW_CONTROL_OUTPUT),
+        ("borrow-imports", BORROW_IMPORTS, BORROW_IMPORTS_OUTPUT),
+        ("borrow-import-guards", BORROW_IMPORTED_GUARDS, BORROW_IMPORTED_GUARDS_OUTPUT),
+        ("borrow-effects", BORROW_EFFECTS, BORROW_EFFECTS_OUTPUT),
+        ("borrow-nominal", BORROW_NOMINAL, BORROW_NOMINAL_OUTPUT),
+        ("borrow-field-guards", BORROW_FIELD_GUARDS, BORROW_FIELD_GUARDS_OUTPUT),
+        ("borrow-dynamic", BORROW_DYNAMIC, BORROW_DYNAMIC_OUTPUT),
+        ("borrow-nested", BORROW_NESTED, BORROW_NESTED_OUTPUT),
+        ("borrow-patterns", BORROW_PATTERNS, BORROW_PATTERNS_OUTPUT),
+    ]
+    for case in borrow_cases:
+        stem, text, expected = case
+        source = out / f"{stem}.jx"
+        source.write_text(text)
+        # The old native-only seed predates try/catch.
+        if not native_only or case in borrow_examples:
+            require(run(out, [seed, "run", source]) == (expected, b""), f"VM {stem}")
+        if not native_only:
+            # Check the production compiler independently of the self-hosted ELF.
+            production = out / f"{stem}-production"
+            run(out, [seed, "build", source, "-o", production])
+            require(run(out, [production]) == (expected, b""), f"production ELF {stem}")
+        exe = standalone(out, native, source)
+        require(run(out, [exe]) == (expected, b""), f"native {stem}")
+    print("Native scoped borrows and borrow-call helpers verified")
+    print("Native borrow admission, relative bounds and dynamic overlap verified")
+    print("Native loop borrows and array resize guards verified")
+    print("Native imported borrow helpers, aliases and projections verified")
+    print("Native nominal field and array projections verified")
+    print("Native dynamic borrow checks and pattern bindings verified")
     if native_only:
         return
     for name in (*SAMPLES, "modules/lexer", "modules/pairs", "modules/user"):
@@ -2347,6 +6475,37 @@ def bootstrap(seed, out, native_only=False):
         compare([platform, exe])
         check_platform(out, [exe])
     print("Three native and bytecode compiler generations agree on Linux platform services")
+    for stem, _, expected in library_cases + borrow_cases:
+        source = out / f"{stem}.jx"
+        for obj in build(source, stem, compilers + native):
+            require(run(out, [host, "run", obj]) == (expected, b""), f"JXB output: {obj}")
+        for exe in native_build(out, host, compilers, source, stem):
+            compare([out / stem, exe])
+            require(run(out, [exe]) == (expected, b""), f"cross-compiled output: {exe}")
+    print("Three native and bytecode compiler generations agree on scoped borrows and ranges")
+    print("Three native and bytecode compiler generations agree on loop borrows and array resizing")
+    print("Three native and bytecode compiler generations agree on imported borrow helpers")
+    print("Three native and bytecode compiler generations agree on nominal field and array projections")
+    print("Three native and bytecode compiler generations agree on dynamic borrows and pattern bindings")
+    print("Three native and bytecode compiler generations agree on all 32 std.math functions")
+    print("Three native and bytecode compiler generations agree on std.bytes, find and u8/u16/u32")
+    print("Three native and bytecode compiler generations agree on std.regex and std.numeric")
+    print("Three native and bytecode compiler generations agree on all six std.tui renderers")
+
+    def build_tui(source):
+        objects = build(source, source.stem, compilers + native)
+        executables = native_build(out, host, compilers, source, source.stem)
+        compare([out / source.stem, *executables])
+        return [host, "run", objects[0]]
+
+    check_tui(out, build_tui)
+    print("Three native and bytecode compiler generations agree on interactive std.tui")
+    for obj in build(clocks, "clocks", compilers + native):
+        check_clocks(out, [host, "run", obj])
+    for exe in native_build(out, host, compilers, clocks, "clocks"):
+        compare([clock_program, exe])
+        check_clocks(out, [exe])
+    print("Three native and bytecode compiler generations verified std.time, std.random and std.compare")
 
     fixtures = ("extra", "control", "boundaries", "arrays", "strings", "classes",
                 "objects", "json-write", "json-read", "wide", "floating", "records", "patterns", "named-methods",
@@ -2387,6 +6546,30 @@ try {throw "root"} catch(e) {throw e+"!"}
                 and len(stderr.splitlines()) == 1, f"uncaught: {stdout!r} {stderr!r}")
     print("Exceptions, rethrows, cleanup precedence and handler lifetimes verified")
     typed_failures(seed, out, host, stages)
+    literal_spread(seed, out, host, stages)
+    variadic_calls(seed, out, host, stages)
+    nullish_calls(seed, out, host, stages)
+    logical_calls(seed, out, host, stages)
+    nullable_calls(seed, out, host, stages)
+    nullable_imports(seed, out, host, stages)
+    inferred_returns(seed, out, host, stages)
+    nullable_reads(seed, out, host, stages)
+    nullable_writes(seed, out, host, stages)
+    nullable_call_writes(seed, out, host, stages)
+    nullable_spreads(seed, out, host, stages)
+    nullable_rest_writes(seed, out, host, stages)
+    nullable_rest_sources(seed, out, host, stages)
+    resource_handles(seed, out, host, stages)
+    handle_lifetimes(seed, out, host, stages)
+    handle_rebinding(seed, out, host, stages)
+    shared_bindings(seed, out, host, stages)
+    returned_handles(seed, out, host, stages)
+    branch_handles(seed, out, host, stages)
+    forwarded_handles(seed, out, host, stages)
+    lambda_expressions(seed, out, host, stages)
+    scan_workers(seed, out, host, stages)
+    map_workers(seed, out, host, stages)
+    plan_workers(seed, out, host, stages)
     pattern_order(seed, out, host, stages)
     class_scope_failures(seed, out, host, stages)
     method_failures(seed, out, host, stages)
@@ -2425,7 +6608,7 @@ try {throw "root"} catch(e) {throw e+"!"}
 
     for name, source, reason in [
         ("overflow", "print(2147483647 + 1)", b"i32 overflow"),
-        ("index", "print([1][1])", b"invalid index"),
+        ("index", "print([1][1])", b"index out of bounds"),
         ("badarg", "fn f(x:i32)=>x\nprint(f('a'))", b"expected i32"),
         ("badret", "fn f():bool=>1\nprint(f())", b"expected bool"),
         ("badpattern", "const {length}=[1]", b"object destructuring requires an object"),

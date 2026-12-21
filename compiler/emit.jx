@@ -1,9 +1,11 @@
 // One stack program per function. Branches target instruction offsets inside
 // that function. The runtime sees resolved slots and symbols, never an AST.
-import { ClassInfo, Graph, Parameter, Symbol, Unit, find, inSet, jsonArity } from "./link"
+import { ArrayWrite, ClassInfo, DefaultAlias, DefaultEffect, Graph, Parameter, Symbol, Unit, find, inSet, jsonArity } from "./link"
+import { mapProgram } from "./kernels"
 import { arrange } from "./arguments"
 import { returnsValue, fallsThrough } from "./parser"
 import { replaceAll } from "std.string"
+import { utf8Length } from "std.unicode"
 
 fn escape(value: string): string {
     let s = value
@@ -13,14 +15,607 @@ fn escape(value: string): string {
     return s
 }
 
-class Cleanup(name: string, instruction: string, count: i32)
+// Offsets are relative to storage, not the lexical name. For row =
+// grid[i] the offset increases by one. For [row] it decreases by one.
+class ArrayArgument(pos: i32, paths: ArrayView[], depth: i32, item: i32 = -1)
+class SpreadOperand(value: ArrayArgument, width: i32, checkAt: i32)
+class DefaultProbe(index: i32, nullable: bool, aliases: DefaultAlias[], depths: i32[])
+class ArrayView(source: string, offset: i32, item: i32 = -1)
+class RestSlot(item: i32, paths: ArrayView[], maybeNull: bool)
+class ArrayBinding(key: string, views: ArrayView[], risk: i32 = 0, initial: i32 = -2, literalLen: i32 = -1,
+    replaced: i32[] = [], replacements: RestSlot[] = []) {
+    replace(item: i32, paths: ArrayView[], maybeNull: bool) {
+        for slot, i in replacements {
+            if slot.item == item {
+                replacements[i] = RestSlot(item, paths, maybeNull)
+                return
+            }
+        }
+        replacements.push(RestSlot(item, paths, maybeNull))
+    }
+}
+
+class ResultJob(node: i32 = -1, users: i32[] = [], queued: bool = false, scanned: bool = false)
+
+class Cleanup(name: string, instruction: string, count: i32, packed: Symbol[])
+class Rebinding(node: i32, cleanup: string, prefix: string = "")
+class CreatedHandle(call: i32, cleanup: string)
+class HeldField(closure: i32, binding: i32, field: string, shared: bool)
+class ReturnCleanup(target: string, routine: string, guard: i32 = -1)
+class FactoryCall(node: i32, target: string)
+class Forwarder(origin: string, wrapper: string, declaration: i32)
 
 class Code(u: Unit, out: string[], locals: Symbol[], members: Symbol[],
     exits: i32[], steps: i32[], records: Symbol[], needed: string[], units: Unit[], parents: Symbol[] = [],
     base: i32 = 0, owner: string = "", resultType: string = "", inDefault: bool = false,
     actions: Cleanup[] = [], pending: i32 = 0, breakBase: i32 = 0, stepBase: i32 = 0,
     outer: Symbol[] = [], boxed: i32[] = [], deferredCode: string[] = [], callbackBody: bool = false,
-    proven: i32[] = []) {
+    proven: i32[] = [], nullable: bool = false, known: string[] = [],
+    probing: bool = false, inferred: i32 = -2, reads: i32[] = [], arrays: ArrayBinding[] = [],
+    writing: bool = false, parameters: string[] = [], depths: i32[] = [], delayed: ArrayView[] = [], nullableSource: i32 = -1, mayWrite: bool = false,
+    defaults: DefaultProbe[] = [], restKey: string = "", tailWrites: ArrayWrite[] = [],
+    restReads: i32[] = [], sourceItem: i32 = -1, automatic: i32 = 0,
+    rebindings: Rebinding[] = [], discovering: bool = false,
+    escaping: i32[] = [], localCallback: i32 = -1, created: CreatedHandle[] = [],
+    heldFields: HeldField[] = [], products: ReturnCleanup[] = [], factoryCalls: FactoryCall[] = [],
+    guardNode: i32 = -1, guardSlot: string = "") {
+    // Facts use declaration identity so shadowing a name cannot inherit its
+    // outer guard. Only facts true on every continuing path survive a join.
+    identity(s: Symbol): string {
+        if s.live ? true : s.kind == "let" { return "live:" + s.target }
+        return s.kind + ":" + s.target + ":" + String(s.node)
+    }
+
+    forgetLengths() {
+        for a in arrays { a.literalLen = -1 }
+    }
+
+    forgetGlobals() {
+        forgetLengths()
+        if known.length == 0 { return }
+        const keep: string[] = []
+        for fact in known { if fact.indexOf("live:") != 0 { keep.push(fact) } }
+        known = keep
+    }
+
+    calls(id: i32): bool {
+        if inSet(u.kind(id), " Call MethodCall Invoke ") { return true }
+        for child in u.kids(id) { if calls(child) { return true } }
+        return false
+    }
+
+    tracked(s: Symbol): bool => s.maybeNull ? true : s.annotation.indexOf("?") == 0
+
+    remember(s: Symbol, safe: bool) {
+        if !tracked(s) { return }
+        const key = identity(s)
+        for name, i in known {
+            if name == key {
+                if !safe {
+                    const last = known.pop()
+                    if i < known.length { known[i] = last }
+                }
+                return
+            }
+        }
+        if safe { known.push(key) }
+    }
+
+    facts(): string[] {
+        const copy: string[] = []
+        for name in known { copy.push(name) }
+        return copy
+    }
+
+    intersect(other: string[]) {
+        const shared: string[] = []
+        for name in known {
+            for item in other {
+                if name == item { shared.push(name); break }
+            }
+        }
+        known = shared
+    }
+
+    // State 2 is a nullable callback result and 4 proves present items.
+    // Higher states encode the number of indexes to a nullable scalar
+    // (odd, 5 for one index) or a declared array element (even, 6 for one).
+    typedArray(t: string): i32 {
+        let depth = 0
+        let rest = t
+        while rest.indexOf("[") == 0 {
+            depth++
+            rest = rest.slice(rest.indexOf("]") + 1, rest.length)
+        }
+        return depth == 0 ? 1 : 4 + depth * 2
+    }
+
+    itemState(array: i32): i32 {
+        if array > 6 { return array - 2 }
+        if array == 5 { return 0 }
+        return array == 4 ? 1 : array == 6 ? 1 : -1
+    }
+
+    risky(value: i32): bool => value >= 5 ? (value & 1) != 0 : false
+
+    binding(key: string): ArrayBinding {
+        for a in arrays { if a.key == key { return a } }
+        const a = ArrayBinding(key, [ArrayView(key, 0)])
+        arrays.push(a)
+        return a
+    }
+
+    addView(outViews: ArrayView[], source: string, shift: i32, item: i32 = -1) {
+        for v in outViews { if v.source == source ? v.offset == shift ? v.item == item : false : false { return } }
+        outViews.push(ArrayView(source, shift, item))
+    }
+
+    // Branches can rebind a name or mutate the storage behind it. Keep
+    // both the alias paths and the read state local to each branch.
+    arraySnapshot(): ArrayBinding[] {
+        const copy: ArrayBinding[] = []
+        for a in arrays {
+            const paths: ArrayView[] = []
+            for v in a.views { paths.push(v) }
+            copy.push(ArrayBinding(a.key, paths, a.risk, a.initial, a.literalLen, [...a.replaced], [...a.replacements]))
+        }
+        return copy
+    }
+
+    mergeArrays(other: ArrayBinding[]) {
+        for b in other {
+            const a = binding(b.key)
+            if a.literalLen != b.literalLen { a.literalLen = -1 }
+            if b.risk > 0 ? a.risk == 0 ? true : b.risk < a.risk : false { a.risk = b.risk }
+            if a.initial != b.initial { a.initial = joinState(a.initial, b.initial) }
+            if a.replaced.length > 0 {
+                const both: i32[] = []
+                for i in a.replaced {
+                    for j in b.replaced { if i == j { both.push(i); break } }
+                }
+                a.replaced = both
+            }
+            for slot in b.replacements {
+                const paths: ArrayView[] = [...slot.paths]
+                let maybe = slot.maybeNull
+                for prior in a.replacements {
+                    if prior.item != slot.item { continue }
+                    if prior.maybeNull { maybe = true }
+                    for v in prior.paths { addView(paths, v.source, v.offset, v.item) }
+                }
+                a.replace(slot.item, paths, maybe)
+            }
+            for v in b.views { addView(a.views, v.source, v.offset, v.item) }
+        }
+    }
+
+    restIndex(id: i32): i32 {
+        if !inSet(u.kind(id), " Number RadixInt ") { return -1 }
+        let n = 0
+        for ch in u.word(id) {
+            const d = "0123456789".indexOf(ch)
+            if d < 0 ? true : n > 214748364 ? true : n == 214748364 ? d > 7 : false { return -1 }
+            n = n * 10 + d
+        }
+        return n
+    }
+
+    selectRest(item: i32, shift: i32, result: ArrayView[]) {
+        const pack = binding(restKey)
+        for slot in pack.replacements {
+            if item >= 0 ? item != slot.item : false { continue }
+            for path in slot.paths { addView(result, path.source, path.offset + shift, path.item) }
+        }
+        for replaced in pack.replaced { if item == replaced { return } }
+        addView(result, restKey, shift + 1, item)
+    }
+
+    restScalar(item: i32): bool {
+        const pack = binding(restKey)
+        for slot in pack.replacements {
+            if item >= 0 ? item != slot.item : false { continue }
+            if slot.maybeNull { return true }
+        }
+        for replaced in pack.replaced { if item == replaced { return false } }
+        if nullableSource >= 0 { return nullableSource == parameters.length - 1 ? item == sourceItem : false }
+        for i in restReads { if i == item { return false } }
+        restReads.push(item)
+        return false
+    }
+
+    views(id: i32, shift: i32, result: ArrayView[], subscript: i32 = -1) {
+        const k = u.kind(id)
+        const parts = u.kids(id)
+        if k == "Name" {
+            const a = binding(identity(resolve(id)))
+            for v in a.views {
+                if subscript >= 0 ? v.source == restKey ? v.offset == 0 ? v.item < 0 : false : false : false {
+                    selectRest(restIndex(subscript), shift - 1, result)
+                } else { addView(result, v.source, v.offset + shift, v.item) }
+            }
+        } else if k == "Index" { views(parts[0], shift + 1, result, parts[1]) }
+        else if k == "Array" {
+            for child in parts { views(child, shift - 1, result) }
+        } else if k == "Choose" {
+            views(parts[1], shift, result, subscript)
+            views(parts[2], shift, result, subscript)
+        }
+    }
+
+    bindArray(s: Symbol, value: i32, status: i32) {
+        const paths: ArrayView[] = []
+        views(value, 0, paths)
+        if paths.length == 0 ? true : u.kind(value) == "Array" {
+            paths.push(ArrayView("#" + String(value), 0))
+        }
+        const a = binding(identity(s))
+        a.views = paths
+        a.risk = 0
+        a.literalLen = u.kind(value) == "Array" ? u.kids(value).length : -1
+        a.initial = s.annotation.indexOf("[") == 0 ? typedArray(s.annotation) : status > 1 ? status : -1
+    }
+
+    writeItem(baseId: i32, rhs: i32, subscript: i32 = -1) {
+        if writing { mayWrite = true }
+        const array = state(baseId)
+        const value = state(rhs)
+        if array >= 6 ? !risky(array) : false { requirePresent(rhs); return }
+        const bases: ArrayView[] = []
+        const added: ArrayView[] = []
+        views(baseId, 0, bases)
+        const depth = value == 0 ? 0 : risky(value) ? (value - 3) >> 1 : -1
+        const literal = u.kind(rhs) == "Literal" ? u.word(rhs) == "null" : false
+        if subscript >= 0 ? restKey != "" ? bases.length == 1 : false : false {
+            if bases[0].source == restKey ? bases[0].offset == 0 : false {
+                const item = restIndex(subscript)
+                if item >= 0 {
+                    views(rhs, 0, added)
+                    const pack = binding(restKey)
+                    pack.replaced.push(item)
+                    pack.replace(item, added, value == 0)
+                    if depth > 0 { applyWrite(bases, [], depth) }
+                    return
+                }
+            }
+        }
+        if literal { return }
+        // A call changes read safety but preserves declared element types.
+        if value == 0 ? risky(array) : false {
+            for a in arrays {
+                if a.initial < 6 ? true : risky(a.initial) { continue }
+                for v in a.views {
+                    if v.offset < 0 { continue }
+                    for base in bases {
+                        if base.source != v.source { continue }
+                        const diff = base.offset - v.offset
+                        if diff >= 0 ? 4 + 2 * diff < a.initial : false { requirePresent(rhs); return }
+                    }
+                }
+            }
+        }
+        views(rhs, 0, added)
+        if depth < 0 ? added.length == 0 : false { return }
+        applyWrite(bases, added, depth)
+    }
+
+    // Keep the original storage identity even if the parameter itself
+    // is reassigned. A write on an early-return path still reaches callers.
+    applyWrite(bases: ArrayView[], added: ArrayView[], depth: i32) {
+        if writing ? depth >= 0 : false {
+            for origin in bases {
+                if origin.offset < 0 { continue }
+                for key, i in parameters {
+                    if key != origin.source { continue }
+                    const distance = origin.offset + depth + 1
+                    if key == restKey {
+                        // A store to the pack itself replaces a private slot.
+                        if origin.offset > 0 { mergeWrite(tailWrites, i, nullableSource, distance - 1, origin.item) }
+                        continue
+                    }
+                    if depths[i] == 0 ? true : distance < depths[i] { depths[i] = distance }
+                }
+            }
+        }
+        for a in arrays {
+            for origin in bases {
+                // A shared initializer does not alias its enclosing arrays.
+                if origin.offset < 0 { continue }
+                for v in a.views {
+                    if origin.source != v.source { continue }
+                    const shift = origin.offset - v.offset + 1
+                    if shift <= 0 { continue }
+                    if depth >= 0 {
+                        const risk = depth + shift
+                        if a.risk == 0 ? true : risk < a.risk { a.risk = risk }
+                    }
+                    for item in added { addView(a.views, item.source, item.offset - shift, item.item) }
+                }
+            }
+        }
+    }
+
+    // Snapshot each scalar before later operands can mutate its array.
+    // The callee's writes still take effect only after the last operand.
+    argument(s: Symbol, pos: i32, node: i32, expected: string, args: ArrayArgument[]) {
+        expression(node, expected)
+        // Capture the argument before any later argument can change it.
+        if node == guardNode { emit("dup"); emit("store " + guardSlot) }
+        if !nullable ? true : !s.affectsArrays() { return }
+        args.push(snapshotArgument(pos, node, state(node), false))
+    }
+
+    snapshotArgument(pos: i32, node: i32, status: i32, spread: bool): ArrayArgument {
+        const literal = u.kind(node) == "Literal" ? u.word(node) == "null" : false
+        const paths: ArrayView[] = []
+        views(node, 0, paths)
+        if paths.length == 0 ? true : u.kind(node) == "Array" {
+            paths.push(ArrayView("#arg" + String(node), 0))
+        }
+        if spread { for v in paths { v.offset++ } }
+        const value = spread ? itemState(status) : literal ? 0 : status
+        const depth = value == 0 ? 0 : risky(value) ? (value - 3) >> 1 : -1
+        return ArrayArgument(pos, paths, depth)
+    }
+
+    includeArgument(dst: ArrayArgument, value: ArrayArgument) {
+        if value.depth >= 0 ? dst.depth < 0 ? true : value.depth < dst.depth : false {
+            dst.depth = value.depth
+        }
+        for v in value.paths { addView(dst.paths, v.source, v.offset, v.item) }
+    }
+
+    activeSource(args: ArrayArgument[], source: i32, item: i32 = -1): bool {
+        if source < 0 { return true }
+        for arg in args {
+            if arg.pos == source ? arg.item == item ? arg.depth == 0 : false : false { return true }
+        }
+        return false
+    }
+
+    // Scalars are snapshots, but a default can read an earlier array
+    // after another argument or a preceding default has changed it.
+    projectedDepth(arg: ArrayArgument, offset: i32, prior: ArrayView[]): i32 {
+        let depth = arg.depth > 0 ? arg.depth : -1
+        for base in prior {
+            if base.offset < 0 { continue }
+            for v in arg.paths {
+                if base.source != v.source { continue }
+                const distance = base.offset - v.offset + 1
+                if distance > 0 ? depth < 0 ? true : distance < depth : false { depth = distance }
+            }
+        }
+        return depth < 0 ? -1 : depth - offset
+    }
+
+    collectWrites(writes: ArrayWrite[], args: ArrayArgument[], bases: ArrayView[]) {
+        for write in writes {
+            if !activeSource(args, write.source, write.sourceItem) { continue }
+            for arg in args {
+                if arg.pos != write.dst ? true : arg.item != write.item { continue }
+                for v in arg.paths { addView(bases, v.source, v.offset + write.depth - 1, v.item) }
+            }
+        }
+    }
+
+    callWrites(s: Symbol, args: ArrayArgument[], delaying: bool, guaranteed: i32) {
+        if writing {
+            const slot = find(u.names, s.name)
+            if slot >= 0 { reads.push(slot) }
+        }
+        if !s.affectsArrays() { return }
+        if writing { mayWrite = true }
+        const bases: ArrayView[] = []
+        // A runtime spread can supply an optional slot or leave it out.
+        // Include both possibilities beyond the guaranteed prefix.
+        if s.defaults.length > 0 {
+            const prior: ArrayView[] = []
+            for a in arrays {
+                if a.risk == 0 { continue }
+                for v in a.views { addView(prior, v.source, v.offset + a.risk - 1) }
+            }
+            for d in s.defaults {
+                let supplied = -1
+                for arg, i in args { if arg.pos == d.index { supplied = i; break } }
+                if guaranteed < 0 ? supplied >= 0 : d.index < guaranteed { continue }
+                const mark = bases.length
+                collectWrites(d.writes, args, bases)
+                for i in mark..bases.length { prior.push(bases[i]) }
+                let depth = -1
+                for src in d.sources { if activeSource(args, src) { depth = 0; break } }
+                const paths: ArrayView[] = []
+                for alias in d.aliases {
+                    for arg in args {
+                        if arg.pos != alias.source { continue }
+                        const remaining = projectedDepth(arg, alias.offset, prior)
+                        if remaining >= 0 ? depth < 0 ? true : remaining < depth : false { depth = remaining }
+                        for v in arg.paths { addView(paths, v.source, v.offset + alias.offset, v.item) }
+                    }
+                }
+                const value = ArrayArgument(d.index, paths, depth)
+                if supplied < 0 { args.push(value) }
+                else { includeArgument(args[supplied], value) }
+            }
+        }
+        collectWrites(s.writes, args, bases)
+        if delaying {
+            for base in bases { delayed.push(base) }
+        } else if bases.length > 0 { applyWrite(bases, [], 0) }
+    }
+
+    // Save views when arguments are captured, publish writes on scope exit.
+    finishWrites(mark: i32) {
+        if delayed.length <= mark { return }
+        const bases: ArrayView[] = []
+        while delayed.length > mark { bases.push(delayed.pop()) }
+        applyWrite(bases, [], 0)
+    }
+
+    returnState(id: i32): i32 {
+        let result = state(id)
+        if delayed.length == 0 { return result }
+        const paths: ArrayView[] = []
+        views(id, 0, paths)
+        for base in delayed {
+            if base.offset < 0 { continue }
+            for path in paths {
+                if path.source != base.source { continue }
+                const distance = base.offset - path.offset + 1
+                if distance > 0 { result = joinState(result, 3 + distance * 2) }
+            }
+        }
+        return result
+    }
+
+    joinState(a: i32, b: i32): i32 {
+        if a == b { return a }
+        if a == 0 ? true : b == 0 { return 0 }
+        if risky(a) { return risky(b) ? b < a ? b : a : a }
+        if risky(b) { return b }
+        if a == 2 ? true : b == 2 { return 2 }
+        return -1
+    }
+
+    // 1 means definitely present, 0 is an unguarded nullable value and
+    // -1 retains ordinary dynamic checking, including literal null.
+    state(id: i32): i32 {
+        const k = u.kind(id)
+        const op = u.word(id)
+        if probing ? inSet(k, " Call Name ") : false {
+            const dep = find(u.names, op)
+            if dep >= 0 { reads.push(dep) }
+        }
+        if k == "Name" {
+            if op == "JSON" ? jsonBuiltin(id) : false { return -1 }
+            const s = resolve(id)
+            if !tracked(s) {
+                if arrays.length > 0 {
+                    const key = identity(s)
+                    for a in arrays {
+                        if a.key != key { continue }
+                        const initial = a.initial == -2 ? s.inferred : a.initial
+                        if a.risk > 0 { return joinState(3 + a.risk * 2, initial) }
+                        if s.annotation == "" ? a.initial != -2 : false { return initial }
+                        break
+                    }
+                }
+                if s.annotation.indexOf("[") == 0 { return typedArray(s.annotation) }
+                if s.inferred >= 1 { return s.inferred }
+                if s.callback ? u.callbackType(s.annotation, true) : false { return 2 }
+                return s.annotation == "" ? -1 : 1
+            }
+            const key = identity(s)
+            for fact in known { if key == fact { return 1 } }
+            return 0
+        }
+        if k == "Closure" {
+            if u.kind(u.kids(id)[0]) == "Lambda" { return 1 }
+            const i = find(u.names, u.word(u.kids(id)[0]))
+            return i >= 0 ? u.callbackType(u.names[i].target, true) ? 2 : 1 : -1
+        }
+        if k == "Call" {
+            const s = resolve(id)
+            if s.callback {
+                if s.inferred == 2 { return 0 }
+                return u.callbackType(s.annotation, true) ? 0 : -1
+            }
+            if s.inferred >= 0 { return s.inferred }
+            const t = s.annotation
+            if t == "" { return -1 }
+            if t.indexOf("?") == 0 { return 0 }
+            return u.callbackType(t, true) ? 2 : typedArray(t)
+        }
+        if k == "MethodCall" ? op == "call" : false {
+            return state(u.kids(id)[0]) == 2 ? 0 : -1
+        }
+        if k == "MethodCall" ? op == "pop" ? u.kids(id).length == 1 : false : false {
+            return itemState(state(u.kids(id)[0]))
+        }
+        if inSet(k, " Array SpreadArray ") {
+            let result = 4
+            for item in u.kids(id) {
+                const placeholder = u.kind(item) == "Literal" ? u.word(item) == "null" : false
+                const element = u.kind(item) == "Spread" ? itemState(state(u.kids(item)[0])) : placeholder ? -1 : state(item)
+                if element == 0 { result = 5 }
+                if risky(element) { result = joinState(result, element + 2) }
+                if element < 0 ? result == 4 : false { result = -1 }
+            }
+            return result
+        }
+        if k == "Index" {
+            const value = itemState(state(u.kids(id)[0]))
+            if restKey != "" {
+                const paths: ArrayView[] = []
+                views(u.kids(id)[0], 0, paths)
+                for v in paths {
+                    if v.source == restKey ? v.offset == 0 ? v.item < 0 : false : false {
+                        if restScalar(restIndex(u.kids(id)[1])) { return 0 }
+                    }
+                }
+            }
+            return value
+        }
+        if k == "Coalesce" {
+            const left = state(u.kids(id)[0])
+            const right = state(u.kids(id)[1])
+            if left >= 1 { return left }
+            if left == 0 ? right <= 0 : false { return 0 }
+            return right
+        }
+        if k == "Optional" { return state(u.kids(id)[0]) == 0 ? 0 : -1 }
+        if k == "Choose" {
+            const parts = u.kids(id)
+            const before = facts()
+            assume(parts[0], true)
+            const a = state(parts[1])
+            known = before
+            const saved = facts()
+            assume(parts[0], false)
+            const b = state(parts[2])
+            known = saved
+            return joinState(a, b)
+        }
+        if k == "Literal" { return op == "null" ? probing ? 0 : -1 : 1 }
+        return inSet(k, " Number RadixInt Text Template Binary Unary ") ? 1 : -1
+    }
+
+    requirePresent(id: i32) {
+        if probing { return }
+        if nullable ? state(id) == 0 : false {
+            u.fail(id, "nullable value requires a null check or ?? fallback")
+        }
+    }
+
+    assume(test: i32, yes: bool) {
+        if !nullable { return }
+        const parts = u.kids(test)
+        const op = u.word(test)
+        if u.kind(test) == "Unary" ? op == "!" : false { assume(parts[0], !yes); return }
+        if u.kind(test) != "Binary" { return }
+        if yes ? op == "&&" : op == "||" {
+            assume(parts[0], yes)
+            if calls(parts[1]) { forgetGlobals() }
+            assume(parts[1], yes)
+            return
+        }
+        if !inSet(op, " == != ") { return }
+        for arg, i in parts {
+            if u.kind(arg) != "Literal" ? true : u.word(arg) != "null" { continue }
+            if u.kind(parts[1 - i]) == "Name" {
+                remember(resolve(parts[1 - i]), (op == "!=") == yes)
+            }
+        }
+    }
+
+    guardType(t: string) {
+        if t.indexOf("?") != 0 { emit("guard " + t); return }
+        emit("dup")
+        emit("null")
+        emit("bin !=")
+        const skip = emit("unless")
+        emit("guard " + t.slice(1, t.length))
+        patch(skip)
+    }
+
     here(): i32 => out.length - base
     emit(op: string): i32 => out.push(op) - 1
 
@@ -59,7 +654,7 @@ class Code(u: Unit, out: string[], locals: Symbol[], members: Symbol[],
         }
         const index = find(u.names, label)
         if index >= 0 { return u.names[index] }
-        if inSet(label, " String i32 i64 f64 ") { return Symbol(label, "@" + label, "Function", false, 1, 1) }
+        if inSet(label, " String i32 i64 f64 u8 u16 u32 ") { return Symbol(label, "@" + label, "Function", false, 1, 1) }
         // Supplying the argument bypasses its entire default expression.
         if inDefault { return Symbol(label, "", "Unbound", false) }
         u.fail(id, "unknown name '" + label + "'")
@@ -80,9 +675,13 @@ class Code(u: Unit, out: string[], locals: Symbol[], members: Symbol[],
         }
         const shared = inSet(source.kind, " Mutable Cell ")
         if shared ? !needsCell(source.node) : false { boxed.push(source.node) }
-        const slot = Symbol(source.name, "#capture" + source.target, shared ? "CapturedCell" : "Captured",
+        // Number fields within the closure. Unrelated locals in an outer
+        // branch must not move the same capture to a different field.
+        const slot = Symbol(source.name, "#capture" + String(members.length), shared ? "CapturedCell" : "Captured",
             false, 0, 0, source.annotation)
+        slot.node = source.node
         slot.callback = source.callback
+        slot.inferred = source.inferred
         members.push(slot)
         return slot
     }
@@ -132,11 +731,15 @@ class Code(u: Unit, out: string[], locals: Symbol[], members: Symbol[],
         else if s.kind == "Unbound" { emit("raise unknown variable '" + s.name + "'") }
         else if inSet(s.kind, " Local Mutable ") { emit("local " + s.target) }
         else { u.fail(id, "expected a value") }
+        if u.handles {
+            const prefix = cellPrefix(s)
+            if prefix != "" { emit("call " + prefix + "retainRef 1") }
+        }
     }
 
     // The caller evaluates explicit arguments in source order. Only
     // named arguments need temporary slots. Defaults stay in the callee.
-    named(id: i32, s: Symbol, parts: i32[]) {
+    named(id: i32, s: Symbol, parts: i32[], args: ArrayArgument[] = []) {
         const names: string[] = []
         for arg in parts { if u.kind(arg) == "Named" { names.push(u.word(arg)) } }
         const plan = arrange(s.name, s.labels, s.required, parts.length, names)
@@ -148,7 +751,7 @@ class Code(u: Unit, out: string[], locals: Symbol[], members: Symbol[],
             if i >= prefix {
                 for src, j in plan.slots { if src == i { pos = j; break } }
             }
-            expression(i < prefix ? arg : u.kids(arg)[0], pos < s.types.length ? s.types[pos] : "")
+            argument(s, pos, i < prefix ? arg : u.kids(arg)[0], pos < s.types.length ? s.types[pos] : "", args)
             if i >= prefix { emit("store " + bind("", "Local")) }
         }
         for i in prefix..s.total {
@@ -171,30 +774,220 @@ class Code(u: Unit, out: string[], locals: Symbol[], members: Symbol[],
         emit("method " + name + " " + String(receiver ? parts.length - 1 : parts.length) + labels)
     }
 
-    invoke(id: i32, paired: bool = false, standalone: bool = false) {
+    // Saturate large widths. Only requested positions are materialized.
+    spreadWidth(node: i32, limit: i32): i32 {
+        if u.kind(node) != "Name" { return -1 }
+        const s = resolve(node)
+        const t = s.annotation
+        if t.indexOf("[") != 0 ? true : t.indexOf("[]") == 0 {
+            return binding(identity(s)).literalLen
+        }
+        let width = 0
+        for i in 1..t.length {
+            if t[i] == "]" { return width }
+            const digit = "0123456789".indexOf(t[i])
+            if digit < 0 { return -1 }
+            if width > 214748364 ? true : width == 214748364 ? digit > 7 : false { return 2147483647 }
+            width = width * 10 + digit
+            if width > limit { return limit + 1 }
+        }
+        return -1
+    }
+
+    // Keep the original array construction and spread instructions. Record
+    // each literal element immediately, before evaluating its siblings.
+    packItems(parts: i32[], packed: SpreadOperand[], limit: i32, literal: bool = false) {
+        if !literal { emit("array 0") }
+        for part in parts {
+            const spread = u.kind(part) == "Spread"
+            const node = spread ? u.kids(part)[0] : part
+            const k = u.kind(node)
+            if spread ? limit >= 0 ? inSet(k, " Array SpreadArray ") : false : false {
+                packItems(u.kids(node), packed, limit, k == "Array")
+            } else {
+                expression(node)
+                if limit >= 0 {
+                    const status = state(node)
+                    const width = spread ? spreadWidth(node, limit) : 1
+                    const value = snapshotArgument(-1, node, status, spread)
+                    const check = spread ? itemState(status) == 0 : status == 0
+                    packed.push(SpreadOperand(value, width, check ? node : -1))
+                }
+            }
+            if !literal { emit(spread ? "call @spreadArray 2" : "call @appendItem 2") }
+        }
+        if literal { emit("array " + String(parts.length)) }
+    }
+
+    // Forwarding ...rows uses the same slot bindings as rows[i].
+    operandAt(op: SpreadOperand, index: i32): ArrayArgument {
+        if restKey == "" ? true : op.width >= 0 { return op.value }
+        const paths: ArrayView[] = []
+        let depth = op.value.depth
+        for v in op.value.paths {
+            if v.source == restKey ? v.offset == 1 ? v.item < 0 : false : false {
+                selectRest(index, 0, paths)
+                if restScalar(index) { depth = 0 }
+            } else { paths.push(v) }
+        }
+        return ArrayArgument(-1, paths, depth)
+    }
+
+    tailArgument(args: ArrayArgument[], op: SpreadOperand, fixed: i32, slot: i32, start: i32,
+        prefix: i32, variable: bool, aligned: bool) {
+        if slot >= 0 {
+            if slot < start - fixed { return }
+            if !variable ? slot >= prefix - fixed : false { return }
+        }
+        const value = operandAt(op, aligned ? slot : -1)
+        for arg in args {
+            if arg.pos == fixed ? arg.item == slot : false { includeArgument(arg, value); return }
+        }
+        const arg = ArrayArgument(fixed, [], -1, slot)
+        includeArgument(arg, value)
+        args.push(arg)
+    }
+
+    // Reserve the mandatory suffix when positioning variable spreads.
+    // A rest parameter absorbs the overflow without moving fixed slots.
+    spreadArguments(s: Symbol, packed: SpreadOperand[], args: ArrayArgument[], rest: bool): i32 {
+        const fixed = rest ? s.total - 1 : s.total
+        let known = 0
+        let lastGap = -1
+        for item, i in packed {
+            if item.width < 0 { lastGap = i }
+            else if known <= fixed { known = item.width > 2147483647 - known ? 2147483647 : known + item.width }
+        }
+        if !rest ? known > fixed : false { return fixed }
+        if lastGap < 0 ? known < s.required : false { return fixed }
+        let prefix = 0
+        let variable = false
+        const track = s.affectsArrays()
+        for item, i in packed {
+            if prefix >= fixed ? rest ? !track : true : false { break }
+            let start = prefix
+            if lastGap >= 0 ? i > lastGap ? known < s.required : false : false {
+                start += s.required - known
+            }
+            if item.width == 0 { continue }
+            let mandatory = 0
+            if !variable {
+                if item.width > 0 { mandatory = item.width }
+                else if i == lastGap ? known < s.required : false { mandatory = s.required - known }
+            }
+            const firstGap = !variable ? item.width < 0 : false
+            if item.width < 0 { variable = true }
+            else { prefix = item.width > 2147483647 - prefix ? 2147483647 : prefix + item.width }
+            const end = variable ? rest ? fixed : fixed - (known - prefix) : prefix < fixed ? prefix : fixed
+            const check = !probing ? item.checkAt >= 0 : false
+            if !track ? !check : false { continue }
+            let reject = check ? mandatory == 0 ? item.width > 0 ? !rest ? start < end : false : false : false : false
+            for pos in (start < end ? start : end)..end {
+                if check {
+                    const t = s.types[pos]
+                    const nonNull = t == "" ? false : t.indexOf("?") != 0
+                    if mandatory == 0 {
+                        if !nonNull { reject = false }
+                    } else if pos - start < mandatory ? nonNull : false { reject = true }
+                }
+                if track {
+                    if pos == args.length { args.push(ArrayArgument(pos, [], -1)) }
+                    includeArgument(args[pos], operandAt(item, firstGap ? pos - start : -1))
+                }
+            }
+            if rest ? track ? variable ? true : prefix > fixed : false : false {
+                // Shifted recursive packs cannot create new indices per pass.
+                const aligned = firstGap ? start == fixed : false
+                for w in s.writes {
+                    if w.dst == fixed { tailArgument(args, item, fixed, w.item, start, prefix, variable, aligned) }
+                    if w.source == fixed { tailArgument(args, item, fixed, w.sourceItem, start, prefix, variable, aligned) }
+                }
+            }
+            if reject { u.fail(item.checkAt, "nullable value requires a null check or ?? fallback"); return fixed }
+        }
+        return known < s.required ? s.required : known
+    }
+
+    unpackCall(source: string, s: Symbol) {
+        const rest = s.labels.length > 0 ? s.labels[s.labels.length - 1] == "#rest" : false
+        const wrong = "wrong argument count for '" + s.name + "'"
+        if s.required > 0 {
+            emit(source); emit("get length"); emit("number " + String(s.required)); emit("bin <")
+            rejectIf(wrong)
+        }
+        if !rest {
+            emit(source); emit("get length"); emit("number " + String(s.total)); emit("bin >")
+            rejectIf(wrong)
+        }
+        const fixed = rest ? s.total - 1 : s.total
+        for i in 0..fixed {
+            let missing = -1
+            if i >= s.required {
+                emit(source); emit("get length"); emit("number " + String(i)); emit("bin >")
+                missing = emit("unless")
+            }
+            emit(source); emit("number " + String(i)); emit("at")
+            if missing >= 0 {
+                const after = emit("jump")
+                patch(missing); emit("omit"); patch(after)
+            }
+        }
+        if rest {
+            emit(source)
+            if fixed > 0 { emit("number " + String(fixed)); emit("call @arrayRest 2") }
+        }
+    }
+
+    taskCall(target: string): string {
+        for unit in units {
+            if unit.tag[0] != "s" ? true : unit.path != "std.task" { continue }
+            const prefix = unit.tag + "."
+            if target.indexOf(prefix) == 0 { return target.slice(prefix.length, target.length) }
+        }
+        return ""
+    }
+
+    invoke(id: i32, paired: bool = false, standalone: bool = false, capture: Symbol[] = [], delaying: bool = false) {
         const parts = u.kids(id)
         const s = resolve(id)
-        const service = s.target.indexOf("@") == 0 ? inSet(s.target,
+        if discovering ? s.kind == "Function" ? s.target.indexOf("m") == 0 : false : false {
+            factoryCalls.push(FactoryCall(id, s.target))
+        }
+        if discovering ? s.target.indexOf("s") == 0 : false {
+            const cleanup = destructor(id)
+            if cleanup != "" { created.push(CreatedHandle(id, cleanup)) }
+        }
+        const builtin = s.target.indexOf("@") == 0
+        let spread = false
+        for arg in parts { if u.kind(arg) == "Spread" { spread = true; break } }
+        if spread ? (builtin ? true : !inSet(s.kind, " Function Class ")) : false {
+            u.fail(id, "argument spread requires a user function")
+            return
+        }
+        const service = builtin ? inSet(s.target,
             " @arg @readText @readStdin @writeStdout @writeStderr @writeTextNew @replaceTextIfUnchanged " +
             "@joinPath @makeDir @removeDir @readDir @currentDir @getEnv @runProcess ") : false
         if paired ? !service : false {
             u.fail(id, "a fallible binding requires a call to std.fs.readText or another paired standard function")
             return
         }
-        if service ? true : s.target == "@setExitCode" {
-            const name = s.target.slice(1, s.target.length)
+        const qualified = builtin ? s.target.indexOf(".") > 0 : false
+        const intrinsic = builtin ? inSet(s.target, " @setExitCode @u8 @u16 @u32 @find @split @replaceAll @unixMillis @monotonicNanos @secureI32 @deepEqual ") : false
+        if service ? true : qualified ? true : intrinsic {
+            const name = s.target.slice(qualified ? s.target.indexOf(".") + 1 : 1, s.target.length)
             if service ? !paired : false {
                 const args = name == "readText" ? "(path, limit)" : "(...)"
                 u.fail(id, name + " requires const value, err = " + name + args)
                 return
             }
-            if !service ? !standalone : false { u.fail(id, "setExitCode can only be used as a statement"); return }
-            if parts.length > 0 ? u.kind(parts[parts.length - 1]) == "Named" : false {
+            if s.target == "@setExitCode" ? !standalone : false { u.fail(id, "setExitCode can only be used as a statement"); return }
+            const hasNamed = parts.length > 0 ? u.kind(parts[parts.length - 1]) == "Named" : false
+            if hasNamed ? s.labels.length == 0 : false {
                 u.fail(id, name + " does not accept named arguments")
                 return
             }
             if parts.length != s.total {
-                const arity = s.total == 0 ? "no arguments" : s.total == 1 ? "one argument" : s.total == 2 ? "two arguments" : "three arguments"
+                const arity = s.total == 0 ? "no arguments" : s.total == 1 ? "one argument" : s.total == 2 ? "two arguments" : s.total == 3 ? "three arguments" : s.total == 4 ? "four arguments" : s.total == 5 ? "five arguments" : "six arguments"
                 u.fail(id, name + " expects " + arity)
                 return
             }
@@ -211,10 +1004,61 @@ class Code(u: Unit, out: string[], locals: Symbol[], members: Symbol[],
         if s.kind == "Self" { u.fail(id, "'this' is not callable"); return }
         if s.kind == "Field" { u.fail(id, "field '" + s.name + "' is not callable"); return }
         if !inSet(s.kind, " Method Function Class ") { u.fail(id, "expected a callable"); return }
+        if s.target.indexOf("s") == 0 {
+            const op = taskCall(s.target)
+            if inSet(op, " startMap planMap planWriteMap ") {
+                const last = op == "planWriteMap" ? 3 : 1
+                if parts.length == last + 1 ? u.kind(parts[last]) == "Name" : false {
+                    for i in 0..last { expression(parts[i]) }
+                    if mapProgram(units, resolve(parts[last]), out) {
+                        emit("call " + s.target + " " + String(last + 1))
+                        return
+                    }
+                }
+                u.fail(id, op + " requires a named, closed fn(i32): i32")
+                return
+            }
+            if inSet(op, " after afterBoth afterEither ") {
+                if parts.length != s.total - 1 { u.fail(id, "invalid worker dependency arity"); return }
+                for value in parts { expression(value) }
+                const token = u.tree.tokens[u.tree.nodes[id].at]
+                const location = ":" + String(token.line) + ":" + String(token.col)
+                // Preserve the filename and coordinates even when an
+                // absolute source path exceeds the native diagnostic slot.
+                let file = ""
+                for ch in u.path {
+                    const next = utf8Length(ch) == 1 ? escape(ch) : "?"
+                    file += next
+                    if file.length + location.length > 36 { file = file.slice(file.length + location.length - 36, file.length) }
+                }
+                emit("text " + escape(file + location))
+                emit("call " + s.target + " " + String(s.total))
+                return
+            }
+        }
         if s.kind == "Method" { emit("self") }
+        const saved = pending
+        const args: ArrayArgument[] = []
         let count = parts.length
+        let guaranteed = -1
+        const rest = s.labels.length > 0 ? s.labels[s.labels.length - 1] == "#rest" : false
         if count > 0 ? u.kind(parts[count - 1]) == "Named" : false {
-            named(id, s, parts)
+            named(id, s, parts, args)
+            count = s.total
+        } else if spread ? true : rest {
+            const packed: SpreadOperand[] = []
+            const track = nullable ? s.kind == "Function" : false
+            packItems(parts, packed, track ? rest ? 2147483647 : s.total : -1)
+            if track { guaranteed = spreadArguments(s, packed, args, rest) }
+            if delaying {
+                capture.push(s)
+            } else {
+                const mark = locals.length
+                const slot = bind("", "Local")
+                emit("store " + slot)
+                unpackCall("local " + slot, s)
+                unwind(mark)
+            }
             count = s.total
         } else {
             if count < s.required ? true : count > s.total {
@@ -222,11 +1066,17 @@ class Code(u: Unit, out: string[], locals: Symbol[], members: Symbol[],
                 return
             }
             for arg, i in parts {
-                expression(arg, i < s.types.length ? s.types[i] : "")
+                // Hold a direct temporary before evaluating the remaining
+                // arguments. Deferred calls keep it until the action runs.
+                if u.handles ? i == 0 ? holdArgument(id, arg) : false : false {
+                    hold(arg)
+                } else { argument(s, i, arg, i < s.types.length ? s.types[i] : "", args) }
             }
         }
+        if nullable ? s.kind == "Function" : false { callWrites(s, args, delaying, guaranteed) }
         if s.kind == "Method" { emit("method " + s.name + " " + String(count)) }
         else { emit("call " + s.constructor() + " " + String(count)) }
+        if !delaying ? pending > saved : false { finishConsumption(saved, false) }
     }
 
     // A lexical super call selects one implementation but passes the live
@@ -360,12 +1210,139 @@ class Code(u: Unit, out: string[], locals: Symbol[], members: Symbol[],
         }
     }
 
+    // Branch directly to the exceptional edge on failure. An offset can
+    // occur inside a larger expression with live operands on the stack.
+    rejectIf(message: string) {
+        const ok = emit("unless")
+        emit("raise " + message)
+        patch(ok)
+    }
+
+    loanCheck(parts: i32[]) {
+        const range = parts.length == 3
+        const message = range ? "borrow range out of bounds: expected 0 <= start <= end <= length" : "index out of bounds"
+        expression(parts[1])
+        emit("guard #loanIndex")
+        emit("number 0")
+        emit("bin <")
+        rejectIf(message)
+        if range {
+            expression(parts[2])
+            emit("guard #loanIndex")
+            expression(parts[1])
+            emit("bin <")
+            rejectIf(message)
+        }
+        expression(parts[parts.length - 1])
+        expression(parts[0])
+        emit("get length")
+        emit(range ? "bin >" : "bin >=")
+        rejectIf(message)
+    }
+
+    // Admission has already checked both intervals. A valid element's
+    // exclusive upper bound fits i32 because it is at most array.length.
+    loanEnd(span: i32[]) {
+        expression(span[span.length - 1])
+        if span.length == 2 { emit("number 1"); emit("bin +") }
+    }
+
+    loanOverlap(id: i32) {
+        const a = u.kids(u.kids(id)[0])
+        const b = u.kids(u.kids(id)[1])
+        const done: i32[] = []
+        expression(a[0])
+        expression(b[0])
+        emit("bin ==")
+        done.push(emit("unless"))
+        for span in [a, b] {
+            if span.length != 3 { continue }
+            expression(span[1])
+            expression(span[2])
+            emit("bin <")
+            done.push(emit("unless"))
+        }
+        expression(a[1])
+        loanEnd(b)
+        emit("bin <")
+        done.push(emit("unless"))
+        expression(b[1])
+        loanEnd(a)
+        emit("bin <")
+        rejectIf(u.word(id))
+        fix(done, 0)
+    }
+
     expression(id: i32, expected: string = "") {
         if u.error != "" { return }
         const k = u.kind(id)
         const parts = u.kids(id)
         const op = u.word(id)
+        if nullable {
+            if expected != "" ? expected.indexOf("?") != 0 : false { requirePresent(id) }
+            if k == "Binary" ? !inSet(op, " == != ") : k == "Index" {
+                requirePresent(parts[0])
+            } else if inSet(k, " Unary MethodCall Property Choose ") { requirePresent(parts[0]) }
+        }
+        if u.handles {
+            if k == "Binary" ? inSet(op, " == != ") : false {
+                if consume(parts, "bin " + op) { return }
+            } else if k == "Property" ? op == "length" : false {
+                if consume(parts, "get length") { return }
+            } else if k == "Call" ? op == "String" ? parts.length == 1 : false : false {
+                if resolve(id).target == "@String" ? consume(parts, "call @String 1") : false { return }
+            }
+        }
         if k == "Name" { read(id, resolve(id)) }
+        else if k == "LoanScalar" {
+            expression(parts[0])
+            emit("guard #loanScalar")
+        }
+        else if k == "LoanIdentity" {
+            expression(parts[0])
+            emit("dup")
+            expression(parts[1])
+            emit("bin ==")
+            rejectIf(op)
+        }
+        else if k == "LoanPoint" {
+            const span = u.kids(parts[2])
+            expression(parts[0])
+            emit("guard #loanIndex")
+            expression(parts[1])
+            expression(span[0])
+            emit("bin ==")
+            const distinct = emit("unless")
+            emit("dup")
+            expression(span[1])
+            emit("bin >=")
+            const before = emit("unless")
+            emit("dup")
+            loanEnd(span)
+            emit("bin <")
+            rejectIf(op)
+            patch(before)
+            patch(distinct)
+        }
+        else if k == "LoanOffset" {
+            // Evaluate the relative index once and check before adding the
+            // base. An overflow must not mask a borrow-range error.
+            const message = "borrow range index out of bounds"
+            expression(parts[2])
+            emit("guard #loanIndex")
+            emit("dup")
+            emit("number 0")
+            emit("bin <")
+            rejectIf(message)
+            emit("dup")
+            expression(parts[1])
+            expression(parts[0])
+            emit("bin -")
+            emit("bin >=")
+            rejectIf(message)
+            expression(parts[0])
+            emit("bin +")
+        }
         else if k == "Text" { emit("text " + escape(op)) }
         else if k == "Number" {
             const at = u.tree.nodes[id].at
@@ -375,13 +1352,31 @@ class Code(u: Unit, out: string[], locals: Symbol[], members: Symbol[],
         else if k == "Call" { invoke(id) }
         else if k == "Closure" { closure(id) }
         else if k == "Record" { record(id) }
+        else if inSet(k, " SpreadObject SpreadArray ") {
+            const array = k == "SpreadArray"
+            emit(array ? "array 0" : "object 0")
+            for part in parts {
+                if u.kind(part) == "Spread" {
+                    expression(u.kids(part)[0])
+                    emit(array ? "call @spreadArray 2" : "call @spreadObject 2")
+                } else if array {
+                    expression(part)
+                    emit("call @appendItem 2")
+                } else {
+                    emit("dup")
+                    expression(u.kids(part)[0])
+                    emit("put " + u.word(part))
+                }
+            }
+        }
         else if k == "Object" {
             for field in parts {
                 emit("text " + escape(u.word(field)))
                 expression(u.kids(field)[0])
             }
             emit("object " + String(parts.length))
-        } else if k == "MethodCall" ? parentCall(id) : false { return }
+        } else if k == "Invoke" { method("call", parts) }
+        else if k == "MethodCall" ? parentCall(id) : false { return }
         else if k == "MethodCall" ? jsonBuiltin(parts[0]) : false {
             const count = jsonArity(op)
             if count < 0 { u.fail(id, "unsupported JSON method " + op); return }
@@ -389,22 +1384,67 @@ class Code(u: Unit, out: string[], locals: Symbol[], members: Symbol[],
             for i in 1..parts.length { expression(parts[i]) }
             emit("call @" + op + " " + String(count))
             if op == "parse" { decode(expected) }
-        } else if k == "MethodCall" { method(op, parts) }
+        } else if k == "MethodCall" {
+            if nullable ? op == "push" ? parts.length == 2 : false : false { writeItem(parts[0], parts[1]) }
+            method(op, parts)
+        }
+        else if k == "Binary" ? inSet(op, " && || ") : false {
+            // Keep the left operand on the skipped path. Validate the
+            // right operand only when it becomes the result.
+            expression(parts[0])
+            emit("dup")
+            if op == "||" { emit("un !") }
+            const done = emit("unless")
+            emit("drop")
+            const before = nullable ? facts() : known
+            assume(parts[0], op == "&&")
+            requirePresent(parts[1])
+            expression(parts[1])
+            if nullable { intersect(before) }
+            emit("guard bool")
+            patch(done)
+        }
+        else if k == "Receiver" { return } // Already on the stack from Optional.
+        else if k == "Optional" ? true : k == "Coalesce" {
+            expression(parts[0])
+            emit("dup")
+            emit("null")
+            emit(k == "Optional" ? "bin !=" : "bin ==")
+            const done = emit("unless")
+            if k == "Coalesce" { emit("drop") }
+            expression(parts[1], expected)
+            patch(done)
+        }
         else if k == "Choose" {
             expression(parts[0])
             const no = emit("unless")
             const guard = proof(parts[0])
             if guard > 0 { proven.push(guard) }
+            const before = nullable ? facts() : known
+            assume(parts[0], true)
             expression(parts[1])
+            const yes = known
+            known = before
             if guard > 0 { proven.pop() }
             const end = emit("jump")
             patch(no)
             if guard < 0 { proven.push(-guard) }
+            assume(parts[0], false)
             expression(parts[2])
+            if nullable { intersect(yes) }
             if guard < 0 { proven.pop() }
             patch(end)
         } else {
-            for item in parts { expression(item) }
+            // Check the right operand only after any call on the left
+            // has invalidated facts about live imports.
+            for item, i in parts {
+                if nullable ? i == 1 : false {
+                    if k == "Binary" ? !inSet(op, " == != ") : k == "Index" { requirePresent(item) }
+                }
+                if u.handles ? k == "Template" ? fresh(item) : false : false {
+                    consume([item], "call @String 1")
+                } else { expression(item) }
+            }
             if k == "Array" { emit("array " + String(parts.length)) }
             else if k == "Template" { emit("join " + String(parts.length)) }
             else if k == "Binary" { emit("bin " + op) }
@@ -418,6 +1458,7 @@ class Code(u: Unit, out: string[], locals: Symbol[], members: Symbol[],
             else if k == "Index" { emit("at") }
             else { u.fail(id, "unsupported expression " + k) }
         }
+        if nullable ? inSet(k, " Call MethodCall Invoke ") : false { forgetGlobals() }
     }
 
     // Only literal this.alias may name a private slot through a receiver.
@@ -430,8 +1471,11 @@ class Code(u: Unit, out: string[], locals: Symbol[], members: Symbol[],
         return members[index].target
     }
 
-    writable(id: i32): Symbol {
+    writable(id: i32, rhs: i32 = -1): Symbol {
         const s = resolve(id)
+        if discovering ? s.node >= 0 ? inSet(s.kind, " Mutable CapturedCell let ") : false : false {
+            observeWrite(s, rhs)
+        }
         if s.kind == "Component" { u.fail(id, "cannot assign to component '" + s.name + "'") }
         if s.kind == "Self" { u.fail(id, "cannot rebind 'this'") }
         if s.kind == "Method" { u.fail(id, "cannot assign to method '" + s.name + "'") }
@@ -458,12 +1502,15 @@ class Code(u: Unit, out: string[], locals: Symbol[], members: Symbol[],
         const target = u.kids(left)
         let store = ""
         let annotation = ""
+        let replace = ""
         if u.kind(left) == "Name" {
-            const s = writable(left)
+            const s = writable(left, changed ? -1 : parts[1])
             annotation = s.annotation
+            if nullable ? changed ? op != "??=" : false : false { requirePresent(left) }
             if s.kind == "Field" { emit("self") }
-            if inSet(s.kind, " Cell CapturedCell ") { cell(s) }
             store = destination(s)
+            if u.handles { replace = cellPrefix(s) }
+            if replace == "" ? inSet(s.kind, " Cell CapturedCell ") : false { cell(s) }
             if changed { read(left, s) }
         } else if u.kind(left) == "Property" {
             if component(left) != "" { u.fail(left, "cannot assign to component '" + u.word(left) + "'"); return }
@@ -471,24 +1518,73 @@ class Code(u: Unit, out: string[], locals: Symbol[], members: Symbol[],
             if changed { emit("dup"); emit("get " + u.word(left)) }
             store = "put " + u.word(left)
         } else {
+            if nullable {
+                requirePresent(target[0])
+                requirePresent(target[1])
+                if changed ? op != "??=" : false { requirePresent(left) }
+            }
             expression(target[0])
             expression(target[1])
             if changed { emit("dup2"); emit("at") }
             store = "set"
         }
+        let skip = -1
+        const logical = inSet(op, " &&= ||= ")
+        if logical {
+            if op == "||=" { emit("un !") }
+            skip = emit("unless")
+        } else if op == "??=" {
+            emit("null")
+            emit("bin ==")
+            skip = emit("unless")
+        }
         if parts.length == 1 { emit("number 1") }
         else { expression(parts[1]) }
-        if changed { emit("bin " + op.slice(0, op.length - 1)) }
-        if annotation != "" { emit("guard " + annotation) }
-        emit(store)
+        if nullable ? u.kind(left) == "Index" ? parts.length == 2 : false : false {
+            writeItem(target[0], parts[1], op == "=" ? target[1] : -1)
+        }
+        if nullable ? u.kind(left) == "Name" : false {
+            const s = resolve(left)
+            const value = parts.length == 1 ? 1 : state(parts[1])
+            if annotation == "" ? value == 0 : false { s.maybeNull = true }
+            if op == "=" {
+                bindArray(s, parts[1], value)
+            }
+            if parts.length > 1 ? annotation != "" ? !tracked(s) : false : false { requirePresent(parts[1]) }
+            remember(s, inSet(op, " = ??= ") ? value == 1 : true)
+        }
+        if logical { requirePresent(parts[1]); emit("guard bool") }
+        if changed ? skip < 0 : false { emit("bin " + op.slice(0, op.length - 1)) }
+        if u.kind(id) == "LoanStore" { emit("guard #loanScalar") }
+        if annotation != "" { guardType(annotation) }
+        if replace == "" { emit(store) }
+        else {
+            // The RHS can throw or update this very binding. Fetch its
+            // current cell only after the replacement is ready.
+            const s = resolve(left)
+            if inSet(s.kind, " Cell CapturedCell ") { cell(s); emit("get #value") }
+            else { emit((s.kind == "let" ? "global " : "local ") + s.target) }
+            emit("call " + replace + "replaceRef 2")
+            emit("drop")
+        }
+        if skip >= 0 {
+            // Both paths must consume the saved address, including cells.
+            const saved = store == "set" ? 2 : store.indexOf("put ") == 0 ? 1 : 0
+            const done = saved > 0 ? emit("jump") : -1
+            patch(skip)
+            for i in 0..saved { emit("drop") }
+            if done >= 0 { patch(done) }
+        }
     }
 
     // Reserve lexical bindings before lowering expressions. Defaults
     // see parameters, but not names from the method body.
     reserve(id: i32) {
         if u.kind(id) == "Pattern" {
-            for part in u.kids(id) {
-                reserve(u.bindingName(part))
+            const leaves:i32[] = []
+            u.patternNames(id, leaves)
+            for part in leaves {
+                reserve(part)
                 locals[locals.length - 1].node = id
             }
             return
@@ -525,46 +1621,89 @@ class Code(u: Unit, out: string[], locals: Symbol[], members: Symbol[],
         else { emit("store " + String(slot)) }
     }
 
-    // Consume one source value. Assignment must finish every read before
-    // the first write, including aliased targets and repeated names.
-    unpack(pattern: i32, mode: string, top: bool = false, source: i32 = -1) {
+    // Every descent consumes just its child. The parent stays on the
+    // operand stack for subsequent siblings, including after empty patterns.
+    readPattern(pattern:i32, assigning:bool) {
+        const array = u.word(pattern) == "["
+        emit(array ? "guard arrayPattern" : "guard objectPattern")
         const fields = u.kids(pattern)
+        for field, i in fields {
+            emit("dup")
+            const child = u.bindingName(field)
+            if u.kind(field) == "Rest" {
+                if array {
+                    emit("number " + String(i))
+                    emit("call @arrayRest 2")
+                } else {
+                    for j in 0..i {
+                        emit("text " + escape(u.word(fields[j])))
+                        emit("null")
+                    }
+                    emit("object " + String(i))
+                    emit("call @objectRest 2")
+                }
+            } else {
+                let missing = -1
+                if u.kind(field) == "Alias" ? u.kids(field).length == 2 : false {
+                    if array { emit("get length"); emit("number " + String(i)); emit("bin >") }
+                    else { emit("text " + escape(u.word(field))); emit("call @has 2") }
+                    missing = emit("unless")
+                    emit("dup")
+                }
+                if array { emit("number " + String(i)); emit("at") }
+                else { emit("get " + u.word(field)) }
+                if missing >= 0 {
+                    const end = emit("jump")
+                    patch(missing)
+                    expression(u.kids(field)[1])
+                    patch(end)
+                }
+            }
+            if u.kind(child) == "Pattern" { readPattern(child, assigning) }
+            else { emit("store " + bind(assigning ? "" : u.word(child), "Local")) }
+        }
+        emit("drop")
+    }
+
+    unpack(pattern: i32, mode: string, top: bool = false, source: i32 = -1) {
+        const leaves:i32[] = []
+        u.patternNames(pattern, leaves)
         const targets: Symbol[] = []
         if mode == "Assign" {
-            for field in fields {
-                const target = writable(u.bindingName(field))
+            for leaf in leaves {
+                const target = writable(leaf)
                 if inSet(target.kind, " Cell CapturedCell ") {
-                    u.fail(field, "destructuring assignment to a captured variable is not supported")
+                    u.fail(leaf, "destructuring assignment to a captured variable is not supported")
                     return
                 }
                 targets.push(target)
             }
             expression(source)
         }
-        const array = u.word(pattern) == "["
         const mark = locals.length
-        emit(array ? "guard arrayPattern" : "guard objectPattern")
-        for field, i in fields {
-            emit("dup")
-            if array { emit("number " + String(i)); emit("at") }
-            else { emit("get " + u.word(field)) }
-            if mode == "Assign" { emit("store " + bind("", "Local")); continue }
-            const name = u.word(u.bindingName(field))
-            if top { emit("publish " + u.tag + "." + name) }
-            else { initialize(name, mode) }
-        }
-        emit("drop")
-        if mode != "Assign" { return }
-        for s, i in targets {
-            if s.kind == "Field" { emit("self") }
-            emit("local " + String(mark + i))
-            if s.annotation != "" { emit("guard " + s.annotation) }
-            emit(destination(s))
+        readPattern(pattern, mode == "Assign")
+        // Defaults can see preceding leaves. Hide these temporary names
+        // before resolving the actual declaration slots.
+        for i in mark..locals.length { locals[i].name = "" }
+        for leaf, i in leaves {
+            const saved = "local " + String(mark + i)
+            if mode == "Assign" {
+                const s = targets[i]
+                if s.kind == "Field" { emit("self") }
+                emit(saved)
+                if s.annotation != "" { guardType(s.annotation) }
+                emit(destination(s))
+            } else {
+                emit(saved)
+                const name = u.word(leaf)
+                if top { emit("publish " + u.tag + "." + name) }
+                else { initialize(name, mode) }
+            }
         }
         unwind(mark)
     }
 
-    define(id: i32, top: bool) {
+    define(id: i32, top: bool, owned: bool = false) {
         const parts = u.kids(id)
         if u.kind(parts[0]) == "Pattern" {
             expression(parts[1])
@@ -574,33 +1713,360 @@ class Code(u: Unit, out: string[], locals: Symbol[], members: Symbol[],
         const pair = parts.length == 3 ? u.kind(parts[1]) == "Name" : false
         const annotation = u.annotation(parts)
         const value = parts[parts.length - 1]
+        let prefix = ""
+        if u.handles ? u.word(id) == "let" ? !pair : false : false {
+            if !top { enableCell(id) }
+            prefix = replacementFor(parts[0])
+        }
         if pair {
             if u.kind(value) != "Call" {
                 u.fail(value, "a fallible binding requires a call to std.fs.readText or another paired standard function")
                 return
             }
             invoke(value, true)
+        } else if prefix != "" {
+            expression(value)
+            emit("array 1")
+            // A returned callback can still observe the final value after
+            // the factory frame is gone. Replacements still retire old values.
+            if !top ? !escapes(parts[0]) : false { registerDrop(prefix + "dropCell"); automatic++ }
+        } else if owned {
+            const saved = pending
+            hold(value)
+            automatic += pending - saved
         } else { expression(value, annotation) }
-        if annotation != "" { emit("guard " + annotation) }
+        if annotation != "" { guardType(annotation) }
         if pair { emit("unpack") }
         for j in 0..(pair ? 2 : 1) {
             const name = u.word(parts[j])
             if u.kind(parts[j]) != "Name" { u.fail(id, "unsupported binding pattern"); return }
             if pair ? name == "_" : false { emit("drop"); continue }
-            if top { emit("publish " + u.tag + "." + name) }
+            if top {
+                emit("publish " + u.tag + "." + name)
+                if nullable ? !pair : false {
+                    const binding = u.names[find(u.names, name)]
+                    const status = state(value)
+                    bindArray(binding, value, status)
+                    if status > 1 { binding.inferred = status }
+                    // A top-level literal null is a dynamic placeholder.
+                    // Do not persist the probe's temporary state on the symbol.
+                    if annotation == "" ? status == 0 ? u.kind(value) != "Literal" : false : false {
+                        binding.maybeNull = true
+                    }
+                    remember(binding, status == 1)
+                }
+            }
             else {
+                const status = nullable ? !pair ? state(value) : -1 : -1
                 initialize(name, u.word(id) == "let" ? "Mutable" : "Local", annotation)
+                if nullable ? !pair : false {
+                    const local = locals[find(locals, name)]
+                    bindArray(local, value, status)
+                    local.maybeNull = annotation == "" ? status == 0 : false
+                    if status > 1 { local.inferred = status }
+                    remember(local, status == 1)
+                }
                 if !pair ? annotation == "" : false {
                     const local = locals[find(locals, name)]
                     if u.kind(value) == "Closure" { local.callback = true }
                     if u.kind(value) == "Name" { local.callback = resolve(value).callback }
                     if u.kind(value) == "Call" {
                         const callee = resolve(value)
-                        if callee.kind == "Function" { local.callback = u.callbackType(callee.annotation) }
+                        if callee.kind == "Function" { local.callback = callee.returnsLambda ? true : u.callbackType(callee.annotation) }
                     }
                 }
             }
         }
+    }
+
+    // Discover assignments in the same lexical scopes as the actual
+    // emission. Unknown writes or destructuring disqualify a binding.
+    observeWrite(s: Symbol, rhs: i32) {
+        // Self-assignment keeps the same handle but still needs a tracked
+        // binding so the final local value is retired on scope exit.
+        let cleanup = ""
+        if rhs >= 0 {
+            if u.kind(rhs) == "Call" { cleanup = destructor(rhs) }
+            if u.kind(rhs) == "Name" ? resolve(rhs) == s : false { cleanup = "self" }
+        }
+        for entry in rebindings {
+            if entry.node != s.node { continue }
+            if entry.cleanup == "self" { entry.cleanup = cleanup }
+            else if cleanup != "self" ? entry.cleanup != cleanup : false { entry.cleanup = "" }
+            return
+        }
+        rebindings.push(Rebinding(s.node, cleanup))
+    }
+
+    escapes(node: i32): bool {
+        for other in escaping { if other == node { return true } }
+        return false
+    }
+
+    enableCell(id: i32) {
+        const parts = u.kids(id)
+        if discovering ? true : parts.length != 2 ? true : u.kind(parts[1]) != "Call" { return }
+        for entry in rebindings {
+            if entry.node != parts[0] ? true : entry.cleanup == "" { continue }
+            const cleanup = destructor(parts[1])
+            if cleanup == "" { return }
+            if entry.cleanup != "self" ? cleanup != entry.cleanup : false { return }
+            entry.prefix = cleanup.slice(0, cleanup.indexOf(".") + 1)
+        }
+    }
+
+    replacementFor(node: i32): string {
+        for entry in rebindings { if entry.node == node { return entry.prefix } }
+        return ""
+    }
+
+    cellPrefix(s: Symbol): string {
+        if s.live { return s.handlePrefix }
+        if !inSet(s.kind, " Mutable Cell CapturedCell let ") { return "" }
+        return replacementFor(s.node)
+    }
+
+    // Look ahead without resolving a nested identifier in the wrong
+    // lexical scope. A shadowing declaration makes the proof fail closed.
+    handleOp(name: string): string {
+        const i = find(u.names, name)
+        if i < 0 { return name == "String" ? name : "" }
+        const target = u.names[i].target
+        if target.indexOf("s") != 0 { return "" }
+        for unit in units {
+            if unit.tag[0] != "s" { continue }
+            const prefix = unit.tag + "."
+            if target.indexOf(prefix) != 0 { continue }
+            const op = target.slice(prefix.length, target.length)
+            if unit.path == "std.resource" ? inSet(op, " borrowRead borrowWrite read write release ") : false { return op }
+            if unit.path == "std.task" ? inSet(op, " slot submit pending receive shutdown startScan startMap planScan planMap ") : false { return op }
+        }
+        return ""
+    }
+
+    localHandle(name: string): bool {
+        if find(locals, name) >= 0 ? true : find(members, name) >= 0 { return false }
+        return !callbackBody ? true : find(outer, name) < 0
+    }
+
+    consumable(id: i32): bool {
+        const name = u.word(id)
+        const op = handleOp(name)
+        if op == "" ? true : inSet(op, " borrowRead borrowWrite slot ") { return false }
+        return localHandle(name)
+    }
+
+    holdArgument(id: i32, arg: i32): bool {
+        if !inSet(u.kind(arg), " Call Name ") { return false }
+        return consumable(id) ? ownedCleanup(arg) != "" : false
+    }
+
+    destructor(id: i32): string {
+        if u.kind(id) == "Name" ? u.handles : false {
+            const prefix = cellPrefix(resolve(id))
+            return prefix == "" ? "" : prefix + "dropRef"
+        }
+        if u.kind(id) != "Call" { return "" }
+        const name = u.word(id)
+        const op = handleOp(name)
+        if !inSet(op, " slot borrowRead borrowWrite ") ? true : !localHandle(name) { return "" }
+        const target = u.names[find(u.names, name)].target
+        return target.slice(0, target.length - op.length) + (op == "slot" ? "shutdown" : "release")
+    }
+
+    // A named argument's position in the source need not be its parameter slot.
+    guardArgument(id: i32, s: Symbol, slot: i32): i32 {
+        const args = u.kids(id)
+        if args.length != s.total ? true : slot >= s.labels.length { return -1 }
+        let selected = -1
+        for arg, i in args {
+            if u.kind(arg) == "Spread" { return -1 }
+            if u.kind(arg) == "Named" {
+                if u.word(arg) == s.labels[slot] { selected = u.kids(arg)[0] }
+            } else if i == slot { selected = arg }
+        }
+        return selected
+    }
+
+    // Resolve return ownership by the actual function, never just its
+    // source spelling. A factory is not itself a replaceable cell.
+    productIndex(id: i32): i32 {
+        if products.length > 0 ? u.kind(id) == "Call" : false {
+            const name = u.word(id)
+            const i = find(u.names, name)
+            if i >= 0 ? localHandle(name) : false {
+                for p, j in products {
+                    if p.target != u.names[i].target { continue }
+                    if p.guard < 0 ? true : guardArgument(id, u.names[i], p.guard) >= 0 { return j }
+                }
+            }
+        }
+        return -1
+    }
+
+    ownedCleanup(id: i32): string {
+        const index = productIndex(id)
+        return index < 0 ? destructor(id) : products[index].routine
+    }
+
+    fresh(id: i32): bool {
+        if u.kind(id) != "Array" { return ownedCleanup(id) != "" }
+        for part in u.kids(id) { if fresh(part) { return true } }
+        return false
+    }
+
+    aliasPath(id: i32, names: string[]): bool {
+        const k = u.kind(id)
+        if k == "Name" {
+            for name in names { if u.word(id) == name { return true } }
+        } else if k == "Index" {
+            return u.kind(u.kids(id)[1]) == "Number" ? aliasPath(u.kids(id)[0], names) : false
+        } else if k == "Array" {
+            for child in u.kids(id) { if !aliasPath(child, names) { return false } }
+            return u.kids(id).length > 0
+        }
+        return false
+    }
+
+    // Track only local aliases. Mutation, forwarding to arbitrary calls,
+    // returning the handle or capturing it invalidates the whole proof.
+    localUse(id: i32, names: string[], consumed: bool = false, capture: bool = false): bool {
+        const k = u.kind(id)
+        const parts = u.kids(id)
+        if k == "Name" { return aliasPath(id, names) ? !capture ? consumed : false : true }
+        if capture ? k == "Call" : false {
+            for name in names { if u.word(id) == name { return false } }
+        }
+        if k == "Define" ? !capture : false {
+            if u.kind(parts[0]) == "Name" ? parts.length == 2 : false {
+                const label = u.word(parts[0])
+                if handleOp(label) != "" ? true : aliasPath(parts[0], names) { return false }
+                if aliasPath(parts[1], names) { names.push(label); return true }
+            }
+        }
+        const inner = capture ? true : k == "Closure"
+        const mark = names.length
+        for child, i in parts {
+            let safe = inSet(k, " Print Template ")
+            if k == "Binary" { safe = inSet(u.word(id), " == != ") }
+            if k == "Index" { safe = i == 0 ? consumed : false }
+            if k == "Property" { safe = u.word(id) == "length" }
+            if k == "MethodCall" ? u.word(id) == "call" : false { safe = i == 0 }
+            if k == "Call" ? i == 0 : false {
+                safe = consumable(id)
+            }
+            if u.kind(child) == "Name" ? handleOp(u.word(child)) != "" : false { return false }
+            if !localUse(child, names, safe, inner) { return false }
+        }
+        if k == "Block" {
+            while names.length > mark { names.pop() }
+        }
+        return true
+    }
+
+    localOwner(body: i32[], at: i32): bool {
+        const parts = u.kids(body[at])
+        if u.kind(parts[0]) != "Name" ? true : parts.length != 2 { return false }
+        if !fresh(parts[1]) { return false }
+        const names = [u.word(parts[0])]
+        for i in (at + 1)..body.length {
+            if !localUse(body[i], names) { return false }
+        }
+        return true
+    }
+
+    ownsItems(source: i32, item: i32, body: i32): bool {
+        if u.kind(source) != "Array" ? true : u.kind(item) != "Name" { return false }
+        return fresh(source) ? localUse(body, [u.word(item)]) : false
+    }
+
+    // Native cleanup records share the operand stack. Park operands in
+    // locals while installing records so later arguments can fail safely.
+    holdParts(parts: i32[]) {
+        const mark = locals.length
+        for child in parts {
+            hold(child)
+            emit("store " + bind("", "Local"))
+        }
+        for i in mark..locals.length { emit("local " + String(i)) }
+        unwind(mark)
+    }
+
+    hold(id: i32) {
+        if u.kind(id) == "Array" {
+            holdParts(u.kids(id))
+            emit("array " + String(u.kids(id).length))
+            return
+        }
+        const index = productIndex(id)
+        if index >= 0 ? products[index].guard >= 0 : false {
+            const product = products[index]
+            const savedNode = guardNode
+            const savedSlot = guardSlot
+            guardNode = guardArgument(id, u.names[find(u.names, u.word(id))], product.guard)
+            guardSlot = bind("", "Local")
+            expression(id)
+            registerDrop(product.routine, guardSlot)
+            locals.pop()
+            guardSlot = savedSlot
+            guardNode = savedNode
+            return
+        }
+        const cleanup = index < 0 ? destructor(id) : products[index].routine
+        expression(id)
+        if cleanup != "" { registerDrop(cleanup) }
+    }
+
+    registerDrop(cleanup: string, guard: string = "") {
+        const slot = bind("", "Local")
+        emit("dup")
+        emit("store " + slot)
+        const label = "#drop" + u.tag + "_" + String(actions.length)
+        const count = guard == "" ? 1 : 2
+        if guard != "" { emit("local " + guard) }
+        actions.push(Cleanup(label, "call " + cleanup + " " + String(count), count, []))
+        emit("defer " + label + " " + String(count))
+        pending++
+        emit("local " + slot)
+        locals.pop()
+    }
+
+    finishConsumption(saved: i32, printing: bool) {
+        if !printing { emit("store " + bind("", "Local")) }
+        leave(saved)
+        pending = saved
+        if !printing { emit("local " + locals.pop().target) }
+    }
+
+    consume(parts: i32[], instruction: string): bool {
+        for part in parts {
+            if !fresh(part) { continue }
+            const saved = pending
+            holdParts(parts)
+            emit(instruction)
+            finishConsumption(saved, instruction.indexOf("print ") == 0)
+            return true
+        }
+        return false
+    }
+
+    // User calls cannot receive an owned handle (localUse would reject
+    // that escape). Evaluate every argument first, then retire the frame.
+    tailDrop(id: i32): bool {
+        if pending == 0 ? true : pending != automatic { return false }
+        if u.kind(id) != "Call" ? true : u.error != "" { return false }
+        const s = resolve(id)
+        if s.kind != "Function" ? true : s.target.indexOf("m") != 0 { return false }
+        const count = u.kids(id).length
+        if out[out.length - 1] != "call " + s.target + " " + String(count) { return false }
+        const call = out.pop()
+        for i in 0..count { emit("store " + bind("", "Local")) }
+        leave(0)
+        for i in 0..count { emit("local " + locals.pop().target) }
+        emit(call)
+        if resultType.indexOf("?") == 0 { guardType(resultType) }
+        emit("ret")
+        return true
     }
 
     // Capture explicit arguments in order. Only the terminal call runs
@@ -609,21 +2075,25 @@ class Code(u: Unit, out: string[], locals: Symbol[], members: Symbol[],
         const stmt = u.kids(id)[0]
         const printing = u.kind(stmt) == "Print"
         const call = printing ? stmt : u.kids(stmt)[0]
-        const count = u.kids(call).length
+        let count = u.kids(call).length
+        const packed: Symbol[] = []
         let instruction = "print " + String(count)
         if printing {
-            for arg in u.kids(call) { expression(arg) }
+            if u.handles { holdParts(u.kids(call)) }
+            else { for arg in u.kids(call) { expression(arg) } }
         } else {
-            invoke(call, false, true)
+            invoke(call, false, true, packed, true)
             if u.error != "" { return }
+            if packed.length > 0 { count = 1 }
             instruction = out.pop()
+            if inSet(taskCall(resolve(call).target), " after afterBoth afterEither ") { count++ }
             if instruction.indexOf("call ") != 0 {
                 u.fail(call, "defer requires a direct function call")
                 return
             }
         }
         const label = (printing ? "#print" : "#defer") + u.tag + "_" + String(actions.length)
-        actions.push(Cleanup(label, instruction, count))
+        actions.push(Cleanup(label, instruction, count, packed))
         emit(u.word(id) + " " + label + " " + String(count))
         pending++
     }
@@ -633,7 +2103,11 @@ class Code(u: Unit, out: string[], locals: Symbol[], members: Symbol[],
     cleanupBodies() {
         for action in actions {
             begin(action.name, action.count, action.count)
-            for i in 0..action.count { emit("arg " + String(i)) }
+            if action.packed.length > 0 {
+                unpackCall("arg 0", action.packed[0])
+            } else {
+                for i in 0..action.count { emit("arg " + String(i)) }
+            }
             emit(action.instruction)
             if action.instruction.indexOf("print ") == 0 { emit("null") }
             emit("ret")
@@ -645,9 +2119,10 @@ class Code(u: Unit, out: string[], locals: Symbol[], members: Symbol[],
     }
 
     finishReturn() {
+        if pending == 0 ? resultType.indexOf("?") == 0 : false { guardType(resultType) }
         if pending > 0 {
             // Cast first. A bad return must run the error-only actions too.
-            if resultType != "" { emit("guard " + resultType) }
+            if resultType != "" { guardType(resultType) }
             const slot = bind("", "Local")
             emit("store " + slot)
             leave(0)
@@ -663,9 +2138,13 @@ class Code(u: Unit, out: string[], locals: Symbol[], members: Symbol[],
         if guard > 0 { proven.push(guard) }
         const mark = locals.length
         const saved = pending
+        const owned = automatic
+        const writeMark = delayed.length
         statement(id, false)
         leave(saved)
+        finishWrites(writeMark)
         pending = saved
+        automatic = owned
         unwind(mark)
         restoreProofs(proofs)
     }
@@ -704,16 +2183,21 @@ class Code(u: Unit, out: string[], locals: Symbol[], members: Symbol[],
             patch(targets[j])
             const body = u.kids(parts[j])
             const first = j == fallback ? 0 : 1
+            const writeMark = delayed.length
             const proofs = proven.length
             for n in first..body.length { reserveDefinition(body[n]) }
-            for n in first..body.length { statement(body[n], false) }
+            const owned = automatic
+            for n in first..body.length { blockItem(body, n) }
             leave(breakBase)
+            automatic = owned
+            finishWrites(writeMark)
             pending = breakBase
             restoreProofs(proofs)
             unwind(mark + 1)
         }
         breakBase = outerBreak
         fix(exits, exitMark)
+        if nullable { known = []; forgetLengths() }
         unwind(mark)
     }
 
@@ -721,6 +2205,8 @@ class Code(u: Unit, out: string[], locals: Symbol[], members: Symbol[],
     // but observe replacements and stop early if the array shrinks.
     loopBody(id: i32) {
         const mark = locals.length
+        const saved = pending
+        const owned = automatic
         const exitMark = exits.length
         const stepMark = steps.length
         const parts = u.kids(id)
@@ -728,8 +2214,11 @@ class Code(u: Unit, out: string[], locals: Symbol[], members: Symbol[],
         let counter = ""
         const kind = u.kind(id)
         let guard = 0
+        if nullable { known = []; forgetLengths() }
         if kind == "While" {
+            requirePresent(parts[0])
             expression(parts[0])
+            assume(parts[0], true)
             guard = proof(parts[0])
             exits.push(emit("unless"))
         } else if kind == "For" {
@@ -737,7 +2226,9 @@ class Code(u: Unit, out: string[], locals: Symbol[], members: Symbol[],
             statement(parts[0], false)
             start = here()
             if u.kind(parts[1]) != "Empty" {
+                requirePresent(parts[1])
                 expression(parts[1])
+                assume(parts[1], true)
                 guard = proof(parts[1])
                 exits.push(emit("unless"))
             }
@@ -757,7 +2248,10 @@ class Code(u: Unit, out: string[], locals: Symbol[], members: Symbol[],
             } else {
                 emit("number 0")
                 emit("store " + counter)
-                expression(source)
+                if u.handles ? ownsItems(source, names[0], parts[parts.length - 1]) : false {
+                    hold(source)
+                    automatic += pending - saved
+                } else { expression(source) }
                 emit("items")
                 collection = bind("", "Local")
                 emit("dup")
@@ -804,6 +2298,7 @@ class Code(u: Unit, out: string[], locals: Symbol[], members: Symbol[],
         stepBase = outerStep
         fix(steps, stepMark)
         if kind == "DoWhile" {
+            requirePresent(parts[1])
             expression(parts[1])
             exits.push(emit("unless"))
         } else if kind == "For" { statement(parts[2], false) }
@@ -815,6 +2310,10 @@ class Code(u: Unit, out: string[], locals: Symbol[], members: Symbol[],
         }
         emit("jump " + String(start))
         fix(exits, exitMark)
+        leave(saved)
+        pending = saved
+        automatic = owned
+        if nullable { known = []; forgetLengths() }
         unwind(mark)
     }
 
@@ -822,17 +2321,61 @@ class Code(u: Unit, out: string[], locals: Symbol[], members: Symbol[],
     returned(id: i32) {
         if u.kind(id) == "Choose" {
             const parts = u.kids(id)
+            requirePresent(parts[0])
             expression(parts[0])
             const no = emit("unless")
             const guard = proof(parts[0])
             if guard > 0 { proven.push(guard) }
+            const before = nullable ? facts() : known
+            assume(parts[0], true)
             returned(parts[1])
+            known = before
             if guard > 0 { proven.pop() }
             patch(no)
             if guard < 0 { proven.push(-guard) }
+            const after = nullable ? facts() : known
+            assume(parts[0], false)
             returned(parts[2])
+            known = after
             if guard < 0 { proven.pop() }
-        } else { expression(id, resultType); finishReturn() }
+        } else {
+            if probing { recordResult(returnState(id)) }
+            expression(id, resultType)
+            if automatic > 0 ? tailDrop(id) : false { return }
+            finishReturn()
+        }
+    }
+
+    // Calling the callback in this frame does not extend its lifetime.
+    // Another closure can retain it even when its only use is a Call.
+    forwardsCallback(id: i32, name: string, nested: bool = false): bool {
+        const k = u.kind(id)
+        if k == "Name" ? true : nested ? k == "Call" : false {
+            if u.word(id) == name { return true }
+        }
+        const inner = nested ? true : k == "Closure"
+        for child in u.kids(id) { if forwardsCallback(child, name, inner) { return true } }
+        return false
+    }
+
+    confinedCallback(body: i32[], index: i32): i32 {
+        const parts = u.kids(body[index])
+        if u.word(body[index]) != "const" ? true : u.kind(parts[0]) != "Name" { return -1 }
+        const value = parts[parts.length - 1]
+        if u.kind(value) != "Closure" { return -1 }
+        for i in (index + 1)..body.length {
+            if forwardsCallback(body[i], u.word(parts[0])) { return -1 }
+        }
+        return value
+    }
+
+    blockItem(parts: i32[], index: i32) {
+        const child = parts[index]
+        if u.handles ? u.kind(child) == "Define" ? u.error == "" : false : false {
+            if discovering { localCallback = confinedCallback(parts, index) }
+            define(child, false, localOwner(parts, index))
+            localCallback = -1
+        } else { statement(child, false) }
     }
 
     statement(id: i32, top: bool) {
@@ -843,12 +2386,37 @@ class Code(u: Unit, out: string[], locals: Symbol[], members: Symbol[],
             const mark = locals.length
             const proofs = proven.length
             const saved = pending
+            const owned = automatic
+            const writeMark = delayed.length
             for child in parts { reserveDefinition(child) }
-            for child in parts { statement(child, false) }
+            for child, index in parts {
+                blockItem(parts, index)
+                if probing ? !fallsThrough(u.tree, child) : false { break }
+            }
             leave(saved)
+            automatic = owned
+            finishWrites(writeMark)
             pending = saved
             unwind(mark)
             restoreProofs(proofs)
+        } else if k == "ParallelAll" ? true : k == "Parallel" {
+            // Register before the body so its defers run first, including
+            // on return and loop edges. Cleanup routines take no captures.
+            for unit in units {
+                if unit.tag[0] != "s" ? true : unit.path != "std.task" { continue }
+                emit(k == "Parallel" ? "number 1" : "number 0")
+                emit("call " + unit.tag + ".enterGroup 1")
+                emit("drop")
+                const label = "#group" + u.tag + "_" + String(actions.length)
+                actions.push(Cleanup(label, "call " + unit.tag + ".leaveGroup 0", 0, []))
+                emit("defer " + label + " 0")
+                pending++
+                statement(parts[0], false)
+                pending--
+                emit("leave 1")
+                return
+            }
+            u.fail(id, "missing task group runtime")
         } else if k == "Try" {
             // A handler occupies one cleanup slot. Return, break and continue
             // retire it only after the protected block's actions succeed.
@@ -859,39 +2427,74 @@ class Code(u: Unit, out: string[], locals: Symbol[], members: Symbol[],
             emit("leave 1")
             const end = emit("jump")
             patch(handler)
+            if nullable { forgetLengths() }
             emit("store " + bind(u.word(parts[1]), "Local", "string"))
             scoped(parts[2])
             locals.pop()
             patch(end)
-        } else if k == "Throw" {
+            if nullable { forgetLengths() }
+        } else if k == "LoanCheck" { loanCheck(parts) }
+        else if k == "LoanOverlap" { loanOverlap(id) }
+        else if k == "Throw" {
             expression(parts[0])
             emit("throw")
         } else if k == "Defer" { registerCleanup(id) }
         else if k == "Define" { define(id, top) }
         else if k == "Destructure" { unpack(parts[0], "Assign", false, parts[1]) }
-        else if k == "Assign" { assign(id) }
+        else if k == "Assign" ? true : k == "LoanStore" { assign(id) }
         else if k == "Print" {
+            if u.handles ? consume(parts, "print " + String(parts.length)) : false { return }
             for child in parts { expression(child) }
             emit("print " + String(parts.length))
         } else if k == "Return" {
-            if parts.length == 0 { emit("null"); finishReturn() }
+            if parts.length == 0 {
+                if probing { recordResult(0) }
+                emit("null")
+                finishReturn()
+            }
             else { returned(parts[0]) }
         } else if k == "Evaluate" {
-            if u.kind(parts[0]) == "Call" { invoke(parts[0], false, true) }
+            if u.handles ? fresh(parts[0]) : false {
+                const saved = pending
+                hold(parts[0])
+                emit("drop")
+                leave(saved)
+                pending = saved
+                return
+            }
+            if u.kind(parts[0]) == "Call" { invoke(parts[0], false, true); forgetGlobals() }
             else { expression(parts[0]) }
             emit("drop")
         }
         else if k == "If" {
+            requirePresent(parts[0])
             expression(parts[0])
             const no = emit("unless")
             const guard = proof(parts[0])
+            const before = nullable ? facts() : known
+            const priorArrays = nullable ? arraySnapshot() : arrays
+            assume(parts[0], true)
             scoped(parts[1], guard)
+            const yes = known
+            const yesArrays = arrays
+            known = before
+            arrays = priorArrays
+            assume(parts[0], false)
             if parts.length == 2 { patch(no) }
             else {
                 const end = emit("jump")
                 patch(no)
                 scoped(parts[2], -guard)
                 patch(end)
+            }
+            if nullable ? fallsThrough(u.tree, parts[1]) : false {
+                if parts.length == 3 ? !fallsThrough(u.tree, parts[2]) : false {
+                    known = yes
+                    arrays = yesArrays
+                } else {
+                    intersect(yes)
+                    mergeArrays(yesArrays)
+                }
             }
             // A failed operation can no longer reach subsequent statements.
             if guard != 0 {
@@ -910,7 +2513,9 @@ class Code(u: Unit, out: string[], locals: Symbol[], members: Symbol[],
     begin(name: string, required: i32, total: i32, result: string = "") {
         unwind(0)
         pending = 0
+        automatic = 0
         restoreProofs(0)
+        if nullable { known = []; arrays = [] }
         emit("fn " + name + " " + String(required) + " " + String(total) + result)
         base = out.length
     }
@@ -939,7 +2544,7 @@ class Code(u: Unit, out: string[], locals: Symbol[], members: Symbol[],
             let skip = -1
             if u.optional(p) { emit("has " + String(i)); skip = emit("unless") }
             emit("arg " + String(i))
-            emit("guard " + t)
+            guardType(t)
             emit("store " + slot)
             if skip >= 0 { patch(skip) }
         }
@@ -948,7 +2553,7 @@ class Code(u: Unit, out: string[], locals: Symbol[], members: Symbol[],
 
     header(s: Symbol) {
         resultType = s.annotation
-        let suffix = resultType == "" ? "" : " " + resultType
+        let suffix = resultType == "" ? "" : resultType.indexOf("?") == 0 ? "" : " " + resultType
         if s.kind == "Method" {
             for label, i in s.labels {
                 suffix += (i == 0 ? " :" : ",") + (label == "" ? "-" : label)
@@ -972,7 +2577,7 @@ class Code(u: Unit, out: string[], locals: Symbol[], members: Symbol[],
             let missing = -1
             if i >= s.required { emit("has " + String(i)); missing = emit("unless") }
             emit("arg " + String(i))
-            if t != "" { emit("guard " + t) }
+            if t != "" { guardType(t) }
             if missing >= 0 {
                 const next = emit("jump")
                 patch(missing)
@@ -999,19 +2604,25 @@ class Code(u: Unit, out: string[], locals: Symbol[], members: Symbol[],
         if inDefault { u.fail(id, "closures are not supported in parameter defaults"); return }
         if callbackBody ? true : owner != "" { u.fail(id, "closures cannot be nested in closures or class bodies"); return }
         const parts = u.kids(id)
-        const label = u.word(parts[0])
-        const iface = u.names[find(u.names, label)]
-        const req = iface.classes[0].methods[0]
+        const lambda = u.kind(parts[0]) == "Lambda"
+        const label = lambda ? "lambda" : u.word(parts[0])
+        const iface = lambda ? "" : u.names[find(u.names, label)].target
+        const req = lambda ? u.signature(id, "", false) : u.names[find(u.names, label)].classes[0].methods[0]
         const name = "#fn" + u.tag + "_" + String(id) + "." + label
         const method = Symbol("call", name + ".call", "Method", false, req.total, req.total,
             req.annotation, req.labels, req.types)
         const captures: Symbol[] = []
         const body: string[] = []
         const child = Code(u, body, [], captures, [], [], records, needed, units)
+        child.rebindings = rebindings
+        child.discovering = discovering
+        child.products = products
         child.actions = actions
         child.outer = locals
         child.boxed = boxed
         child.callbackBody = true
+        child.nullable = nullable
+        child.probing = probing
         if parts.length == 2 {
             const target = u.word(parts[1])
             const index = find(u.names, target)
@@ -1022,7 +2633,7 @@ class Code(u: Unit, out: string[], locals: Symbol[], members: Symbol[],
             child.header(method)
             for t, i in req.types {
                 child.emit("arg " + String(i))
-                child.emit("guard " + t)
+                child.guardType(t)
             }
             child.emit("call " + u.names[index].target + " " + String(req.total))
             child.emit("ret")
@@ -1033,22 +2644,38 @@ class Code(u: Unit, out: string[], locals: Symbol[], members: Symbol[],
                     return
                 }
             }
-            const actual = u.signature(id, name, false)
-            if parts.length == 4 { actual.annotation = u.typeName(parts[2]) }
-            const suite = parts[parts.length - 1]
-            actual.literal = u.literalResult(suite, actual.annotation)
-            if !u.matchesContract(actual, req) ? true : (u.returnKinds(suite) & 1) != 0 ? true : !returnsValue(u.tree, suite) {
-                u.fail(id, "interface signature mismatch for method 'call'")
-                return
+            if !lambda {
+                const actual = u.signature(id, name, false)
+                if parts.length == 4 { actual.annotation = u.typeName(parts[2]) }
+                const suite = parts[parts.length - 1]
+                actual.literal = u.literalResult(suite, actual.annotation)
+                const optional = req.annotation.indexOf("?") == 0
+                if optional ? actual.literal == req.annotation.slice(1, req.annotation.length) : false { actual.literal = "" }
+                const empty = optional ? false : (u.returnKinds(suite) & 1) != 0
+                if !u.matchesContract(actual, req) ? true : empty ? true : !returnsValue(u.tree, suite) {
+                    u.fail(id, "interface signature mismatch for method 'call'")
+                    return
+                }
             }
             child.routine(id, method)
         }
         if u.error != "" { return }
         const count = String(captures.length)
         deferredCode.push("fn " + name + " " + count + " " + count)
-        deferredCode.push("new " + name + ":" + iface.target)
+        deferredCode.push("new " + name + (lambda ? "" : ":" + iface))
         for slot, i in captures {
             const source = locals[find(locals, slot.name)]
+            if discovering {
+                heldFields.push(HeldField(id, source.node, slot.target, slot.kind == "CapturedCell"))
+            }
+            if discovering ? slot.kind == "CapturedCell" : false {
+                // Record read-only captures too. A later unknown write
+                // disqualifies the cell just as it does for a plain local.
+                if localCallback != id { escaping.push(source.node) }
+                let seen = false
+                for entry in rebindings { if entry.node == source.node { seen = true; break } }
+                if !seen { rebindings.push(Rebinding(source.node, "self")) }
+            }
             emit("local " + source.target)
             deferredCode.push("self")
             deferredCode.push("arg " + String(i))
@@ -1058,6 +2685,30 @@ class Code(u: Unit, out: string[], locals: Symbol[], members: Symbol[],
         deferredCode.push("ret")
         for line in body { deferredCode.push(line) }
         emit("call " + name + " " + count)
+    }
+
+    parameterDefault(index: i32, value: i32) {
+        if !writing { expression(value); return }
+        // Only the omitted path evaluates this expression. Keep its
+        // writes out of the unconditional body and later default probes.
+        const saved = arraySnapshot()
+        const previous = depths
+        depths = []
+        for key in parameters { depths.push(0) }
+        expression(value)
+        const aliases: DefaultAlias[] = []
+        if nullableSource < 0 {
+            const paths: ArrayView[] = []
+            views(value, 0, paths)
+            for path in paths {
+                for key, i in parameters {
+                    if key == path.source { aliases.push(DefaultAlias(i, path.offset)) }
+                }
+            }
+        }
+        defaults.push(DefaultProbe(index, state(value) == 0, aliases, depths))
+        depths = previous
+        arrays = saved
     }
 
     routine(id: i32, s: Symbol) {
@@ -1084,15 +2735,31 @@ class Code(u: Unit, out: string[], locals: Symbol[], members: Symbol[],
                     const after = emit("jump")
                     patch(useDefault)
                     inDefault = true
-                    expression(param[param.length - 1])
+                    if u.kind(param[0]) == "RestParam" { expression(param[param.length - 1]) }
+                    else { parameterDefault(index, param[param.length - 1]) }
                     inDefault = false
-                    if !ctor ? saved != "" : false { emit("guard " + t) }
+                    if !ctor ? saved != "" : false { guardType(t) }
                     patch(after)
                 } else { emit(source) }
                 // Constructor guards also describe field types to both backends.
-                if t != "" ? (ctor ? true : saved == "") : false { emit("guard " + t) }
+                if t != "" ? (ctor ? true : saved == "") : false { guardType(t) }
                 if u.kind(param[0]) == "Pattern" { unpack(param[0], "Mutable") }
-                else { initialize(label, ctor ? "Field" : "Mutable", t) }
+                else {
+                    initialize(label, ctor ? "Field" : "Mutable", t)
+                    if !ctor ? t == "" : false { locals[find(locals, label)].callback = true }
+                }
+                if writing {
+                    const track = t == "" ? inSet(u.kind(param[0]), " Name RestParam ") : false
+                    if track ? index == nullableSource ? u.kind(param[0]) == "Name" : false : false {
+                        locals[find(locals, label)].maybeNull = true
+                    }
+                    parameters.push(track ? identity(locals[find(locals, label)]) : "")
+                    if track ? u.kind(param[0]) == "RestParam" : false {
+                        restKey = parameters[index]
+                        binding(restKey)
+                    }
+                    depths.push(0)
+                }
             }
         } else if !ctor { u.fail(id, "unsupported function signature"); return }
         if ctor { emit("self") }
@@ -1145,7 +2812,7 @@ class Code(u: Unit, out: string[], locals: Symbol[], members: Symbol[],
         for name, i in layout.labels {
             emit("self")
             emit("arg " + String(i))
-            if layout.types[i] != "" { emit("guard " + layout.types[i]) }
+            if layout.types[i] != "" { guardType(layout.types[i]) }
             emit("put " + name)
         }
         emit("self")
@@ -1157,7 +2824,7 @@ class Code(u: Unit, out: string[], locals: Symbol[], members: Symbol[],
             let skip = -1
             if i >= s.required { emit("has " + slot); skip = emit("unless") }
             emit("arg " + slot)
-            if s.types[i] != "" { emit("guard " + s.types[i]) }
+            if s.types[i] != "" { guardType(s.types[i]) }
             emit("store " + slot)
             if skip >= 0 { patch(skip) }
         }
@@ -1168,7 +2835,7 @@ class Code(u: Unit, out: string[], locals: Symbol[], members: Symbol[],
                 const next = emit("jump")
                 patch(missing)
                 defaultValue(ref)
-                if s.types[i] != "" { emit("guard " + s.types[i]) }
+                if s.types[i] != "" { guardType(s.types[i]) }
                 emit("store " + String(i))
                 patch(next)
             }
@@ -1232,6 +2899,591 @@ class Code(u: Unit, out: string[], locals: Symbol[], members: Symbol[],
         while members.length > 0 { members.pop() }
     }
 
+    // Discover nullability before publishing any code. The temporary Code
+    // uses the same lexical bindings, guards and joins as normal emission.
+    // Only its result and dependencies survive, never its instructions.
+    recordResult(value: i32) {
+        if inferred == -2 { inferred = value }
+        else { inferred = joinState(inferred, value) }
+    }
+
+    // Mirror the seed's work-list order. In recursive mixed results a
+    // nullable scalar outranks the container that produced it. A proven
+    // non-null fallback can still replace a provisional nullable result.
+    resultRank(value: i32): i32 {
+        if value < 0 { return 0 }
+        if value == 2 { return 1 }
+        if value >= 5 { return 2 }
+        if value == 0 { return 3 }
+        return value == 4 ? 4 : 5
+    }
+
+    // Only untyped parameters can acquire a new nullable array contract.
+    // A declared result type does not suppress parameter effects.
+    dynamicParams(s: Symbol): i32 {
+        let count = 0
+        for t, i in s.types {
+            if t != "" { continue }
+            // A single pack can supply both a source and a destination.
+            if s.labels[i] == "#rest" { return 2 }
+            if s.labels[i] != "" { count++ }
+        }
+        return count
+    }
+
+    mergeWrite(writes: ArrayWrite[], dst: i32, source: i32, depth: i32, item: i32 = -1, srcItem: i32 = -1): bool {
+        if depth == 0 { return false }
+        for write in writes {
+            if write.dst != dst ? true : write.item != item { continue }
+            if write.source == source ? write.sourceItem == srcItem : false {
+                if depth >= write.depth { return false }
+                write.depth = depth
+                return true
+            }
+            if write.source < 0 ? write.depth <= depth : false { return false }
+        }
+        writes.push(ArrayWrite(dst, source, depth, item, srcItem))
+        return true
+    }
+
+    mergeWrites(writes: ArrayWrite[], found: i32[], source: i32, srcItem: i32 = -1): bool {
+        let changed = false
+        for depth, i in found {
+            if i != source ? mergeWrite(writes, i, source, depth, -1, srcItem) : false { changed = true }
+        }
+        return changed
+    }
+
+    mergeEffects(s: Symbol, probe: Code): bool {
+        const source = probe.nullableSource
+        let changed = mergeWrites(s.writes, probe.depths, source, probe.sourceItem)
+        for w in probe.tailWrites {
+            if mergeWrite(s.writes, w.dst, source, w.depth, w.item, probe.sourceItem) { changed = true }
+        }
+        for d, i in probe.defaults {
+            if source >= d.index { continue }
+            if i == s.defaults.length {
+                s.defaults.push(DefaultEffect(d.index, d.aliases))
+                changed = true
+            }
+            const effect = s.defaults[i]
+            if d.nullable {
+                let seen = false
+                for src in effect.sources { if src == source ? true : src < 0 { seen = true; break } }
+                if !seen { effect.sources.push(source); changed = true }
+            }
+            if mergeWrites(effect.writes, d.depths, source) { changed = true }
+        }
+        return changed
+    }
+
+    inferResults(functionsOnly: bool = false, effects: bool = false): bool {
+        let changed = false
+        const queue: i32[] = []
+        const jobs: ResultJob[] = []
+        for symbol in u.names { jobs.push(ResultJob()) }
+        for wrapper in u.kids(u.tree.root) {
+            const id = u.plain(wrapper)
+            const k = u.kind(id)
+            if !inSet(k, " Function Define ") { continue }
+            if functionsOnly ? k == "Define" : false { continue }
+            const parts = u.kids(id)
+            if k == "Function" ? !effects ? parts.length != 3 : false : parts.length != 2 { continue }
+            if u.kind(parts[0]) != "Name" { continue }
+            if k == "Define" ? !inSet(u.kind(parts[1]), " Call MethodCall Name Closure Array SpreadArray Index ") : false { continue }
+            const slot = find(u.names, u.word(parts[0]))
+            if slot < 0 { continue }
+            if effects {
+                if dynamicParams(u.names[slot]) == 0 { continue }
+            } else {
+                u.names[slot].inferred = -1
+                if k == "Function" { u.names[slot].maybeNull = false }
+            }
+            jobs[slot].node = id
+            jobs[slot].queued = true
+            queue.push(slot)
+        }
+        let next = 0
+        while next < queue.length {
+            const slot = queue[next]
+            next++
+            const job = jobs[slot]
+            job.queued = false
+            const s = u.names[slot]
+            const parts = u.kids(job.node)
+            const probe = Code(u, [], [], [], [], [], records, [], units)
+            probe.nullable = true
+            probe.probing = true
+            probe.writing = effects
+            if s.kind == "Function" {
+                probe.routine(job.node, u.signature(job.node, u.tag, false))
+                if probe.inferred != -2 ? fallsThrough(u.tree, parts[parts.length - 1]) : false { probe.inferred = 0 }
+            } else {
+                probe.inferred = probe.state(parts[1])
+                if s.kind == "let" ? probe.inferred == 1 ? true : probe.inferred == 4 : false { probe.inferred = -1 }
+            }
+            if u.error != "" { return false }
+            if !job.scanned {
+                for dep in probe.reads { jobs[dep].users.push(slot) }
+                job.scanned = true
+            }
+            if effects {
+                let updated = mergeEffects(s, probe)
+                // Try one nullable scalar source at a time, retaining normal
+                // guard and rebinding rules without changing the signature.
+                if probe.mayWrite ? dynamicParams(s) > 1 : false {
+                    const count = probe.parameters.length
+                    for n in 0..(count + probe.restReads.length) {
+                        const i = n < count ? n : count - 1
+                        if n < count {
+                            const key = probe.parameters[i]
+                            if key == "" ? true : key == probe.restKey { continue }
+                        }
+                        const trial = Code(u, [], [], [], [], [], records, [], units)
+                        trial.nullable = true
+                        trial.probing = true
+                        trial.writing = true
+                        trial.nullableSource = i
+                        if n >= count { trial.sourceItem = probe.restReads[n - count] }
+                        trial.routine(job.node, u.signature(job.node, u.tag, false))
+                        if u.error != "" { return false }
+                        if mergeEffects(s, trial) { updated = true }
+                    }
+                }
+                if !updated { continue }
+                changed = true
+            } else {
+                const value = probe.inferred
+                const closer = risky(value) ? s.inferred >= 5 ? !risky(s.inferred) ? true : value < s.inferred : false : false
+                if !closer ? resultRank(value) <= resultRank(s.inferred) : false { continue }
+                s.inferred = value
+                s.maybeNull = value == 0
+            }
+            for user in job.users {
+                if !jobs[user].queued {
+                    jobs[user].queued = true
+                    queue.push(user)
+                }
+            }
+        }
+        return changed
+    }
+
+    // A function can see writes through an alias during module startup.
+    // Publish only module storage, not the temporary locals of the probe.
+    publishArrays(): bool {
+        let changed = false
+        for a in arrays {
+            if a.risk == 0 { continue }
+            for s in u.names {
+                if identity(s) != a.key { continue }
+                const value = joinState(s.inferred, 3 + a.risk * 2)
+                if s.inferred != value { s.inferred = value; changed = true }
+                break
+            }
+        }
+        return changed
+    }
+
+    initializers(items: i32[]) {
+        for wrapper in items {
+            const id = u.plain(wrapper)
+            if !inSet(u.kind(id), " Import Function Class Struct Interface ") { statement(id, true) }
+        }
+        finishWrites(0)
+    }
+
+    prepareResults(exports: Symbol[]) {
+        for s in u.names {
+            for source in exports {
+                if s.target == source.target {
+                    s.inferred = source.inferred
+                    s.writes = source.writes
+                    s.defaults = source.defaults
+                    s.maybeNull = source.maybeNull
+                    if s.live {
+                        s.handlePrefix = source.handlePrefix
+                        if s.handlePrefix != "" { u.handles = true }
+                    }
+                    break
+                }
+            }
+            if u.callbackType(s.annotation, true) { s.inferred = 2 }
+            if s.kind == "Function" ? dynamicParams(s) > 1 : false { nullable = true }
+            if s.affectsArrays() ? true : tracked(s) ? true : s.inferred == 2 ? true : risky(s.inferred) { nullable = true }
+        }
+        // A function returning a literal null or falling off the end of a
+        // value-returning body can introduce a nullable result without ?T.
+        for i in 0..u.tree.nodes.length {
+            const item = u.tree.nodes[i]
+            if item.kind == "Nullable" { nullable = true; break }
+            if item.kind == "Function" ? item.children.length == 3 : false {
+                const body = item.children[2]
+                const flags = resultFlags(body)
+                if (flags & 1) != 0 ? (flags & 2) != 0 ? true : fallsThrough(u.tree, body) : false {
+                    nullable = true
+                    break
+                }
+            }
+        }
+        if !nullable { return }
+        // Settle result fallbacks before publishing write depths. Each
+        // new effect can change the result of a caller that reads the array.
+        while u.error == "" {
+            inferResults()
+            if u.error != "" { return }
+            const init = Code(u, [], [], [], [], [], records, [], units)
+            init.nullable = true
+            init.probing = true
+            init.initializers(u.kids(u.tree.root))
+            if init.publishArrays() { inferResults(true) }
+            if !inferResults(true, true) { break }
+        }
+        for s in u.names {
+            if s.visible ? s.inferred >= 0 ? true : s.affectsArrays() : false { exports.push(s) }
+        }
+    }
+
+    // Bit 1 marks a return, bit 2 a possible null source. A bare
+    // return produces null. Nested callbacks have their own contract.
+    resultFlags(id: i32): i32 {
+        const k = u.kind(id)
+        if k == "Closure" { return 0 }
+        if k == "Literal" { return u.word(id) == "null" ? 2 : 0 }
+        const parts = u.kids(id)
+        let flags = 0
+        if k == "Return" {
+            if parts.length == 0 { return 3 }
+            flags = 1
+        }
+        for child in parts { flags |= resultFlags(child) }
+        return flags
+    }
+
+    // A cleanup for a returned value may follow only a fixed path to
+    // storage created by this invocation. Arguments and globals are borrowed.
+    createdBy(id: i32): string {
+        for c in created { if c.call == id { return c.cleanup } }
+        return ""
+    }
+
+    // A test inside a return expression must not publish a local lease
+    // before the caller takes ownership. Never evaluate the test twice.
+    simpleTest(id: i32): bool {
+        const k = u.kind(id)
+        if inSet(k, " Name Literal Number Text RadixInt ") { return true }
+        if !inSet(k, " Unary Binary Choose ") { return false }
+        for part in u.kids(id) { if !simpleTest(part) { return false } }
+        return true
+    }
+
+    simpleProduct(id: i32, aliases: bool = false): bool {
+        const k = u.kind(id)
+        if k == "Name" { return aliases }
+        if k == "Choose" {
+            const parts = u.kids(id)
+            if !simpleTest(parts[0]) { return false }
+            return simpleProduct(parts[1], aliases) ? simpleProduct(parts[2], aliases) : false
+        }
+        if k == "Array" {
+            for child in u.kids(id) { if !simpleProduct(child, aliases) { return false } }
+            return true
+        }
+        if createdBy(id) == "" { return false }
+        for arg in u.kids(id) { if u.kind(arg) != "Name" { return false } }
+        return true
+    }
+
+    // The capture table is recorded during lexical resolution. Two
+    // callbacks may use identical names but different private field slots.
+    callbackDrops(id: i32, declarations: i32[], lines: string[]) {
+        const parts = u.kids(id)
+        for field in heldFields {
+            if field.closure != id { continue }
+            for decl in declarations {
+                const binding = u.kids(decl)
+                if binding[0] != field.binding { continue }
+                if u.kind(binding[1]) == "Array" {
+                    // A captured array must keep its original shape. A
+                    // mutable capture wraps it in the ordinary closure cell.
+                    if localUse(parts[parts.length - 1], [u.word(field.binding)]) {
+                        arrayDrops(binding[1], [], [], lines, field.field, field.shared)
+                    }
+                    continue
+                }
+                const cleanup = createdBy(binding[1])
+                if cleanup == "" { continue }
+                let action = cleanup
+                if field.shared {
+                    let valid = false
+                    for entry in rebindings {
+                        if entry.node == field.binding {
+                            valid = entry.cleanup == "self" ? true : entry.cleanup == cleanup
+                        }
+                    }
+                    if !valid { continue }
+                    action = cleanup.slice(0, cleanup.indexOf(".") + 1) + "dropCell"
+                } else if !localUse(parts[parts.length - 1], [u.word(field.binding)]) { continue }
+                lines.push("arg 0")
+                lines.push("get " + field.field)
+                if field.shared { lines.push("get #value") }
+                lines.push("call " + action + " 1")
+                lines.push("drop")
+            }
+        }
+    }
+
+    // Compare the full access path and operation, including capture slots
+    // and cell indirection. An empty arm cannot inherit another arm's drops.
+    sameDrops(lines: string[], start: i32, other: string[]): bool {
+        if lines.length - start != other.length { return false }
+        for line, i in other { if lines[start + i] != line { return false } }
+        return true
+    }
+
+    arrayDrops(id: i32, declarations: i32[], path: i32[], lines: string[],
+        field: string = "", shared: bool = false) {
+        const k = u.kind(id)
+        if k == "Choose" {
+            const parts = u.kids(id)
+            const start = lines.length
+            const other: string[] = []
+            arrayDrops(parts[1], declarations, path, lines, field, shared)
+            arrayDrops(parts[2], declarations, path, other, field, shared)
+            if !sameDrops(lines, start, other) {
+                while lines.length > start { lines.pop() }
+            }
+        } else if k == "Name" {
+            for decl in declarations {
+                const binding = u.kids(decl)
+                if u.word(binding[0]) == u.word(id) {
+                    arrayDrops(binding[1], [], path, lines, field, shared)
+                    return
+                }
+            }
+        } else if k == "Array" {
+            for child, i in u.kids(id) {
+                path.push(i)
+                arrayDrops(child, declarations, path, lines, field, shared)
+                path.pop()
+            }
+        } else {
+            const cleanup = createdBy(id)
+            if cleanup == "" { return }
+            lines.push("arg 0")
+            if field != "" { lines.push("get " + field) }
+            if shared { lines.push("get #value") }
+            for index in path { lines.push("number " + String(index)); lines.push("at") }
+            lines.push("call " + cleanup + " 1")
+            lines.push("drop")
+        }
+    }
+
+    productValue(result: i32, declarations: i32[], lines: string[]): bool {
+        if u.kind(result) == "Choose" {
+            const parts = u.kids(result)
+            if !simpleTest(parts[0]) { return false }
+            const other: string[] = []
+            if !productValue(parts[1], declarations, lines) { return false }
+            if !productValue(parts[2], declarations, other) { return false }
+            return sameDrops(lines, 0, other)
+        }
+        if u.kind(result) == "Closure" { callbackDrops(result, declarations, lines) }
+        else if simpleProduct(result, true) { arrayDrops(result, declarations, [], lines) }
+        return lines.length > 0
+    }
+
+    // Every arm must return. Before the first local resource is created,
+    // a guard can also return early and leave the suffix as its other arm.
+    // Keep declarations private to each path, even for shadowed names.
+    productPath(id: i32, lines: string[]): bool {
+        let end = id
+        const early: string[] = []
+        const declarations: i32[] = []
+        let callback = -1
+        if u.kind(end) == "Block" {
+            const body = u.kids(end)
+            if body.length == 0 { return false }
+            end = body[body.length - 1]
+            for i in 0..(body.length - 1) {
+                const decl = body[i]
+                const binding = u.kids(decl)
+                if u.kind(decl) == "If" {
+                    if declarations.length > 0 ? true : binding.length != 2 { return false }
+                    const arm: string[] = []
+                    if !productPath(binding[1], arm) { return false }
+                    if early.length == 0 { for line in arm { early.push(line) } }
+                    else if !sameDrops(early, 0, arm) { return false }
+                    continue
+                }
+                if u.kind(decl) != "Define" { return false }
+                if binding.length != 2 ? true : u.kind(binding[0]) != "Name" { return false }
+                if u.kind(binding[1]) == "Closure" {
+                    if i != body.length - 2 { return false }
+                    callback = decl
+                } else if simpleProduct(binding[1]) { declarations.push(decl) }
+                else { return false }
+            }
+        }
+        const parts = u.kids(end)
+        if u.kind(end) == "If" {
+            if declarations.length > 0 ? true : callback >= 0 ? true : parts.length != 3 { return false }
+            const other: string[] = []
+            if !productPath(parts[1], lines) { return false }
+            if !productPath(parts[2], other) { return false }
+            if !sameDrops(lines, 0, other) { return false }
+        } else {
+            if u.kind(end) != "Return" ? true : parts.length != 1 { return false }
+            let result = parts[0]
+            if callback >= 0 {
+                const binding = u.kids(callback)
+                if u.kind(result) != "Name" ? true : u.word(result) != u.word(binding[0]) { return false }
+                result = binding[1]
+            }
+            if !productValue(result, declarations, lines) { return false }
+        }
+        return early.length == 0 ? true : sameDrops(lines, 0, early)
+    }
+
+    // Only forward an unchanged result. An indexed read, a new container
+    // or a store through any alias would invalidate the original cleanup.
+    forwarded(id: i32): string {
+        const k = u.kind(id)
+        const parts = u.kids(id)
+        if k == "Call" {
+            for site in factoryCalls { if site.node == id { return site.target } }
+        } else if k == "Return" ? parts.length == 1 : false {
+            return forwarded(parts[0])
+        } else if inSet(k, " Choose If ") ? parts.length == 3 : false {
+            const target = forwarded(parts[1])
+            if target != "" ? target == forwarded(parts[2]) : false { return target }
+        } else if k == "Block" ? parts.length > 0 : false {
+            const end = parts[parts.length - 1]
+            if parts.length == 1 { return forwarded(end) }
+            const first = parts[0]
+            if u.kind(first) == "If" ? parts.length == 2 ? u.kids(first).length == 2 : false : false {
+                const target = forwarded(u.kids(first)[1])
+                return target == forwarded(end) ? target : ""
+            }
+            if u.kind(end) != "Return" ? true : u.kids(end).length != 1 { return "" }
+            let value = u.kids(end)[0]
+            let i = parts.length - 1
+            while i > 0 {
+                i--
+                const decl = parts[i]
+                if u.kind(decl) != "Define" ? true : u.word(decl) != "const" { return "" }
+                const pair = u.kids(decl)
+                if pair.length != 2 ? true : u.kind(pair[0]) != "Name" { return "" }
+                if u.kind(value) != "Name" ? true : u.word(value) != u.word(pair[0]) { return "" }
+                value = pair[1]
+            }
+            return forwarded(value)
+        }
+        return ""
+    }
+
+    emitProduct(target: string, name: string, lines: string[], guard: i32 = -1, other: string[] = []) {
+        products.push(ReturnCleanup(target, name, guard))
+        const arity = guard < 0 ? "1 1" : "2 2"
+        deferredCode.push("fn " + name + " " + arity)
+        const start = deferredCode.length
+        if guard >= 0 {
+            deferredCode.push("arg 1")
+            deferredCode.push("unless")
+        }
+        for line in lines { deferredCode.push(line) }
+        deferredCode.push("null")
+        deferredCode.push("ret")
+        if guard >= 0 {
+            deferredCode[start + 1] += " " + String(deferredCode.length - start)
+            for line in other { deferredCode.push(line) }
+            deferredCode.push("null")
+            deferredCode.push("ret")
+        }
+    }
+
+    // A captured argument selects cleanup only when the first test reads the
+    // original parameter and both paths immediately return array literals.
+    arrayExit(id: i32): i32 {
+        let end = id
+        if u.kind(end) == "Block" {
+            if u.kids(end).length != 1 { return -1 }
+            end = u.kids(end)[0]
+        }
+        if u.kind(end) != "Return" ? true : u.kids(end).length != 1 { return -1 }
+        const value = u.kids(end)[0]
+        return u.kind(value) == "Array" ? value : -1
+    }
+
+    guardedProducts(target: string, name: string, params: i32[], body: i32) {
+        if u.kind(body) != "Block" { return }
+        const statements = u.kids(body)
+        if statements.length == 0 ? true : u.kind(statements[0]) != "If" { return }
+        const parts = u.kids(statements[0])
+        if u.kind(parts[0]) != "Name" { return }
+        if parts.length == 3 ? statements.length != 1 : statements.length != 2 { return }
+        let slot = -1
+        for param, i in params {
+            const label = u.kids(param)[0]
+            if u.optional(param) ? true : u.kind(label) != "Name" { return }
+            if u.word(label) == u.word(parts[0]) { slot = i }
+        }
+        if slot < 0 { return }
+        const yes = arrayExit(parts[1])
+        const no = arrayExit(parts.length == 3 ? parts[2] : statements[1])
+        if yes < 0 ? true : no < 0 { return }
+        const taken: string[] = []
+        const other: string[] = []
+        if simpleProduct(yes, true) { arrayDrops(yes, [], [], taken) }
+        if simpleProduct(no, true) { arrayDrops(no, [], [], other) }
+        if taken.length + other.length > 0 {
+            emitProduct(target, name, taken, slot, other)
+        }
+    }
+
+    returnedProduct(id: i32, edges: Forwarder[]) {
+        const parts = u.kids(id)
+        const target = u.tag + "." + u.word(parts[0])
+        const body = parts[parts.length - 1]
+        const lines: string[] = []
+        const name = "#returned" + u.tag + "_" + String(id)
+        if productPath(body, lines) {
+            emitProduct(target, name, lines)
+        } else {
+            guardedProducts(target, name, u.kids(parts[1]), body)
+            const origin = forwarded(body)
+            if origin != "" { edges.push(Forwarder(origin, target, id)) }
+        }
+    }
+
+    // forwarded has already verified the returned value is unchanged.
+    // Only propagate a guard through a single call with plain arguments.
+    forwardedGuard(id: i32, slot: i32): i32 {
+        const parts = u.kids(id)
+        let node = parts[parts.length - 1]
+        if u.kind(node) == "Block" {
+            const first = u.kids(node)[0]
+            node = u.kind(first) == "Define" ? u.kids(first)[1] : first
+        }
+        if u.kind(node) == "Return" { node = u.kids(node)[0] }
+        if u.kind(node) != "Call" { return -1 }
+        const index = find(u.names, u.word(node))
+        if index < 0 { return -1 }
+        const arg = guardArgument(node, u.names[index], slot)
+        if arg < 0 ? true : u.kind(arg) != "Name" { return -1 }
+        for item in u.kids(node) {
+            const value = u.kind(item) == "Named" ? u.kids(item)[0] : item
+            if u.kind(value) != "Name" { return -1 }
+        }
+        let guard = -1
+        for param, i in u.kids(parts[1]) {
+            const label = u.kids(param)[0]
+            if u.optional(param) ? true : u.kind(label) != "Name" { return -1 }
+            if u.word(label) == u.word(arg) { guard = i }
+        }
+        return guard
+    }
+
     compile() {
         const items = u.kids(u.tree.root)
         for wrapper in items {
@@ -1242,10 +3494,8 @@ class Code(u: Unit, out: string[], locals: Symbol[], members: Symbol[],
             if u.error != "" { return }
         }
         begin(u.tag, 0, 0)
-        for wrapper in items {
-            const id = u.plain(wrapper)
-            if !inSet(u.kind(id), " Import Function Class Struct Interface ") { statement(id, true) }
-        }
+        initializers(items)
+        if nullable { publishArrays() }
         leave(0)
         emit("null")
         emit("ret")
@@ -1266,20 +3516,66 @@ class Code(u: Unit, out: string[], locals: Symbol[], members: Symbol[],
 
 export fn generate(graph: Graph, output: string[]) {
     const records: Symbol[] = []
+    const products: ReturnCleanup[] = []
     const needed: string[] = []
+    const inferred: Symbol[] = []
     for index in graph.order {
         const unit = graph.units[index]
         for s in unit.names {
             if s.kind == "Struct" ? s.target == unit.tag + "." + s.name : false { records.push(s) }
         }
         const code = Code(unit, output, [], [], [], [], records, needed, graph.units)
-        // Skip discovery for modules with no closures, including jxc itself.
-        for node in unit.tree.nodes {
-            if node.kind != "Closure" { continue }
+        code.products = products
+        if products.length > 0 {
+            for s in unit.names {
+                for p in products { if s.target == p.target { unit.handles = true; break } }
+            }
+        }
+        code.prepareResults(inferred)
+        if unit.error != "" { graph.error = unit.error; return }
+        // Skip discovery for modules without closures or handles.
+        for i in 0..unit.tree.nodes.length {
+            const kind = unit.tree.nodes[i].kind
+            if kind != "Closure" ? !unit.handles : false { continue }
             const probe = Code(unit, [], [], [], [], [], records, [], graph.units)
+            probe.discovering = unit.handles
+            probe.nullable = code.nullable
             probe.compile()
             if unit.error != "" { graph.error = unit.error; return }
             code.boxed = probe.boxed
+            code.rebindings = probe.rebindings
+            code.escaping = probe.escaping
+            if unit.handles {
+                code.created = probe.created
+                code.heldFields = probe.heldFields
+                code.factoryCalls = probe.factoryCalls
+                const edges: Forwarder[] = []
+                for wrapper in unit.kids(unit.tree.root) {
+                    const id = unit.plain(wrapper)
+                    if unit.kind(id) == "Function" { code.returnedProduct(id, edges) }
+                    if unit.kind(id) == "Define" ? unit.word(id) == "let" : false { code.enableCell(id) }
+                }
+                // One origin per wrapper. Only real factories seed the
+                // queue, so a forwarding cycle cannot add itself.
+                let next = 0
+                while next < products.length {
+                    const p = products[next]
+                    next++
+                    for edge in edges {
+                        if edge.origin != p.target { continue }
+                        const guard = p.guard < 0 ? -1 : code.forwardedGuard(edge.declaration, p.guard)
+                        if p.guard >= 0 ? guard < 0 : false { continue }
+                        products.push(ReturnCleanup(edge.wrapper, p.routine, guard))
+                    }
+                }
+                // Importers are compiled later in dependency order. Their
+                // read-only names point to the defining module's live cell.
+                for s in unit.names {
+                    if !s.visible ? true : s.kind != "let" { continue }
+                    s.handlePrefix = code.cellPrefix(s)
+                    if s.handlePrefix != "" { inferred.push(s) }
+                }
+            }
             break
         }
         code.compile()

@@ -1,9 +1,11 @@
 //! Dense row-major matrices. The scalar and SIMD reductions visit k in the
 //! same order. Parallel lanes represent different output columns.
+extern crate alloc;
+use self::alloc::{vec, vec::Vec};
 pub(super) const MAX_ELEMENTS: usize = 1 << 20;
 const MAX_PRODUCTS: usize = 1 << 27;
 
-type Result<T> = std::result::Result<T, &'static str>;
+type Result<T> = core::result::Result<T, &'static str>;
 
 fn area(rows: usize, cols: usize) -> Result<usize> {
     rows.checked_mul(cols)
@@ -32,7 +34,7 @@ pub(super) fn multiply(
     }
     let mut out = vec![0.0; size];
     #[cfg(target_arch = "x86_64")]
-    if rows >= 4 && cols >= 8 && inner >= 8 && is_x86_feature_detected!("avx2") {
+    if rows >= 4 && cols >= 8 && inner >= 8 && super::avx2() {
         // SAFETY: feature detection above, exact buffer sizes checked above.
         unsafe { tiled(a, b, &mut out, inner, cols) };
         return Ok(out);
@@ -54,7 +56,7 @@ pub(super) fn scalar(a: &[f64], b: &[f64], out: &mut [f64], inner: usize, cols: 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 unsafe fn tiled(a: &[f64], b: &[f64], out: &mut [f64], inner: usize, cols: usize) {
-    use std::arch::x86_64::*;
+    use core::arch::x86_64::*;
     let rows = out.len() / cols / 4 * 4;
     for i in (0..rows).step_by(4) {
         for j in (0..cols).step_by(8) {

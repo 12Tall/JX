@@ -7,5 +7,5 @@ SECTIONS {
  .rela.dyn : { *(.rela.dyn) }
  .bss : { *(.bss .bss.*) }
  ASSERT(SIZEOF(.bss) == 0, "unexpected zero fill")
- /DISCARD/ : { *(.eh_frame* .comment .note* .debug* .dynamic .dynsym .hash .gnu.hash .dynstr) }
+ /DISCARD/ : { *(.eh_frame* .gcc_except_table* .comment .note* .debug* .dynamic .dynsym .hash .gnu.hash .dynstr) }
 }

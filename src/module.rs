@@ -2,7 +2,7 @@
 use crate::lexer::{Error, Pos};
 use crate::safety::functions::{self, Scope};
 use crate::stdlib::StandardModule;
-use crate::syntax::{ImportDecl, ImportName, Program, parse};
+use crate::syntax::{ImportDecl, ImportName, Program, parse_unlinked as parse};
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::fs;
@@ -137,6 +137,7 @@ pub(crate) struct FileSource {
 
 struct Pending {
     module: Module,
+    nullable_syntax: bool,
     recovery_syntax: bool,
     module_loans: bool,
     loan_functions: HashSet<Pos>,
@@ -147,6 +148,7 @@ struct Pending {
 impl Pending {
     fn new(program: Program, source: String, path: Option<PathBuf>, base: PathBuf) -> Self {
         Self {
+            nullable_syntax: program.nullable_syntax,
             recovery_syntax: program.recovery_syntax,
             module_loans: program.module_loans,
             loan_functions: program.loan_functions,
@@ -476,6 +478,7 @@ impl ModuleGraph {
                 };
                 functions::prepare(
                     &mut finished,
+                    pending.nullable_syntax,
                     pending.module_loans,
                     pending.loan_functions,
                     previous,

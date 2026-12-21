@@ -26,18 +26,18 @@ macro_rules! registry {
     };
 }
 
-registry! {
-    Sum => "sum"(Dynamic) -> Number,
-    Dot => "dot"(Dynamic, Dynamic) -> Number,
-    Mean => "mean"(Dynamic) -> Number,
-    Variance => "variance"(Dynamic, I32) -> Number,
-    Stddev => "stddev"(Dynamic, I32) -> Number,
-    Matmul => "matmul"(Dynamic, Dynamic, I32, I32, I32) -> Dynamic,
-    Solve => "solve"(Dynamic, Dynamic) -> Dynamic,
-    Fft => "fft"(Dynamic, Dynamic) -> Dynamic,
-    Ifft => "ifft"(Dynamic, Dynamic) -> Dynamic,
-    Trapezoid => "trapezoid"(Dynamic, Dynamic) -> Number,
-    Interpolate => "interpolate"(Dynamic, Dynamic, Number) -> Number,
+include!("numeric/registry.rs");
+include!("numeric/run.rs");
+
+#[cfg(target_arch = "x86_64")]
+fn avx2() -> bool {
+    is_x86_feature_detected!("avx2")
+}
+fn sqrt(x: f64) -> f64 {
+    x.sqrt()
+}
+fn sin_cos(x: f64) -> (f64, f64) {
+    x.sin_cos()
 }
 
 fn number(value: &Value) -> Result<f64> {
@@ -59,18 +59,19 @@ fn snapshot(value: &Value) -> Result<Vec<f64>> {
     values.iter().map(number).collect()
 }
 
-fn dimension(value: &Value) -> Result<usize> {
-    match value {
-        Value::Int(i) if *i > 0 => Ok(*i as usize),
-        _ => Err("matrix dimensions must be positive i32 values"),
+impl Inputs for &[Value] {
+    fn snapshot(&self, i: usize) -> Result<Vec<f64>> {
+        snapshot(&self[i])
     }
-}
-
-fn finite(x: f64) -> Result<Value> {
-    if x.is_finite() {
-        Ok(Value::Number(x))
-    } else {
-        Err("non-finite numeric result")
+    fn int(&self, i: usize) -> Option<i32> {
+        if let Value::Int(n) = self[i] {
+            Some(n)
+        } else {
+            None
+        }
+    }
+    fn number(&self, i: usize) -> Result<f64> {
+        number(&self[i])
     }
 }
 
@@ -81,46 +82,18 @@ impl Op {
         pos: Pos,
         undo: &ArrayConstraintUndo,
     ) -> VmResult<Value> {
-        self.run(args, undo)
-            .map_err(|reason| pos.error(format!("{}: {reason}", self.name())))
-    }
-
-    fn run(self, args: &[Value], undo: &ArrayConstraintUndo) -> Result<Value> {
-        let array = |v: Vec<f64>| -> Result<Value> {
-            Ok(undo.array(v.into_iter().map(finite).collect::<Result<_>>()?))
-        };
-        let x = snapshot(&args[0])?;
-        let y = || snapshot(&args[1]);
-        match self {
-            Self::Sum => finite(statistics::sum(x.into_iter())),
-            Self::Dot => finite(statistics::dot(&x, &y()?)?),
-            Self::Mean => finite(statistics::mean(&x)?),
-            Self::Variance | Self::Stddev => {
-                let Value::Int(ddof) = args[1] else {
-                    return Err("ddof must be an i32");
-                };
-                let ddof =
-                    usize::try_from(ddof).map_err(|_| "expected 0 <= ddof < sample length")?;
-                finite(statistics::dispersion(&x, ddof, self == Self::Stddev)?)
-            }
-            Self::Trapezoid => finite(statistics::trapezoid(&x, &y()?)?),
-            Self::Interpolate => finite(statistics::interpolate(&x, &y()?, number(&args[2])?)?),
-            Self::Matmul => array(matrix::multiply(
-                &x,
-                &y()?,
-                dimension(&args[2])?,
-                dimension(&args[3])?,
-                dimension(&args[4])?,
-            )?),
-            Self::Solve => array(matrix::solve(x, y()?)?),
-            Self::Fft | Self::Ifft => {
-                let (real, imag) = transform::transform(&x, &y()?, self == Self::Ifft)?;
-                Ok(Value::object(
-                    vec!["real".into(), "imag".into()],
-                    vec![array(real)?, array(imag)?],
-                ))
-            }
-        }
+        let array = |v: Vec<f64>| undo.array(v.into_iter().map(Value::Number).collect());
+        let result = self
+            .run(&args)
+            .map_err(|reason| pos.error(format!("{}: {reason}", self.name())))?;
+        Ok(match result {
+            Output::Scalar(x) => Value::Number(x),
+            Output::Vector(v) => array(v),
+            Output::Spectrum(re, im) => Value::object(
+                vec!["real".into(), "imag".into()],
+                vec![array(re), array(im)],
+            ),
+        })
     }
 }
 

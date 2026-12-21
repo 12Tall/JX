@@ -74,6 +74,12 @@ impl Walk {
             c.emit(&[0x3d]);
             c.emit(&(object::BOX_BASE + i as u32).to_le_bytes());
             let other = c.offset(&[0x0f, 0x85]);
+            if kind == Kind::Pattern {
+                self.literal(c, "<regex>", 0)?;
+                self.leaves.push(c.offset(&[0xe9]));
+                c.here(other)?;
+                continue;
+            }
             if kind.wide() {
                 c.emit(&[0x48]);
             }
@@ -175,6 +181,22 @@ impl Code {
                         Kind::Object,
                         *array,
                     ]);
+                }
+                Op::Builtin(_, b, _) | Op::DeferBuiltin(_, b, _, _)
+                    if matches!(
+                        b,
+                        crate::stdlib::Builtin::Regex(_) | crate::stdlib::Builtin::Numeric(_)
+                    ) || matches!(b, crate::stdlib::Builtin::Tui(op) if op.interactive()) =>
+                {
+                    objects = true;
+                    boxed.extend([
+                        Kind::Text,
+                        Kind::Int,
+                        Kind::Bool,
+                        Kind::Object,
+                        Kind::Pattern,
+                    ]);
+                    boxed.extend(self.library.arrays.into_iter().flatten());
                 }
                 Op::Object(_) => objects = true,
                 _ => {}

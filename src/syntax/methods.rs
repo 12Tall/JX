@@ -193,6 +193,9 @@ impl Parser<'_> {
                 overrides.insert(name, modifier);
             }
             let (mut params, result, body) = self.function_tail(pos)?;
+            if params.last().is_some_and(|p| p.rest) {
+                return Err(pos.error("rest parameters require a free function"));
+            }
             if operator {
                 if params.len() != 1 || params[0].default.is_some() {
                     return Err(pos.error("operator requires exactly one required parameter"));
@@ -208,6 +211,7 @@ impl Parser<'_> {
             params.insert(
                 0,
                 Param {
+                    rest: false,
                     name: RECEIVER.into(),
                     ty: Type::Named(class.into()),
                     pos,
@@ -288,11 +292,21 @@ impl Members<'_> {
             scope.names.insert(name.to_owned());
         }
         for param in params {
+            if let Some(pattern) = &mut param.pattern {
+                self.pattern_defaults(&scope, pattern)?;
+            }
             if let Some(default) = &mut param.default {
                 self.expr(&scope, default, 1)?;
             }
         }
         self.block(&scope, body)
+    }
+
+    fn pattern_defaults(&self, scope: &Scope<'_>, pattern: &mut super::Pattern) -> Result<()> {
+        for default in pattern.defaults_mut() {
+            self.expr(scope, default, 1)?;
+        }
+        Ok(())
     }
 
     fn check_binding(name: &str, pos: Pos) -> Result<()> {
@@ -418,6 +432,7 @@ impl Members<'_> {
                 self.expr(scope, rhs, 1)?;
             }
             DefinePattern(pattern, _, rhs) => {
+                self.pattern_defaults(scope, pattern)?;
                 for binding in &pattern.bindings {
                     Self::check_binding(&binding.name, binding.name_pos)?;
                 }
@@ -540,7 +555,7 @@ impl Members<'_> {
             }
             Unary(_, child) => self.expr(scope, child, depth + 1)?,
             Arithmetic(_, args) => self.exprs(scope, &mut args.values, depth + 1)?,
-            Binary(_, left, right) | Index(left, right) => {
+            ShortCircuit(_, left, right) | Binary(_, left, right) | Index(left, right) => {
                 self.expr(scope, left, depth + 1)?;
                 self.expr(scope, right, depth + 1)?;
             }
@@ -598,7 +613,9 @@ impl Members<'_> {
                 }
                 self.exprs(scope, &mut args.values, depth + 1)?;
             }
-            Template(items) | Array(items) => self.exprs(scope, items, depth + 1)?,
+            Template(items) | Array(items) | Spread(_, items) => {
+                self.exprs(scope, items, depth + 1)?
+            }
             Record(_, fields) => {
                 for field in fields {
                     self.expr(scope, &mut field.value, depth + 1)?;
@@ -973,6 +990,11 @@ mod tests {
             kind: Expression::Record(_, inits), ..
         }) if inits.len() == 2));
 
+        let program = parse("fn f(...Engine) {}").unwrap();
+        let (params, _, _) = function(&program.body[0], "f");
+        assert!(params[0].rest);
+        assert_eq!(params[0].name, "Engine");
+
         for source in ["class C(...", "class C(...Engine(", "class C(...Engine as"] {
             assert!(parse(source).err().unwrap().incomplete, "{source}");
         }
@@ -985,7 +1007,17 @@ mod tests {
                 "class C(...Engine) { override f() {} }",
                 "'override' requires a parent",
             ),
-            ("fn f(...Engine) {}", "expected identifier"),
+            ("fn f(...Engine as front) {}", "rest parameter must be last"),
+            ("fn f(...xs, y) {}", "rest parameter must be last"),
+            ("fn f(...xs = []) {}", "cannot have a default"),
+            (
+                "fn f(...xs: i32) {}",
+                "rest parameter requires an array type",
+            ),
+            (
+                "fn f() {g(...xs, value:1)}",
+                "cannot mix spread and named arguments",
+            ),
         ] {
             let error = parse(source).err().unwrap();
             assert!(error.message.contains(message), "{source}: {error:?}");
@@ -1374,7 +1406,7 @@ mod tests {
             panic!()
         };
         name(rhs, "#this");
-        assert_eq!(pattern.bindings[0].field.as_deref(), Some("old"));
+        assert_eq!(pattern.reads[0].field.as_deref(), Some("old"));
         assert_eq!(
             pattern.bindings[0].assignment_target.as_deref(),
             Some("#this.x")

@@ -133,7 +133,7 @@ impl Code {
         Ok(())
     }
 
-    fn json_guard(
+    pub(super) fn json_guard(
         &mut self,
         success: u8,
         pos: Pos,
@@ -247,15 +247,26 @@ impl Code {
 
     // Resolve only R_X86_64_RELATIVE entries in the bundled freestanding
     // helper. These constants are read-only in the finished static ELF.
-    pub(in crate::machine) fn finish_json_reader(&mut self, base: u64) -> Result<(), String> {
-        if self.json_readers.is_empty() {
-            return Ok(());
-        }
+    pub(in crate::machine) fn finish_services(&mut self, base: u64) -> Result<(), String> {
+        self.finish_libraries(base)?;
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         let blob: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/json_reader.bin"));
         #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
         let blob: &[u8] = &[];
-        let invalid = "invalid or unavailable Linux JSON reader";
+        let calls = std::mem::take(&mut self.json_readers);
+        self.append_service(base, blob, calls)
+    }
+
+    pub(super) fn append_service(
+        &mut self,
+        base: u64,
+        blob: &[u8],
+        calls: Vec<usize>,
+    ) -> Result<(), String> {
+        if calls.is_empty() {
+            return Ok(());
+        }
+        let invalid = "invalid or unavailable Linux runtime service";
         if blob.len() < 16 {
             return Err(invalid.into());
         }
@@ -279,7 +290,7 @@ impl Code {
             self.bytes[start + addr..start + addr + 8]
                 .copy_from_slice(&(base + start as u64 + value).to_le_bytes());
         }
-        for at in std::mem::take(&mut self.json_readers) {
+        for at in calls {
             self.patch(at, start + entry)?
         }
         Ok(())

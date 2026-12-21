@@ -401,7 +401,7 @@ impl Pass {
                 self.expr(a)?;
                 self.expr(b)?;
             }
-            E::Binary(_, a, b) | E::Index(a, b) => {
+            E::ShortCircuit(_, a, b) | E::Binary(_, a, b) | E::Index(a, b) => {
                 self.expr(a)?;
                 self.expr(b)?;
             }
@@ -432,7 +432,7 @@ impl Pass {
                     self.expr(&mut field.value)?;
                 }
             }
-            E::Array(args) | E::Template(args) => self.arguments(args)?,
+            E::Array(args) | E::Template(args) | E::Spread(_, args) => self.arguments(args)?,
             E::Literal(_) => {}
         }
         Ok(None)

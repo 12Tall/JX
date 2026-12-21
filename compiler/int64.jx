@@ -33,6 +33,40 @@ export fn emitLong(a: Image, s: string) {
     a.bytes("50")
 }
 
+// u8 and u16 keep an i32 carrier. u32 always returns a boxed i64.
+// One unsigned comparison rejects both negative and too-large values.
+export fn unsignedHelpers(a: Image, kinds: string[]) {
+    for kind in kinds {
+        const fail = "!range." + kind
+        a.label("!" + kind)
+        a.rel("e8", "!unsignedValue")
+        a.bytes("ba"); a.word(kind == "u8" ? 255 : kind == "u16" ? 65535 : -1) // zero-extend edx
+        a.bytes("4839d0"); a.rel("0f87", fail)
+        if kind == "u32" { a.rel("e9", "!boxLong") }
+        else { a.bytes("c3") }
+        failure(a, fail, "expected an in-range " + kind + " integer")
+    }
+
+    a.label("!unsignedValue")
+    a.bytes("4889c248c1ea20")
+    a.rel("0f85", "!unsignedBox")
+    a.bytes("4863c0c3") // sign-extend i32 before comparing against UINT32_MAX
+    a.label("!unsignedBox")
+    a.bytes("81fa02000100")
+    a.rel("0f85", "!unsignedFloat")
+    a.bytes("89c0488b00c3")
+    a.label("!unsignedFloat")
+    a.bytes("81fa03000100")
+    a.rel("0f85", "!unsignedInvalid")
+    // Require an exact f64 -> i64 -> f64 round trip, including for -0.
+    a.bytes("89c0f20f1000f2480f2cc0f2480f2ac8660f2ec1")
+    a.rel("0f8a", "!unsignedInvalid")
+    a.rel("0f85", "!unsignedInvalid")
+    a.bytes("c3")
+    a.label("!unsignedInvalid")
+    a.bytes("48c7c0ffffffffc3") // -1 falls outside every unsigned range
+}
+
 export fn longHelpers(a: Image) {
     failure(a, "!longOverflow", "i64 overflow")
     failure(a, "!longShift", "shift count must be in 0..63")

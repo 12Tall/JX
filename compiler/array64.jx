@@ -120,7 +120,7 @@ fn constraints(a: Image) {
 export fn arrayHelpers(a: Image) {
     constraints(a)
     failure(a, "!index", "index out of bounds")
-    failure(a, "!empty", "pop from empty array")
+    failure(a, "!empty", "cannot pop an empty array")
     failure(a, "!nesting", "display depth limit")
     display(a)
 

@@ -1,6 +1,171 @@
 use super::*;
 
 #[test]
+fn arrow_lambdas_accept_direct_and_higher_order_calls() {
+    let p = Project::new("lambda-calls");
+    p.write(
+        "main.jx",
+        r#"
+fn apply(f,x)=>f(x)
+const inc=x=>x+1
+const add=(x,y)=>x+y
+const absolute=(n:i32)=>{if n<0{return -n};return n}
+print(inc(2),add(3,4),absolute(-5),apply(v=>v*3,4),(()=>7)())
+"#,
+    );
+    success(p.jx(&["check", "main.jx"]));
+    assert_eq!(success(p.backends()), "3 7 5 12 7\n");
+    success(p.jx(&["fmt", "--write", "main.jx"]));
+    assert!(success(p.jx(&["fmt", "main.jx"])).contains("no changes"));
+    assert_eq!(success(p.backends()), "3 7 5 12 7\n");
+}
+
+#[test]
+fn arrow_lambda_factories_own_independent_captured_cells() {
+    let p = Project::new("lambda-state");
+    p.write(
+        "main.jx",
+        r#"
+fn make(n)=>x=>{n+=x;return n}
+const a=make(10)
+const alias=a
+const b=make(1)
+print(a(1),alias(2),b(4),make(5)(2))
+"#,
+    );
+    assert_eq!(success(p.backends()), "11 13 5 7\n");
+}
+
+#[test]
+fn arrow_lambdas_share_inferred_locals_and_call_imported_closures() {
+    let p = Project::new("lambda-import");
+    p.write("lib.jx", "export fn shift(n)=>x=>x+n");
+    p.write(
+        "main.jx",
+        r#"
+import {shift as offset} from "./lib"
+fn run(n){
+    let total=n
+    const add=i=>{total+=i;return total}
+    const get=()=>total
+    const twice=i=>i*2
+    const adjust=x=>twice(x)+n
+    print(add(2),get(),adjust(3))
+    return get()
+}
+run(3)
+print(offset(4)(2))
+"#,
+    );
+    assert_eq!(success(p.backends()), "5 5 9\n6\n");
+}
+
+#[test]
+fn arrow_lambdas_hold_read_leases_until_scope_exit_or_throw() {
+    let p = Project::new("lambda-lease");
+    p.write(
+        "main.jx",
+        r#"
+import {buffer,borrowRead as share,read,tryClose} from "std.resource"
+fn direct(b){const r=share(b);return i=>read(r,i)}
+fn wrapped(b){const r=[share(b)];return i=>read(r[0],i)}
+fn relay(b)=>wrapped(b)
+const a=buffer(1)
+{const f=direct(a);print(f(0),tryClose(a))}
+print(tryClose(a))
+const b=buffer(1)
+try {
+    const f=relay(b)
+    print(f.call(0),tryClose(b))
+    throw "exit"
+} catch(e){print(e,tryClose(b))}
+"#,
+    );
+    assert_eq!(success(p.backends()), "0 false\ntrue\n0 false\nexit true\n");
+}
+
+#[test]
+fn arrow_lambda_object_expressions_preserve_named_function_syntax() {
+    let p = Project::new("lambda-object");
+    let program = r#"
+fn object()=>{x:1}
+const wrap=x=>({x:x+1})
+print(object().x,wrap(3).x)
+"#;
+    assert_eq!(success(p.run(program)), "1 4\n");
+}
+
+#[test]
+fn inferred_lambda_captures_do_not_enable_untyped_user_class_fields() {
+    let p = Project::new("lambda-class");
+    let program = r#"
+class Closure(value)
+fn make(n)=>x=>x+n
+print(make(1)(Closure(2).value))
+"#;
+    assert_eq!(success(p.run(program)), "3\n");
+    p.rejects_build("requires explicit types for all fields of class 'Closure'");
+}
+
+#[test]
+fn inferred_capture_layouts_never_change_vm_integer_widths() {
+    let p = Project::new("lambda-width");
+    for (program, expected, rust, _jx) in [
+        (
+            "fn make(n)=>()=>n\nprint(make(1)(),make(false)())",
+            "1 false\n",
+            "consistent type for each captured variable",
+            "consistent type for each captured variable",
+        ),
+        (
+            "fn make(n)=>x=>{n=x;return n>>>1}\nprint(make(i64(7))(-1))",
+            "2147483647\n",
+            "cannot change the type of a captured variable",
+            "cannot change the type of a captured variable",
+        ),
+        (
+            "fn make(n){const a=n;return x=>{a[0]=x;return a[0]>>>1}}\nprint(make([i64(7)])(-1))",
+            "2147483647\n",
+            "strict AOT expected I64, got I32",
+            "JX backend: expected i64, got i32",
+        ),
+    ] {
+        assert_eq!(success(p.run(program)), expected);
+        p.rejects_build(rust);
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        failure(machine::compile(&p), _jx);
+    }
+    p.write(
+        "main.jx",
+        "fn make(n:i64)=>x=>{n=x;return n>>>1}\nprint(make(7)(-1))",
+    );
+    assert_eq!(success(p.backends()), "9223372036854775807\n");
+}
+
+#[test]
+fn invalid_arrow_lambdas_fail_before_execution() {
+    let p = Project::new("lambda-errors");
+    for (source, reason) in [
+        ("const f=x=>y=>x+y", "cannot be nested"),
+        ("const f=(x,x)=>x", "duplicate parameter"),
+        ("const f=(x=1)=>x", "simple required names"),
+        ("const f=x=>x;f(...[1])", "argument spread requires"),
+        ("const f=x=>{if x>0{return x}}", "lambda must return"),
+        ("const f=()=>", "expected expression"),
+        ("const f=(x)\n=>x", "expected expression"),
+        ("while false {const f=x=>{break;return x}}", "break outside"),
+    ] {
+        p.write("main.jx", &format!("print(1)\n{source}"));
+        for action in ["run", "check", "fmt"] {
+            let out = p.jx(&[action, "main.jx"]);
+            assert!(out.stdout.is_empty(), "{source}");
+            failure(out, reason);
+        }
+        p.rejects_build(reason);
+    }
+}
+
+#[test]
 fn escaping_callbacks_share_one_balance_per_factory_call() {
     let p = Project::new("closures-account");
     p.write("main.jx", include_str!("../../examples/closures.jx"));

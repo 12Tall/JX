@@ -1,0 +1,271 @@
+// A ticket owns a queued buffer. Slots only point to the latest ticket,
+// so cancellation through an old alias cannot affect a new submission.
+import { state, tryTransfer, close, buffer, borrowRead, release, _reserve, _confirm } from "std.resource"
+
+class Ticket(_status: string, _data)
+class Slot(_current: Ticket, _down: bool = false, _refs: i32 = 1)
+
+export fn slot() => Slot(Ticket("empty", null))
+export fn pending(q: Slot): bool => q._current._status == "queued"
+export fn status(t: Ticket): string => t._status
+
+export fn submit(q: Slot, b) {
+    const phase = state(b)
+    if q._down { return Ticket("disconnected", null) }
+    if pending(q) { return Ticket("full", null) }
+    if phase != "open" { return Ticket(phase, null) }
+    const t = Ticket("borrowed", null)
+    const next = tryTransfer(b)
+    if next != b {
+        t._data = next
+        t._status = "queued"
+        q._current = t
+    }
+    return t
+}
+
+export fn receive(q: Slot) {
+    if q._down { throw "task slot is disconnected" }
+    if !pending(q) { throw "task slot is empty" }
+    const t = q._current
+    const b = t._data
+    t._data = null
+    t._status = "received"
+    return b
+}
+
+fn discard(t: Ticket, result: string): bool {
+    if t._status != "queued" { return false }
+    close(t._data)
+    t._data = null
+    t._status = result
+    return true
+}
+
+export fn cancel(t: Ticket): bool => discard(t, "cancelled")
+
+export fn shutdown(q: Slot): bool {
+    if q._down { return false }
+    q._down = true
+    discard(q._current, "discarded")
+    return true
+}
+
+// Tickets never count as slot owners. An alias retained by a deferred
+// call can keep the old endpoint alive after the binding is replaced.
+fn retainRef(cell) {
+    const value = cell[0]
+    value._refs += 1
+    return value
+}
+
+fn dropRef(value: Slot) {
+    value._refs -= 1
+    if value._refs == 0 { shutdown(value) }
+}
+
+fn dropCell(cell) { dropRef(cell[0]) }
+
+fn replaceRef(next: Slot, cell) {
+    const old = cell[0]
+    cell[0] = next
+    dropRef(old)
+}
+
+// Outcome codes are shared with worker.S and host/scan.rs. A group exit
+// packs its first failing task number above the four-bit cause.
+// Only the parent touches these handles. Threads work on detached cells.
+class Work(_data, _id: i32 = -1, _outcome: i32 = 0, _source = null,
+    _part = null, _reader = null, _writing: bool = false)
+class Group(_jobs: Work[])
+const groups: Group[] = []
+const emptyCells: i32[] = []
+
+fn enterGroup(fast: i32) {
+    const group = Group([])
+    if $scan(0, fast, 0, emptyCells) != 0 { throw "cannot create task group" }
+    groups.push(group)
+}
+
+fn groupControl(op: i32, ms: i32): bool {
+    if ms < 0 { throw "timeout must be non-negative" }
+    if groups.length == 0 { throw "task group operation requires a parallel or parallel all block" }
+    const code = $scan(op, ms, 0, emptyCells)
+    if code < 0 { throw "monotonic clock failed" }
+    return code == 1
+}
+
+export fn setDeadline(ms: i32): bool => groupControl(6, ms)
+export fn cancelGroup(): bool => groupControl(7, 0)
+
+fn failure(code: i32): string {
+    if code == 3 ? true : code == 9 { return "worker i32 overflow" }
+    if code == 4 ? true : code == 10 { return "worker remainder by zero" }
+    if code == 5 { return "task group cancelled" }
+    if code == 6 { return "task group deadline exceeded" }
+    if code == 7 { return "task group is unwinding" }
+    if code == 11 { return "task group operation requires a parallel or parallel all block" }
+    if code == 14 { return "dependencies require workers in the same open plan" }
+    if code == 15 { return "worker already has a dependency rule" }
+    if code == 12 { return "worker limit exceeded (16 unjoined workers)" }
+    return "worker wait failed"
+}
+
+export fn startScan(q: Slot) => start(q, emptyCells, false)
+export fn startMap(q: Slot, program: i32[]) => start(q, program, false)
+export fn planScan(q: Slot) => start(q, emptyCells, true)
+export fn planMap(q: Slot, program: i32[]) => start(q, program, true)
+
+fn admit(name: string) {
+    if groups.length == 0 {
+        if name == "startScan" { throw "startScan requires a parallel all block" }
+        throw name + " requires a parallel block or parallel all block"
+    }
+    const reason = $scan(2, 0, 0, emptyCells)
+    if reason != 0 { throw failure(reason) }
+}
+
+fn launch(w: Work, program: i32[], planned: bool) {
+    const jobs = groups[groups.length - 1]._jobs
+    jobs.push(w)
+    w._id = $scan(3, program, planned ? 1 : 0, w._data._cells)
+    if w._id < 0 {
+        jobs.pop()
+        throw "cannot start worker thread"
+    }
+}
+
+fn start(q: Slot, program: i32[], planned: bool) {
+    const name = (planned ? "plan" : "start") + (program.length == 0 ? "Scan" : "Map")
+    admit(name)
+    if q._down { throw "task slot is disconnected" }
+    if !pending(q) { throw "task slot is empty" }
+    const t = q._current
+    const w = Work(t._data)
+    launch(w, program, planned)
+    t._data = null
+    t._status = "started"
+    return w
+}
+
+export fn runPlan(): bool {
+    const result = $scan(8, 0, 0, emptyCells)
+    if result > 1 { throw failure(result) }
+    return result == 1
+}
+
+fn depend(w: Work, a: Work, b: Work, either: bool, site: string): bool {
+    if groups.length == 0 { throw failure(11) }
+    if joined(w) ? true : joined(a) ? true : joined(b) { throw failure(14) }
+    const result = $edge(either ? 10 : 9, w._id, a._id * 16 + b._id, site)
+    if result != 1 { throw failure(result) }
+    return true
+}
+
+export fn after(w: Work, a: Work, site: string) => depend(w, a, a, false, site)
+export fn afterBoth(w: Work, a: Work, b: Work, site: string) => depend(w, a, b, false, site)
+export fn afterEither(w: Work, a: Work, b: Work, site: string) => depend(w, a, b, true, site)
+
+fn snapshot(b, lo: i32, hi: i32) {
+    const data = buffer(hi - lo)
+    for i in lo..hi { data._cells[i - lo] = b._cells[i] }
+    return data
+}
+
+export fn planReadScan(b) {
+    admit("planReadScan")
+    const reader = borrowRead(b)
+    errdefer release(reader)
+    const w = Work(snapshot(b, 0, b._cells.length))
+    w._reader = reader
+    launch(w, emptyCells, true)
+    return w
+}
+
+fn rangeJob(b, lo: i32, hi: i32, program: i32[]) {
+    const writing = program.length > 0
+    admit(writing ? "planWriteMap" : "planRangeScan")
+    const part = _reserve(b, lo, hi, writing)
+    errdefer _confirm(b, part, null)
+    const w = Work(snapshot(b, lo, hi))
+    w._source = b
+    w._part = part
+    w._writing = writing
+    launch(w, program, true)
+    return w
+}
+
+export fn planRangeScan(b, lo: i32, hi: i32) => rangeJob(b, lo, hi, emptyCells)
+export fn planWriteMap(b, lo: i32, hi: i32, program: i32[]) => rangeJob(b, lo, hi, program)
+
+export fn joined(w: Work): bool => w._outcome != 0
+
+export fn requestStop(w: Work): bool {
+    if joined(w) { return false }
+    return $scan(5, w._id, 0, emptyCells) == 1
+}
+
+fn waitFor(w: Work, ms: i32): i32 {
+    if !joined(w) {
+        const code = $scan(4, w._id, ms, w._data._cells)
+        if code == -2 { throw "cannot start timed wait observer" }
+        if code == 8 { throw "monotonic clock failed" }
+        if code == 0 { return 0 }
+        w._outcome = code
+        if w._reader != null { release(w._reader); w._reader = null }
+        if w._part != null {
+            _confirm(w._source, w._part, code == 1 ? w._data : null)
+            w._part = null
+            w._source = null
+            if w._writing ? code == 1 : false { w._data = null }
+        }
+        if w._outcome > 1 { close(w._data); w._data = null }
+    }
+    return w._outcome
+}
+
+fn outcome(code: i32): string {
+    if code == 0 { return "timeout" }
+    if code == 1 { return "completed" }
+    if code == 6 { return "expired" }
+    if code == 2 ? true : code == 5 ? true : code == 7 ? true : code >= 9 { return "cancelled" }
+    throw failure(code)
+}
+
+export fn joinFor(w: Work, ms: i32): string {
+    if ms < 0 { throw "timeout must be non-negative" }
+    return outcome(waitFor(w, ms))
+}
+
+export fn join(w: Work): string => outcome(waitFor(w, -1))
+
+export fn resultBuffer(w: Work) {
+    const phase = join(w)
+    if w._outcome == 2 { throw "worker was cancelled" }
+    if phase != "completed" { throw failure(w._outcome) }
+    if w._writing { throw "planWriteMap writes back to its input; use join instead" }
+    if w._data == null { throw "worker result already taken" }
+    const result = w._data
+    w._data = null
+    return result
+}
+
+fn leaveGroup() {
+    const group = groups.pop()
+    let failures = ""
+    for w, i in group._jobs {
+        if joined(w) { continue }
+        const code = waitFor(w, -1)
+        if code == 3 ? true : code == 4 {
+            failures += (failures == "" ? "parallel all: " : "; ") + "#" + String(i + 1) + ": " + failure(code)
+        }
+    }
+    const saved = $scan(1, 0, 0, emptyCells)
+    const cause = saved & 15
+    if cause == 3 ? true : cause == 4 {
+        throw "parallel: #" + String(saved >> 4) + ": " + failure(cause)
+    }
+    if cause == 7 { return }
+    if cause != 0 { failures += (failures == "" ? "" : "; ") + failure(cause) }
+    if failures != "" { throw failures }
+}

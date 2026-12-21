@@ -63,7 +63,7 @@ pub(super) fn image(
     let relasz = needed.len() * 24;
     file.resize(rela + relasz, 0);
     let entry = align(&mut file, 16);
-    code.finish_json_reader(addr(entry))?;
+    code.finish_services(addr(entry))?;
     file.extend(code.bytes);
     let text_end = file.len();
 

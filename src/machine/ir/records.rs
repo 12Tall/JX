@@ -14,6 +14,11 @@ fn layout<'a>(prepared: &'a Prepared<'_>, id: StructId, pos: Pos) -> Result<&'a 
 
 pub(super) fn field_kind(def: &StructDef, i: usize, pos: Pos) -> Result<Kind> {
     match def.field_types().get(i) {
+        Some(ty @ (Type::Buffer | Type::Lease | Type::TaskSlot | Type::Ticket | Type::Number))
+            if crate::value::capture_layout(&def.name) =>
+        {
+            super::kind(ty, pos)
+        }
         Some(Type::I32) => Ok(Kind::Int),
         Some(Type::I64) => Ok(Kind::Long),
         Some(Type::Number) if !def.is_class && !def.is_interface => Ok(Kind::Float),
@@ -100,6 +105,14 @@ impl<'a> Lower<'a> {
         for f in fields {
             let i = def.slot(&f.name).unwrap();
             let expected = field_kind(def, i, f.pos)?;
+            if self
+                .module
+                .is_some_and(|(p, _)| p.inferred_field(def.id, i))
+            {
+                // Preserve the VM's unannotated value, including raw arrays.
+                ordered[i] = Some(self.expr(&f.value)?.expect(expected, f.pos)?);
+                continue;
+            }
             let value =
                 if expected.array() || expected == Kind::Long || expected.record_choice(&f.value) {
                     self.typed_expr(&f.value, expected)?
@@ -136,6 +149,9 @@ impl<'a> Lower<'a> {
             return self.dynamic_property(base, name, pos);
         }
         if name == "length" && !matches!(base.1, Kind::Record(_)) {
+            if base.1 == Kind::LeaseChoice {
+                return self.lease_projection(base, None, pos);
+            }
             return self.length(base, pos);
         }
         let (i, ty) = self.field(base, name, pos)?;
@@ -163,6 +179,15 @@ impl<'a> Lower<'a> {
         }
         let (i, ty) = self.field(base, name, access)?;
         let value = if let Some((op, at)) = update {
+            if matches!(op, "??" | "&&" | "||") {
+                let old = self.slot(ty, access)?;
+                self.emit(access, Op::Field(old, base, i));
+                return self.conditional_store(old, op, at, |s| {
+                    let value = s.store_expr(rhs, ty)?;
+                    s.emit(access, Op::SetField(base, i, value));
+                    Ok(())
+                });
+            }
             if !(ty == Kind::Text && op == "+"
                 || matches!(ty, Kind::Int | Kind::Long)
                     && super::binary_kind(op) == Some(Kind::Int))
@@ -175,6 +200,10 @@ impl<'a> Lower<'a> {
             let dst = self.slot(ty, at)?;
             self.emit(at, Op::Binary(dst, op, old, value));
             dst
+        } else if let (Kind::Record(id), Some((prepared, _))) = (base.1, self.module)
+            && prepared.inferred_field(id, i)
+        {
+            self.expr(rhs)?.expect(ty, rhs.pos)?
         } else {
             let value = if ty.array() || ty.record_choice(rhs) {
                 self.store_expr(rhs, ty)?
@@ -298,6 +327,7 @@ pub(super) fn route(
         arms.push((id, target));
     }
     let sig = super::Signature {
+        rest: false,
         layout: Some(layout),
         index,
         instance: None,
@@ -331,6 +361,13 @@ pub(super) fn verify(
         _ => Err(pos.error("invalid IR record handle")),
     };
     match op {
+        Op::Drop(s) | Op::Temporary(s)
+            if s.1
+                .record_leaf()
+                .is_some_and(|id| !prepared.scoped_record(id)) =>
+        {
+            return Err(pos.error("invalid resource cleanup for record"));
+        }
         Op::TailView(Kind::Record(from), Kind::Record(to), ..)
         | Op::View(Slot(_, Kind::Record(to)), Slot(_, Kind::Record(from)))
             if prepared.accepts_record(*from, *to) => {}

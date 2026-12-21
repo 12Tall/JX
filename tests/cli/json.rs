@@ -36,6 +36,7 @@ print(doc[""], doc.中文, JSON.stringify(doc))
 const escaped = JSON.parse('"\\b\\f\\n\\r\\t\\u0000\\u005c\\u0022\\/"')
 print(escaped.length, deepEqual(read(write(escaped)), escaped))
 print(deepEqual(doc, JSON.parse(JSON.stringify(doc))))
+print(write([{}, [], true, false, null, ""]))
 "#;
     let vm = success(p.run(source));
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -49,16 +50,8 @@ print(deepEqual(doc, JSON.parse(JSON.stringify(doc))))
             "true false true false\n",
             "false 🎯 {\"a b\":2,\"\":false,\"中文\":\"🎯\",\"n\":null,\"items\":[1,2,3],\"new-key\":[null,3]}\n",
             "9 true\ntrue\n",
+            "[{},[],true,false,null,\"\"]\n",
         )
-    );
-    // A heterogeneous source literal with an untyped empty array exercises
-    // VM inference separately from decoding heterogeneous JSON text.
-    assert_eq!(
-        success(p.run(
-            r#"import { stringify as write } from "std.json"
-print(write([{}, [], true, false, null, ""]))"#
-        )),
-        "[{},[],true,false,null,\"\"]\n"
     );
 }
 

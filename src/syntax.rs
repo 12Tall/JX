@@ -15,6 +15,7 @@ mod generic_scopes;
 mod generic_tests;
 mod generics;
 mod methods;
+pub(crate) mod nullable;
 pub use methods::lower_derived;
 
 pub(crate) const NESTING_LIMIT: usize = 64;
@@ -25,6 +26,7 @@ pub type TypeRef = Type;
 
 #[derive(Clone)]
 pub struct Param {
+    pub rest: bool,
     pub name: String,
     pub ty: TypeRef,
     pub pos: Pos,
@@ -35,6 +37,11 @@ pub struct Param {
 }
 
 impl Param {
+    // Rest is positional only. Keep its lexical name out of named binding.
+    pub(crate) fn label(&self) -> &str {
+        if self.rest { "#rest" } else { &self.name }
+    }
+
     pub(crate) fn bound_names(&self) -> impl Iterator<Item = (&str, Pos)> {
         let plain = self
             .pattern
@@ -198,7 +205,6 @@ impl PatternKind {
 pub struct PatternBinding {
     pub name: String,
     pub name_pos: Pos, // After ':' for aliases; pos remains the read location.
-    pub field: Option<String>, // None for array entries, indexed in order.
     // Preserve the cast boundary when the parser introduces read temporaries.
     // A method's implicit field destination is encoded as `#this.<field>`.
     pub assignment_target: Option<String>,
@@ -212,12 +218,77 @@ pub enum PairValue {
 }
 
 #[derive(Clone)]
+pub enum PatternRest {
+    Array,
+    Object(Vec<String>),
+}
+
+// Preorder, including descents into empty patterns. Parents live only until
+// the last read at that depth. Only leaves introduce lexical bindings.
+#[derive(Clone)]
+pub struct PatternRead {
+    pub default: Option<Box<Expr>>,
+    pub rest: Option<PatternRest>,
+    pub depth: usize,
+    pub index: usize,
+    pub field: Option<String>,
+    pub pos: Pos,
+    pub nested: Option<(PatternKind, Pos)>,
+}
+
+impl PatternRead {
+    pub fn select<T>(
+        reads: &[Self],
+        base: T,
+        mut read: impl FnMut(&T, &Self) -> Result<T>,
+    ) -> Result<Vec<T>> {
+        let mut parents = vec![base];
+        let mut leaves = Vec::new();
+        for step in reads {
+            parents.truncate(step.depth + 1);
+            let value = read(&parents[step.depth], step)?;
+            if step.nested.is_some() {
+                parents.push(value);
+            } else {
+                leaves.push(value);
+            }
+        }
+        Ok(leaves)
+    }
+}
+
+#[derive(Clone)]
 pub struct Pattern {
+    pub reads: Rc<[PatternRead]>,
     pub kind: PatternKind,
     // Only an unbracketed pair may consume a fallible operation.
     pub fallible: Option<PairValue>,
     pub bindings: Vec<PatternBinding>,
     pub pos: Pos,
+}
+
+impl Pattern {
+    pub fn defaults(&self) -> impl Iterator<Item = &Expr> {
+        self.reads.iter().filter_map(|s| s.default.as_deref())
+    }
+
+    pub fn defaults_mut(&mut self) -> impl Iterator<Item = &mut Expr> {
+        Rc::make_mut(&mut self.reads)
+            .iter_mut()
+            .filter_map(|s| s.default.as_deref_mut())
+    }
+
+    pub fn options(&self) -> bool {
+        self.reads
+            .iter()
+            .any(|s| s.default.is_some() || s.rest.is_some())
+    }
+    pub fn requires_reads(&self) -> bool {
+        self.options() || self.nested()
+    }
+    pub fn nested(&self) -> bool {
+        self.reads.len() != self.bindings.len()
+    }
 }
 
 pub struct SwitchArm {
@@ -410,6 +481,8 @@ pub struct Expr {
 
 #[derive(Clone)]
 pub struct CallArgs {
+    // Empty for ordinary calls, otherwise one flag per positional operand.
+    pub spreads: Vec<bool>,
     pub values: Vec<Expr>, // In source order, including positional arguments.
     pub named: Vec<(String, Pos)>, // Labels for the suffix of values.
 }
@@ -468,8 +541,17 @@ pub fn bind_named(
     Ok(bound)
 }
 
+// One entry per operand, in source order. Only literals containing
+// an ellipsis use this representation. Ordinary arrays retain static length.
+#[derive(Clone)]
+pub enum SpreadKind {
+    Array(Vec<bool>),
+    Object(Vec<Option<String>>),
+}
+
 #[derive(Clone)]
 pub enum Expression {
+    Spread(SpreadKind, Vec<Expr>),
     Literal(Value),
     Name(String),
     Unary(&'static str, Box<Expr>),
@@ -477,6 +559,9 @@ pub enum Expression {
     // updates, borrow offsets and strict equality always stay built-in.
     Arithmetic(&'static str, Box<CallArgs>),
     Binary(&'static str, Box<Expr>, Box<Expr>),
+    // A guarded suffix starts with the already evaluated #receiver.
+    // Grouping ends that suffix, so (a?.b).c still performs the final read.
+    ShortCircuit(&'static str, Box<Expr>, Box<Expr>),
     Choose(Box<Expr>, Box<Expr>, Box<Expr>),
     Call(String, Box<CallArgs>),
     Template(Vec<Expr>),
@@ -491,6 +576,15 @@ pub enum Expression {
 }
 
 impl Expression {
+    // A lowered scalar borrow uses the same lazy read as its source update.
+    pub(crate) fn update_value(op: &'static str, old: Expr, value: Expr) -> Self {
+        if matches!(op, "??" | "&&" | "||") {
+            Self::ShortCircuit(op, Box::new(old), Box::new(value))
+        } else {
+            Self::Binary(op, Box::new(old), Box::new(value))
+        }
+    }
+
     pub(crate) fn restrict_arithmetic(&mut self) {
         let Self::Arithmetic(op, args) = self else {
             unreachable!()
@@ -602,6 +696,7 @@ pub struct Composition {
 #[derive(Default)]
 pub struct Program {
     pub(crate) collection_aliases: Vec<(String, CollectionFamily, Pos)>,
+    pub(crate) nullable_syntax: bool,
     pub(crate) recovery_syntax: bool,
     // Imported helpers can introduce loans even in a file with no `&` or
     // `raw`. Lower only after the dependency summaries are available.
@@ -615,8 +710,27 @@ pub struct Program {
     pub components: HashMap<String, Composition>,
 }
 
-pub fn parse(source: &str) -> Result<Program> {
+pub(crate) fn parse_unlinked(source: &str) -> Result<Program> {
     Parser::new(&lex(source)?).program()
+}
+
+// Standalone consumers (including untitled editor buffers) have no module
+// graph. File loads and REPL submissions check once after resolving imports.
+pub fn parse(source: &str) -> Result<Program> {
+    let mut program = parse_unlinked(source)?;
+    if program.imports.is_empty()
+        && (program.nullable_syntax || program.body.iter().any(nullable::dynamic_transfer))
+    {
+        nullable::Bindings::default().check(
+            &mut program.body,
+            program.nullable_syntax,
+            &program.interfaces,
+            Some(&program.exports),
+            &mut Default::default(),
+        )?;
+        program.nullable_syntax = false;
+    }
+    Ok(program)
 }
 
 pub(crate) fn parse_submission(
@@ -677,6 +791,7 @@ struct Parser<'a> {
     // their operator positions until method lowering can resolve the target.
     method_updates: Option<HashSet<Pos>>,
     loan_syntax: Option<Pos>,
+    nullable_syntax: bool,
     recovery_syntax: bool,
 }
 
@@ -697,7 +812,7 @@ enum ExprContext {
 
 const POSTFIX_UPDATE_CONTEXT: &str =
     "postfix '++' and '--' are only allowed as standalone statements or for steps";
-const PREFIX_PRECEDENCE: u8 = 9;
+const PREFIX_PRECEDENCE: u8 = 11;
 
 impl<'a> Parser<'a> {
     fn new(tokens: &'a [Token]) -> Self {
@@ -713,6 +828,7 @@ impl<'a> Parser<'a> {
             function_result: None,
             method_updates: None,
             loan_syntax: None,
+            nullable_syntax: false,
             recovery_syntax: false,
             marks: None,
         }
@@ -843,6 +959,19 @@ impl<'a> Parser<'a> {
         if depth >= NESTING_LIMIT {
             return Err(pos.error("type nesting limit exceeded"));
         }
+        if self.take("?") {
+            self.nullable_syntax = true;
+            if let Some(marks) = &mut self.marks {
+                marks.unary.insert(pos);
+            }
+            let name = self.name()?;
+            let ty = Self::primitive_type(&name)
+                .filter(|_| depth == 0 && self.peek().kind != Kind::Symbol("["))
+                .ok_or_else(|| {
+                    pos.error("expected a nullable scalar (?i32, ?i64, ?f64, ?bool or ?string)")
+                })?;
+            return Ok((Type::Nullable(Box::new(ty)), 1));
+        }
         let (mut ty, mut height) = if self.take("[") {
             let (elem_ty, height) = self.parse_type(depth + 1)?;
             self.expect(";")?;
@@ -890,6 +1019,7 @@ impl<'a> Parser<'a> {
     fn param(&mut self, require_type: bool) -> Result<Param> {
         let pos = self.peek().pos;
         Ok(Param {
+            rest: false,
             name: self.name()?,
             ty: if require_type {
                 self.required_annotation()?
@@ -920,11 +1050,14 @@ impl<'a> Parser<'a> {
                     self.expect(",")?;
                     continue;
                 }
-                let mut param = if composition.is_none()
+                let rest = composition.is_none() && self.take("...");
+                let mut param = if !rest
+                    && composition.is_none()
                     && matches!(self.peek().kind, Kind::Symbol("[" | "{"))
                 {
                     let pattern = self.pattern()?;
                     Param {
+                        rest: false,
                         name: format!("#param{}", params.len()),
                         pos: pattern.pos,
                         ty: self.annotation()?,
@@ -939,6 +1072,24 @@ impl<'a> Parser<'a> {
                     if !names.insert(name.to_owned()) {
                         return Err(pos.error(format!("duplicate parameter '{name}'")));
                     }
+                }
+                if rest {
+                    if !matches!(param.ty, Type::Dynamic | Type::DynArray(_)) {
+                        return Err(param.pos.error("rest parameter requires an array type"));
+                    }
+                    if !self.take(")") {
+                        return Err(
+                            self.error("rest parameter must be last and cannot have a default")
+                        );
+                    }
+                    param.rest = true;
+                    // Use the ordinary optional prologue for an omitted tail.
+                    param.default = Some(Box::new(Expr {
+                        pos: param.pos,
+                        kind: Expression::Spread(SpreadKind::Array(Vec::new()), Vec::new()),
+                    }));
+                    params.push(param);
+                    break;
                 }
                 if self.take("=") {
                     if param.pattern.is_some() {
@@ -977,6 +1128,7 @@ impl<'a> Parser<'a> {
             self.args(Some(&name))?.0
         } else {
             CallArgs {
+                spreads: Vec::new(),
                 values: Vec::new(),
                 named: Vec::new(),
             }
@@ -1104,6 +1256,8 @@ impl<'a> Parser<'a> {
         program
             .imports
             .append(&mut self.generics.collection_imports);
+        program.nullable_syntax =
+            self.nullable_syntax || program.body.iter().any(nullable::return_source);
         self.closures.lower(&mut program)?;
         // Closure bodies enter the declaration tree only during lowering.
         if !self.generics.templates.is_empty() || !self.generics.collections.is_empty() {
@@ -1427,7 +1581,7 @@ impl<'a> Parser<'a> {
         let Kind::Symbol(op) = self.peek().kind else {
             return Ok((test, self.control_body()?));
         };
-        if !matches!(op, "." | "[" | "?") && Self::binary_precedence(op).is_none() {
+        if !matches!(op, "." | "?." | "[" | "?") && Self::binary_precedence(op).is_none() {
             return Ok((test, self.control_body()?));
         }
 
@@ -1508,6 +1662,7 @@ impl<'a> Parser<'a> {
 
     fn hidden_binding(name: String, pos: Pos, hidden: &str, ty: Type, mutable: bool) -> Stmt {
         let param = Param {
+            rest: false,
             name,
             ty,
             pos,
@@ -1633,7 +1788,7 @@ impl<'a> Parser<'a> {
                 return Err(name_pos.error(format!("'{name}' is a built-in type")));
             }
             self.expect("{")?;
-            let fields = self.fields(false, |parser, name, pos, _| {
+            let fields = self.fields(false, false, |parser, name, pos, _| {
                 let (ty, _) = parser.parse_type(0)?;
                 Ok(FieldDecl { name, ty, pos })
             })?;
@@ -1665,6 +1820,7 @@ impl<'a> Parser<'a> {
                         kind: Expression::Call(
                             if all { "#parallelAll" } else { "#parallel" }.into(),
                             Box::new(CallArgs {
+                                spreads: Vec::new(),
                                 values: vec![],
                                 named: vec![],
                             }),
@@ -1753,6 +1909,7 @@ impl<'a> Parser<'a> {
                     kind: Expression::Call(
                         "#print".into(),
                         Box::new(CallArgs {
+                            spreads: Vec::new(),
                             values,
                             named: vec![],
                         }),
@@ -1804,7 +1961,9 @@ impl<'a> Parser<'a> {
         } else if let Some(block) = self.destructuring_assignment(pos)? {
             block
         } else {
-            self.expression_statement(ExprStmtContext::Standalone)?
+            let kind = self.expression_statement(ExprStmtContext::Standalone)?;
+            self.end_statement()?;
+            return Ok(Stmt { pos, kind });
         };
         if !matches!(
             kind,
@@ -1839,17 +1998,72 @@ impl<'a> Parser<'a> {
 
     fn pattern(&mut self) -> Result<Pattern> {
         let pos = self.peek().pos;
+        let mut reads = Vec::new();
+        let mut bindings = Vec::new();
+        let kind = self.pattern_level(0, &mut reads, &mut bindings)?;
+        Ok(Pattern {
+            kind,
+            reads: reads.into(),
+            bindings,
+            fallible: None,
+            pos,
+        })
+    }
+
+    fn pattern_level(
+        &mut self,
+        depth: usize,
+        reads: &mut Vec<PatternRead>,
+        bindings: &mut Vec<PatternBinding>,
+    ) -> Result<PatternKind> {
+        if depth >= NESTING_LIMIT {
+            return Err(self.error("pattern nesting limit exceeded"));
+        }
         let (kind, close) = if self.take("[") {
             (PatternKind::Array, "]")
         } else {
             self.expect("{")?;
             (PatternKind::Object, "}")
         };
-        let mut bindings = Vec::new();
+        let start = reads.len();
+        let mut index = 0;
         while !self.take(close) {
             let pos = self.peek().pos;
-            let (name, field) = match kind {
-                PatternKind::Array => (self.name()?, None),
+            if self.take("...") {
+                let name = self.name()?;
+                let rest = match kind {
+                    PatternKind::Array => PatternRest::Array,
+                    PatternKind::Object => PatternRest::Object(
+                        reads[start..]
+                            .iter()
+                            .filter(|step| step.depth == depth)
+                            .filter_map(|step| step.field.clone())
+                            .collect(),
+                    ),
+                };
+                reads.push(PatternRead {
+                    depth,
+                    index,
+                    field: None,
+                    pos,
+                    nested: None,
+                    default: None,
+                    rest: Some(rest),
+                });
+                bindings.push(PatternBinding {
+                    name,
+                    name_pos: self.last.pos,
+                    assignment_target: None,
+                    pos,
+                });
+                if !self.take(close) {
+                    return Err(self.error("rest binding must be last and cannot have a default"));
+                }
+                break;
+            }
+            let at = reads.len();
+            let field = match kind {
+                PatternKind::Array => None,
                 PatternKind::Object
                     if self
                         .tokens
@@ -1858,31 +2072,60 @@ impl<'a> Parser<'a> {
                 {
                     let (field, _) = self.property_name()?;
                     self.expect(":")?;
-                    (self.name()?, Some(field.to_owned()))
+                    Some(field.to_owned())
                 }
                 PatternKind::Object => {
-                    let name = self.name()?;
-                    (name.clone(), Some(name))
+                    if !matches!(self.peek().kind, Kind::Word(_)) {
+                        return Err(self.error("expected identifier"));
+                    }
+                    None
                 }
             };
-            bindings.push(PatternBinding {
-                name,
-                name_pos: self.last.pos,
-                field,
-                pos,
-                assignment_target: None,
-            });
+            if matches!(self.peek().kind, Kind::Symbol("[" | "{")) {
+                let child_pos = self.peek().pos;
+                reads.push(PatternRead {
+                    default: None,
+                    rest: None,
+                    depth,
+                    index,
+                    field,
+                    pos,
+                    nested: None,
+                });
+                let child = self.pattern_level(depth + 1, reads, bindings)?;
+                reads[at].nested = Some((child, child_pos));
+            } else {
+                let name = self.name()?;
+                let field = match kind {
+                    PatternKind::Object => Some(field.unwrap_or_else(|| name.clone())),
+                    PatternKind::Array => None,
+                };
+                reads.push(PatternRead {
+                    default: None,
+                    rest: None,
+                    depth,
+                    index,
+                    field,
+                    pos,
+                    nested: None,
+                });
+                bindings.push(PatternBinding {
+                    name,
+                    name_pos: self.last.pos,
+                    assignment_target: None,
+                    pos,
+                });
+            }
+            if self.take("=") {
+                reads[at].default = Some(Box::new(self.expr(0)?));
+            }
+            index += 1;
             if self.take(close) {
                 break;
             }
             self.expect(",")?;
         }
-        Ok(Pattern {
-            kind,
-            fallible: None,
-            bindings,
-            pos,
-        })
+        Ok(kind)
     }
 
     fn destructuring_assignment(&mut self, pos: Pos) -> Result<Option<Statement>> {
@@ -1973,12 +2216,24 @@ impl<'a> Parser<'a> {
                         name
                     },
                     name_pos: pos,
-                    field: None,
                     assignment_target: None,
                     pos,
                 })
                 .collect();
             let pattern = Pattern {
+                reads: [var.pos, pos]
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, pos)| PatternRead {
+                        default: None,
+                        rest: None,
+                        depth: 0,
+                        index,
+                        field: None,
+                        pos,
+                        nested: None,
+                    })
+                    .collect(),
                 kind: PatternKind::Array,
                 // Recovery resolves the imported operation before lowering.
                 fallible: Some(PairValue::Text),
@@ -2027,8 +2282,8 @@ impl<'a> Parser<'a> {
         } else {
             let (expr, _) = self.parse_expr_with_height(0, ExprContext::Normal)?;
             if let Kind::Symbol(
-                op @ ("=" | "+=" | "-=" | "*=" | "/=" | "%=" | "&=" | "|=" | "^=" | "<<=" | ">>="
-                | ">>>=" | "++" | "--"),
+                op @ ("=" | "??=" | "&&=" | "||=" | "+=" | "-=" | "*=" | "/=" | "%=" | "&=" | "|="
+                | "^=" | "<<=" | ">>=" | ">>>=" | "++" | "--"),
             ) = self.peek().kind
             {
                 let target_end = self.last.pos;
@@ -2073,7 +2328,48 @@ impl<'a> Parser<'a> {
                         height,
                     )
                 };
+                let rhs = if matches!(binary, Some("&&" | "||")) {
+                    Self::nest_expr(at, rhs_height)?;
+                    Expr {
+                        pos: rhs.pos,
+                        kind: Expression::Unary("#bool", Box::new(rhs)),
+                    }
+                } else {
+                    rhs
+                };
                 match expr.kind {
+                    Expression::Name(ref name) if matches!(binary, Some("&&" | "||")) => {
+                        let assign = Stmt {
+                            pos: expr.pos,
+                            kind: Statement::Assign(name.clone(), rhs),
+                        };
+                        let test = Expr {
+                            pos: expr.pos,
+                            kind: Expression::Unary("#bool", Box::new(expr)),
+                        };
+                        if binary == Some("&&") {
+                            Statement::If(test, vec![assign], vec![])
+                        } else {
+                            Statement::If(test, vec![], vec![assign])
+                        }
+                    }
+                    // Names have no effectful address to preserve. Use normal
+                    // control flow so a skipped assignment never writes back.
+                    Expression::Name(ref name) if binary == Some("??") => {
+                        let assign = Stmt {
+                            pos: expr.pos,
+                            kind: Statement::Assign(name.clone(), rhs),
+                        };
+                        let null = Expr {
+                            pos: at,
+                            kind: Expression::Literal(Value::Null),
+                        };
+                        let test = Expr {
+                            pos: at,
+                            kind: Expression::Binary("==", Box::new(expr), Box::new(null)),
+                        };
+                        Statement::If(test, vec![assign], vec![])
+                    }
                     Expression::Name(name) => {
                         let value = if let Some(op) = binary {
                             Self::nest_expr(at, rhs_height)?;
@@ -2129,12 +2425,23 @@ impl<'a> Parser<'a> {
     fn fields<T>(
         &mut self,
         allow_shorthand: bool,
+        allow_spread: bool,
         mut field: impl FnMut(&mut Self, String, Pos, bool) -> Result<T>,
     ) -> Result<Vec<T>> {
         let mut fields = Vec::new();
         let mut names = HashSet::new();
         while !self.take("}") {
             let token = self.peek();
+            if allow_spread && self.take("...") {
+                // An explicit key after a spread may override the merged value.
+                names.clear();
+                fields.push(field(self, String::new(), token.pos, false)?);
+                if self.take("}") {
+                    break;
+                }
+                self.expect(",")?;
+                continue;
+            }
             let Kind::Word(name) = &token.kind else {
                 return Err(self.error("expected property name"));
             };
@@ -2162,29 +2469,44 @@ impl<'a> Parser<'a> {
 
     fn record(&mut self, kind: RecordKind, pos: Pos) -> Result<(Expression, usize)> {
         let mut height = 0;
-        let fields = self.fields(true, |parser, name, pos, shorthand| {
-            let (value, h) = if shorthand {
-                (
-                    Expr {
-                        pos,
-                        kind: Expression::Name(name.clone()),
-                    },
-                    1,
-                )
-            } else {
-                parser.expr_with_height(0)?
-            };
-            height = height.max(h);
-            Ok(FieldInit { name, value, pos })
-        })?;
-        Ok((
-            Expression::Record(kind, fields),
-            Self::nest_expr(pos, height)?,
-        ))
+        let fields = self.fields(
+            true,
+            matches!(kind, RecordKind::Object),
+            |parser, name, pos, shorthand| {
+                let (value, h) = if shorthand {
+                    (
+                        Expr {
+                            pos,
+                            kind: Expression::Name(name.clone()),
+                        },
+                        1,
+                    )
+                } else {
+                    parser.expr_with_height(0)?
+                };
+                height = height.max(h);
+                Ok(FieldInit { name, value, pos })
+            },
+        )?;
+        let literal = if fields.iter().any(|f| f.name.is_empty()) {
+            let (names, values) = fields
+                .into_iter()
+                .map(|f| ((!f.name.is_empty()).then_some(f.name), f.value))
+                .unzip();
+            Expression::Spread(SpreadKind::Object(names), values)
+        } else {
+            Expression::Record(kind, fields)
+        };
+        Ok((literal, Self::nest_expr(pos, height)?))
     }
 
     fn args(&mut self, callee: Option<&str>) -> Result<(CallArgs, usize)> {
+        self.arguments(callee, false)
+    }
+
+    fn arguments(&mut self, callee: Option<&str>, allow_spread: bool) -> Result<(CallArgs, usize)> {
         let mut args = CallArgs {
+            spreads: Vec::new(),
             values: Vec::new(),
             named: Vec::new(),
         };
@@ -2216,6 +2538,17 @@ impl<'a> Parser<'a> {
                     return Err(token
                         .pos
                         .error("positional argument cannot follow a named argument"));
+                }
+                if allow_spread && self.take("...") {
+                    if args.spreads.is_empty() {
+                        args.spreads.resize(args.values.len(), false);
+                    }
+                    args.spreads.push(true);
+                } else if !args.spreads.is_empty() {
+                    if !args.named.is_empty() {
+                        return Err(token.pos.error("cannot mix spread and named arguments"));
+                    }
+                    args.spreads.push(false);
                 }
                 let (arg, arg_height) = self.expr_with_height(0)?;
                 args.values.push(arg);
@@ -2322,14 +2655,17 @@ impl<'a> Parser<'a> {
 
     fn binary_precedence(op: &str) -> Option<u8> {
         Some(match op {
-            "|" => 1,
-            "^" => 2,
-            "&" => 3,
-            "==" | "!=" => 4,
-            ">" | "<" | ">=" | "<=" => 5,
-            "<<" | ">>" | ">>>" => 6,
-            "+" | "-" => 7,
-            "*" | "/" | "%" => 8,
+            "??" => 0,
+            "||" => 1,
+            "&&" => 2,
+            "|" => 3,
+            "^" => 4,
+            "&" => 5,
+            "==" | "!=" => 6,
+            ">" | "<" | ">=" | "<=" => 7,
+            "<<" | ">>" | ">>>" => 8,
+            "+" | "-" => 9,
+            "*" | "/" | "%" => 10,
             _ => return None,
         })
     }
@@ -2369,6 +2705,8 @@ impl<'a> Parser<'a> {
                 return Err(pos.error("'undefined' was removed, use null"));
             }
             Kind::Word(s) if s == "null" => {
+                // A local can carry this value to an unannotated return.
+                self.nullable_syntax |= self.function_result == Some(Type::Dynamic);
                 self.bump();
                 Expression::Literal(Value::Null)
             }
@@ -2400,7 +2738,7 @@ impl<'a> Parser<'a> {
                 )
             }
             // A borrow is not an operator operand. In particular, don't
-            // silently parse `a && b` as bitwise AND with an address.
+            // silently parse `a & &b` as bitwise AND with an address.
             Kind::Symbol("&") if precedence == 0 => {
                 self.bump();
                 if let Some(marks) = &mut self.marks {
@@ -2412,7 +2750,10 @@ impl<'a> Parser<'a> {
                 height = Self::nest_expr(pos, operand_height)?;
                 Expression::Unary("&", Box::new(operand))
             }
-            Kind::Word(_) if self.starts_declaration("fn") => self.closure(pos)?,
+            Kind::Word(_) if self.starts_declaration("fn") => self.closure(pos, false)?,
+            Kind::Word(_) | Kind::Symbol("(") if precedence == 0 && self.starts_lambda() => {
+                self.closure(pos, true)?
+            }
             Kind::Word(_) => {
                 let mut name = self.name()?;
                 if self.generics.collections.contains_key(&name) {
@@ -2423,7 +2764,7 @@ impl<'a> Parser<'a> {
                 }
                 let explicit = self.constructor_type(&name, pos)?;
                 if self.take("(") {
-                    let (args, args_height) = self.args(Some(&name))?;
+                    let (args, args_height) = self.arguments(Some(&name), true)?;
                     height = Self::nest_expr(pos, args_height)?;
                     let name = self.constructor_name(name, explicit, &args, pos)?;
                     Expression::Call(name, Box::new(args))
@@ -2480,9 +2821,13 @@ impl<'a> Parser<'a> {
             Kind::Symbol("[") => {
                 self.bump();
                 let mut elements = Vec::new();
+                let mut spread = Vec::new();
                 let mut element_height = 0;
                 if !self.take("]") {
                     loop {
+                        if self.take("...") {
+                            spread.push(elements.len());
+                        }
                         let (element, h) = self.expr_with_height(0)?;
                         element_height = element_height.max(h);
                         elements.push(element);
@@ -2493,14 +2838,31 @@ impl<'a> Parser<'a> {
                     }
                 }
                 height = Self::nest_expr(pos, element_height)?;
-                Expression::Array(elements)
+                if spread.is_empty() {
+                    Expression::Array(elements)
+                } else {
+                    let mut flags = vec![false; elements.len()];
+                    for i in spread {
+                        flags[i] = true;
+                    }
+                    Expression::Spread(SpreadKind::Array(flags), elements)
+                }
             }
             _ => return Err(self.error("expected expression")),
         };
         let mut at = pos;
         let mut current = Expr { pos: at, kind: lhs };
+        let mut guards = Vec::new();
         loop {
             let suffix_pos = self.peek().pos;
+            let optional = self.take("?.");
+            if optional {
+                guards.push((suffix_pos, current));
+                current = Expr {
+                    pos: suffix_pos,
+                    kind: Expression::Name("#receiver".into()),
+                };
+            }
             if self.take("[") {
                 let (index, index_height) = if matches!(context, ExprContext::Borrow) {
                     let (lo, h) = self.expr_in_context(0, ExprContext::Bound)?;
@@ -2529,7 +2891,22 @@ impl<'a> Parser<'a> {
                     pos: idx_pos,
                     kind: Expression::Index(Box::new(current), Box::new(index)),
                 };
-            } else if self.take(".") || (legacy_dot && self.take("..")) {
+            } else if !optional
+                && matches!(current.kind, Expression::Call(..))
+                && self.last.pos.line == suffix_pos.line
+                && self.take("(")
+            {
+                let (mut args, args_height) = self.args(Some("call"))?;
+                height = Self::nest_expr(suffix_pos, height.max(args_height))?;
+                args.values.insert(0, current);
+                current = Expr {
+                    pos: suffix_pos,
+                    kind: Expression::MethodCall {
+                        method: "call".into(),
+                        args: Box::new(args),
+                    },
+                };
+            } else if optional || self.take(".") || (legacy_dot && self.take("..")) {
                 legacy_dot = false;
                 let (name, member_pos) = self.property_name()?;
                 let name = name.to_owned();
@@ -2563,6 +2940,13 @@ impl<'a> Parser<'a> {
                 break;
             }
         }
+        for (pos, base) in guards.into_iter().rev() {
+            height = Self::nest_expr(pos, height)?;
+            current = Expr {
+                pos,
+                kind: Expression::ShortCircuit("?.", Box::new(base), Box::new(current)),
+            };
+        }
         lhs = current.kind;
         at = current.pos;
         while let Kind::Symbol(op) = self.peek().kind {
@@ -2587,10 +2971,13 @@ impl<'a> Parser<'a> {
             }
             let (right, right_height) = self.expr_in_context(level + 1, context)?;
             height = Self::nest_expr(at, height.max(right_height))?;
-            lhs = if infix_method(op).is_some() {
+            lhs = if matches!(op, "??" | "&&" | "||") {
+                Expression::ShortCircuit(op, Box::new(left), Box::new(right))
+            } else if infix_method(op).is_some() {
                 Expression::Arithmetic(
                     op,
                     Box::new(CallArgs {
+                        spreads: Vec::new(),
                         values: vec![left, right],
                         named: vec![],
                     }),
@@ -2647,6 +3034,9 @@ mod tests {
         match expr {
             Expression::Name(name) => name.clone(),
             Expression::Unary(op, expr) => format!("({op} {})", shape(&expr.kind)),
+            Expression::ShortCircuit(op, left, right) => {
+                format!("({op} {} {})", shape(&left.kind), shape(&right.kind))
+            }
             Expression::Binary(op, ..) | Expression::Arithmetic(op, _) => {
                 let (left, right) = expr.operands();
                 format!("({op} {} {})", shape(&left.kind), shape(&right.kind))
@@ -2982,9 +3372,13 @@ mod tests {
         assert_eq!(shape(&expression("~-a >> b")), "(>> (~ (- a)) b)");
         assert!(matches!(expression("~a[0]"), Expression::Unary("~", arg)
             if matches!(arg.kind, Expression::Index(..))));
+        assert_eq!(
+            shape(&expression("a ?? b || c && d | e ? f : g")),
+            "(? (?? a (|| b (&& c (| d e)))) f g)"
+        );
         for source in [
-            "a && b",
-            "a || b",
+            "let a = b &&= c",
+            "let a = b ||= c",
             "a ~= b",
             "(a | b) <<= c",
             "let a = b >>>= c",
@@ -3326,7 +3720,12 @@ mod tests {
 
     #[test]
     fn arrow_function_errors_and_continuations() {
+        for source in ["let f = (a) => a", "const id = a => a", "const g = () => 1"] {
+            parse(source).unwrap();
+        }
         for source in [
+            "let f = (a) =>",
+            "const g = x => { return x",
             "fn f() =>",
             "fn f() =>\n",
             "fn f() => {x:",
@@ -3345,7 +3744,7 @@ mod tests {
             "fn f() => x++",
             "fn f() => 1 let x = 2",
             "if true { fn f() => 1 }",
-            "let f = (a) => a",
+            "let f = (a)\n=> a",
             "let f = fn(a) => a",
             "function () => 1",
         ] {
@@ -3521,9 +3920,10 @@ mod tests {
                     pattern
                         .bindings
                         .iter()
-                        .map(|b| {
+                        .zip(pattern.reads.iter())
+                        .map(|(b, step)| {
                             assert!(b.assignment_target.is_none());
-                            (b.name.as_str(), b.field.as_deref())
+                            (b.name.as_str(), step.field.as_deref())
                         })
                         .collect::<Vec<_>>(),
                     if i == 2 {
@@ -3618,6 +4018,15 @@ mod tests {
             let error = parse(source).err().unwrap();
             assert_eq!(error.message, message, "{source}");
             assert!(!error.incomplete, "{source}");
+        }
+    }
+
+    #[test]
+    fn nested_pattern_depth_is_checked_for_empty_and_named_leaves() {
+        for leaf in ["", "x"] {
+            let source = |n| format!("let {}{leaf}{} = null", "[".repeat(n), "]".repeat(n));
+            parse(&source(NESTING_LIMIT)).unwrap();
+            assert_nesting_error(&source(NESTING_LIMIT + 1), "pattern nesting limit exceeded");
         }
     }
 

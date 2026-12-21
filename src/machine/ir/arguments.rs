@@ -43,6 +43,10 @@ impl Lower<'_> {
         let layout = sig
             .layout
             .ok_or_else(|| pos.error("JX backend: parameter list exceeds frame limits"))?;
+        if !args.spreads.is_empty() || sig.rest && args.named.is_empty() {
+            let packed = self.pack_arguments(args, pos)?;
+            return self.unpack_arguments(name, packed, sig, layout.masks, pos);
+        }
         let count = sig.args.len();
         let order = if args.named.is_empty() && args.values.len() == count {
             (0..count).collect()
@@ -164,6 +168,95 @@ impl Lower<'_> {
         Ok(result)
     }
 
+    // Collect once in source order, then distribute into the regular ABI.
+    // No operand is re-evaluated when a default or a rest suffix is needed.
+    pub(super) fn pack_arguments(&mut self, args: &CallArgs, pos: Pos) -> Result<Slot> {
+        use crate::syntax::SpreadKind;
+        let flags = if args.spreads.is_empty() {
+            vec![false; args.values.len()]
+        } else {
+            args.spreads.clone()
+        };
+        let array = super::arrays::container(Kind::Variant, None, pos)?;
+        self.spread_literal(&SpreadKind::Array(flags), &args.values, Some(array), pos)
+    }
+
+    pub(super) fn unpack_arguments(
+        &mut self,
+        name: &str,
+        packed: Slot,
+        sig: &Signature,
+        masks: usize,
+        pos: Pos,
+    ) -> Result<Vec<Slot>> {
+        let array = packed.1;
+        let len = self.length(packed, pos)?;
+        let fixed = sig.args.len() - usize::from(sig.rest);
+        let test = self.slot(Kind::Bool, pos)?;
+        for (op, count) in [(">=", sig.required), ("<=", fixed)] {
+            if op == "<=" && sig.rest {
+                continue;
+            }
+            let bound = self.imm(pos, Kind::Int, count as i32)?;
+            self.emit(pos, Op::Binary(test, op, len, bound));
+            self.emit(
+                pos,
+                Op::Require(test, format!("wrong argument count for '{name}'").into()),
+            );
+        }
+        let mut missing = Vec::new();
+        for _ in 0..masks {
+            missing.push(self.imm(pos, Kind::Int, 0)?);
+        }
+        let mut slots = Vec::new();
+        for (i, &ty) in sig.args.iter().enumerate() {
+            if i == fixed {
+                let tail_ty = if ty == Kind::Variant { array } else { ty };
+                let tail = if fixed == 0 && ty == Kind::Variant {
+                    packed
+                } else {
+                    let dst = self.slot(tail_ty, pos)?;
+                    self.emit(pos, Op::Pack(dst, vec![]));
+                    self.append_suffix(dst, packed, fixed, pos)?;
+                    dst
+                };
+                slots.push(self.convert(tail, ty, pos)?);
+                continue;
+            }
+            let index = self.imm(pos, Kind::Int, i as i32)?;
+            let absent = if i >= sig.required {
+                self.emit(pos, Op::Binary(test, "<", index, len));
+                Some(self.emit(pos, Op::Unless(test, 0)))
+            } else {
+                None
+            };
+            let value = self.slot(Kind::Variant, pos)?;
+            self.emit(pos, Op::Index(value, packed, index));
+            let value = self.convert(value, ty, pos)?;
+            if let Some(absent) = absent {
+                let dst = self.snapshot(value, pos)?;
+                let done = self.emit(pos, Op::Jump(0));
+                self.bind(absent);
+                let (word, bit) = crate::machine::abi::mask_bit(i);
+                let bit = self.imm(pos, Kind::Int, bit as i32)?;
+                self.emit(pos, Op::Binary(missing[word], "|", missing[word], bit));
+                let zero = match ty {
+                    Kind::Int | Kind::Bool => Op::Imm(dst, 0),
+                    Kind::Long => Op::Long(dst, 0),
+                    Kind::Float => Op::Float(dst, 0.0),
+                    _ => Op::Omitted(dst),
+                };
+                self.emit(pos, zero);
+                self.bind(done);
+                slots.push(dst);
+            } else {
+                slots.push(value);
+            }
+        }
+        slots.extend(missing);
+        Ok(slots)
+    }
+
     // A default may be skipped or select another branch. An uninitialized
     // parameter masks even a function or builtin with the same name. Only
     // look through operations that do no observable work before this read.
@@ -216,7 +309,7 @@ impl Lower<'_> {
         } else {
             self.expr(e)?
         };
-        let value = if annotated {
+        let value = if annotated || slot.1 == Kind::Variant {
             self.convert(value, slot.1, e.pos)?
         } else {
             value.expect(slot.1, e.pos)?
@@ -282,13 +375,17 @@ impl Lower<'_> {
                     self.bind(skip);
                 }
             }
-            if annotated {
+            if let Type::Nullable(inner) = &p.ty {
+                let checked = self.nullable(slot, super::kind(inner, p.pos)?, p.pos)?;
+                self.emit(p.pos, Op::Copy(slot, checked));
+            } else if annotated {
                 self.constrain_array(slot, p.pos);
             }
             if let Some(pattern) = &p.pattern {
                 self.pattern(pattern, slot, true, false)?;
                 continue;
             }
+            let slot = self.binding_storage(&p.name, slot, p.pos)?;
             self.locals.insert(
                 p.name.clone(),
                 Some(super::Binding {

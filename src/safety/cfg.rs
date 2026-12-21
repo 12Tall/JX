@@ -541,7 +541,13 @@ impl<'a> Builder<'a> {
             Literal(_) => {}
             Name(name) => uses.extend(lookup(&self.graph.scopes, scope, name)),
             Unary(_, a) | Property(a, _) => read(a)?,
-            Binary(_, a, b) | Index(a, b) => {
+            ShortCircuit(op @ ("&&" | "||"), a, b) => {
+                read(a)?;
+                if super::boolean(a) != Some(*op == "||") {
+                    read(b)?;
+                }
+            }
+            ShortCircuit(_, a, b) | Binary(_, a, b) | Index(a, b) => {
                 read(a)?;
                 read(b)?;
             }
@@ -554,7 +560,7 @@ impl<'a> Builder<'a> {
                     read(no)?;
                 }
             }
-            Array(items) | Template(items) => {
+            Array(items) | Template(items) | Spread(_, items) => {
                 for e in items {
                     read(e)?;
                 }

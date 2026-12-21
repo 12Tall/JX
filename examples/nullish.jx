@@ -1,0 +1,10 @@
+fn report(row) {
+    const name = row?.user?.name ?? "guest"
+    const score = row?.scores?.[0] ?? 10
+    const active = row?.active ?? true
+    print(name, score, active)
+}
+
+report(JSON.parse('{"user":{"name":"Ada"},"scores":[0],"active":false}'))
+report(JSON.parse('{"user":null,"scores":null}'))
+report(null)

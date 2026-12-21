@@ -50,6 +50,16 @@ impl<'a> Scope<'a> {
         scope
     }
 
+    // Pattern leaves do not have stack slots until unpacking succeeds.
+    // Their names (and any deferred optionals) already shadow outer names.
+    pub fn reserve_pattern_names(&mut self, params: &'a [crate::syntax::Param]) {
+        for param in params {
+            for (name, _) in param.bound_names() {
+                self.names.entry(name).or_insert(None);
+            }
+        }
+    }
+
     pub fn reserve_param(&mut self, name: &'a str, ty: Type) {
         self.bind(name, ty, true, false);
     }
@@ -82,6 +92,19 @@ impl<'a> Scope<'a> {
         index
     }
 
+    // Only the nearest declaration matters. Omitted parameters have
+    // reserved slots and are checked separately by the default prologue.
+    pub fn pending_local(&self, name: &str) -> bool {
+        let mut scope = Some(self);
+        while let Some(current) = scope {
+            if let Some(entry) = current.names.get(name) {
+                return entry.is_none();
+            }
+            scope = current.parent;
+        }
+        false
+    }
+
     pub fn lookup(&self, name: &str, pos: Pos) -> Result<Option<Local>> {
         let local = self.resolve(name, pos)?;
         if local.as_ref().is_some_and(|v| !v.initialized) {
@@ -92,12 +115,18 @@ impl<'a> Scope<'a> {
 
     // AOT needs a parameter's type even when emitting a lazy TDZ failure.
     pub fn resolve(&self, name: &str, pos: Pos) -> Result<Option<Local>> {
+        Ok(self.resolve_binding(name, pos)?.map(|(_, local)| local))
+    }
+
+    // Keep the declaration's spelling from the syntax tree so a backend
+    // can distinguish two shadowing bindings even if they reuse a slot.
+    pub fn resolve_binding(&self, name: &str, pos: Pos) -> Result<Option<(&'a str, Local)>> {
         let mut scope = Some(self);
         while let Some(current) = scope {
-            if let Some(entry) = current.names.get(name) {
+            if let Some((&declaration, entry)) = current.names.get_key_value(name) {
                 return entry
                     .clone()
-                    .map(Some)
+                    .map(|local| Some((declaration, local)))
                     .ok_or_else(|| uninitialized(name, pos));
             }
             scope = current.parent;

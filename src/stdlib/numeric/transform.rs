@@ -1,6 +1,8 @@
 //! Complex Fourier transforms. Power-of-two sizes use iterative radix two.
 //! Other lengths use a direct sum or a zero-padded chirp convolution.
-use std::f64::consts::TAU;
+extern crate alloc;
+use self::alloc::{vec, vec::Vec};
+use core::f64::consts::TAU;
 
 #[derive(Clone, Copy, Default)]
 struct Complex {
@@ -41,7 +43,7 @@ impl Complex {
             } else {
                 (period - k) as f64
             };
-            let (sin, cos) = (TAU * angle / period as f64).sin_cos();
+            let (sin, cos) = super::sin_cos(TAU * angle / period as f64);
             (cos, sin)
         };
         Self { re, im }

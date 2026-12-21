@@ -1,0 +1,1243 @@
+// Mandatory check and lowering for non-escaping, lexical slot, element,
+// range and field borrows before symbol collection and code generation.
+import { Node, Tree } from "./parser"
+import { Token } from "./lexer"
+import { LoanFlow } from "./loanflow"
+import { arrange } from "./arguments"
+
+class Loan(local: string, owner: string, kind: string, idxVar: string, endVar: string, field: string,
+    line: i32, col: i32, declaration: i32, root: i32, index: i32, exposed: bool, uses: i32[] = [],
+    write: bool = false, low: i32 = -1, high: i32 = -1, checkScalar: bool = false)
+
+class LoanBlock(id: i32, locals: Loan[])
+class Alias(label: string, root: i32, module: bool, annotation: string, pattern: bool = false)
+
+// Projection types use the same module-qualified names and array lengths
+// as the linker. Only i32 fields can be borrowed.
+export class BorrowLayout(label: string, target: string, fields: string[])
+export fn fixedPrefix(digits: string): string {
+    let start = 0
+    while start + 1 < digits.length {
+        if digits[start] != "0" { break }
+        start++
+    }
+    return "[" + digits.slice(start, digits.length) + "]"
+}
+
+// No node or token indices cross module boundaries. For projections,
+// bounds are decimal constants or an empty slot consuming the next argument.
+export class BorrowHelper(name: string, visible: bool, params: string[], borrowed: bool[],
+    write: i32 = -1, projection: string = "", bounds: string[] = [], ownerType: string = "") {
+    alias(local: string): BorrowHelper => BorrowHelper(local, false, params, borrowed, write, projection, bounds, ownerType)
+    entry(label: string): string => projection == "" ? label + "#borrow" : ""
+
+    slot(label: string): i32 {
+        for p, i in params { if p == label { return i } }
+        return -1
+    }
+}
+
+export fn hasBorrowSyntax(tree: Tree): bool {
+    for n in tree.nodes {
+        if n.kind == "Unary" {
+            const v = tree.tokens[n.at].value
+            if v == "&" ? true : v == "raw" { return true }
+        }
+    }
+    return false
+}
+
+class LoanChecker(tree: Tree, flow: LoanFlow, layouts: BorrowLayout[], expected: string[] = [],
+    hidden: string[] = [], counter: i32 = 0, blocks: LoanBlock[] = [],
+    declared: Loan[] = [], aliases: Alias[] = [], roots: i32[] = [], loanAt: i32[] = []) {
+    kind(id: i32): string => tree.nodes[id].kind
+    word(id: i32): string => tree.tokens[tree.nodes[id].at].value
+    kids(id: i32): i32[] => tree.nodes[id].children
+
+    fail(id: i32, msg: string) {
+        if tree.message != "" { return }
+        const t = tree.tokens[tree.nodes[id].pos]
+        tree.message = msg
+        tree.line = t.line
+        tree.col = t.col
+    }
+
+    makeToken(refId: i32, kind: string, value: string): i32 {
+        const t = tree.tokens[tree.nodes[refId].at]
+        return tree.tokens.push(Token(kind, value, t.line, t.col, t.endLine, t.endCol)) - 1
+    }
+
+    makeNode(kind: string, at: i32, pos: i32, children: i32[]): i32 {
+        return tree.nodes.push(Node(kind, at, children, 0, 0, 0, pos)) - 1
+    }
+
+    isRawAccess(id: i32): bool {
+        if kind(id) != "Index" { return false }
+        const base = kids(id)[0]
+        return kind(base) == "Unary" ? word(base) == "raw" : false
+    }
+
+    rawName(id: i32): string {
+        const base = kids(id)[0]
+        const inner = kids(base)[0]
+        return kind(inner) == "Name" ? word(inner) : ""
+    }
+
+    findLoan(loans: Loan[], name: string): i32 {
+        let i = loans.length - 1
+        while i >= 0 {
+            if loans[i].local == name { return origin(name) == loans[i].declaration ? i : -1 }
+            i--
+        }
+        return -1
+    }
+
+    nodeHasBorrow(id: i32): bool {
+        const k = kind(id)
+        if k == "Unary" {
+            const v = word(id)
+            if v == "&" ? true : v == "raw" { return true }
+        }
+        for c in kids(id) {
+            if nodeHasBorrow(c) { return true }
+        }
+        return false
+    }
+
+    // Local structures can be declared after their projection helpers.
+    collectLayouts(tag: string) {
+        for wrapper in kids(tree.root) {
+            const id = kind(wrapper) == "Export" ? kids(wrapper)[0] : wrapper
+            if kind(id) != "Struct" { continue }
+            const parts = kids(id)
+            const label = word(parts[0])
+            const fields: string[] = []
+            for i in 1..parts.length {
+                if scalar(kids(parts[i])[0]) { fields.push(word(parts[i])) }
+            }
+            layouts.push(BorrowLayout(label, tag + "." + label, fields))
+        }
+    }
+
+    scalar(id: i32): bool {
+        if kind(id) != "Type" ? true : kids(id).length != 1 { return false }
+        return word(id) == "i32" ? true : word(id) == "int32"
+    }
+
+    recordType(label: string): string {
+        for layout in layouts { if layout.label == label { return layout.target } }
+        return "?"
+    }
+
+    hasField(target: string, field: string): bool {
+        for layout in layouts {
+            if layout.target != target { continue }
+            for label in layout.fields { if label == field { return true } }
+            return false
+        }
+        return false
+    }
+
+    // Empty means unannotated. An explicit unsupported type must never
+    // become a dynamic parameter and bypass the owner check.
+    annotation(id: i32): string {
+        const parts = kids(id)
+        if parts.length < 2 { return "" }
+        const ty = parts[1]
+        const k = kind(ty)
+        if k == "Type" { return scalar(ty) ? "i32" : recordType(word(ty)) }
+        if k != "ArrayType" ? k != "FixedArray" : false { return "" }
+        if !scalar(kids(ty)[0]) { return "?" }
+        return k == "ArrayType" ? "[]" : fixedPrefix(word(kids(ty)[1]))
+    }
+
+    validOwner(h: BorrowHelper, params: i32): bool {
+        const args = kids(params)
+        h.ownerType = annotation(args[0])
+        for i in 1..args.length {
+            const bound = annotation(args[i])
+            if bound != "" ? bound != "i32" : false { return false }
+        }
+        if h.ownerType == "" { return true }
+        if h.projection == "[]" { return h.ownerType[0] == "[" }
+        return hasField(h.ownerType, h.projection)
+    }
+
+    // Only the caller's storage may be returned. Bounds must consume all
+    // remaining arguments once, in evaluation order.
+    projection(h: BorrowHelper, place: i32): bool {
+        if h.params.length == 0 { return false }
+        const field = kind(place) == "Property"
+        if !field ? kind(place) != "Index" : false { return false }
+        const base = kids(place)[0]
+        if kind(base) != "Name" ? true : word(base) != h.params[0] { return false }
+        if field {
+            h.projection = word(place)
+            return h.params.length == 1
+        }
+        h.projection = "[]"
+        const index = kids(place)[1]
+        const parts = kind(index) == "Range" ? kids(index) : [index]
+        let next = 1
+        for bound in parts {
+            if flow.literal(bound) >= 0 { h.bounds.push(word(bound)); continue }
+            if kind(bound) != "Name" ? true : h.slot(word(bound)) != next { return false }
+            next++
+            h.bounds.push("")
+        }
+        return next == h.params.length
+    }
+
+    // Replace each raw parameter read by the supplied scalar. The body
+    // cannot retain storage, resolve a caller's globals, or invoke a callee.
+    formula(h: BorrowHelper, id: i32, plain: bool[]): bool {
+        const k = kind(id)
+        if isRawAccess(id) {
+            const slot = h.slot(rawName(id))
+            if slot < 0 ? true : flow.literal(kids(id)[1]) != 0 { return false }
+            h.borrowed[slot] = true
+            tree.nodes[id].at = tree.nodes[kids(kids(id)[0])[0]].at
+            tree.nodes[id].kind = "Name"
+            tree.nodes[id].children = []
+            return true
+        }
+        if k == "Name" {
+            const slot = h.slot(word(id))
+            if slot < 0 { return false }
+            plain[slot] = true
+            return true
+        }
+        if k == "Number" ? true : k == "RadixInt" ? true : k == "Literal" ? true : k == "Text" { return true }
+        if k == "Unary" {
+            const op = word(id)
+            if op != "-" ? (op != "!" ? op != "~" : false) : false { return false }
+        } else if k != "Binary" ? (k != "Coalesce" ? k != "Choose" : false) : false { return false }
+        for c in kids(id) { if !formula(h, c, plain) { return false } }
+        return true
+    }
+
+    summarize(h: BorrowHelper, stmt: i32): bool {
+        const ch = kids(stmt)
+        const plain: bool[] = []
+        for p in h.params { plain.push(false) }
+        if kind(stmt) == "Return" ? ch.length == 1 : false {
+            const value = ch[0]
+            if kind(value) == "Unary" ? word(value) == "&" : false {
+                if !projection(h, kids(value)[0]) {
+                    fail(kids(value)[0], "an address cannot escape; only a field or element of a caller parameter may be returned")
+                    return false
+                }
+                return true
+            }
+            if !formula(h, value, plain) { return false }
+        } else {
+            if kind(stmt) != "Assign" ? true : !isRawAccess(ch[0]) { return false }
+            h.write = h.slot(rawName(ch[0]))
+            if !formula(h, ch[0], plain) { return false }
+            const op = word(stmt)
+            let rhs = ch.length == 2 ? ch[1] : makeNode("Number", makeToken(stmt, "Number", "1"), tree.nodes[stmt].pos, [])
+            if !formula(h, rhs, plain) { return false }
+            if op != "=" {
+                const token = makeToken(stmt, "Symbol", op.slice(0, op.length - 1))
+                rhs = makeNode(op == "??=" ? "Coalesce" : "Binary", token, tree.nodes[stmt].pos, [ch[0], rhs])
+            }
+            tree.nodes[stmt].kind = "Return"
+            tree.nodes[stmt].children = [rhs]
+        }
+        for read, i in h.borrowed {
+            if read ? plain[i] : false { return false }
+        }
+        return true
+    }
+
+    collectHelpers(helpers: BorrowHelper[]) {
+        const kept: i32[] = []
+        for wrapper in kids(tree.root) {
+            const id = kind(wrapper) == "Export" ? kids(wrapper)[0] : wrapper
+            if kind(id) == "Function" ? nodeHasBorrow(id) : false {
+                const ch = kids(id)
+                let stmt = ch[ch.length - 1]
+                if kind(stmt) == "Block" {
+                    if kids(stmt).length != 1 { kept.push(wrapper); continue }
+                    stmt = kids(stmt)[0]
+                }
+                if kind(stmt) == "Return" ? true : kind(stmt) == "Assign" {
+                    const h = BorrowHelper(word(ch[0]), id != wrapper, [], [])
+                    for p in kids(ch[1]) {
+                        const param = kids(p)
+                        if param.length == 0 ? true : kind(param[0]) != "Name" { fail(p, "expected a simple borrow parameter"); return }
+                        if param.length > 1 {
+                            const k = kind(param[param.length - 1])
+                            if k != "Type" ? (k != "ArrayType" ? k != "FixedArray" : false) : false {
+                                fail(p, "borrow helpers require positional parameters")
+                                return
+                            }
+                        }
+                        h.params.push(word(p))
+                        h.borrowed.push(false)
+                    }
+                    if !summarize(h, stmt) { fail(stmt, "expected a closed scalar borrow formula"); return }
+                    helpers.push(h)
+                    if h.projection != "" {
+                        if !validOwner(h, ch[1]) {
+                            fail(id, "returned borrow requires an i32 element or a named i32 field")
+                            return
+                        }
+                        continue
+                    }
+                    tree.nodes[ch[0]].at = makeToken(ch[0], "Word", h.entry(h.name))
+                }
+            }
+            kept.push(wrapper)
+        }
+        tree.nodes[tree.root].children = kept
+    }
+
+    projectCall(id: i32, h: BorrowHelper) {
+        const args = kids(id)
+        const pos = tree.nodes[id].pos
+        expected[id] = h.ownerType
+        if kind(args[0]) != "Name" { fail(args[0], "returned borrow requires a stable caller binding"); return }
+        let place = -1
+        if h.projection == "[]" {
+            const indices: i32[] = []
+            let next = 1
+            for b in h.bounds {
+                if b == "" { indices.push(args[next]); next++ }
+                else { indices.push(makeNode("Number", makeToken(id, "Number", b), pos, [])) }
+            }
+            const sub = indices.length == 1 ? indices[0] : makeNode("Range", makeToken(id, "Symbol", ".."), pos, indices)
+            place = makeNode("Index", makeToken(id, "Symbol", "["), pos, [args[0], sub])
+        } else {
+            place = makeNode("Property", makeToken(id, "Word", h.projection), pos, [args[0]])
+        }
+        tree.nodes[id].at = makeToken(id, "Symbol", "&")
+        tree.nodes[id].kind = "Unary"
+        tree.nodes[id].children = [place]
+    }
+
+    access(arg: i32): i32 {
+        const pos = tree.nodes[arg].pos
+        const base = makeNode("Unary", makeToken(arg, "Word", "raw"), pos, [arg])
+        const zero = makeNode("Number", makeToken(arg, "Number", "0"), pos, [])
+        return makeNode("Index", makeToken(arg, "Symbol", "["), pos, [base, zero])
+    }
+
+    // Keep scalar arguments in the original call. Substituting their syntax
+    // into a formula could duplicate, drop or reorder argument side effects.
+    expandCall(id: i32, h: BorrowHelper, stmt: i32, pre: i32[], initializer: bool) {
+        const args = kids(id)
+        const labels: string[] = []
+        for a in args { if kind(a) == "Named" { labels.push(word(a)) } }
+        if h.projection != "" {
+            if labels.length != 0 ? true : args.length != h.params.length {
+                fail(id, `returning this borrow requires ${String(h.params.length)} positional arguments`)
+                return
+            }
+            if !initializer { fail(id, "returned borrow must initialize a local binding; it cannot escape"); return }
+            projectCall(id, h)
+            return
+        }
+        if h.write >= 0 ? stmt < 0 : false { fail(id, "a writing borrow helper must be a standalone statement"); return }
+        const order = arrange(h.name, h.params, h.params.length, args.length, labels)
+        if order.error != "" { fail(order.at < 0 ? id : args[order.at], order.error); return }
+        let target = -1
+        const readers: string[] = []
+        for borrowed, i in h.borrowed {
+            if !borrowed { continue }
+            const src = order.slots[i]
+            const named = kind(args[src]) == "Named"
+            let arg = named ? kids(args[src])[0] : args[src]
+            // Only a leading argument of an unconditional statement may be
+            // materialized before that statement, never across a lazy branch.
+            if kind(arg) == "Unary" ? word(arg) == "&" : false {
+                if named ? true : (i != 0 ? true : stmt < 0) { fail(arg, "pass a named scoped borrow to this parameter"); return }
+                counter++
+                const temp = `$borrow_arg_${String(counter)}`
+                pre.push(makeNode("Define", makeToken(id, "Word", "const"), tree.nodes[id].pos, [name(id, temp), arg]))
+                arg = name(id, temp)
+            }
+            if kind(arg) != "Name" { fail(arg, "pass a named scoped borrow to this parameter"); return }
+            if i == h.write { target = arg } else { readers.push(word(arg)) }
+            if named { tree.nodes[args[src]].children = [access(arg)] }
+            else { args[src] = access(arg) }
+        }
+        tree.nodes[id].at = makeToken(id, "Word", h.entry(h.name))
+        if target < 0 { return }
+        for reader in readers {
+            if reader == word(target) {
+                fail(target, "borrow conflict: the same loan cannot be both reader and writer arguments")
+                return
+            }
+        }
+        tree.nodes[stmt].at = makeToken(id, "Symbol", "=")
+        tree.nodes[stmt].kind = "Assign"
+        tree.nodes[stmt].children = [access(name(target, word(target))), id]
+    }
+
+    // Patterns introduce individual local names. An object key is not
+    // itself a binding when a different destination was specified.
+    targets(id: i32): i32[] {
+        if kind(id) != "Pattern" { return [id] }
+        const names: i32[] = []
+        for entry in kids(id) {
+            const target = kind(entry) == "Alias" ? kids(entry)[0] : entry
+            if kind(target) == "Pattern" {
+                for child in targets(target) { names.push(child) }
+            } else { names.push(target) }
+        }
+        return names
+    }
+
+    hide(id: i32) {
+        for target in targets(id) { hidden.push(word(target)) }
+    }
+
+    expand(id: i32, helpers: BorrowHelper[], pre: i32[], stmt: i32 = -1, initializer: bool = false) {
+        if tree.message != "" { return }
+        const k = kind(id)
+        const ch = kids(id)
+        if k == "Block" { expandBlockCalls(id, helpers); return }
+        const mark = hidden.length
+        if k == "Function" ? true : k == "Method" ? true : k == "Closure" {
+            for part in ch {
+                if kind(part) == "Params" { for p in kids(part) { hide(kids(p)[0]) } }
+            }
+        }
+        for c, i in ch {
+            if k == "ForIn" ? i == 2 : false { for item in kids(ch[0]) { hide(item) } }
+            const init = k == "Define" ? i == ch.length - 1 : false
+            expand(c, helpers, pre, -1, init)
+            if tree.message != "" { return }
+        }
+        while hidden.length > mark { hidden.pop() }
+        if k != "Call" { return }
+        for label in hidden { if label == word(id) { return } }
+        for h in helpers {
+            if h.name == word(id) { expandCall(id, h, stmt, pre, initializer); return }
+        }
+    }
+
+    expandBlockCalls(blockId: i32, helpers: BorrowHelper[]) {
+        if helpers.length == 0 { return }
+        const out: i32[] = []
+        const mark = hidden.length
+        for s in kids(blockId) {
+            if kind(s) == "Define" { hide(kids(s)[0]) }
+        }
+        for s in kids(blockId) {
+            if kind(s) == "Evaluate" {
+                // An inline &argument lives only through this call, including
+                // when the statement itself runs at module initialization.
+                const pre: i32[] = []
+                expand(kids(s)[0], helpers, pre, s)
+                if pre.length > 0 {
+                    pre.push(s)
+                    out.push(makeNode("Block", tree.nodes[s].at, tree.nodes[s].pos, pre))
+                    continue
+                }
+            } else { expand(s, helpers, out) }
+            out.push(s)
+        }
+        while hidden.length > mark { hidden.pop() }
+        tree.nodes[blockId].children = out
+    }
+
+    // Immutable bindings may preserve a known allocation. Mutable bindings
+    // and parameters need an identity comparison at the actual call site.
+    binding(label: string): i32 {
+        let i = aliases.length
+        while i > 0 {
+            i--
+            if aliases[i].label == label { return i }
+        }
+        return -1
+    }
+
+    origin(label: string): i32 {
+        const i = binding(label)
+        return i < 0 ? -1 : aliases[i].root
+    }
+
+    // Ordinary callees cannot name a local scalar slot. Unresolved owners
+    // inside a function may be module bindings (including forward references).
+    exposed(label: string): bool {
+        const i = binding(label)
+        return i < 0 ? true : aliases[i].module
+    }
+
+    bindPattern(id: i32, module: bool) {
+        for target in targets(id) {
+            aliases.push(Alias(word(target), target, module, "", kind(id) == "Pattern"))
+        }
+    }
+
+    remember(id: i32, module: bool) {
+        const ch = kids(id)
+        if kind(ch[0]) == "Pattern" { bindPattern(ch[0], module); return }
+        const value = ch[ch.length - 1]
+        let root = id
+        let ty = annotation(id)
+        if word(id) == "const" {
+            if kind(value) == "Name" {
+                const prev = origin(word(value))
+                if prev >= 0 ? word(prev) == "const" : false { root = prev }
+            }
+            if ty == "" ? kind(value) == "Record" : false { ty = recordType(word(value)) }
+        }
+        aliases.push(Alias(word(ch[0]), root, module, ty))
+    }
+
+    same(l: Loan, target: i32): bool {
+        if l.root >= 0 ? true : roots[target] >= 0 { return l.root == roots[target] }
+        return l.owner == word(target)
+    }
+
+    // Keep storage separate from projection types. A plain alias can
+    // retain a known allocation without declaring the owner's type.
+    storage(root: i32): string {
+        if root < 0 { return "" }
+        const parts = kids(root)
+        const ty = annotation(root)
+        if ty != "" {
+            if ty[0] == "[" { return "array" }
+            if kind(parts[1]) == "Type" {
+                const label = word(parts[1])
+                if " i32 int32 i64 int64 f64 float64 string bool ".indexOf(" " + label + " ") >= 0 { return "scalar" }
+            }
+            return ty
+        }
+        if kind(root) == "Define" ? word(root) == "const" : false {
+            const value = parts[parts.length - 1]
+            const k = kind(value)
+            if k == "Record" { return recordType(word(value)) }
+            if k == "Number" ? true : k == "Text" ? true : k == "RadixInt" { return "scalar" }
+            if k == "Literal" ? word(value) != "null" : false { return "scalar" }
+        }
+        return ""
+    }
+
+    arrayBinding(id: i32): bool {
+        return kind(id) == "Name" ? storage(roots[id]) == "array" : false
+    }
+
+    // Guard in place so lazy operands remain lazy. Do not turn the guard
+    // into a separate statement or duplicate the underlying expression.
+    guardScalar(id: i32) {
+        const node = tree.nodes[id]
+        const value = tree.nodes.push(node) - 1
+        tree.nodes[id] = Node("LoanScalar", node.at, [value], 0, 0, 0, node.pos)
+    }
+
+    rangeLength(id: i32, loans: Loan[]): i32 {
+        if kind(id) != "Property" { return -1 }
+        if word(id) != "length" { return -1 }
+        const base = kids(id)[0]
+        if kind(base) != "Name" { return -1 }
+        const i = findLoan(loans, word(base))
+        if i < 0 { return -1 }
+        return loans[i].kind == "range" ? i : -1
+    }
+
+    // Detect if a borrow variable is used outside `raw p[...]` or written through.
+    scanExpr(id: i32, loans: Loan[], isWriteTarget: bool, inClosureOrDefer: bool) {
+        if tree.message != "" { return }
+        const k = kind(id)
+        if k == "Define" {
+            const parts = kids(id)
+            scanExpr(parts[parts.length - 1], loans, false, inClosureOrDefer)
+            return
+        }
+        if k == "Unary" {
+            const op = word(id)
+            if op == "&" {
+                fail(id, "scoped borrow cannot escape its binding")
+                return
+            }
+            if op == "raw" {
+                fail(id, "raw requires an active scoped borrow")
+                return
+            }
+        }
+        const span = rangeLength(id, loans)
+        if span >= 0 {
+            if inClosureOrDefer { fail(id, "scoped borrow cannot be captured"); return }
+            if isWriteTarget { fail(id, "borrow length is read-only"); return }
+            loanAt[id] = loans[span].index
+            loans[span].uses.push(id)
+            return
+        }
+        if isRawAccess(id) {
+            const pname = rawName(id)
+            const li = findLoan(loans, pname)
+            if li < 0 {
+                fail(kids(kids(id)[0])[0], "raw access requires a scoped borrow")
+                return
+            }
+            if inClosureOrDefer {
+                fail(id, "scoped borrow cannot be captured")
+                return
+            }
+            const loan = loans[li]
+            if origin(loan.owner) != loan.root {
+                fail(kids(kids(id)[0])[0], `cannot shadow '${loan.owner}' when accessing its borrow at ${String(loan.line)}:${String(loan.col)}`)
+                return
+            }
+            loanAt[id] = loan.index
+            loan.uses.push(id)
+            if isWriteTarget {
+                if loan.kind == "slot" ? word(loan.root) == "const" : false {
+                    fail(kids(kids(id)[0])[0], `cannot write through read-only borrow of '${loan.owner}' at ${String(loan.line)}:${String(loan.col)}`)
+                    return
+                }
+                loan.write = true
+            }
+            const idxNode = kids(id)[1]
+            if loan.kind != "range" {
+                if kind(idxNode) != "Number" ? true : word(idxNode) != "0" {
+                    fail(idxNode, "borrow index must be 0")
+                    return
+                }
+            }
+            scanExpr(idxNode, loans, false, inClosureOrDefer)
+            return
+        }
+        if k == "Name" {
+            const n = word(id)
+            roots[id] = origin(n)
+            const li = findLoan(loans, n)
+            if li >= 0 {
+                fail(id, `scoped borrow '${n}' cannot be rebound, copied or escape; use raw ${n}[0]`)
+                return
+            }
+            return
+        }
+        if k == "Assign" {
+            const ch = kids(id)
+            scanExpr(ch[0], loans, true, inClosureOrDefer)
+            if ch.length > 1 { scanExpr(ch[1], loans, false, inClosureOrDefer) }
+            return
+        }
+        if k == "Closure" {
+            for c in kids(id) { scanExpr(c, loans, false, true) }
+            return
+        }
+        if k == "Block" {
+            checkBlock(id, loans, inClosureOrDefer)
+            return
+        }
+        for c in kids(id) {
+            scanExpr(c, loans, false, inClosureOrDefer)
+        }
+    }
+
+    conflict(l: Loan, write: bool): string {
+        const mode = l.write ? "exclusive write" : "shared read"
+        const action = write ? "element write" : "element read"
+        return `borrow conflict: ${action} conflicts with ${mode} borrow of '${l.owner}' at ${String(l.line)}:${String(l.col)}`
+    }
+
+    // A plain subscript also has to respect an active loan. Wrap the
+    // subscript, not the array operation, so a compound update reads it once.
+    point(id: i32, loans: Loan[], write: bool) {
+        const parts = kids(id)
+        const target = parts[0]
+        const index = flow.literal(parts[1])
+        for l in loans {
+            if l.idxVar == "" { continue }
+            if !write ? !l.write : false { continue }
+            if index >= 0 ? (l.low >= 0 ? l.high >= l.low : false) : false {
+                if index < l.low ? true : index >= l.high { continue }
+                if same(l, target) { fail(id, conflict(l, write)); return }
+            }
+            const span = makeNode("LoanSpan", tree.nodes[id].at, tree.nodes[id].pos, endpoints(id, l))
+            const reason = makeToken(id, "Text", conflict(l, write))
+            parts[1] = makeNode("LoanPoint", reason, tree.nodes[id].pos, [parts[1], parts[0], span])
+        }
+    }
+
+    // Save the original receiver, since an inner scope may hide its name.
+    fieldOwner(l: Loan): string => `$loan_field_${String(l.index)}`
+
+    fieldGuard(id: i32, receiver: i32, root: i32, l: Loan, action: string): i32 {
+        const mode = l.write ? "exclusive write" : "shared read"
+        const reason = `borrow conflict: ${action} conflicts with ${mode} borrow of '${l.owner}.${l.field}' at ${String(l.line)}:${String(l.col)}`
+        if root >= 0 ? root == l.root : false {
+            fail(id, reason)
+            return receiver
+        }
+        // Two parameters may share an object even when they use different
+        // import aliases. Compare identity before evaluating the RHS.
+        return makeNode("LoanIdentity", makeToken(id, "Text", reason), tree.nodes[id].pos,
+            [receiver, name(id, fieldOwner(l))])
+    }
+
+    barrier(id: i32, loans: Loan[]) {
+        for l in loans {
+            if l.exposed {
+                fail(id, `cannot prove call effects while '${l.owner}' is borrowed at ${String(l.line)}:${String(l.col)}`)
+                return
+            }
+        }
+    }
+
+    // Only a scalar can be observed without following nested aliases.
+    // A bare index operand is checked by the subscript operation itself.
+    ordinary(id: i32, loans: Loan[]) {
+        let field = false
+        let array = false
+        for l in loans {
+            if !l.write { continue }
+            if l.kind == "field" { field = true }
+            if l.idxVar != "" { array = true }
+        }
+        if !field ? !array : false { return }
+        const ty = storage(roots[id])
+        if ty == "scalar" { return }
+        if ty == "array" {
+            if array { fail(id, "cannot prove aggregate read is disjoint from an exclusive element borrow") }
+            return
+        }
+        if !array ? (ty != "" ? ty != "?" : false) : false {
+            fail(id, "cannot read a whole object while a field is exclusively borrowed")
+            return
+        }
+        guardScalar(id)
+    }
+
+    bound(id: i32, loans: Loan[]) {
+        if kind(id) == "Range" {
+            for c in kids(id) { bound(c, loans) }
+        } else { checkConflicts(id, loans, false, false, kind(id) == "Name") }
+    }
+
+    // The graph supplies exactly the loans live on entry to this site.
+    checkConflicts(id: i32, loans: Loan[], isWrite: bool, update: bool = false, indexOnly: bool = false) {
+        if tree.message != "" { return }
+        const k = kind(id)
+        if k == "Define" {
+            const parts = kids(id)
+            const value = parts[parts.length - 1]
+            // Copying a record reference does not read any of its fields.
+            if kind(value) == "Name" ? kind(parts[0]) == "Name" : false {
+                const others: Loan[] = []
+                for l in loans { if l.kind != "field" { others.push(l) } }
+                checkConflicts(value, others, false)
+            } else { checkConflicts(value, loans, false) }
+            return
+        }
+        if isRawAccess(id) {
+            bound(kids(id)[1], loans)
+            return
+        }
+        if k == "Unary" ? word(id) == "&" : false {
+            const place = kids(id)[0]
+            if kind(place) == "Index" { bound(kids(place)[1], loans) }
+            return
+        }
+        if k == "Index" {
+            for l in loans {
+                if l.idxVar == "" { continue }
+                const target = kids(id)[0]
+                if !arrayBinding(target) {
+                    fail(target, "while an element is borrowed, access arrays through an i32[] or [i32; N] binding")
+                    return
+                }
+                bound(kids(id)[1], loans)
+                point(id, loans, isWrite)
+                return
+            }
+        }
+        if k == "Name" {
+            const n = word(id)
+            for l in loans {
+                if !same(l, id) { continue }
+                if !isWrite ? (l.write ? l.kind == "field" : false) : false {
+                    fail(id, "cannot read a whole object while a field is exclusively borrowed")
+                    return
+                }
+                if l.owner == n {
+                    if isWrite {
+                        const action = l.kind == "field" ? "object rebind" : "write"
+                        const owner = l.kind == "field" ? n + "." + l.field : n
+                        fail(id, `borrow conflict: ${action} conflicts with ${l.write ? "exclusive write" : "shared read"} borrow of '${owner}' at ${String(l.line)}:${String(l.col)}`)
+                        return
+                    }
+                    if l.write {
+                        fail(id, `borrow conflict: read conflicts with exclusive write borrow of '${n}' at ${String(l.line)}:${String(l.col)}`)
+                        return
+                    }
+                }
+            }
+            if !isWrite ? !indexOnly : false { ordinary(id, loans) }
+            return
+        }
+        if k == "Property" {
+            if loanAt[id] >= 0 { return }
+            const recv = kids(id)[0]
+            if kind(recv) == "Name" {
+                const fld = word(id)
+                if fld == "length" ? arrayBinding(recv) : false { return }
+                let fields = false
+                let exclusive = false
+                let elements = false
+                for l in loans {
+                    if l.kind == "field" {
+                        fields = true
+                        if l.write { exclusive = true }
+                    }
+                    if l.idxVar != "" ? l.write : false { elements = true }
+                }
+                const known = hasField(storage(roots[recv]), fld)
+                if !fields ? true : (elements ? !known : false) {
+                    checkConflicts(recv, loans, false)
+                    return
+                }
+                for l in loans {
+                    if l.kind == "slot" ? (l.write ? same(l, recv) : false) : false {
+                        checkConflicts(recv, loans, false)
+                        return
+                    }
+                    if l.kind != "field" ? true : l.field != fld { continue }
+                    if !isWrite ? !l.write : false { continue }
+                    let action = isWrite ? "field write" : "field read"
+                    if isWrite ? flow.last(id, l.index) : false {
+                        // A plain store happens after the final RHS read.
+                        // An update also loads the receiver's old field first.
+                        if !update ? true : !l.write { continue }
+                        action = "field read for update"
+                    }
+                    tree.nodes[id].children[0] = fieldGuard(id, kids(id)[0], roots[recv], l, action)
+                }
+                if exclusive ? (!isWrite ? !known : false) : false { guardScalar(id) }
+                return
+            }
+            for l in loans {
+                if l.kind == "field" ? (isWrite ? true : l.write) : false {
+                    fail(id, "cannot prove complex property access disjoint from a field borrow")
+                    return
+                }
+            }
+        }
+        if k == "Call" {
+            // Only verified, value-only formulas get this private suffix.
+            if word(id).indexOf("#borrow") < 0 { barrier(id, loans) }
+            for c in kids(id) { checkConflicts(c, loans, false) }
+            return
+        }
+        if k == "MethodCall" {
+            const ch = kids(id)
+            const recv = ch[0]
+            const m = word(id)
+            let resize = false
+            for l in loans {
+                if l.kind == "field" { resize = false; break }
+                if l.idxVar != "" { resize = true }
+            }
+            if resize ? (m == "push" ? true : m == "pop") : false {
+                // The receiver is evaluated before push arguments. Guard
+                // the receiver itself so rejected calls have no RHS effects.
+                for l in loans {
+                    if l.idxVar == "" { continue }
+                    if !arrayBinding(recv) {
+                        fail(recv, "while an element is borrowed, access arrays through an i32[] or [i32; N] binding")
+                        return
+                    }
+                    const mode = l.write ? "exclusive write" : "shared read"
+                    const reason = `borrow conflict: array resize conflicts with ${mode} borrow of '${l.owner}' at ${String(l.line)}:${String(l.col)}`
+                    if same(l, recv) { fail(id, reason); return }
+                    ch[0] = makeNode("LoanIdentity", makeToken(id, "Text", reason),
+                        tree.nodes[id].pos, [ch[0], name(id, l.idxVar + "_array")])
+                }
+                for i in 1..ch.length { checkConflicts(ch[i], loans, false) }
+                return
+            }
+            barrier(id, loans)
+            for c in ch { checkConflicts(c, loans, false) }
+            return
+        }
+        if k == "Destructure" {
+            const ch = kids(id)
+            checkConflicts(ch[1], loans, false)
+            for target in targets(ch[0]) { checkConflicts(target, loans, true) }
+            return
+        }
+        if k == "Assign" {
+            const ch = kids(id)
+            checkConflicts(ch[0], loans, true, word(id) != "=")
+            if ch.length > 1 { checkConflicts(ch[1], loans, false) }
+            return
+        }
+        for c in kids(id) { checkConflicts(c, loans, false) }
+    }
+
+    name(id: i32, label: string): i32 {
+        return makeNode("Name", makeToken(id, "Word", label), tree.nodes[id].pos, [])
+    }
+
+    endpoints(id: i32, l: Loan): i32[] {
+        const values: i32[] = [name(id, l.idxVar + "_array"), name(id, l.idxVar)]
+        if l.kind == "range" { values.push(name(id, l.endVar)) }
+        return values
+    }
+
+    compareLoans(id: i32, loan: Loan, out: i32[]) {
+        // Bounds have finished evaluating. Loans whose final use was
+        // inside those bounds no longer compete with this admission.
+        const next = flow.sites[flow.at[loan.declaration]].next
+        if next < 0 { return }
+        for n in flow.sites[next].live {
+            if n >= loan.index { continue }
+            const old = declared[n]
+            if !old.write ? !loan.write : false { continue }
+            if old.kind == "field" ? loan.kind == "field" : false {
+                if old.field != loan.field { continue }
+                const action = loan.write ? "write borrow" : "read borrow"
+                const guard = fieldGuard(id, name(id, fieldOwner(loan)), loan.root, old, action)
+                out.push(makeNode("Evaluate", tree.nodes[id].at, tree.nodes[id].pos, [guard]))
+                continue
+            }
+            const reason = conflict(old, loan.write)
+            if old.idxVar == "" ? true : loan.idxVar == "" {
+                if old.owner == loan.owner ? old.field == loan.field : false { fail(id, reason); return }
+                continue
+            }
+            if old.low >= 0 ? old.high >= old.low : false {
+                if loan.low >= 0 ? loan.high >= loan.low : false {
+                    if old.low == old.high ? true : loan.low == loan.high { continue }
+                    if old.high <= loan.low ? true : loan.high <= old.low { continue }
+                    if old.root >= 0 ? old.root == loan.root : (loan.root < 0 ? old.owner == loan.owner : false) { fail(id, reason); return }
+                }
+            }
+            const left = endpoints(id, old)
+            const right = endpoints(id, loan)
+            const a = makeNode("LoanSpan", tree.nodes[id].at, tree.nodes[id].pos, left)
+            const b = makeNode("LoanSpan", tree.nodes[id].at, tree.nodes[id].pos, right)
+            out.push(makeNode("LoanOverlap", makeToken(id, "Text", reason), tree.nodes[id].pos, [a, b]))
+        }
+    }
+
+    // Lower `raw p[idx]` inside an expression tree.
+    lowerExpr(id: i32) {
+        // Preserve the binding selected during scanning. The lexical scope
+        // has been popped by now, and a new node can be a generated guard.
+        const index = id < loanAt.length ? loanAt[id] : -1
+        if kind(id) == "Assign" {
+            const target = kids(id)[0]
+            const use = target < loanAt.length ? loanAt[target] : -1
+            if use >= 0 ? declared[use].checkScalar : false { tree.nodes[id].kind = "LoanStore" }
+        }
+        if index >= 0 ? kind(id) == "Property" : false {
+            const loan = declared[index]
+            loanAt[id] = -1
+            tree.nodes[id].kind = "Binary"
+            tree.nodes[id].at = makeToken(id, "Symbol", "-")
+            tree.nodes[id].children = [name(id, loan.endVar), name(id, loan.idxVar)]
+            return
+        }
+        if index >= 0 ? isRawAccess(id) : false {
+            const ch = kids(id)
+            const l = declared[index]
+            loanAt[id] = -1
+            lowerExpr(ch[1])
+            if l.kind == "slot" {
+                tree.nodes[id].kind = "Name"
+                tree.nodes[id].at = makeToken(id, "Word", l.owner)
+                tree.nodes[id].children = []
+                return
+            }
+            if l.kind == "field" {
+                const recv = name(id, fieldOwner(l))
+                tree.nodes[id].kind = "Property"
+                tree.nodes[id].at = makeToken(id, "Word", l.field)
+                tree.nodes[id].children = [recv]
+                return
+            }
+            if l.kind == "index" {
+                const arr = name(id, l.idxVar + "_array")
+                const idx = makeNode("Name", makeToken(id, "Word", l.idxVar), tree.nodes[id].pos, [])
+                tree.nodes[id].children = [arr, idx]
+                return
+            }
+            if l.kind == "range" {
+                const arr = name(id, l.idxVar + "_array")
+                const base = makeNode("Name", makeToken(id, "Word", l.idxVar), tree.nodes[id].pos, [])
+                const offset = makeNode("LoanOffset", tree.nodes[id].at, tree.nodes[id].pos,
+                    [base, name(id, l.endVar), ch[1]])
+                tree.nodes[id].children = [arr, offset]
+                return
+            }
+        }
+        for c in kids(id) { lowerExpr(c) }
+    }
+
+    checkStmt(id: i32, loans: Loan[], inClosureOrDefer: bool) {
+        if tree.message != "" { return }
+        const k = kind(id)
+        if k == "Export" { checkStmt(kids(id)[0], loans, inClosureOrDefer); return }
+        if k == "Function" ? true : k == "Method" {
+            const ch = kids(id)
+            const body = ch[ch.length - 1]
+            if kind(body) == "Block" {
+                const outer = aliases
+                aliases = []
+                for part in ch {
+                    if kind(part) == "Params" {
+                        for p in kids(part) {
+                            const target = kids(p)[0]
+                            if kind(target) == "Pattern" { bindPattern(target, false) }
+                            else { aliases.push(Alias(word(p), p, false, annotation(p))) }
+                        }
+                    }
+                }
+                flow.body(body)
+                checkBlock(body, [], false)
+                aliases = outer
+            } else { scanExpr(body, [], false, false) }
+            return
+        }
+        if k == "Class" {
+            for c in kids(id) {
+                if kind(c) == "Method" { checkStmt(c, [], false) }
+            }
+            return
+        }
+        if k == "Block" {
+            checkBlock(id, loans, inClosureOrDefer)
+            return
+        }
+        if k == "Defer" ? true : k == "Errdefer" {
+            for c in kids(id) { scanExpr(c, loans, false, true) }
+            return
+        }
+        if k == "ForIn" {
+            const ch = kids(id)
+            scanExpr(ch[1], loans, false, inClosureOrDefer)
+            const mark = aliases.length
+            for item in kids(ch[0]) { bindPattern(item, false) }
+            checkBlock(ch[2], loans, inClosureOrDefer)
+            while aliases.length > mark { aliases.pop() }
+            return
+        }
+        if k == "If" ? true : k == "While" ? true : k == "DoWhile" ? true : k == "For" ? true : k == "Switch" ? true : k == "Try" ? true : k == "Catch" {
+            for c in kids(id) {
+                if kind(c) == "Block" { checkBlock(c, loans, inClosureOrDefer) }
+                else { scanExpr(c, loans, false, inClosureOrDefer) }
+            }
+            return
+        }
+        scanExpr(id, loans, false, inClosureOrDefer)
+    }
+
+    checkBlock(blockId: i32, outerLoans: Loan[], inClosureOrDefer: bool) {
+        if tree.message != "" { return }
+        const stmts = kids(blockId)
+        const localLoans: Loan[] = []
+        const allLoans: Loan[] = []
+        for ol in outerLoans { allLoans.push(ol) }
+        const mark = aliases.length
+
+        // First pass: register local borrow definitions and scan uses/escapes.
+        for s in stmts {
+            if tree.message != "" { return }
+            if kind(s) == "Define" {
+                const ch = kids(s)
+                const init = ch[ch.length - 1]
+                if kind(init) == "Unary" ? word(init) == "&" : false {
+                    if blockId == tree.root { fail(init, "a scoped borrow must be local; use a block { ... } or function"); return }
+                    if ch.length != 2 { fail(init, "a scoped borrow requires an inferred binding"); return }
+                    if kind(ch[0]) != "Name" { fail(s, "invalid borrow binding"); return }
+                    const pname = word(ch[0])
+                    const place = kids(init)[0]
+                    const t = tree.tokens[tree.nodes[init].pos]
+                    let owner = ""
+                    let bkind = ""
+                    let fld = ""
+                    let idxVar = ""
+                    let endVar = ""
+                    if kind(place) == "Name" {
+                        owner = word(place)
+                        bkind = "slot"
+                    } else if kind(place) == "Property" {
+                        const recv = kids(place)[0]
+                        if kind(recv) != "Name" { fail(place, "expected named borrow target"); return }
+                        owner = word(recv)
+                        fld = word(place)
+                        bkind = "field"
+                    } else if kind(place) == "Index" {
+                        const arr = kids(place)[0]
+                        const sub = kids(place)[1]
+                        if kind(arr) != "Name" { fail(place, "expected named array borrow target"); return }
+                        owner = word(arr)
+                        if kind(sub) == "Range" {
+                            bkind = "range"
+                            counter++
+                            idxVar = `$loan_lo_${String(counter)}`
+                            endVar = `$loan_hi_${String(counter)}`
+                            scanExpr(kids(sub)[0], allLoans, false, inClosureOrDefer)
+                            scanExpr(kids(sub)[1], allLoans, false, inClosureOrDefer)
+                        } else {
+                            bkind = "index"
+                            counter++
+                            idxVar = `$loan_idx_${String(counter)}`
+                            scanExpr(sub, allLoans, false, inClosureOrDefer)
+                        }
+                    } else {
+                        fail(place, "unsupported borrow target")
+                        return
+                    }
+                    const slot = binding(owner)
+                    const actual = slot < 0 ? "" : aliases[slot].annotation
+                    // A projection's signature checks the caller's declared
+                    // type. Alias identity alone cannot satisfy that contract.
+                    if expected[init] != "" ? actual != expected[init] : false {
+                        fail(kids(place)[0], "returned borrow needs the same known owner type as its parameter")
+                        return
+                    }
+                    if slot < 0 { fail(init, "borrow target must be a local binding"); return }
+                    const source = origin(owner)
+                    if aliases[slot].pattern { fail(init, "unsupported borrow target"); return }
+                    if findLoan(allLoans, owner) >= 0 {
+                        fail(init, "borrow target must be initialized and cannot itself be a borrow")
+                        return
+                    }
+                    const ty = storage(source)
+                    if idxVar != "" {
+                        if ty != "array" { fail(init, "element borrow requires an i32[] or [i32; N] binding"); return }
+                        if aliases[slot].module ? word(source) == "let" : false {
+                            const sub = kids(place)[1]
+                            const bounds = kind(sub) == "Range" ? kids(sub) : [sub]
+                            for b in bounds {
+                                if " Name Number RadixInt Text Literal ".indexOf(" " + kind(b) + " ") < 0 {
+                                    fail(b, "capture the index separately before borrowing a mutable module array")
+                                    return
+                                }
+                            }
+                        }
+                    } else if bkind == "field" {
+                        if !hasField(actual == "" ? ty : actual, fld) {
+                            fail(init, "field borrow requires an i32 field of a named struct binding")
+                            return
+                        }
+                    } else if ty == "array" { fail(init, "borrow one array element with &array[index]"); return }
+                    const loan = Loan(pname, owner, bkind, idxVar, endVar, fld, t.line, t.col,
+                        s, origin(owner), declared.length, bkind == "slot" ? exposed(owner) : true)
+                    if bkind == "slot" { loan.checkScalar = ty != "scalar" }
+                    declared.push(loan)
+                    if bkind == "index" {
+                        loan.low = flow.literal(kids(place)[1])
+                        if loan.low >= 0 ? loan.low < 2147483647 : false { loan.high = loan.low + 1 }
+                    } else if bkind == "range" {
+                        const bounds = kids(kids(place)[1])
+                        loan.low = flow.literal(bounds[0])
+                        loan.high = flow.literal(bounds[1])
+                    }
+                    aliases.push(Alias(pname, s, false, ""))
+                    localLoans.push(loan)
+                    allLoans.push(loan)
+                    continue
+                }
+            }
+            checkStmt(s, allLoans, inClosureOrDefer)
+            if kind(s) == "Define" { remember(s, blockId == tree.root) }
+        }
+        while aliases.length > mark { aliases.pop() }
+        if allLoans.length > 0 { blocks.push(LoanBlock(blockId, localLoans)) }
+    }
+
+    validate() {
+        for l in declared {
+            flow.propagate(l.index, l.declaration, l.uses)
+        }
+        for site in flow.sites {
+            if site.live.length == 0 { continue }
+            const active: Loan[] = []
+            for n in site.live { active.push(declared[n]) }
+            if site.cleanup >= 0 { barrier(site.cleanup, active) }
+            if site.expr < 0 { continue }
+            checkConflicts(site.expr, active, false)
+            if tree.message != "" { return }
+        }
+    }
+
+    lower(block: LoanBlock) {
+        const blockId = block.id
+        const stmts = kids(blockId)
+        const localLoans = block.locals
+        const outStmts: i32[] = []
+        let li = 0
+        for s in stmts {
+            if li < localLoans.length ? localLoans[li].declaration == s : false {
+                const loan = localLoans[li]
+                li++
+                const init = kids(s)[1]
+                const place = kids(init)[0]
+                if loan.kind == "slot" {
+                    // Validate even unused loans, before any subsequent effects.
+                    const owner = name(init, loan.owner)
+                    if loan.checkScalar { guardScalar(owner) }
+                    outStmts.push(makeNode("Evaluate", tree.nodes[init].at, tree.nodes[init].pos, [owner]))
+                }
+                if loan.idxVar != "" ? true : loan.kind == "field" {
+                    // Snapshot the receiver before evaluating bounds or guards.
+                    const saved = name(s, loan.kind == "field" ? fieldOwner(loan) : loan.idxVar + "_array")
+                    outStmts.push(makeNode("Define", makeToken(s, "Word", "const"),
+                        tree.nodes[s].pos, [saved, name(s, loan.owner)]))
+                }
+                if loan.kind == "index" {
+                    const sub = kids(place)[1]
+                    lowerExpr(sub)
+                    const nameTok = makeToken(s, "Word", loan.idxVar)
+                    const nameNode = makeNode("Name", nameTok, tree.nodes[s].pos, [])
+                    const defTok = makeToken(s, "Word", "const")
+                    outStmts.push(makeNode("Define", defTok, tree.nodes[s].pos, [nameNode, sub]))
+                } else if loan.kind == "range" {
+                    const sub = kids(place)[1]
+                    const lo = kids(sub)[0]
+                    const hi = kids(sub)[1]
+                    lowerExpr(lo)
+                    lowerExpr(hi)
+                    const loTok = makeToken(s, "Word", loan.idxVar)
+                    const loName = makeNode("Name", loTok, tree.nodes[s].pos, [])
+                    const defTok = makeToken(s, "Word", "const")
+                    outStmts.push(makeNode("Define", defTok, tree.nodes[s].pos, [loName, lo]))
+                    const hiTok = makeToken(s, "Word", loan.endVar)
+                    const hiName = makeNode("Name", hiTok, tree.nodes[s].pos, [])
+                    outStmts.push(makeNode("Define", defTok, tree.nodes[s].pos, [hiName, hi]))
+                }
+                if loan.idxVar != "" {
+                    outStmts.push(makeNode("LoanCheck", tree.nodes[init].at, tree.nodes[init].pos, endpoints(init, loan)))
+                }
+                compareLoans(init, loan, outStmts)
+                if tree.message != "" { return }
+                continue
+            }
+            lowerExpr(s)
+            outStmts.push(s)
+        }
+        tree.nodes[blockId].children = outStmts
+    }
+}
+
+export fn checkLoans(tree: Tree, helpers: BorrowHelper[], tag: string, layouts: BorrowLayout[]) {
+    const checker = LoanChecker(tree, LoanFlow(tree), layouts)
+    for node in tree.nodes { checker.expected.push("") }
+    checker.collectLayouts(tag)
+    checker.collectHelpers(helpers)
+    if tree.message != "" { return }
+    checker.expandBlockCalls(tree.root, helpers)
+    if tree.message != "" { return }
+    for node in tree.nodes {
+        checker.flow.at.push(-1)
+        checker.roots.push(-1)
+        checker.loanAt.push(-1)
+    }
+    checker.flow.body(tree.root)
+    checker.checkBlock(tree.root, [], false)
+    if tree.message != "" { return }
+    checker.validate()
+    for block in checker.blocks {
+        if tree.message != "" { return }
+        checker.lower(block)
+    }
+}

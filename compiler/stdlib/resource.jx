@@ -1,0 +1,162 @@
+// Leases and task ranges for both self-hosted runtimes. The linker
+// gives these fields names that cannot be written in user source.
+class Part(_lo: i32, _hi: i32, _write: bool, _patch = null)
+class Buffer(_cells: i32[], _phase: string = "open", _readers: i32 = 0, _writer: bool = false,
+    _parts: Part[] = [], _live: i32 = 0)
+class Lease(_owner: Buffer, _write: bool, _active: bool = true, _refs: i32 = 1)
+
+export fn buffer(size: i32) {
+    if size < 0 ? true : size > 1048576 { throw "buffer size must be in 0..=1048576" }
+    const cells: i32[] = []
+    while cells.length < size { cells.push(0) }
+    return Buffer(cells)
+}
+
+export fn state(b: Buffer): string => b._phase
+
+fn busy(b: Buffer): bool => b._writer ? true : b._readers > 0 ? true : b._live > 0
+
+fn requireOpen(b: Buffer) {
+    if b._phase == "transferred" { throw "buffer ownership transferred" }
+    if b._phase == "closed" { throw "buffer is closed" }
+    if b._phase == "closing" { throw "buffer is closing" }
+}
+
+export fn borrowRead(b: Buffer) {
+    requireOpen(b)
+    if b._writer { throw "buffer borrow conflict" }
+    for part in b._parts { if part._write { throw "buffer borrow conflict" } }
+    const l = Lease(b, false)
+    b._readers += 1
+    return l
+}
+
+export fn borrowWrite(b: Buffer) {
+    requireOpen(b)
+    if busy(b) { throw "buffer borrow conflict" }
+    const l = Lease(b, true)
+    b._writer = true
+    return l
+}
+
+fn check(l: Lease, i: i32, writing: bool) {
+    if !l._active { throw "buffer lease already released" }
+    if writing ? !l._write : false { throw "buffer lease is read-only" }
+    if i < 0 ? true : i >= l._owner._cells.length { throw "buffer index out of bounds" }
+}
+
+export fn read(l: Lease, i: i32): i32 {
+    check(l, i, false)
+    return l._owner._cells[i]
+}
+
+export fn write(l: Lease, i: i32, value: i32): i32 {
+    check(l, i, true)
+    l._owner._cells[i] = value
+    return value
+}
+
+export fn close(b: Buffer): bool {
+    if b._phase == "transferred" { return false }
+    if b._phase == "closed" { return true }
+    if busy(b) {
+        b._phase = "closing"
+        return false
+    }
+    b._cells = []
+    b._phase = "closed"
+    return true
+}
+
+export fn tryClose(b: Buffer): bool => busy(b) ? false : close(b)
+
+export fn release(l: Lease): bool {
+    if !l._active { return false }
+    l._active = false
+    const b = l._owner
+    if l._write { b._writer = false } else { b._readers -= 1 }
+    if b._phase == "closing" { close(b) }
+    return true
+}
+
+// Private compiler operations for replaceable bindings. The cell owns
+// one reference. Explicit release still revokes every alias immediately.
+fn retainRef(cell) {
+    const value = cell[0]
+    value._refs += 1
+    return value
+}
+
+fn dropRef(value: Lease) {
+    value._refs -= 1
+    if value._refs == 0 { release(value) }
+}
+
+fn dropCell(cell) { dropRef(cell[0]) }
+
+fn replaceRef(next: Lease, cell) {
+    const old = cell[0]
+    cell[0] = next
+    dropRef(old)
+}
+
+export fn transfer(b: Buffer) {
+    requireOpen(b)
+    if busy(b) { throw "cannot transfer a borrowed buffer" }
+    const next = Buffer(b._cells)
+    b._cells = []
+    b._phase = "transferred"
+    return next
+}
+
+export fn tryTransfer(b: Buffer) {
+    if b._phase != "open" ? true : busy(b) { return b }
+    return transfer(b)
+}
+
+// Both embedded modules hide underscore names at link time. Reservations
+// follow the buffer identity even across aliases and nested task groups.
+export fn _reserve(b: Buffer, lo: i32, hi: i32, writing: bool) {
+    requireOpen(b)
+    if lo < 0 ? true : hi < lo ? true : hi > b._cells.length {
+        if writing { throw "buffer write range out of bounds" }
+        throw "buffer read range out of bounds"
+    }
+    if b._writer ? true : writing ? b._readers > 0 : false { throw "buffer borrow conflict" }
+    if hi > lo {
+        for p in b._parts {
+            if p._hi <= p._lo ? true : p._hi <= lo ? true : hi <= p._lo { continue }
+            if writing ? p._write : false { throw "overlapping buffer write ranges" }
+            if writing ? true : p._write { throw "buffer borrow conflict" }
+        }
+    }
+    const part = Part(lo, hi, writing)
+    b._parts.push(part)
+    b._live++
+    return part
+}
+
+// A successful write stays reserved until all readers and writers have
+// confirmed exit. Failed writes discard their private copy immediately.
+export fn _confirm(b: Buffer, p: Part, result) {
+    b._live--
+    if p._write ? result != null ? p._lo < p._hi : false : false {
+        p._patch = result
+    } else {
+        for other, i in b._parts {
+            if other == p {
+                const last = b._parts.pop()
+                if i < b._parts.length { b._parts[i] = last }
+                break
+            }
+        }
+    }
+    if b._live != 0 { return }
+    while b._parts.length > 0 {
+        const saved = b._parts.pop()
+        if b._phase == "open" {
+            for i in saved._lo..saved._hi { b._cells[i] = saved._patch._cells[i - saved._lo] }
+        }
+    }
+    if b._phase == "closing" { close(b) }
+}

@@ -68,7 +68,19 @@ jx_read_text:
 
 .Lfs_map:
     // Do not depend on st_size. Only touched pages need physical memory.
-    mov eax, 9                    // mmap(NULL, limit+1, RW, PRIVATE|ANON, -1, 0)
+.if {jxc}
+    // An entire limit+1 mapping can exhaust the compiler's address space
+    // even for a tiny module. Reuse the path scratch after fstat. Keep
+    // stdin's full reservation so a failed growth cannot consume input.
+    mov [rsp], ebp
+    test r14d, r14d
+    js .Lfs_reserve
+    mov eax, 65536
+    cmp ebp, eax
+    cmova ebp, eax
+.Lfs_reserve:
+.endif
+    mov eax, 9                    // mmap(NULL, capacity, RW, PRIVATE|ANON, -1, 0)
     xor edi, edi
     mov esi, ebp
     mov edx, 3
@@ -97,7 +109,27 @@ jx_read_text:
     add r15d, eax
     cmp r15d, ebp
     jb .Lfs_read
+.if {jxc}
+    // A full chunk is not EOF. Double up to the original limit+1.
+    // Only R13 points into this private buffer, so moving it is safe.
+    cmp ebp, [rsp]
+    jae .Lfs_close
+    mov rdi, r13
+    mov esi, ebp
+    lea edx, [rbp+rbp]
+    cmp edx, [rsp]
+    cmova edx, [rsp]
+    mov r10d, 1                   // MREMAP_MAYMOVE
+    mov eax, 25
+    syscall
+    cmp rax, -4095
+    jae .Lfs_read_error           // release the original mapping and fd
+    mov r13, rax
+    mov ebp, edx
+    jmp .Lfs_read
+.else
     jmp .Lfs_close
+.endif
 .Lfs_read_error:
     mov r15d, eax                 // -errno
 .Lfs_close:

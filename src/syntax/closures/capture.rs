@@ -79,13 +79,24 @@ impl<'a> Pass<'a> {
 
     pub(super) fn convert(&mut self, body: &mut Vec<Stmt>) -> Result<()> {
         for s in body.iter() {
-            if let Statement::Function(name, params, result, _) = &s.kind {
+            if let Statement::Function(name, params, result, body) = &s.kind {
+                let mut result = result.clone();
+                // Infer direct invocation only for a single exit returning a
+                // lambda. Keep the declared return type dynamic.
+                if result == Type::Dynamic
+                    && let Some((stmt, prefix)) = body.split_last()
+                    && prefix
+                        .iter()
+                        .all(|s| matches!(s.kind, Statement::Define(..)))
+                    && let Statement::Return(value) = &stmt.kind
+                    && let Expression::Call(site, _) = &value.kind
+                    && self.sites.get(site).is_some_and(|l| l.interface.is_empty())
+                {
+                    result = Type::Named(site.clone());
+                }
                 self.functions.insert(
                     name.clone(),
-                    (
-                        params.iter().map(|p| p.ty.clone()).collect(),
-                        result.clone(),
-                    ),
+                    (params.iter().map(|p| p.ty.clone()).collect(), result),
                 );
             }
         }
@@ -107,7 +118,8 @@ impl<'a> Pass<'a> {
     }
 
     fn callable(&self, ty: &Type) -> bool {
-        matches!(ty, Type::Named(name) if self.interfaces.get(name).is_some_and(|s| callback(s).is_some()))
+        matches!(ty, Type::Named(name) if crate::value::closure_interface(name).is_some()
+            || self.interfaces.get(name).is_some_and(|s| callback(s).is_some()))
     }
 
     fn enter(&mut self, body: &[Stmt]) {
@@ -122,7 +134,11 @@ impl<'a> Pass<'a> {
                         && let Expression::Call(name, _) = &rhs.kind
                     {
                         if let Some(l) = self.sites.get(name) {
-                            ty = Type::Named(l.interface.clone());
+                            ty = Type::Named(if l.interface.is_empty() {
+                                name.clone()
+                            } else {
+                                l.interface.clone()
+                            });
                         } else if let Some((_, result)) = self.functions.get(name)
                             && self.callable(result)
                         {
@@ -280,14 +296,15 @@ impl<'a> Pass<'a> {
 
     fn literal(&mut self, class: &str, args: &mut CallArgs, mut literal: Literal) -> Result<()> {
         let pos = literal.pos;
-        let Some(sig) = self
+        let sig = self
             .interfaces
             .get(&literal.interface)
-            .and_then(|s| callback(s))
-        else {
+            .and_then(|s| callback(s));
+        if !literal.interface.is_empty() && sig.is_none() {
             return Err(pos.error("closure requires a local interface with a single 'call' method"));
-        };
+        }
         if let Some(target) = literal.target.take() {
+            let sig = sig.expect("named callback has a signature");
             if self.lookup(&target).is_some()
                 || sig.params.iter().any(|p| p.name == target)
                 || !self.functions.get(&target).is_some_and(|(types, result)| {
@@ -480,7 +497,7 @@ impl<'a> Pass<'a> {
             }
             Literal(_) => {}
             Unary(_, e) | Property(e, _) => self.expr(e)?,
-            Binary(_, a, b) | Index(a, b) => {
+            ShortCircuit(_, a, b) | Binary(_, a, b) | Index(a, b) => {
                 self.expr(a)?;
                 self.expr(b)?;
             }
@@ -489,7 +506,7 @@ impl<'a> Pass<'a> {
                 self.expr(a)?;
                 self.expr(b)?;
             }
-            Array(items) | Template(items) => self.exprs(items)?,
+            Array(items) | Template(items) | Spread(_, items) => self.exprs(items)?,
             Record(_, fields) => {
                 for f in fields {
                     self.expr(&mut f.value)?;
@@ -506,7 +523,12 @@ impl<'a> Pass<'a> {
                 if !self.rewriting
                     && let Some((level, b)) = self.lookup(name)
                 {
-                    if b.callback {
+                    if b.callback || (b.storage == Storage::Parameter && b.ty == Type::Dynamic) {
+                        // Method calls have no spread form. Do not shift a
+                        // positional spread mask onto the receiver.
+                        if !args.spreads.is_empty() {
+                            return Err(pos.error("argument spread requires a user function"));
+                        }
                         let receiver = self
                             .access(name, pos, false)?
                             .unwrap_or_else(|| variable(name, pos));

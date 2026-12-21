@@ -93,7 +93,9 @@ pub(in crate::machine) fn analyze(f: &Function) -> Analysis {
             usage.touch(pc, &loops, access == Access::Capture);
             // Dedicated resource roots are zeroed by the prologue. A
             // zero-trip loop can reach their cleanup before any body write.
-            if access == Access::Capture && slot.1.scoped() {
+            if access == Access::Capture
+                && (slot.1.scoped() || matches!(op, Op::Drop(_) | Op::Temporary(_)))
+            {
                 usage.first = 0;
             }
             usage.reads += 1;

@@ -134,11 +134,11 @@ jxc_services:
     // and grow for the bytes actually read, not the user's read limit.
     mov rsi, [r12]
     cmp rdi, [rsi]
-    jbe .Lcommit
+    jbe .Lfile_commit
     xchg rsi, rdi
     call [rdi+16]
     mov rdi, rsi
-.Lcommit:
+.Lfile_commit:
     mov [r12+8], rdi
     mov [rax+4], ecx
     ret

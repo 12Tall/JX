@@ -136,12 +136,20 @@ export fn textArrays(a: Image) {
     a.bytes("504989d185c9") // push rax; mov r9,rdx; test ecx,ecx
     a.rel("0f84", "!charactersDone")
     a.label("!character")
+    a.bytes("0fb6063c80") // movzx eax,byte ptr [rsi]; cmp al,128
+    a.rel("0f83", "!multiByte")
+    a.bytes("48ffc6c1e00448034308") // advance and address base + byte * 16
+    a.bytes("480fbae820480fbae821") // tag as string
+    a.rel("e9", "!storeCharacter")
+    a.label("!multiByte")
     a.bytes("514989f0") // push rcx; mov r8,rsi
     a.rel("e8", "!nextChar")
     a.bytes("4889f14c29c14c89c6") // mov rcx,rsi; sub rcx,r8; mov rsi,r8
     a.bytes("ba01000000") // mov edx,1
     a.rel("e8", "!copyText")
-    a.bytes("4989014983c10859") // mov [r9],rax; add r9,8; pop rcx
+    a.bytes("59") // pop rcx
+    a.label("!storeCharacter")
+    a.bytes("4989014983c108") // mov [r9],rax; add r9,8
     a.bytes("ffc9") // dec ecx
     a.rel("0f85", "!character")
     a.label("!charactersDone")

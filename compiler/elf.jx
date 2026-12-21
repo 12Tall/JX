@@ -59,7 +59,7 @@ export class Image(data: string[], pairs: string[], names: string[], positions: 
         if value == -1 { return "ffffffff" }
         const low = pairs[value & 255]
         if (value >>> 8) == 0 { return low + "000000" }
-        return low + pairs[(value >>> 8) & 255] + pairs[(value >>> 16) & 255] + pairs[value >>> 24]
+        return `${low}${pairs[(value >>> 8) & 255]}${pairs[(value >>> 16) & 255]}${pairs[value >>> 24]}`
     }
 
     word(value: i32) {
@@ -130,7 +130,14 @@ export class Image(data: string[], pairs: string[], names: string[], positions: 
             if !fits(8 + n) { return "" }
             word(value.length)
             word(n)
-            for j in 0..n { data.push(pairs[utf8ByteAt(value, j)]) }
+            // Long embedded service literals otherwise add one array slot
+            // per byte. Pack eight hex pairs per slot before the final join.
+            let j = 0
+            while j + 8 <= n {
+                data.push(`${pairs[utf8ByteAt(value, j)]}${pairs[utf8ByteAt(value, j + 1)]}${pairs[utf8ByteAt(value, j + 2)]}${pairs[utf8ByteAt(value, j + 3)]}${pairs[utf8ByteAt(value, j + 4)]}${pairs[utf8ByteAt(value, j + 5)]}${pairs[utf8ByteAt(value, j + 6)]}${pairs[utf8ByteAt(value, j + 7)]}`)
+                j += 8
+            }
+            for k in j..n { data.push(pairs[utf8ByteAt(value, k)]) }
             size += n
         }
         const head: i32[] = []
@@ -141,7 +148,9 @@ export class Image(data: string[], pairs: string[], names: string[], positions: 
             next.push(head[hash])
             head[hash] = i
         }
-        for use in uses {
+        // Relocation never changes the fixup list. Avoid a second copy of it.
+        for i in 0..uses.length {
+            const use = uses[i]
             let index = head[bucket(use.label)]
             while index >= 0 {
                 if names[index] == use.label { break }

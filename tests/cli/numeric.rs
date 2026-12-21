@@ -1,10 +1,10 @@
-//! VM-facing numerical contracts. No calls to internal kernel functions.
+//! Public numerical contracts on the VM and standalone Linux x86-64 backend.
 use super::*;
 
 const IMPORT: &str = "import {sum,dot,mean,variance,stddev,matmul,solve,fft,ifft,interpolate,trapezoid} from 'std.numeric'\n";
 
 #[test]
-fn example_solves_and_reconstructs_data_in_the_vm() {
+fn example_solves_and_reconstructs_data() {
     let p = Project::new("numeric-example");
     p.write("main.jx", include_str!("../../examples/numeric.jx"));
     success(p.jx(&["check", "main.jx"]));
@@ -15,12 +15,77 @@ fn example_solves_and_reconstructs_data_in_the_vm() {
         args.extend(flag);
         assert_eq!(success(p.jx(&args)), expected);
     }
-    for backend in ["--backend=jx", "--backend=rust"] {
-        failure(
-            p.jx(&["build", "main.jx", backend, "-o", "app"]),
-            "std.numeric requires the VM",
+    failure(
+        p.jx(&["build", "main.jx", "--backend=rust", "-o", "app"]),
+        "std.numeric requires the VM",
+    );
+    assert!(!p.0.join("app").exists());
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    {
+        success(p.jx(&["build", "main.jx", "-o", "app"]));
+        fs::remove_file(p.0.join("main.jx")).unwrap();
+        assert_eq!(success(p.app()), expected);
+    }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn standalone_numeric_results_preserve_aliases_and_survive_caught_errors() {
+    let p = Project::new("numeric-standalone");
+    let source = r#"import {sum as total, stddev, solve as linear, matmul, fft, ifft} from "std.numeric"
+const a = [0, 1, 1, 2]
+const rhs = [2, 5]
+const x = linear(a, rhs)
+const alias = x
+const y = matmul(a, x, 2, 2, 1)
+alias[1] = 8
+y[0] = 9
+print(x, y, a, rhs, linear(a, rhs))
+const mixed = [1e16,1,-1e16]
+print(total(mixed), stddev([1,2,3],1))
+print(total([1e16,1,-1e16]), total([]), JSON.stringify(mixed))
+const f = fft([0,1,0],[0,2,0])
+const result = ifft(f.real,f.imag)
+f.real[1] = 42
+const r = result.real[1] - 1
+const i = result.imag[1] - 2
+print(result.real.length, result.imag.length, r*r < 1e-24, i*i < 1e-24)
+try { errdefer print("cleanup"); print(total([i64(1)])) } catch (e) { print(e) }
+try { print(linear([1,2,2,4],[3,6])) } catch (e) { print(e) }
+try { print(fft([],[])) } catch (e) { print(e) }
+print(total(x))
+"#;
+    p.write("main.jx", source);
+    let expected = concat!(
+        "[1, 8] [9, 5] [0, 1, 1, 2] [2, 5] [1, 2]\n",
+        "1 1\n1 0 [1e16,1,-1e16]\n3 3 true true\ncleanup\n",
+        "sum: i64 requires explicit f64 conversion\n",
+        "solve: singular matrix\n",
+        "fft: expected equal real and imaginary lengths in 1..65536\n9\n",
+    );
+    check_elf_only(&p.0, "main.jx", expected, "numeric");
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn standalone_shape_error_keeps_call_position_and_runs_cleanup() {
+    let p = Project::new("numeric-standalone-error");
+    let vm = p.run(
+        r#"import {matmul as product} from "std.numeric"
+defer print("done")
+errdefer print("failed")
+print(product([1],[1],2,1,1))
+"#,
+    );
+    success(machine::compile(&p));
+    fs::remove_file(p.0.join("main.jx")).unwrap();
+    for out in [vm, p.app()] {
+        file_tools::expect(
+            out,
+            1,
+            "failed\ndone\n",
+            "main.jx:4:7: matmul: matrix dimensions do not match array lengths\n",
         );
-        assert!(!p.0.join("app").exists());
     }
 }
 

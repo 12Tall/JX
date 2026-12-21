@@ -106,8 +106,8 @@ class Printer(chars: string[], out: string[], depth: i32 = 0, prev: string = "",
         if word == ":" { return false }
         if word == "." ? decimal : false { return true }
         if oneOf(word, " . .. ") ? prev == "#decimal-dot" : false { return true }
-        if oneOf(word, " , ; ) ] . .. ++ -- ") { return false }
-        if oneOf(prev, " ( [ . .. ... ") { return false }
+        if oneOf(word, " , ; ) ] . ?. .. ++ -- ") { return false }
+        if oneOf(prev, " ( [ . ?. .. ... ") { return false }
         if prev == "-" ? word == "-" : false { return true }
         if tight { return false }
         if oneOf(word, " ( [ ") {

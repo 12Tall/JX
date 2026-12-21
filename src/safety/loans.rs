@@ -134,6 +134,7 @@ fn intrinsic(function: &str, values: Vec<Expr>, pos: Pos) -> Expr {
         kind: E::Call(
             function.into(),
             Box::new(CallArgs {
+                spreads: Vec::new(),
                 values,
                 named: vec![],
             }),

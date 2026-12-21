@@ -1,7 +1,7 @@
 //! Parse a bounded scalar pattern. Sequences and alternatives stay flat so
 //! only explicitly nested groups consume the parser's call stack.
+use super::alloc::{boxed::Box, format, rc::Rc, string::String, vec::Vec};
 use super::{MAX_GROUPS, Result};
-use std::rc::Rc;
 
 const MAX_PATTERN: usize = 4096;
 const MAX_DEPTH: usize = 32;

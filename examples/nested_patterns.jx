@@ -1,0 +1,20 @@
+fn total({ items: [count, price] }, subtotal = count * price) => subtotal
+
+const orders = [
+    { customer: { name: "Ada" }, items: [2, 15] },
+    { customer: { name: "Lin" }, items: [3, 12] }
+]
+for { customer: { name: who }, items: [quantity, unitPrice] }, i in orders {
+    print(who, quantity, unitPrice, total(orders[i]))
+}
+
+let customer = ""
+let quantity = 0
+let price = 0;
+({ customer: { name: customer }, items: [quantity, price] } = orders[0])
+try {
+    ({ customer: { name: customer }, items: [quantity, price] } = { customer: { name: "Kai" }, items: [5] })
+} catch (e) {
+    print(e)
+}
+print(customer, quantity, price)

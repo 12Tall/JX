@@ -19,6 +19,7 @@ mod inline;
 mod json;
 mod kernel;
 mod layout;
+mod library;
 mod mailbox;
 mod object;
 mod read_text;
@@ -91,6 +92,7 @@ pub(super) struct Code {
     comparisons: Vec<usize>,
     json_writers: Vec<usize>,
     json_readers: Vec<usize>,
+    library: library::Services,
     json_layouts: Vec<(usize, Kind, Kind)>,
     json_errors: HashMap<usize, u32>,
     read_text_calls: Vec<usize>,
@@ -671,6 +673,11 @@ impl Code {
                 }
                 Op::Route(_) => return Err("invalid mixed IR route".into()),
                 Op::Object(dst) => self.new_object(*dst, *pos),
+                Op::ObjectRest(dst, base, keys) => {
+                    self.copy_properties(*dst, *base, Some(keys), *pos)?
+                }
+                Op::ObjectSpread(dst, base) => self.copy_properties(*dst, *base, None, *pos)?,
+
                 Op::BoxValue(dst, value) => self.box_value(*dst, *value, *pos)?,
                 Op::Unbox(dst, value) => self.unbox(*dst, *value, *pos)?,
                 Op::Is(dst, value, ty) => self.is_kind(*dst, *value, *ty)?,
@@ -776,6 +783,18 @@ impl Code {
                 Op::Push(dst, base, value) => self.array_push(*dst, *base, *value, *pos)?,
                 Op::Pop(_, base) => {
                     self.array_pop(*base, *pos);
+                    self.save_result(op);
+                }
+                Op::FixedSpread(dst, src) => {
+                    // The fresh descriptor keeps its original allocation tag
+                    // so the graph walk still frees its separate data buffer.
+                    let n = dst.1.fixed_len().unwrap();
+                    let n = u32::try_from(n).map_err(|_| "array length exceeds u32")?;
+                    self.load(0, *src);
+                    self.emit(&[0xf7, 0xd8, 0x81, 0x78, 32]); // cmp [descriptor + length], n
+                    self.emit(&n.to_le_bytes());
+                    self.guard(0x74, *pos, format!("expected array of length {n}"));
+                    self.load(0, *src);
                     self.save_result(op);
                 }
                 Op::View(_, arg) | Op::Copy(_, arg) => {
@@ -1200,6 +1219,9 @@ impl Code {
             c.data_address(6, c.array_base as u32);
             c.emit(&[0xc7, 0x06, 4, 0, 0, 0]); // first free byte offset
         }
+        if needs.screen {
+            c.screen_state()?;
+        }
         if needs.process_state {
             // Snapshot the kernel's initial stack before any generated calls.
             // The remaining zero-initialized words hold exit status and the
@@ -1261,6 +1283,7 @@ impl Code {
             c.emit(&[0x48, 0xc1, 0xe8, 32]); // error ID, zero on success
             errors.push(c.offset(&[0x0f, 0x85]));
         }
+        c.restore_screen();
         if let Some(state) = c.process_state {
             c.data_address(0, state);
             c.emit(&[0x8b, 0x78, 8, 0xb8, 60, 0, 0, 0, 0x0f, 0x05]); // exit([rax+8])
@@ -1286,6 +1309,7 @@ impl Code {
         };
         c.emit_read_text(runtime)?;
         c.emit_json_layouts(program)?;
+        c.emit_library_layouts()?;
         c.emit_heap()?;
         c.emit_workers(runtime)?;
         c.emit_display(program)?;
@@ -1318,6 +1342,7 @@ impl Code {
         for at in errors {
             c.here(at)?;
         }
+        c.restore_screen();
         if !runtime.write && !c.errors.is_empty() {
             return Err("JX backend: x86_64-linux requires diagnostic output".into());
         }

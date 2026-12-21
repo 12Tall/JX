@@ -201,8 +201,13 @@ impl Edits {
                     stmt.kind = S::Evaluate(loan.scalar(name(&loan.name, e.pos)));
                 }
             }
+            S::DefinePattern(pattern, _, e) => {
+                self.expr(e)?;
+                for default in pattern.defaults_mut() {
+                    self.expr(default)?;
+                }
+            }
             S::Define(_, _, e)
-            | S::DefinePattern(_, _, e)
             | S::Assign(_, e)
             | S::Evaluate(e)
             | S::Defer { call: e, .. }
@@ -252,7 +257,7 @@ impl Edits {
                         if let Some(op) = update {
                             value = Expr {
                                 pos: op.op_pos,
-                                kind: E::Binary(op.op, Box::new(place), Box::new(value)),
+                                kind: E::update_value(op.op, place, value),
                             };
                         }
                         stmt.kind = S::Assign(l.name.clone(), l.scalar(value));
@@ -362,7 +367,7 @@ impl Edits {
             }
             E::Unary("#raw" | "&", _) => return Err(e.pos.error("unresolved scoped borrow")),
             E::Unary(_, a) | E::Property(a, _) => self.expr(a)?,
-            E::Binary(_, a, b) | E::Index(a, b) => {
+            E::ShortCircuit(_, a, b) | E::Binary(_, a, b) | E::Index(a, b) => {
                 self.expr(a)?;
                 self.expr(b)?;
             }
@@ -381,7 +386,7 @@ impl Edits {
                     self.expr(v)?;
                 }
             }
-            E::Array(values) | E::Template(values) => {
+            E::Array(values) | E::Template(values) | E::Spread(_, values) => {
                 for v in values {
                     self.expr(v)?;
                 }

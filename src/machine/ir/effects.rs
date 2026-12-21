@@ -188,8 +188,10 @@ impl Op {
                 e.may_fail = true;
                 (Inputs::None, None)
             }
-            Self::Builtin(d, _, args) => {
-                e.needs_heap = d.1.managed();
+            Self::Builtin(d, b, args) => {
+                use crate::stdlib::Builtin;
+                e.needs_heap = d.1.managed()
+                    || matches!(b, Builtin::Regex(_) | Builtin::Numeric(_) | Builtin::Tui(_));
                 e.calls_runtime = true;
                 e.may_fail = true;
                 (List(args, Read), Some(Value(*d)))
@@ -240,11 +242,17 @@ impl Op {
                 e.may_fail = true;
                 (Inputs::Store(*base, Some(*key), *value), None)
             }
-            Self::Set(base, _, value) => {
+            Self::ObjectSpread(base, value)
+            | Self::ObjectRest(base, value, _)
+            | Self::Set(base, _, value) => {
                 e.needs_heap = true;
                 e.calls_runtime = true;
                 e.may_fail = true;
                 (Inputs::Store(*base, None, *value), None)
+            }
+            Self::FixedSpread(d, s) => {
+                e.may_fail = true;
+                (One(*s, Read), Some(Borrowed(*d)))
             }
             Self::Copy(d, s) | Self::View(d, s) | Self::Field(d, s, _) => {
                 (One(*s, Read), Some(Borrowed(*d)))

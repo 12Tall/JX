@@ -103,3 +103,48 @@ export fn services(a: Image, save: bool) {
 export fn exitError(a: Image) {
     failure(a, "!badExit", "exit code must be in 0..255")
 }
+
+// The clock and entropy calls are evaluated at run time. Each failure
+// restores the JX stack before control can transfer to cleanup or catch.
+export fn systemHelper(a: Image, key: string) {
+    a.label("!" + key)
+    if key == "@secureI32 0" {
+        // Fill the low four bytes of a zeroed stack word. The upper half
+        // stays zero (i32 tag), including when the result is negative.
+        a.bytes("6a004889e7be0400000031d2")
+        a.label("!randomMore")
+        a.bytes("b83e0100000f054883f8fc") // getrandom, retry EINTR
+        a.rel("0f84", "!randomMore")
+        a.bytes("4885c0")
+        a.rel("0f8e", "!randomEnd")
+        a.bytes("4801c74829c6") // advance pointer, subtract bytes read
+        a.rel("0f8f", "!randomMore")
+        a.label("!randomEnd")
+        a.bytes("5885f6")
+        a.rel("0f85", "!randomError")
+        a.bytes("c3")
+        failure(a, "!randomError", "system random source unavailable")
+        return
+    }
+    const wall = key == "@unixMillis 0"
+    const clock = wall ? "wall clock" : "monotonic clock"
+    const invalid = "!unavailable" + key
+    const overflow = "!overflow" + key
+    a.bytes("4883ec104889e6bf"); a.word(wall ? 0 : 1)
+    a.bytes("b8e40000000f055f5985c0") // clock_gettime, pop seconds and nanoseconds
+    a.rel("0f85", invalid)
+    a.bytes("4881f9"); a.word(1000000000)
+    a.rel("0f83", invalid)
+    if wall {
+        a.bytes("89c831d2be"); a.word(1000000)
+        a.bytes("f7f689c1") // nanoseconds to whole milliseconds
+    } else {
+        a.bytes("4885ff"); a.rel("0f88", invalid)
+    }
+    a.bytes("4869c7"); a.word(wall ? 1000 : 1000000000)
+    a.rel("0f80", overflow)
+    a.bytes("4801c8"); a.rel("0f80", overflow)
+    a.rel("e9", "!boxLong")
+    failure(a, invalid, clock + " unavailable")
+    failure(a, overflow, clock + " out of range")
+}

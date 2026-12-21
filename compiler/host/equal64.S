@@ -12,6 +12,11 @@ jxc_equal:
     shr rdx, 32
     mov rsi, rcx
     shr rsi, 32
+    // Opaque handles above the numeric range compare by identity.
+    cmp edx, 65539
+    ja .Leq_simple
+    cmp esi, 65539
+    ja .Leq_simple
     cmp edx, 65538
     jae .Leq_left
     cmp esi, 65538

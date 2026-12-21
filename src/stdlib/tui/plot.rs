@@ -1,4 +1,21 @@
-use super::{Result, Value, number};
+use super::alloc::{string::String, vec, vec::Vec};
+use super::{Result, Value, elementary::Op, number, rounded};
+
+fn sin_cos(x: f64) -> (f64, f64) {
+    (Op::Sin.apply(x, 0.), Op::Cos.apply(x, 0.))
+}
+
+fn radius(p: &[f64]) -> f64 {
+    // Already centered and scaled to [-2, 2] in each dimension.
+    let squared = p[0] * p[0] + p[1] * p[1] + p[2] * p[2];
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        use core::arch::x86_64::*;
+        _mm_cvtsd_f64(_mm_sqrt_sd(_mm_setzero_pd(), _mm_set_sd(squared)))
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    squared.sqrt()
+}
 
 type Point = (usize, usize);
 struct Canvas(Vec<Vec<u8>>);
@@ -55,7 +72,7 @@ pub(super) fn chart(data: &Value, mode: &str, size: Point) -> Result<String> {
         if hi == lo {
             h / 2
         } else {
-            (((hi - x) / (hi - lo)).clamp(0., 1.) * (h - 1) as f64).round() as usize
+            rounded(((hi - x) / (hi - lo)).clamp(0., 1.) * (h - 1) as f64)
         }
     };
     let mut canvas = Canvas::new(size);
@@ -120,19 +137,15 @@ pub(super) fn wireframe(
     for (i, x) in xyz.iter_mut().enumerate() {
         *x -= (low[i % 3] + high[i % 3]) * 0.5;
     }
-    let radius = xyz
-        .chunks_exact(3)
-        .map(|p| p[0].hypot(p[1]).hypot(p[2]))
-        .fold(0., f64::max);
+    let radius = xyz.chunks_exact(3).map(radius).fold(0., f64::max);
     if radius == 0. {
         return Err("model has no extent");
     }
-    let (sy, cy) = yaw.sin_cos();
-    let (sp, cp) = pitch.sin_cos();
+    let (sy, cy) = sin_cos(yaw);
+    let (sp, cp) = sin_cos(pitch);
     let (w, h) = size;
     let span = ((w - 1) as f64 * 0.5).min((h - 1) as f64);
-    let project =
-        |v: f64, n: usize| ((n - 1) as f64 * 0.5 + v).round().clamp(0., (n - 1) as f64) as usize;
+    let project = |v: f64, n: usize| rounded(((n - 1) as f64 * 0.5 + v).clamp(0., (n - 1) as f64));
     let points: Vec<_> = xyz
         .chunks_exact(3)
         .map(|p| {

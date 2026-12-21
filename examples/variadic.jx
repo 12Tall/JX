@@ -1,0 +1,17 @@
+fn sum(...values: i32[]) {
+    let total = 0
+    for value in values {
+        total += value
+    }
+    return total
+}
+
+fn report(label = "total", ...values: i32[]) {
+    print(label, sum(...values))
+}
+
+const first = [2, 3]
+const second = JSON.parse("[5, 7]")
+report()
+report("mixed", 1, ...first, ...second, 11)
+report(null, ...first)

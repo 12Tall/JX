@@ -27,7 +27,7 @@ fn color(token: &Token, prev: &str, next: &str, adjacent: bool) -> Option<Color>
         Kind::Symbol("//" | "/*") => Comment,
         Kind::Symbol("(" | ")" | "{" | "}" | "[" | "]" | "," | ";" | ".") => return None,
         Kind::Symbol(_) => Operator,
-        Kind::Word(_) if prev == "." && next != "(" => Property,
+        Kind::Word(_) if matches!(prev, "." | "?.") && next != "(" => Property,
         Kind::Word(_) if matches!(prev, "class" | "struct" | "interface") => Type,
         Kind::Word(name)
             if matches!(
@@ -35,7 +35,7 @@ fn color(token: &Token, prev: &str, next: &str, adjacent: bool) -> Option<Color>
                 "try" | "catch" | "throw" | "defer" | "errdefer"
             ) =>
         {
-            if matches!(prev, "fn" | "function" | ".")
+            if matches!(prev, "fn" | "function" | "." | "?.")
                 || next == "(" && (name != "catch" || prev != "}") && (name != "throw" || adjacent)
             {
                 Function

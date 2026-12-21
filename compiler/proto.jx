@@ -1,0 +1,342 @@
+// Compile a local proto3 schema into an ordinary typed JX module.
+import { lex, join, Token } from "./lexer"
+import { parse } from "./parser"
+import { embeddedSource } from "./tables"
+import { utf8ByteAt, utf8Length } from "std.unicode"
+
+const MAX_FIELD: i32 = 536870911
+
+class ProtoField(name: string, number: i32, scalar: string, repeated: bool, line: i32, col: i32)
+class ProtoMessage(name: string, fields: ProtoField[])
+export class ProtoResult(source: string, error: string, line: i32, col: i32)
+
+fn isIdent(s: string): bool {
+    const n = utf8Length(s)
+    if n == 0 ? true : n > 128 { return false }
+    const first = utf8ByteAt(s, 0)
+    const alpha = (first >= 65 ? first <= 90 : false) ? true : (first >= 97 ? first <= 122 : false)
+    if !alpha { return false }
+    for i in 1..n {
+        const c = utf8ByteAt(s, i)
+        const ok = (c >= 65 ? c <= 90 : false) ? true : (c >= 97 ? c <= 122 : false) ? true : (c >= 48 ? c <= 57 : false) ? true : c == 95
+        if !ok { return false }
+    }
+    return true
+}
+
+fn parseFieldNumber(t: Token): i32 {
+    if t.kind != "Number" { return -1 }
+    if t.endCol - t.col != utf8Length(t.value) { return -1 }
+    if utf8ByteAt(t.value, 0) == 48 { return -1 }
+    let n = 0
+    for i in 0..utf8Length(t.value) {
+        const c = utf8ByteAt(t.value, i)
+        if c < 48 ? true : c > 57 { return -1 }
+        const d = c - 48
+        if n > (MAX_FIELD - d) / 10 { return -1 }
+        n = n * 10 + d
+    }
+    return n >= 1 ? n : -1
+}
+
+fn validScalar(name: string): bool {
+    return name == "int32" ? true : name == "int64" ? true : name == "uint32" ? true : name == "sint32" ? true : name == "sint64" ? true : name == "fixed32" ? true : name == "sfixed32" ? true : name == "sfixed64" ? true : name == "bool" ? true : name == "string" ? true : name == "bytes"
+}
+
+fn scalarWire(s: string): i32 {
+    if s == "sfixed64" { return 1 }
+    if s == "string" ? true : s == "bytes" { return 2 }
+    if s == "fixed32" ? true : s == "sfixed32" { return 5 }
+    return 0
+}
+
+fn scalarType(s: string): string {
+    if s == "bool" { return "bool" }
+    if s == "string" { return "string" }
+    if s == "bytes" { return "i32[]" }
+    if s == "int32" ? true : s == "sint32" ? true : s == "sfixed32" { return "i32" }
+    return "i64"
+}
+
+fn scalarDefault(s: string): string {
+    if s == "bool" { return "false" }
+    if s == "string" { return "\"\"" }
+    if s == "bytes" { return "[]" }
+    return "0"
+}
+
+fn scalarRead(s: string): string {
+    if s == "int32" { return "$signed32(r.varint())" }
+    if s == "int64" { return "r.varint()" }
+    if s == "uint32" { return "r.varint() & 4294967295" }
+    if s == "sint32" { return "i32($unzig(r.varint() & 4294967295))" }
+    if s == "sint64" { return "$unzig(r.varint())" }
+    if s == "bool" { return "r.varint() != 0" }
+    if s == "fixed32" { return "r.fixed(4)" }
+    if s == "sfixed32" { return "$signed32(r.fixed(4))" }
+    if s == "sfixed64" { return "r.fixed(8)" }
+    if s == "string" { return "$readText(r)" }
+    return "r.block()"
+}
+
+fn emitWrite(out: string[], s: string, sink: string, value: string) {
+    if s == "uint32" ? true : s == "fixed32" {
+        out.push(`if ${value} < 0 { return $Encoded(false, []) }\n`)
+        out.push(`if ${value} > 4294967295 { return $Encoded(false, []) }\n`)
+    }
+    if s == "sint32" ? true : s == "sint64" { out.push(`${sink}.varint($zig(${value}))\n`) }
+    else if s == "bool" { out.push(`${sink}.varint(${value} ? 1 : 0)\n`) }
+    else if s == "fixed32" ? true : s == "sfixed32" { out.push(`${sink}.fixed(${value}, 4)\n`) }
+    else if s == "sfixed64" { out.push(`${sink}.fixed(${value}, 8)\n`) }
+    else if s == "string" { out.push(`$writeText(${sink}, ${value})\n`) }
+    else if s == "bytes" { out.push(`${sink}.block(${value})\n`) }
+    else { out.push(`${sink}.varint(${value})\n`) }
+}
+
+class SchemaParser(tokens: Token[], index: i32 = 0, error: string = "", line: i32 = 1, col: i32 = 1) {
+    peek(): Token => tokens[index]
+
+    fail(t: Token, msg: string) {
+        if error == "" { error = msg; line = t.line; col = t.col }
+    }
+
+    take(word: string): bool {
+        const t = peek()
+        const yes = (t.kind == "Word" ? true : t.kind == "Symbol") ? t.value == word : false
+        if yes { index++ }
+        return yes
+    }
+
+    expect(word: string): bool {
+        if take(word) { return true }
+        fail(peek(), `expected '${word}' in protobuf schema`)
+        return false
+    }
+
+    ident(): string {
+        const t = peek()
+        if t.kind == "Word" ? isIdent(t.value) : false {
+            index++
+            return t.value
+        }
+        fail(t, "expected protobuf identifier (up to 128 ASCII characters)")
+        return ""
+    }
+
+    number(): i32 {
+        const t = peek()
+        const n = parseFieldNumber(t)
+        if n >= 1 { index++; return n }
+        fail(t, "expected decimal protobuf field number in 1..536870911")
+        return -1
+    }
+
+    parseMessage(symbols: string[]): ProtoMessage {
+        const start = peek()
+        const name = ident()
+        if error != "" { return ProtoMessage("", []) }
+        for sym in [name, "encode" + name, "decode" + name] {
+            for prev in symbols {
+                if prev == sym { fail(start, "duplicate protobuf message or codec name"); return ProtoMessage("", []) }
+            }
+            symbols.push(sym)
+        }
+        if parse(`class ${name}() {}`).message != "" {
+            fail(start, "protobuf message name conflicts with JX syntax")
+            return ProtoMessage("", [])
+        }
+        if !expect("{") { return ProtoMessage("", []) }
+        const fields: ProtoField[] = []
+        const names: string[] = []
+        const numbers: i32[] = []
+        const resLo: i32[] = []
+        const resHi: i32[] = []
+        const resNames: string[] = []
+        while !take("}") {
+            if take(";") { continue }
+            if take("reserved") {
+                const strings = peek().kind == "Text"
+                while true {
+                    if strings {
+                        const t = peek()
+                        if t.kind != "Text" { fail(t, "expected reserved field name"); return ProtoMessage("", []) }
+                        resNames.push(t.value)
+                        index++
+                    } else {
+                        const lo = number()
+                        if lo < 0 { return ProtoMessage("", []) }
+                        let hi = lo
+                        if take("to") {
+                            if take("max") { hi = MAX_FIELD }
+                            else {
+                                hi = number()
+                                if hi < 0 { return ProtoMessage("", []) }
+                            }
+                        }
+                        if hi < lo { fail(peek(), "invalid reserved range"); return ProtoMessage("", []) }
+                        resLo.push(lo)
+                        resHi.push(hi)
+                    }
+                    if !take(",") { break }
+                }
+                if !expect(";") { return ProtoMessage("", []) }
+                continue
+            }
+            const fpos = peek()
+            if fields.length == 64 { fail(fpos, "protobuf message exceeds 64 fields"); return ProtoMessage("", []) }
+            const repeated = take("repeated")
+            const scalar = ident()
+            if error != "" { return ProtoMessage("", []) }
+            if !validScalar(scalar) { fail(fpos, `unsupported protobuf field type '${scalar}'`); return ProtoMessage("", []) }
+            if repeated ? scalar == "bytes" : false { fail(fpos, "repeated bytes is unsupported"); return ProtoMessage("", []) }
+            const fname = ident()
+            if error != "" { return ProtoMessage("", []) }
+            if fname == "unknownFields" ? true : parse(`class $Test(${fname}: i32) {}`).message != "" {
+                fail(fpos, "protobuf field name conflicts with JX syntax or unknownFields")
+                return ProtoMessage("", [])
+            }
+            if !expect("=") { return ProtoMessage("", []) }
+            const num = number()
+            if num < 0 { return ProtoMessage("", []) }
+            if num >= 19000 ? num <= 19999 : false { fail(fpos, "protobuf field numbers 19000..19999 are reserved"); return ProtoMessage("", []) }
+            for n in names { if n == fname { fail(fpos, "duplicate protobuf field name or number"); return ProtoMessage("", []) } }
+            for n in numbers { if n == num { fail(fpos, "duplicate protobuf field name or number"); return ProtoMessage("", []) } }
+            names.push(fname)
+            numbers.push(num)
+            if !expect(";") { return ProtoMessage("", []) }
+            fields.push(ProtoField(fname, num, scalar, repeated, fpos.line, fpos.col))
+        }
+        for f in fields {
+            for rn in resNames {
+                if rn == f.name { error = "protobuf field uses a reserved name or number"; line = f.line; col = f.col; return ProtoMessage("", []) }
+            }
+            for i in 0..resLo.length {
+                if f.number >= resLo[i] ? f.number <= resHi[i] : false {
+                    error = "protobuf field uses a reserved name or number"; line = f.line; col = f.col; return ProtoMessage("", [])
+                }
+            }
+        }
+        for i in 0..resLo.length {
+            for j in (i + 1)..resLo.length {
+                if resLo[i] <= resHi[j] ? resLo[j] <= resHi[i] : false {
+                    fail(start, "overlapping protobuf reserved ranges")
+                    return ProtoMessage("", [])
+                }
+            }
+        }
+        return ProtoMessage(name, fields)
+    }
+
+    parseAll(): ProtoMessage[] {
+        if !expect("syntax") { return [] }
+        if !expect("=") { return [] }
+        const st = peek()
+        if st.kind != "Text" ? true : st.value != "proto3" {
+            fail(st, "only proto3 syntax is supported")
+            return []
+        }
+        index++
+        if !expect(";") { return [] }
+        if take("package") {
+            ident()
+            if error != "" { return [] }
+            while take(".") {
+                ident()
+                if error != "" { return [] }
+            }
+            if !expect(";") { return [] }
+        }
+        const messages: ProtoMessage[] = []
+        const symbols: string[] = []
+        while peek().kind != "End" {
+            if take(";") { continue }
+            if messages.length == 32 { fail(peek(), "protobuf schema exceeds 32 messages"); return [] }
+            if !expect("message") { return [] }
+            const msg = parseMessage(symbols)
+            if error != "" { return [] }
+            messages.push(msg)
+        }
+        return messages
+    }
+}
+
+export fn compileProto(text: string): ProtoResult {
+    if utf8Length(text) > 65536 {
+        return ProtoResult("", "protobuf schema exceeds 65536 bytes", 1, 1)
+    }
+    const scan = lex(text)
+    if scan.message != "" {
+        return ProtoResult("", scan.message, scan.line, scan.col)
+    }
+    const sp = SchemaParser(scan.tokens)
+    const messages = sp.parseAll()
+    if sp.error != "" {
+        return ProtoResult("", sp.error, sp.line, sp.col)
+    }
+    let hasStrings = false
+    for m in messages {
+        for f in m.fields {
+            if f.scalar == "string" { hasStrings = true }
+        }
+    }
+    const out: string[] = []
+    if hasStrings {
+        out.push("import {isValidUtf8 as $validUtf8} from 'std.bytes'\n")
+        out.push(embeddedSource("proto.text"))
+    }
+    out.push(embeddedSource("proto.wire"))
+    for m in messages {
+        const name = m.name
+        out.push(`export class ${name}(`)
+        for f in m.fields {
+            const ty = scalarType(f.scalar)
+            const def = scalarDefault(f.scalar)
+            if f.repeated { out.push(`${f.name}: ${ty}[] = [], `) }
+            else { out.push(`${f.name}: ${ty} = ${def}, `) }
+        }
+        out.push(`unknownFields: i32[] = []) {}\n`)
+        out.push(`class $Decoded${name}(ok: bool, value: ${name}, offset: i32) {}\n`)
+        out.push(`fn $empty${name}(): ${name} => ${name}()\n`)
+        out.push(`export fn encode${name}(m: ${name}): $Encoded {\nconst w = $Writer()\n`)
+        for f in m.fields {
+            const val = "m." + f.name
+            const wire = scalarWire(f.scalar)
+            const tag = String(f.number * 8 + wire)
+            if f.repeated {
+                out.push(`if ${val}.length > 0 {\n`)
+                if wire != 2 {
+                    out.push(`w.varint(${String(f.number * 8 + 2)})\nconst packed = $Writer()\n`)
+                }
+                out.push(`for item in ${val} {\n`)
+                if wire == 2 {
+                    out.push(`w.varint(${tag})\n`)
+                    emitWrite(out, f.scalar, "w", "item")
+                    out.push("if !w.ok { return $Encoded(false, []) }\n}\n")
+                } else {
+                    emitWrite(out, f.scalar, "packed", "item")
+                    out.push("if !packed.ok { return $Encoded(false, []) }\n}\nw.block(packed.data)\n")
+                }
+            } else {
+                const test = wire == 2 ? `${val}.length != 0` : `${val} != ${scalarDefault(f.scalar)}`
+                out.push(`if ${test} {\nw.varint(${tag})\n`)
+                emitWrite(out, f.scalar, "w", val)
+            }
+            out.push("}\n")
+        }
+        out.push("return $finish(w, m.unknownFields)\n}\n")
+        out.push(`export fn decode${name}(input: i32[]): $Decoded${name} {\nif !$octets(input) { return $Decoded${name}(false, $empty${name}(), 0) }\nconst m = $empty${name}()\nconst r = $Reader(input, input.length)\nlet start = 0\nwhile r.pos < r.limit {\nif !r.ok { break }\nstart = r.pos\nconst tag = r.tag()\nif !r.ok { break }\n`)
+        for f in m.fields {
+            const read = scalarRead(f.scalar)
+            const wire = scalarWire(f.scalar)
+            out.push(`if tag == ${String(f.number * 8 + wire)} {\n`)
+            if f.repeated { out.push(`m.${f.name}.push(${read})\n`) }
+            else { out.push(`m.${f.name} = ${read}\n`) }
+            out.push("continue\n}\n")
+            if f.repeated ? wire != 2 : false {
+                out.push(`if tag == ${String(f.number * 8 + 2)} {\nconst stop = r.end()\nr.limit = stop\nwhile r.pos < stop {\nm.${f.name}.push(${read})\nif !r.ok { break }\n}\nr.limit = input.length\ncontinue\n}\n`)
+            }
+        }
+        out.push(`r.skip(tag)\nif !r.ok { break }\nfor i in start..r.pos { m.unknownFields.push(input[i]) }\n}\nif !r.ok { return $Decoded${name}(false, $empty${name}(), start) }\nreturn $Decoded${name}(true, m, r.pos)\n}\n`)
+    }
+    return ProtoResult(join(out), "", 0, 0)
+}

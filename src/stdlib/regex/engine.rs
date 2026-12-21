@@ -1,5 +1,6 @@
 //! Ordered Thompson instructions. No backreferences or lookaround: whether
 //! a continuation succeeds depends only on its instruction and input offset.
+use super::alloc::{vec, vec::Vec};
 use super::syntax::{self, Assert, Atom, Expr, word};
 use super::{MAX_GROUPS, Result};
 

@@ -1,4 +1,4 @@
-//! Shared build flags for the two freestanding Linux x86-64 readers.
+//! Shared build flags for freestanding Linux x86-64 services.
 pub fn compile(mut rustc: std::process::Command, source: &str, out: &std::path::Path) {
     let status = rustc
         .args([
@@ -19,6 +19,9 @@ pub fn compile(mut rustc: std::process::Command, source: &str, out: &std::path::
         ])
         .arg(out)
         .status()
-        .expect("run rustc for Linux JSON reader");
-    assert!(status.success(), "cannot build Linux JSON reader");
+        .expect("run rustc for Linux runtime service");
+    assert!(
+        status.success(),
+        "cannot build Linux runtime service {source}"
+    );
 }

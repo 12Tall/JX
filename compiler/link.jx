@@ -1,5 +1,8 @@
 // Symbols use discovery order, independent of the build directory.
 import { parse, returnsValue, tooLarge, Tree } from "./parser"
+import { embeddedSource, mathCode, mathArity, libraryCode } from "./tables"
+import { compileProto } from "./proto"
+import { BorrowHelper, BorrowLayout, checkLoans, hasBorrowSyntax, fixedPrefix } from "./loans"
 import { arrange } from "./arguments"
 import { Collection } from "./collections"
 import { specialize } from "./generics"
@@ -7,10 +10,23 @@ import { readText } from "std.fs"
 import { split } from "std.string"
 import { utf8Length } from "std.unicode"
 
+// source -1 means that the body alone may store a nullable value.
+// Source and destination may select different slots of one rest pack.
+export class ArrayWrite(dst: i32, source: i32, depth: i32, item: i32 = -1, sourceItem: i32 = -1)
+export class DefaultAlias(source: i32, offset: i32)
+export class DefaultEffect(index: i32, aliases: DefaultAlias[], sources: i32[] = [], writes: ArrayWrite[] = [])
+
 export class Symbol(name: string, target: string, kind: string, visible: bool,
     required: i32 = 0, total: i32 = 0, annotation: string = "", labels: string[] = [], types: string[] = [],
     classes: ClassInfo[] = [], node: i32 = -1, literal: string = "", unit: bool = false, complete: bool = false,
-    component: string = "", callback: bool = false, pair: i32 = 0) {
+    component: string = "", callback: bool = false, pair: i32 = 0, maybeNull: bool = false, live: bool = false, inferred: i32 = -1,
+    writes: ArrayWrite[] = [], defaults: DefaultEffect[] = [], handlePrefix: string = "", returnsLambda: bool = false) {
+    affectsArrays(): bool {
+        if writes.length > 0 { return true }
+        for d in defaults { if d.writes.length > 0 { return true } }
+        return false
+    }
+
     constructor(): string {
         if classes.length > 0 {
             const info = classes[0]
@@ -38,9 +54,10 @@ export fn find(table: Symbol[], key: string): i32 {
     return -1
 }
 
-export fn inSet(word: string, options: string): bool => options.indexOf(" " + word + " ") >= 0
+export fn inSet(word: string, options: string): bool => options.indexOf(` ${word} `) >= 0
 
-export class Unit(path: string, tag: string, tree: Tree, names: Symbol[], number: i32, ready: bool = false, error: string = "") {
+export class Unit(path: string, tag: string, tree: Tree, names: Symbol[], number: i32, ready: bool = false, error: string = "",
+    helpers: BorrowHelper[] = [], handles: bool = false) {
     kind(id: i32): string => tree.nodes[id].kind
     word(id: i32): string => tree.tokens[tree.nodes[id].at].value
     kids(id: i32): i32[] => tree.nodes[id].children
@@ -56,7 +73,7 @@ export class Unit(path: string, tag: string, tree: Tree, names: Symbol[], number
     optional(param: i32): bool {
         const parts = kids(param)
         if parts.length == 1 { return false }
-        return !inSet(kind(parts[parts.length - 1]), " Type ArrayType FixedArray ")
+        return !inSet(kind(parts[parts.length - 1]), " Type Nullable ArrayType FixedArray ")
     }
 
     routineParts(id: i32): i32[] {
@@ -86,7 +103,7 @@ export class Unit(path: string, tag: string, tree: Tree, names: Symbol[], number
                     if kind(p) != "Param" { fail(p, "unsupported parameter"); break }
                     const target = kids(p)[0]
                     // A pattern consumes one position with no public argument name.
-                    symbol.labels.push(kind(target) == "Name" ? word(target) : "")
+                    symbol.labels.push(kind(target) == "Name" ? word(target) : kind(target) == "RestParam" ? "#rest" : "")
                     if kind(id) == "Class" { symbol.classes[0].params.push(Parameter(number, label, p)) }
                     if inSet(kind(id), " Method Signature Closure ") { symbol.types.push(annotation(kids(p))) }
                     if !optional(p) { symbol.required++ }
@@ -104,20 +121,21 @@ export class Unit(path: string, tag: string, tree: Tree, names: Symbol[], number
 
     bindingName(item: i32): i32 => kind(item) == "Alias" ? kids(item)[0] : item
 
+    patternNames(id:i32, names:i32[]) {
+        const target = bindingName(id)
+        if kind(target) != "Pattern" { names.push(target); return }
+        for part in kids(target) { patternNames(part, names) }
+    }
+
     // Canonical array guards are prefixed with [] or [length]. Class
     // and struct names carry the defining module, even through an alias.
     typeName(id: i32): string {
         const k = kind(id)
         const parts = kids(id)
+        if k == "Nullable" { return "?" + typeName(parts[0]) }
         if k == "ArrayType" { return "[]" + typeName(parts[0]) }
         if k == "FixedArray" {
-            const digits = word(parts[1])
-            let start = 0
-            while start + 1 < digits.length {
-                if digits[start] != "0" { break }
-                start++
-            }
-            return "[" + digits.slice(start, digits.length) + "]" + typeName(parts[0])
+            return fixedPrefix(word(parts[1])) + typeName(parts[0])
         }
         if k != "Type" ? true : parts.length != 1 {
             fail(id, "unsupported type annotation")
@@ -138,7 +156,7 @@ export class Unit(path: string, tag: string, tree: Tree, names: Symbol[], number
 
     annotation(parts: i32[]): string {
         if parts.length < 2 { return "" }
-        if !inSet(kind(parts[1]), " Type ArrayType FixedArray ") { return "" }
+        if !inSet(kind(parts[1]), " Type Nullable ArrayType FixedArray ") { return "" }
         return typeName(parts[1])
     }
 
@@ -161,6 +179,19 @@ export class Unit(path: string, tag: string, tree: Tree, names: Symbol[], number
             if inSet(kind(id), " Function Class Struct ") {
                 const s = names[find(names, word(parts[0]))]
                 if kind(id) == "Function" ? parts.length == 4 : false { s.annotation = typeName(parts[2]) }
+                if kind(id) == "Function" ? parts.length == 3 : false {
+                    let body = parts[2]
+                    if kind(body) == "Block" ? kids(body).length > 0 : false {
+                        const suite = kids(body)
+                        let single = true
+                        for i in 0..(suite.length - 1) { if kind(suite[i]) != "Define" { single = false; break } }
+                        if single { body = suite[suite.length - 1] }
+                    }
+                    if kind(body) == "Return" ? kids(body).length == 1 : false {
+                        const value = kids(body)[0]
+                        if kind(value) == "Closure" { s.returnsLambda = kind(kids(value)[0]) == "Lambda" }
+                    }
+                }
                 if kind(id) != "Function" {
                     nodes.push(id)
                     layouts.push(s)
@@ -186,16 +217,24 @@ export class Unit(path: string, tag: string, tree: Tree, names: Symbol[], number
             if parts.length == 3 ? kind(parts[1]) == "Name" : false { continue }
             const s = names[find(names, word(parts[0]))]
             const t = annotation(parts)
-            if word(id) == "let" { s.annotation = t }
-            if t != "" { s.callback = callbackType(t); continue }
+            if word(id) == "let" ? true : t.indexOf("[") == 0 ? true : t.indexOf("?") == 0 ? true : inSet(t, " i32 i64 f64 bool string ") {
+                s.annotation = t
+            }
+            if t != "" {
+                s.callback = callbackType(t)
+                if s.callback { s.annotation = t }
+                continue
+            }
             const value = parts[parts.length - 1]
             if kind(value) == "Closure" { s.callback = true; continue }
             if !inSet(kind(value), " Name Call ") { continue }
             const source = find(names, word(value))
             if source < 0 { continue }
-            if kind(value) == "Name" { s.callback = names[source].callback }
+            const origin = names[source]
+            s.maybeNull = origin.maybeNull ? true : origin.annotation.indexOf("?") == 0
+            if kind(value) == "Name" { s.callback = origin.callback }
             if kind(value) == "Call" ? names[source].kind == "Function" : false {
-                s.callback = callbackType(names[source].annotation)
+                s.callback = origin.returnsLambda ? true : callbackType(origin.annotation)
             }
         }
         for s, i in layouts {
@@ -207,12 +246,13 @@ export class Unit(path: string, tag: string, tree: Tree, names: Symbol[], number
         if layouts.length > 0 { checkLayouts(nodes, layouts) }
     }
 
-    callbackType(t: string): bool {
+    callbackType(t: string, nullableResult: bool = false): bool {
         if t.indexOf("@" + tag + ".") != 0 { return false }
         const index = find(names, t.slice(tag.length + 2, t.length))
         if index < 0 ? true : names[index].kind != "Interface" { return false }
         const methods = names[index].classes[0].methods
-        return methods.length == 1 ? methods[0].name == "call" : false
+        if methods.length != 1 ? true : methods[0].name != "call" { return false }
+        return nullableResult ? methods[0].annotation.indexOf("?") == 0 : true
     }
 
     // Resolve forward declarations before checking field cycles. Imported
@@ -614,8 +654,10 @@ export class Unit(path: string, tag: string, tree: Tree, names: Symbol[], number
             if k == "Define" {
                 const parts = kids(id)
                 if kind(parts[0]) == "Pattern" {
-                    for item in kids(parts[0]) {
-                        const label = word(bindingName(item))
+                    const leaves:i32[] = []
+                    patternNames(parts[0], leaves)
+                    for item in leaves {
+                        const label = word(item)
                         names.push(Symbol(label, tag + "." + label, word(id), visible))
                     }
                     continue
@@ -627,6 +669,7 @@ export class Unit(path: string, tag: string, tree: Tree, names: Symbol[], number
                     const label = word(parts[j])
                     if pair ? label == "_" : false { continue }
                     const s = Symbol(label, tag + "." + label, word(id), visible)
+                    if handles ? s.kind == "let" : false { s.node = parts[j] }
                     if pair { s.pair = j == 0 ? id + 1 : -(id + 1) }
                     names.push(s)
                 }
@@ -643,6 +686,14 @@ export fn jsonArity(name: string): i32 {
 }
 
 fn builtin(module: string, name: string): i32 {
+    if module == "std.time" ? inSet(name, " unixMillis monotonicNanos ") : false { return 0 }
+    if module == "std.random" ? name == "secureI32" : false { return 0 }
+    if module == "std.compare" ? name == "deepEqual" : false { return 2 }
+    if inSet(module, " std.regex std.numeric std.tui std.net ") {
+        const code = libraryCode("@" + module.slice(4, module.length) + "." + name)
+        return code < 0 ? -1 : code & 7
+    }
+    if module == "std.math" { return mathArity(mathCode(name)) }
     if module == "std.json" { return jsonArity(name) }
     if module == "std.ascii" {
         if inSet(name, " isAscii toLower toUpper fromCode ") { return 1 }
@@ -657,7 +708,7 @@ fn builtin(module: string, name: string): i32 {
         if inSet(name, " isAlphabetic isAlphanumeric isWhitespace quoteChar utf8Length ") { return 1 }
     }
     if module == "std.string" {
-        if name == "split" { return 2 }
+        if name == "find" ? true : name == "split" { return 2 }
         if name == "replaceAll" { return 3 }
     }
     if module == "std.io" {
@@ -703,19 +754,44 @@ fn canonical(path: string): string {
 }
 
 export class Graph(units: Unit[], order: i32[], error: string = "", bytes: i32 = 0) {
-    load(path: string): i32 {
+    // Keep embedded modules separate from user files, including a file
+    // whose canonical path is exactly the module name.
+    load(path: string, embedded: string = ""): i32 {
+        const prefix = embedded == "" ? "m" : "s"
         for item, number in units {
-            if item.tag[0] == "m" ? item.path == path : false {
+            if item.tag[0] == prefix ? item.path == path : false {
                 if !item.ready { error = path + ": cyclic import"; return -1 }
                 return number
             }
         }
         if units.length >= 64 { error = path + ": module limit exceeded"; return -1 }
-        const source, problem = readText(path, 1048576)
-        if problem != null { error = path + ": " + problem; return -1 }
-        bytes += utf8Length(source)
-        if bytes > 4194304 { error = "source limit exceeded"; return -1 }
+        const isProto = path.length >= 6 ? path.slice(path.length - 6, path.length) == ".proto" : false
+        let source = embedded
+        if embedded == "" {
+            const content, problem = readText(path, 1048576)
+            if problem != null { error = path + ": " + problem; return -1 }
+            bytes += utf8Length(content)
+            if bytes > 4194304 { error = "source limit exceeded"; return -1 }
+            source = content
+        }
+        if isProto {
+            const proto = compileProto(source)
+            if proto.error != "" {
+                error = `${path}:${proto.line}:${proto.col}: ${proto.error}`
+                return -1
+            }
+            source = proto.source
+        }
         const tree = parse(source)
+        if embedded != "" ? inSet(path, " std.resource std.task ") : false {
+            // As with collection storage, keep handle state inaccessible
+            // to user field expressions and object patterns.
+            for token in tree.tokens {
+                if token.kind == "Word" ? token.value.indexOf("_") == 0 : false {
+                    token.value = "#" + token.value
+                }
+            }
+        }
         const collections: Collection[] = []
         if tree.message == "" { specialize(tree, collections) }
         if tree.message != "" {
@@ -723,14 +799,52 @@ export class Graph(units: Unit[], order: i32[], error: string = "", bytes: i32 =
             return -1
         }
         const index = units.length
-        const unit = Unit(path, "m" + String(index), tree, [], index)
+        const unit = Unit(path, prefix + String(index), tree, [], index)
         units.push(unit)
-        unit.collect()
         for id in unit.kids(tree.root) {
             if unit.kind(id) == "Import" { link(unit, id) }
             if error != "" { return -1 }
             if unit.error != "" { error = unit.error; return -1 }
         }
+        // A group may only call an imported helper. It still needs the
+        // same std.task instance and its initializer before the block.
+        if embedded == "" {
+            for node in tree.nodes {
+                if node.kind != "ParallelAll" ? node.kind != "Parallel" : false { continue }
+                if load("std.task", embeddedSource("std.task")) < 0 { return -1 }
+                break
+            }
+        }
+        // Dependencies now expose their closed borrow effects. Lower before
+        // collecting locals so generated bindings enter the symbol table.
+        if unit.helpers.length > 0 ? true : hasBorrowSyntax(tree) {
+            // Aliases share the defining symbol target, even across a diamond.
+            const layouts: BorrowLayout[] = []
+            for s in unit.names {
+                if s.kind != "Struct" { continue }
+                const fields: string[] = []
+                for t, i in s.types { if t == "i32" { fields.push(s.labels[i]) } }
+                layouts.push(BorrowLayout(s.name, s.target, fields))
+            }
+            checkLoans(tree, unit.helpers, unit.tag, layouts)
+        }
+        if tree.message != "" {
+            error = `${path}:${tree.line}:${tree.col}: ${tree.message}`
+            return -1
+        }
+        const imports = unit.names
+        unit.names = []
+        unit.collect()
+        if embedded != "" ? path == "std.task" : false {
+            unit.names.push(Symbol("$edge", "@edge", "Function", false, 4, 4))
+            unit.names.push(Symbol("$scan", "@scan", "Function", false, 4, 4))
+        }
+        if isProto {
+            unit.names.push(Symbol("$byteLength", "@utf8Length", "Function", false, 1, 1))
+            unit.names.push(Symbol("$byteAt", "@utf8ByteAt", "Function", false, 2, 2))
+            unit.names.push(Symbol("$utf8Char", "@utf8Char", "Function", false, 2, 2))
+        }
+        for symbol in imports { unit.names.push(symbol) }
         for spec in collections {
             const target = library(spec)
             if target < 0 { return -1 }
@@ -772,6 +886,7 @@ export class Graph(units: Unit[], order: i32[], error: string = "", bytes: i32 =
     link(unit: Unit, id: i32) {
         const parts = unit.kids(id)
         const file = unit.word(parts[parts.length - 1])
+        if unit.tag[0] == "m" ? inSet(file, " std.resource std.task ") : false { unit.handles = true }
         if file == "std.collections" { return }
         const standard = file.indexOf("std.") == 0
         let dep = -1
@@ -780,7 +895,9 @@ export class Graph(units: Unit[], order: i32[], error: string = "", bytes: i32 =
                 if file.indexOf("../") != 0 { unit.fail(id, "expected relative module path"); return }
             }
             let path = parent(unit.path) + file
-            if path.length < 3 ? true : path.slice(path.length - 3, path.length) != ".jx" { path += ".jx" }
+            const hasJx = path.length >= 3 ? path.slice(path.length - 3, path.length) == ".jx" : false
+            const hasProto = path.length >= 6 ? path.slice(path.length - 6, path.length) == ".proto" : false
+            if !hasJx ? !hasProto : false { path += ".jx" }
             dep = load(canonical(path))
             if dep < 0 { return }
         }
@@ -788,19 +905,53 @@ export class Graph(units: Unit[], order: i32[], error: string = "", bytes: i32 =
             const names = unit.kids(parts[j])
             const name = unit.word(names[0])
             const local = unit.word(names[names.length - 1])
-            if standard {
-                const count = builtin(file, name)
-                if count < 0 { unit.fail(parts[j], "unsupported import " + file + "." + name); return }
-                unit.names.push(Symbol(local, "@" + name, "Function", false, count, count))
+            // One module can export both JX declarations and runtime calls.
+            // Importing only clock or entropy primitives needs no source unit.
+            const count = standard ? builtin(file, name) : -1
+            if count >= 0 {
+                const prefix = inSet(file, " std.math std.regex std.numeric std.tui std.net ") ? "@" + file.slice(4, file.length) + "." : "@"
+                const symbol = Symbol(local, prefix + name, "Function", false, count, count)
+                if file == "std.string" {
+                    if name == "find" { symbol.labels = ["text", "needle"] }
+                    if name == "split" { symbol.labels = ["text", "separator"] }
+                    if name == "replaceAll" { symbol.labels = ["text", "needle", "replacement"] }
+                }
+                unit.names.push(symbol)
             } else {
+                if dep < 0 {
+                    const source = embeddedSource(file)
+                    if source == "" { unit.fail(parts[j], "unsupported import " + file + "." + name); return }
+                    dep = load(file, source)
+                    if dep < 0 { return }
+                }
+                // A projection has no runtime entry. A formula retains a
+                // value-only entry under a compiler-private name.
+                let exported = name
+                let binding = local
+                for h in units[dep].helpers {
+                    if h.visible ? h.name == name : false {
+                        unit.helpers.push(h.alias(local))
+                        exported = h.entry(name)
+                        binding = h.entry(local)
+                        break
+                    }
+                }
+                if exported == "" { continue }
                 const table = units[dep].names
-                const slot = find(table, name)
+                const slot = find(table, exported)
                 if slot < 0 ? true : !table[slot].visible {
+                    if standard { unit.fail(parts[j], "unsupported import " + file + "." + name); return }
                     unit.fail(parts[j], file + " does not export " + name)
                     return
                 }
                 const s = table[slot]
-                unit.names.push(Symbol(local, s.target, s.kind == "let" ? "const" : s.kind, false, s.required, s.total, "", s.labels, s.types, s.classes))
+                // The local alias is read-only, but a call can still change
+                // a mutable export in the module that owns its storage.
+                const alias = Symbol(binding, s.target, s.kind == "let" ? "const" : s.kind,
+                    false, s.required, s.total, s.annotation, s.labels, s.types, s.classes)
+                alias.maybeNull = s.maybeNull
+                alias.live = s.kind == "let"
+                unit.names.push(alias)
             }
         }
     }

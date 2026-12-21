@@ -1,0 +1,20 @@
+fn put(dst, x = null) {
+    dst[0] = x
+}
+
+fn read(online: bool): ?i32 => online ? 41 : null
+
+const row = [0, "sensor"]
+put(...[row], ...[41])
+print("next", row[0] + 1)
+
+put(row, ...[])
+print("empty", row[0] ?? -1)
+
+const history = [read(false)]
+const current = [7, "latest"]
+{
+    defer put(current, ...history)
+    print("before", current[0] + 1)
+}
+print("after", current[0] ?? -1)

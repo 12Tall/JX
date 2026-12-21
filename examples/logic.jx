@@ -1,0 +1,17 @@
+fn defaults() {
+    print("loading defaults")
+    return 3
+}
+
+const settings = JSON.parse('{"enabled":true,"retries":0}')
+settings.retries ??= defaults()
+settings.timeout ??= 30
+
+if settings.enabled && (settings.retries > 0 || settings.timeout > 0) {
+    print(settings.retries, settings.timeout)
+}
+
+const queue = [null, 0]
+queue[0] ??= defaults()
+queue[1] ??= defaults()
+print(JSON.stringify(queue))

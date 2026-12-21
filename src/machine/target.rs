@@ -279,9 +279,7 @@ impl X64<'_> {
                 &program,
             )?,
             Self::Linux(target) => {
-                code.finish_json_reader(
-                    target.map.text + MemoryMap::code_offset(data_bytes) as u64,
-                )?;
+                code.finish_services(target.map.text + MemoryMap::code_offset(data_bytes) as u64)?;
                 target.map.image(&code.bytes, data_bytes)?
             }
             Self::Windows => code.windows_image(data_bytes)?,

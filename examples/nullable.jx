@@ -1,0 +1,15 @@
+fn next(value: ?i32): ?i32 {
+    if value == null { return null }
+    return value + 1
+}
+
+fn hasText(text: ?string): bool => text != null && text.length > 0
+
+fn choose(enabled: ?bool, label: ?string): bool {
+    enabled ??= true
+    enabled &&= hasText(label)
+    return enabled
+}
+
+print(next(null), next(0), next(41))
+print(choose(null, "JX"), choose(false, "JX"), choose(true, null))

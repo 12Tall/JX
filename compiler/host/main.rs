@@ -1,5 +1,7 @@
 //! Build once with rustc. The executable can also carry a JXB1 image in
 //! an ELF trailer. Only the unbundled runner accepts link/run commands.
+#[path = "../../src/stdlib/compare.rs"]
+mod compare;
 #[allow(dead_code)]
 #[path = "../../src/diagnostic.rs"]
 mod diagnostic;
@@ -12,14 +14,36 @@ mod fs;
 #[allow(dead_code)]
 #[path = "../../src/value/json_syntax.rs"]
 mod json_syntax;
+mod kernel;
+mod library;
 mod machine;
+mod math;
+mod net;
+mod numeric;
 #[allow(dead_code)]
 #[path = "../../src/stdlib/ops.rs"]
 mod ops;
+mod pattern;
+use math::elementary;
+#[allow(dead_code)]
+#[path = "../../src/stdlib/tui/driver.rs"]
+mod driver;
+#[path = "../../src/stdlib/tui/render.rs"]
+mod render;
 #[path = "../../src/formatter/save.rs"]
 mod save;
+mod scan;
+#[allow(dead_code)]
+#[path = "../../src/stdlib/scheduling.rs"]
+mod scheduling;
 mod services;
+#[path = "../../src/stdlib/system.rs"]
+mod system;
+#[path = "../../src/stdlib/system_io.rs"]
+mod system_io;
 mod value;
+#[path = "../../src/stdlib/waits.rs"]
+mod waits;
 
 use std::{
     env,
@@ -178,7 +202,9 @@ fn main_inner() -> std::result::Result<(), Box<dyn std::error::Error>> {
 }
 
 fn main() -> ExitCode {
-    match main_inner() {
+    let outcome = main_inner();
+    library::close_screen();
+    match outcome {
         Ok(()) => ExitCode::from(fs::exit_code()),
         Err(e) => {
             eprintln!("jxb: {e}");

@@ -35,6 +35,7 @@ pub(in crate::machine) struct Needs {
     pub managed: bool,
     pub workers: bool,
     pub process_state: bool,
+    pub screen: bool,
 }
 
 impl Runtime {
@@ -97,6 +98,8 @@ impl Runtime {
                 use Builtin::*;
                 let workers = matches!(op, Op::Group(_)) || builtin.is_some_and(worker_builtin);
                 let process = matches!(builtin, Some(Arg | ArgCount | SetExitCode));
+                let screen = matches!(builtin, Some(Tui(op)) if op.interactive());
+                needs.screen |= screen;
                 needs.process_state |= process || matches!(builtin, Some(WriteStderr | GetEnv));
                 let file_tools = builtin.is_some_and(|b| b.pair().is_some() && b != ReadText);
                 let managed = op.allocates();
@@ -110,7 +113,7 @@ impl Runtime {
                     "wall clock"
                 } else if builtin == Some(SecureI32) && !self.system_random {
                     "system random"
-                } else if (workers || builtin == Some(MonotonicNanos)) && !self.clock {
+                } else if (workers || screen || builtin == Some(MonotonicNanos)) && !self.clock {
                     "monotonic clock"
                 } else if workers && !self.threads {
                     "threads"
@@ -124,13 +127,13 @@ impl Runtime {
                     "readText runtime"
                 } else if builtin == Some(WriteTextNew) && !self.file_create {
                     "file create"
-                } else if builtin == Some(ReadStdin) && !self.stdin {
+                } else if (screen || builtin == Some(ReadStdin)) && !self.stdin {
                     "standard input"
                 } else if matches!(builtin, Some(ReadDir | MakeDir | RemoveDir | CurrentDir))
                     && !self.directories
                 {
                     "directory"
-                } else if builtin == Some(GetEnv) && !self.environment {
+                } else if (screen || builtin == Some(GetEnv)) && !self.environment {
                     "environment"
                 } else if builtin == Some(RunProcess) && !self.child_process {
                     "child process"
@@ -141,7 +144,8 @@ impl Runtime {
                 } else if file_tools && self.read_text.is_none() {
                     "file tools runtime"
                 } else if !self.write
-                    && (matches!(op, Op::Print(_) | Op::Defer { target: None, .. })
+                    && (screen
+                        || matches!(op, Op::Print(_) | Op::Defer { target: None, .. })
                         || matches!(builtin, Some(WriteStdout | WriteStderr)))
                 {
                     "output"

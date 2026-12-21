@@ -12,6 +12,8 @@ pub enum V {
     Long(i64),
     Float(f64),
     Text(Rc<str>),
+    Regex(Rc<super::pattern::Program>),
+    Socket(super::net::Handle),
     Array(Rc<List>),
     Object(Rc<Instance>),
 }
@@ -94,8 +96,48 @@ impl Instance {
         self.class().starts_with("#fn")
     }
 
+    fn library_class(&self) -> Option<&str> {
+        let (module, name) = self.class().split_once('.')?;
+        module.starts_with('s').then_some(name)
+    }
+
+    fn handle_label(&self) -> Option<&'static str> {
+        match self.library_class()? {
+            "Buffer" => Some("<buffer>"),
+            "Lease" => Some("<lease>"),
+            "Slot" => Some("<task slot>"),
+            "Ticket" => Some("<ticket>"),
+            "Work" => Some("<work>"),
+            _ => None,
+        }
+    }
+
     fn visible(&self, key: &str) -> bool {
         self.lineage.is_empty() || !key.starts_with('#')
+    }
+
+    pub fn spread_into(&self, dst: &Self) -> Result<()> {
+        if !self.lineage.is_empty() || !dst.lineage.is_empty() || std::ptr::eq(self, dst) {
+            return Err("object spread requires a dynamic object".into());
+        }
+        for (key, value) in self.fields.borrow().iter() {
+            dst.put(key, value.clone());
+        }
+        Ok(())
+    }
+
+    pub fn rest(&self, excluded: &Self) -> Result<V> {
+        if !self.lineage.is_empty() {
+            return Err("object rest requires a dynamic object".into());
+        }
+        Ok(dynamic(
+            self.fields
+                .borrow()
+                .iter()
+                .filter(|(key, _)| !excluded.has(key))
+                .cloned()
+                .collect(),
+        ))
     }
 
     pub fn has(&self, key: &str) -> bool {
@@ -141,6 +183,57 @@ pub fn dynamic(fields: Vec<(String, V)>) -> V {
         parsed: false,
         fields: RefCell::new(fields),
     }))
+}
+
+// Keep the production walk, visit budget and pair memoization. Only
+// representation-specific value access belongs in this adapter.
+impl super::compare::DeepValue for V {
+    fn pair(&self, other: &Self) -> super::compare::Pair {
+        use super::compare::Pair;
+        let (left, right, len) = match (self, other) {
+            (Array(a), Array(b)) => {
+                let len = a.items.borrow().len();
+                if len != b.items.borrow().len() {
+                    return Pair::Leaf(false);
+                }
+                (Rc::as_ptr(a) as usize, Rc::as_ptr(b) as usize, len)
+            }
+            (Object(a), Object(b)) if !a.callback() && !b.callback() => {
+                if a.class() != b.class() || a.field_count() != b.field_count() {
+                    return Pair::Leaf(false);
+                }
+                (
+                    Rc::as_ptr(a) as usize,
+                    Rc::as_ptr(b) as usize,
+                    a.field_count(),
+                )
+            }
+            // Unlike an explicit f64 conversion, strict equality never rounds i64.
+            (Long(_), Float(_)) | (Float(_), Long(_)) => return Pair::Leaf(false),
+            _ => return Pair::Leaf(self.same(other)),
+        };
+        Pair::Branch { left, right, len }
+    }
+
+    fn child(&self, other: &Self, i: usize) -> Option<(V, V)> {
+        match (self, other) {
+            (Array(a), Array(b)) => {
+                Some((a.items.borrow()[i].clone(), b.items.borrow()[i].clone()))
+            }
+            (Object(a), Object(b)) => {
+                let left = a.fields.borrow();
+                let right = b.fields.borrow();
+                let (name, value) = &left[i];
+                let rhs = if right[i].0 == *name {
+                    &right[i].1
+                } else {
+                    &right.iter().find(|(key, _)| key == name)?.1
+                };
+                Some((value.clone(), rhs.clone()))
+            }
+            _ => unreachable!(),
+        }
+    }
 }
 
 #[path = "json.rs"]
@@ -203,6 +296,7 @@ impl V {
             "bool" => matches!(self, Bool(_)),
             "i32" => match self {
                 Float(n) if n == f64::from(n as i32) => return Ok(Int(n as i32)),
+                Float(_) => return Err("expected an in-range i32 integer".into()),
                 Int(_) => true,
                 _ => false,
             },
@@ -221,6 +315,17 @@ impl V {
                     _ => Err("expected a number".into()),
                 };
             }
+            "#loanScalar" => match self {
+                Int(_) | Long(_) | Float(_) | Bool(_) | Text(_) => true,
+                _ => {
+                    return Err(
+                        "slot borrow requires a scalar value; use &array[index] for elements"
+                            .into(),
+                    );
+                }
+            },
+            "#loanIndex" if !matches!(self, Int(_)) => return Err("loan index must be i32".into()),
+            "#loanIndex" => true,
             "arrayPattern" if !matches!(self, Array(_)) => {
                 return Err("array destructuring requires an array".into());
             }
@@ -277,6 +382,11 @@ impl V {
         if depth > 64 {
             return Err("display depth limit".into());
         }
+        if let Object(o) = self
+            && let Some(label) = o.handle_label()
+        {
+            return Ok(label.into());
+        }
         Ok(match self {
             Omitted => return Err("missing argument".into()),
             Null => "null".into(),
@@ -293,6 +403,8 @@ impl V {
             Float(x) if *x == 0.0 => "0".into(),
             Float(x) => x.to_string(),
             Text(s) => s.to_string(),
+            Regex(_) => "<regex>".into(),
+            Socket(_) => "<socket>".into(),
             Array(a) => format!(
                 "[{}]",
                 a.items
@@ -324,6 +436,8 @@ impl V {
             (Null, Null) => true,
             (Bool(a), Bool(b)) => a == b,
             (Text(a), Text(b)) => a == b,
+            (Regex(a), Regex(b)) => Rc::ptr_eq(a, b),
+            (Socket(a), Socket(b)) => Rc::ptr_eq(a, b),
             (Array(a), Array(b)) => Rc::ptr_eq(a, b),
             (Object(a), Object(b)) => Rc::ptr_eq(a, b),
             (Long(a), Long(b)) => a == b,
@@ -333,6 +447,9 @@ impl V {
     }
     pub fn get(&self, key: &str) -> Result<V> {
         match self {
+            Object(o) if key == "length" && o.library_class() == Some("Lease") => {
+                Err("property 'length' not found".into())
+            }
             Object(o) => o
                 .fields
                 .borrow()
@@ -353,7 +470,7 @@ impl V {
             Text(s) => s.chars().nth(i).map(|ch| text(ch.to_string())),
             _ => None,
         }
-        .ok_or_else(|| format!("invalid index {index}: index out of bounds"))
+        .ok_or_else(|| "index out of bounds".into())
     }
     pub fn items(&self) -> Result<V> {
         match self {
@@ -376,7 +493,11 @@ impl V {
                 a.push(item);
                 Int(a.len() as i32)
             }
-            (Array(a), "pop", []) => a.items.borrow_mut().pop().ok_or("pop from empty array")?,
+            (Array(a), "pop", []) => a
+                .items
+                .borrow_mut()
+                .pop()
+                .ok_or("cannot pop an empty array")?,
             (Text(s), "indexOf", [Text(part)]) => Int(s
                 .find(&**part)
                 .map_or(-1, |i| s[..i].chars().count() as i32)),

@@ -28,6 +28,7 @@ pub(super) fn descriptor(mut kind: Kind) -> Result<u32, String> {
         Kind::Float => 10,
         Kind::Object => 11,
         Kind::Variant => 12,
+        Kind::Pattern => 13,
         _ => return Err("unsupported JX backend comparison layout".into()),
     };
     Ok(depth * 256 + leaf)

@@ -117,10 +117,12 @@ impl Definitions {
                         pos: m.pos,
                         name: m.name.clone(),
                         sig: Signature {
+                            rest: false,
                             module: index,
                             decl: usize::MAX, // A contract has no callable body.
                             method_of: Some(id),
                             template: false,
+                            array_branch: None,
                             supplied: HashSet::new(),
                             rebound: HashSet::new(),
                             inferred_result: false,

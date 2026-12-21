@@ -1,0 +1,12 @@
+// A single plain-text frame for pipes, serial consoles or log files.
+import { panel, beside, chart, gauge, wireframe } from "std.tui"
+import { mean } from "std.numeric"
+
+const load = [34, 48, 42, 57, 71, 65, 73, 82, 68]
+const vertices = [-1, -1, -1, 1, -1, -1, 1, 1, -1, -1, 1, -1, -1, -1, 1, 1, -1, 1, 1, 1, 1, -1, 1, 1]
+const edges = [0, 1, 1, 2, 2, 3, 3, 0, 4, 5, 5, 6, 6, 7, 7, 4, 0, 4, 1, 5, 2, 6, 3, 7]
+
+const trend = chart(load, "line", 29, 9)
+const model = wireframe(vertices, edges, 0.56, 0.35, 26, 9)
+print(beside(panel("Load / %", trend, 31, 11, true), panel("3D", model, 28, 11, false), 1))
+print("Mean " + gauge(mean(load) / 100, 55))

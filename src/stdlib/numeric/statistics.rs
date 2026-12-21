@@ -1,5 +1,5 @@
 //! Real-valued reductions and sampled data. The caller checks finite inputs.
-type Result<T> = std::result::Result<T, &'static str>;
+type Result<T> = core::result::Result<T, &'static str>;
 
 // Neumaier summation keeps the residual even when a new term is larger
 // than the running sum. Products are rounded to binary64 before reduction.
@@ -64,7 +64,7 @@ pub(super) fn dispersion(x: &[f64], ddof: usize, deviation: bool) -> Result<f64>
     let normalized =
         (squares - residual * residual / x.len() as f64).max(0.0) / (x.len() - ddof) as f64;
     Ok(if deviation {
-        scale * normalized.sqrt()
+        scale * super::sqrt(normalized)
     } else {
         scale * (scale * normalized)
     })

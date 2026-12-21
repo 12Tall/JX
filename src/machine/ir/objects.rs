@@ -6,9 +6,13 @@ use crate::syntax::{Expr, FieldInit};
 
 impl Lower<'_> {
     pub(super) fn json_has(&mut self, object: &Expr, key: &Expr, pos: Pos) -> Result<Slot> {
-        const ERROR: &str = "JSON.has expects an object and a string key";
         let base = self.expr(object)?;
         let key = self.expr(key)?;
+        self.has_key(base, key, pos)
+    }
+
+    pub(super) fn has_key(&mut self, base: Slot, key: Slot, pos: Pos) -> Result<Slot> {
+        const ERROR: &str = "JSON.has expects an object and a string key";
         let key = match key.1 {
             Kind::Text => key,
             Kind::Variant => {
@@ -69,7 +73,7 @@ impl Lower<'_> {
         if src.1 == Kind::Variant {
             return Ok(src);
         }
-        if !src.1.reusable() || self.module.is_none() {
+        if !src.1.reusable() || self.scoped(src.1) || self.module.is_none() {
             return Err(pos.error("unsupported JX backend dynamic property type"));
         }
         let dst = self.slot(Kind::Variant, pos)?;
@@ -78,8 +82,11 @@ impl Lower<'_> {
     }
 
     pub(super) fn unbox(&mut self, src: Slot, ty: Kind, pos: Pos) -> Result<Slot> {
-        src.expect(Kind::Variant, pos)?;
-        if !ty.reusable() || ty == Kind::Variant {
+        if src.1 == Kind::LeaseChoice {
+            if ty.fixed_leaf() != Kind::Lease {
+                return Err(pos.error("expected lease or fixed lease array"));
+            }
+        } else if src.1 != Kind::Variant || !ty.reusable() || ty == Kind::Variant {
             return Err(pos.error("unsupported JX backend dynamic property type"));
         }
         let dst = self.slot(ty, pos)?;
@@ -134,8 +141,11 @@ impl Lower<'_> {
         let mut choices = layouts.into_iter().peekable();
         let reason = missing.into();
         if choices.peek().is_none() {
-            let never = self.imm(pos, Kind::Bool, 0)?;
-            self.emit(pos, Op::Require(never, reason));
+            // No branch can produce a value. A failing guard alone would
+            // still give the IR verifier an uninitialized fallthrough path.
+            let message = self.slot(Kind::Text, pos)?;
+            self.emit(pos, Op::Text(message, reason));
+            self.emit(pos, Op::Throw(message));
             return Ok(());
         }
         while let Some(ty) = choices.next() {
@@ -184,6 +194,11 @@ impl Lower<'_> {
     ) -> Result<()> {
         let value = if let Some((op, at)) = update {
             let old = self.get(object, name, access)?;
+            if matches!(op, "??" | "&&" | "||") {
+                return self.conditional_store(old, op, at, |s| {
+                    s.set_object(object, name, access, rhs, None)
+                });
+            }
             let right = self.expr(rhs)?;
             self.dynamic_binary(at, op, old, right)?
         } else {

@@ -78,6 +78,20 @@ fn boolean(expr: &Expr) -> Option<bool> {
     match &expr.kind {
         Expression::Literal(Value::Bool(v)) => Some(*v),
         Expression::Unary("!", x) => boolean(x).map(|v| !v),
+        Expression::ShortCircuit("&&", a, b) => {
+            if boolean(a)? {
+                boolean(b)
+            } else {
+                Some(false)
+            }
+        }
+        Expression::ShortCircuit("||", a, b) => {
+            if boolean(a)? {
+                Some(true)
+            } else {
+                boolean(b)
+            }
+        }
         _ => None,
     }
 }

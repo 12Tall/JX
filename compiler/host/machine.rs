@@ -753,6 +753,19 @@ impl Program<'_> {
             if origin.is_empty() {
                 *origin = format!("{}:{}", f.function.name, f.pc);
             }
+            // Seal only groups crossed by this error. A catch inside the
+            // current group preserves its draft, even in a deferred call.
+            let exiting = pending
+                .iter()
+                .rev()
+                .take_while(|exit| !matches!(exit, Exit::Handler { .. }))
+                .filter(
+                    |exit| matches!(exit, Exit::Action(a) if a.function.name.starts_with("#group")),
+                )
+                .count();
+            if exiting != 0 {
+                super::scan::abort(exiting);
+            }
             while let Some(exit) = pending.pop() {
                 match exit {
                     Exit::Action(action) => {

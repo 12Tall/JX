@@ -1,7 +1,7 @@
 // Lower the compiler's own resolved stack instructions to Linux x86-64.
 // A value occupies one stack word. High half: 0 i32, 1 bool, 2 null,
 // 3 UTF-8 text, 4 array descriptor, 5..65535 class identity, 65536 object,
-// 65537 parsed object, 65538 i64, 65539 f64. Low half: payload.
+// 65537 parsed object, 65538 i64, 65539 f64, 65540 regex. Low half: payload.
 // r12 holds the bool tag, r14 the stack limit, r15 the global base.
 // All three registers survive calls.
 import { split } from "std.string"
@@ -10,12 +10,14 @@ import { cleanupHelpers, registerAction, registerHandler } from "./cleanup64"
 import { helpers, printValues, failure } from "./print64"
 import { arena, arenaHelpers, arrayHelpers, arrayLiteral } from "./array64"
 import { combine, conversion, replacement, comparisons, textStorage, asciiCase, textAccess, textArrays } from "./text64"
-import { selector, rdxKind, processStart, processCall, services, exitError } from "./files64"
+import { selector, rdxKind, processStart, processCall, services, systemHelper, exitError } from "./files64"
 import { predicate, unicodeHelpers } from "./unicode64"
 import { Layout, newLayout } from "./objects64"
-import { longLiteral, emitLong, longHelpers, longUnary, longBinary } from "./int64"
+import { longLiteral, emitLong, longHelpers, unsignedHelpers, longUnary, longBinary } from "./int64"
 import { floatLiteral, floatHelpers, floatBinary } from "./float64"
-import { jsonWriter, valueService, numericEqual, checkEdge } from "./tables"
+import { libraryCode, regexService, numericService, tuiService, screenService, netService } from "./tables"
+import { mathCode, mathArity, mathFloatStart, mathExpected, mathService, deepService } from "./tables"
+import { jsonWriter, valueService, numericEqual, checkEdge, scanService, kernelService } from "./tables"
 import { join } from "./lexer"
 import { arrange } from "./arguments"
 import { inSet } from "./link"
@@ -50,6 +52,8 @@ fn integer(a: Image, s: string, bits: bool = false): i32 {
 }
 
 fn literal(s: string): string {
+    // Most literals, including the generated service tables, are already raw.
+    if s.indexOf("\\") < 0 { return s }
     const parts: string[] = []
     let escape = false
     for ch in s {
@@ -80,6 +84,19 @@ fn guard(a: Image, kind: string, mismatch: string = "!type") {
     a.bytes("4889c248c1ea2083fa") // mov rdx,rax; shr rdx,32; cmp edx,tag
     a.byte(tag)
     a.rel("0f85", mismatch)
+}
+
+fn systemCall(key: string): bool {
+    if key == "@unixMillis 0" { return true }
+    if key == "@monotonicNanos 0" { return true }
+    return key == "@secureI32 0"
+}
+
+fn unsignedKind(key: string): string {
+    if key == "@u8 1" { return "u8" }
+    if key == "@u16 1" { return "u16" }
+    if key == "@u32 1" { return "u32" }
+    return ""
 }
 
 fn unary(a: Image, op: string, layout: Layout) {
@@ -207,9 +224,12 @@ fn slot(names: string[], name: string): i32 {
 }
 
 class Backend(a: Image, lines: string[], functions: Routine[], globals: string[], floats: string[], checks: string[], layout: Layout, contracts: string[],
-    cleanups: bool = false, arrays: bool = false, text: bool = false, access: bool = false, alloc: bool = false,
-    expand: bool = false, convert: bool = false, replace: bool = false,
-    bytes: bool = false, ascii: bool = false, casing: bool = false, fromCode: bool = false,
+    scans: bool = false, usesNumeric: bool = false, leaseTag: i32 = -1,
+    usesTui: bool = false, screen: bool = false, usesNet: bool = false,
+    mathCalls: string[] = [], unsignedKinds: string[] = [], systemCalls: string[] = [],
+    deep: bool = false, cleanups: bool = false, arrays: bool = false, text: bool = false, access: bool = false, alloc: bool = false,
+    expand: bool = false, convert: bool = false, replace: bool = false, search: bool = false,
+    bytes: bool = false, ascii: bool = false, casing: bool = false, fromCode: bool = false, utf8Char: bool = false,
     unicode: bool = false, quote: bool = false,
     files: bool = false, process: bool = false, save: bool = false, child: bool = false, json: bool = false, decoding: bool = false) {
     // A unique routine address identifies each canonical element type.
@@ -238,7 +258,28 @@ class Backend(a: Image, lines: string[], functions: Routine[], globals: string[]
             if line == "call @utf8ByteAt 2" { bytes = true }
             if line == "call @argCount 0" ? true : line == "call @setExitCode 1" { process = true }
             if line.indexOf("call @") == 0 {
-                const op = selector(line.slice(5, line.length))
+                const key = line.slice(5, line.length)
+                if key.indexOf("@regex.") == 0 { layout.pattern = true }
+                if key.indexOf("@tui.") == 0 {
+                    if libraryCode(key.slice(0, key.length - 2)) >= 128 {
+                        screen = true
+                        process = true
+                    } else { usesTui = true }
+                }
+                if key.indexOf("@numeric.") == 0 { usesNumeric = true; layout.floating = true }
+                if key.indexOf("@net.") == 0 { usesNet = true; process = true; arrays = true; alloc = true; layout.net = true; layout.dynamic = true }
+                if key == "@scan 4" ? true : key == "@edge 4" { scans = true }
+                if key == "@deepEqual 2" { deep = true }
+                if systemCall(key) {
+                    slot(systemCalls, key)
+                    if key != "@secureI32 0" { layout.wide = true }
+                }
+                const kind = unsignedKind(key)
+                if kind != "" {
+                    slot(unsignedKinds, kind)
+                    if kind == "u32" { layout.wide = true }
+                }
+                const op = selector(key)
                 if op >= 0 { files = true; process = true; arrays = true }
                 if op == 12 { child = true }
                 if op == 13 { save = true }
@@ -249,6 +290,7 @@ class Backend(a: Image, lines: string[], functions: Routine[], globals: string[]
             }
             if line == "call @codeAt 2" { ascii = true }
             if line == "call @fromCode 1" { fromCode = true; alloc = true; text = true }
+            if line == "call @utf8Char 2" { utf8Char = true; alloc = true; text = true }
             if line == "call @toUpper 1" ? true : line == "call @toLower 1" {
                 casing = true
                 alloc = true
@@ -257,11 +299,18 @@ class Backend(a: Image, lines: string[], functions: Routine[], globals: string[]
             if line == "bin +" { addition = true }
             if line.indexOf("array ") == 0 { arrays = true }
             if line.indexOf("object ") == 0 ? true : line == "guard objectPattern" { layout.dynamic = true }
+            if line == "call @arrayRest 2" { arrays = true }
+            if line == "call @objectRest 2" { arrays = true; layout.rest = true }
             if line == "call @has 2" { layout.presence = true }
             if line.indexOf("exact ") == 0 { decoding = true }
             if line == "call @parse 1" { layout.reading = true; layout.dynamic = true; layout.floating = true }
             if line.indexOf("guard ") == 0 { register(line.slice(6, line.length)) }
             if line == "call @split 2" { register("[]string") }
+            if line.indexOf("call @math.") == 0 {
+                const name = line.slice(11, line.length - 2)
+                slot(mathCalls, name)
+                if mathCode(name) >= mathFloatStart { layout.floating = true }
+            }
             if line == "call @f64 1" { layout.floating = true }
             if line == "bin /" { layout.floating = true }
             if line == "call @i64 1" ? true : line == "call @i32 1" { layout.wide = true }
@@ -278,6 +327,7 @@ class Backend(a: Image, lines: string[], functions: Routine[], globals: string[]
             if line == "items" ? true : line == "call @split 2" { expand = true }
             if line == "at" ? true : line == "method slice 2" { access = true }
             if line == "method indexOf 1" { access = true }
+            if line == "call @find 2" { access = true; search = true }
             if line == "call @String 1" ? true : line.indexOf("join ") == 0 { convert = true }
             if line.indexOf("fn ") == 0 {
                 const f = split(line, " ")
@@ -321,6 +371,10 @@ class Backend(a: Image, lines: string[], functions: Routine[], globals: string[]
                 }
                 layout.declare(a, f.name, fields, kinds, lineage)
                 f.owner = layout.tag(f.name)
+                // A user class named Lease may have a real length field.
+                if f.name[0] == "s" ? f.name.slice(f.name.indexOf(".") + 1, f.name.length) == "Lease" : false {
+                    leaseTag = f.owner
+                }
             } else {
                 const path = split(f.name, ".")
                 if path.length == 3 {
@@ -348,6 +402,11 @@ class Backend(a: Image, lines: string[], functions: Routine[], globals: string[]
                 }
             }
         }
+        if layout.pattern ? true : usesNumeric ? true : usesTui ? true : screen {
+            layout.dynamic = true
+            cleanups = true
+            a.handlers = true
+        }
         if layout.floating { layout.wide = true }
         if layout.active() { convert = true }
         if expand { arrays = true; access = true }
@@ -356,20 +415,38 @@ class Backend(a: Image, lines: string[], functions: Routine[], globals: string[]
         if text ? addition : false { alloc = true }
     }
 
-    processOffset(): i32 => 8 * (globals.length + floats.length)
+    registryOffset(): i32 => 8 * (globals.length + floats.length)
+    processOffset(): i32 => registryOffset() + (scans ? 1168 : 0)
 
     start() {
         a.header()
-        if process { processStart(a) }
+        if process {
+            processStart(a)
+            // Reserve a second pair for the initial stack and screen/net owners.
+            if screen ? true : usesNet { a.bytes("6a0050") }
+        }
         a.bytes("4881ec")
         a.word(processOffset())
         a.bytes("4989e74889e748c7c0ffffffffb9") // r15 = rsp; fill with -1
         a.word(globals.length + floats.length)
-        a.bytes("f348ab49bc0000000001000000")
+        a.bytes("f348ab")
+        // RDI now points past the last global. Clear the worker registry
+        // and all 16 private work pointers, below the saved process state.
+        if scans { a.bytes("31c0b992000000f348ab") }
+        a.bytes("49bc0000000001000000")
         a.bytes("4c8db424")
         a.word(-2097152)
         if cleanups { a.bytes("6a006a006a00") }
         if arrays ? true : alloc { arena(a) }
+        if expand {
+            // Keep one immutable string per ASCII byte at the arena base.
+            // Two KiB fit in the initial mapping and survive every growth.
+            a.bytes("48b8010000000100000031c9") // lengths = 1, index = 0
+            a.label("!initCharacters")
+            a.bytes("4989450041884d084983c510") // header, byte, next slot
+            a.bytes("fec1") // inc cl; stop at 128
+            a.rel("0f89", "!initCharacters")
+        }
         // Convert each distinct decimal once. Keep constants after user
         // globals, before the process service's saved argument slots.
         for key, i in floats {
@@ -378,11 +455,24 @@ class Backend(a: Image, lines: string[], functions: Routine[], globals: string[]
             a.bytes("498987"); a.word((globals.length + i) * 8)
         }
         a.rel("e8", "entry")
+        if screen { a.rel("e8", "!closeScreen") }
+        if usesNet { a.rel("e8", "!closeNet") }
         if process { a.bytes("418bbf"); a.word(processOffset() + 8) }
         else { a.bytes("31ff") }
         a.bytes("b83c0000000f05")
+        if scans {
+            a.label("!scan"); scanService(a); kernelService(a)
+            // Copy the dependency chain before another group can use the
+            // diagnostic buffer. Its length is bounded by plan.S.
+            a.label("!edgeError")
+            a.bytes("4981c508040000"); a.rel("e8", "!ensure")
+            a.bytes("4981ed08040000498db7"); a.word(registryOffset())
+            a.bytes("8b4e0cc7460c000000004883c6104489e841894d0041894d04498d7d08f3a44989fd")
+            a.rel("e9", "!raise")
+        }
         if process { exitError(a) }
         if files { services(a, save) }
+        for key in systemCalls { systemHelper(a, key) }
         if child { failure(a, "!childArgs", "runProcess expects a string path and a string[] argument list") }
         if layout.wide {
             longHelpers(a)
@@ -399,6 +489,7 @@ class Backend(a: Image, lines: string[], functions: Routine[], globals: string[]
             failure(a, "!jsonValues", "JSON.stringify value limit exceeded")
             failure(a, "!jsonDepth", "JSON.stringify nesting limit exceeded")
             failure(a, "!jsonField", "missing or uninitialized field")
+            if layout.pattern { failure(a, "!jsonUnsupported", "JSON.stringify unsupported value") }
             failure(a, "!jsonPrivate", "JSON.stringify does not support private fields")
             // RDI holds the tagged argument. Map the writer's negative
             // statuses here, before publishing a string to its caller.
@@ -414,6 +505,7 @@ class Backend(a: Image, lines: string[], functions: Routine[], globals: string[]
             a.bytes("4883f8ff"); a.rel("0f84", "!jsonBytes")
             a.bytes("4883f8fe"); a.rel("0f84", "!jsonValues")
             a.bytes("4883f8fd"); a.rel("0f84", "!jsonDepth")
+            if layout.pattern { a.bytes("4883f8f8"); a.rel("0f84", "!jsonUnsupported") }
             a.bytes("4883f8f9"); a.rel("0f84", "!jsonPrivate")
             a.bytes("4885c0"); a.rel("0f88", "!jsonField")
             a.bytes("c3")
@@ -426,8 +518,57 @@ class Backend(a: Image, lines: string[], functions: Routine[], globals: string[]
             check(kind)
             a.bytes("c3")
         }
-        helpers(a, arrays, layout.active(), cleanups)
-        if cleanups { cleanupHelpers(a) }
+        if unsignedKinds.length > 0 { unsignedHelpers(a, unsignedKinds) }
+        if deep { comparisonHelpers() }
+        if layout.pattern { libraryHelper("regex"); regexService(a) }
+        if usesNumeric { libraryHelper("numeric"); numericService(a) }
+        if usesTui { libraryHelper("tui"); tuiService(a) }
+        if mathCalls.length > 0 { mathHelpers() }
+        if screen {
+            a.label("!closeScreen")
+            a.bytes("31f6") // null argument stack means release
+            a.rel("e9", "!screenEnter")
+            a.label("!screenCall")
+            a.bytes("41554889e24889d9")
+            a.rel("e8", "!screenEnter")
+            a.bytes("415d85d2")
+            a.rel("0f85", "!raise")
+            a.bytes("c3")
+            a.label("!screenEnter")
+            a.bytes("4d8d87"); a.word(processOffset() + 16) // r8 = screen state
+            alignedCall("!screenService")
+            a.bytes("c3")
+            screenService(a)
+        }
+        if usesNet {
+            a.label("!closeNet")
+            a.bytes("31f6") // null argument stack means release
+            a.rel("e9", "!netEnter")
+            a.label("!netCall")
+            a.bytes("41554889e24889d9")
+            a.rel("e8", "!netEnter")
+            a.bytes("415d85d2")
+            if a.handlers {
+                a.rel("0f85", "!raise")
+            } else {
+                a.rel("0f84", "!netOk")
+                a.bytes("89c68b56044883c608bf02000000")
+                a.rel("e8", "!write")
+                a.rel("488d35", a.stringLabel("\n"))
+                a.bytes("ba01000000bf02000000")
+                a.rel("e8", "!write")
+                a.rel("e9", "!exit1")
+                a.label("!netOk")
+            }
+            a.bytes("c3")
+            a.label("!netEnter")
+            a.bytes("4d8d87"); a.word(processOffset() + 24) // r8 = net state
+            alignedCall("!netService")
+            a.bytes("c3")
+            netService(a)
+        }
+        helpers(a, arrays, layout.active(), cleanups, screen, usesNet)
+        if cleanups { cleanupHelpers(a, scans, registryOffset()) }
         if arrays ? true : alloc {
             if cleanups {
                 // Allocation can fail while internal helpers borrow the
@@ -460,10 +601,12 @@ class Backend(a: Image, lines: string[], functions: Routine[], globals: string[]
         if text { comparisons(a) }
         if alloc { textStorage(a) }
         if access { textAccess(a) }
+        if search { failure(a, "!findType", "expected string") }
         if expand { textArrays(a) }
         if convert ? true : replace { combine(a) }
         if convert { conversion(a, layout.active()) }
         if layout.active() { layout.helpers(a) }
+        if leaseTag >= 0 { failure(a, "!leaseLength", "property 'length' not found") }
         if decoding {
             failure(a, "!jsonObject", "JSON.parse expected an object")
             failure(a, "!jsonMissing", "JSON.parse missing field")
@@ -476,6 +619,7 @@ class Backend(a: Image, lines: string[], functions: Routine[], globals: string[]
         if ascii ? true : casing { failure(a, "!notAscii", "expected an ASCII string") }
         if casing { asciiCase(a) }
         if fromCode { failure(a, "!asciiCode", "ASCII code must be in 0..127") }
+        if utf8Char { failure(a, "!utf8CharSize", "utf8Char expects size in 1..4") }
     }
 
     decimalService() {
@@ -605,15 +749,143 @@ class Backend(a: Image, lines: string[], functions: Routine[], globals: string[]
         a.bytes("50")
     }
 
-    strings(target: string) {
-        a.bytes("58"); guard(a, "string"); a.bytes("4189c1")
-        a.bytes("58"); guard(a, "string"); a.bytes("4189c0")
+    strings(target: string, mismatch: string = "!type") {
+        a.bytes("58"); guard(a, "string", mismatch); a.bytes("4189c1")
+        a.bytes("58"); guard(a, "string", mismatch); a.bytes("4189c0")
         a.rel("e8", target)
         if target == "!split" { a.rel("e8", "!guard.[]string") }
         a.bytes("50")
     }
 
+    // Save display depth and the JX stack, then align for SysV.
+    alignedCall(target: string) {
+        a.bytes("41524889e04883e4f04883ec1048890424")
+        a.rel("e8", target)
+        a.bytes("488b2424415a")
+    }
+
+    comparisonHelpers() {
+        a.label("!deepEqual")
+        a.rel("488d15", "!deepFields")
+        alignedCall("!deepService")
+        a.bytes("83f8ff"); a.rel("0f84", "!deepLimit")
+        a.bytes("85c0"); a.rel("0f88", "!deepMemory")
+        a.bytes("4c09e0c3") // tag the 0/1 result as bool
+        failure(a, "!deepLimit", "deep comparison limit exceeded")
+        failure(a, "!deepMemory", "deep comparison allocation failed")
+        // Include private component fields. Functions compare by identity.
+        a.label("!deepFields")
+        for shape in layout.shapes {
+            a.word(shape.name.indexOf("#fn") == 0 ? -1 : shape.fields.length)
+        }
+        deepService(a)
+    }
+
+    // The service updates the saved arena cursor through RDX. RCX points
+    // at the growth record. Reply is returned in RAX (value) and RDX (error).
+    libraryHelper(name: string) {
+        a.label("!" + name + "Call")
+        a.bytes("41554889e24889d9")
+        alignedCall("!" + name + "Service")
+        a.bytes("415d85d2")
+        a.rel("0f85", "!raise")
+        a.bytes("c3")
+    }
+
+    // See host/math_native.rs. Only box numeric widths used by this image.
+    mathHelpers() {
+        a.label("!mathCall")
+        alignedCall("!mathService")
+        a.bytes("85d2"); a.rel("0f84", "!mathDone")
+        if layout.wide {
+            a.bytes("83fa01"); a.rel("0f84", "!boxLong")
+            a.bytes("83fa04"); a.rel("0f84", "!longOverflow")
+            a.bytes("83fa05"); a.rel("0f84", "!mixedNumbers")
+        }
+        if layout.floating { a.bytes("83fa02"); a.rel("0f84", "!boxFloatBits") }
+        a.bytes("83fa03"); a.rel("0f84", "!overflow")
+        for name in mathCalls {
+            a.bytes("83fa"); a.byte(7 + mathCode(name))
+            a.rel("0f84", "!mathType." + name)
+        }
+        failure(a, "!mathBounds", "invalid clamp bounds")
+        for name in mathCalls {
+            failure(a, "!mathType." + name, name + " expects " + mathExpected(mathCode(name)))
+        }
+        a.label("!mathDone")
+        a.bytes("c3")
+        mathService(a)
+    }
+
+    // Destination stays on the operand stack throughout. Source descriptors
+    // are stable while the destination buffer grows, including shared children.
+    spreadLiteral(array: bool) {
+        const suffix = String(a.offset())
+        const bad = "!spreadType" + suffix
+        const next = "!spreadNext" + suffix
+        const done = "!spreadDone" + suffix
+        a.bytes("58")
+        if array { guard(a, "array", bad) }
+        else {
+            a.bytes("4889c248c1ea20")
+            layout.dynamicTag(a)
+            a.rel("0f85", bad)
+        }
+        a.bytes("89c08b08488b7008488d0cce5156") // push end then read cursor
+        a.label(next)
+        a.bytes("488b3424483b742408")
+        a.rel("0f84", done)
+        a.bytes("488b442410")
+        if array {
+            a.bytes("4c8b064883042408")
+            a.rel("e8", "!push")
+        } else {
+            a.bytes("8b0e4c8b46084883042410")
+            a.rel("e8", "!dynamicWrite")
+        }
+        a.rel("e9", next)
+        failure(a, bad, array ? "array spread requires an array" : "object spread requires a dynamic object")
+        a.label(done)
+        a.bytes("4883c410")
+    }
+
     invoke(f: Routine, key: string, finalCall: bool) {
+        if key.indexOf("@regex.") == 0 ? true : key.indexOf("@numeric.") == 0 ? true : key.indexOf("@tui.") == 0 ? true : key.indexOf("@net.") == 0 {
+            const spec = libraryCode(key.slice(0, key.length - 2))
+            const op = key.indexOf("@net.") == 0 ? spec >> 3 : (spec & 127) >> 3
+            const entry = key.indexOf("@net.") == 0 ? "!netCall" : (key.indexOf("@tui.") == 0 ? spec >= 128 : false) ? "!screenCall" : "!" + key.slice(1, key.indexOf(".")) + "Call"
+            a.bytes("4889e6bf"); a.word(op)
+            a.rel("e8", entry)
+            a.bytes("4883c4"); a.byte(8 * (spec & 7))
+            a.bytes("50")
+            return
+        }
+        if key.indexOf("@math.") == 0 {
+            const code = mathCode(key.slice(6, key.length - 2))
+            a.bytes("4889e6bf"); a.word(code) // rsi = last argument, edi = operation
+            a.rel("e8", "!mathCall")
+            a.bytes("4883c4"); a.byte(8 * mathArity(code))
+            a.bytes("50")
+            return
+        }
+        if key == "@deepEqual 2" {
+            a.bytes("5e5f") // rsi = right, rdi = left
+            a.rel("e8", "!deepEqual")
+            a.bytes("50")
+            return
+        }
+        if systemCall(key) {
+            a.rel("e8", "!" + key)
+            a.bytes("50")
+            return
+        }
+        const unsigned = unsignedKind(key)
+        if unsigned != "" {
+            a.bytes("58")
+            a.rel("e8", "!" + unsigned)
+            a.bytes("50")
+            return
+        }
         if key == "@f64 1" {
             a.bytes("58")
             a.rel("e8", "!toFloat")
@@ -639,9 +911,41 @@ class Backend(a: Image, lines: string[], functions: Routine[], globals: string[]
             a.bytes("50")
             return
         }
+        if key == "@appendItem 2" {
+            a.bytes("4158488b0424")
+            a.rel("e8", "!push")
+            return
+        }
+        if key == "@spreadArray 2" ? true : key == "@spreadObject 2" {
+            spreadLiteral(key == "@spreadArray 2")
+            return
+        }
+        if key == "@arrayRest 2" {
+            // The pattern guard checked the descriptor. Clamp the start
+            // before copying the suffix into an unconstrained array.
+            a.bytes("595889c03b080f4708488b7008488d34ce8b0029c889c1")
+            a.rel("e8", "!allocate")
+            a.bytes("4889d7f348a550")
+            return
+        }
+        if key == "@objectRest 2" {
+            a.bytes("5958")
+            a.rel("e8", "!objectRest")
+            a.bytes("50")
+            return
+        }
         if key == "@has 2" {
             a.bytes("5958") // key in rcx, receiver in rax
             a.rel("e8", "!contains")
+            a.bytes("50")
+            return
+        }
+        if key == "@scan 4" ? true : key == "@edge 4" {
+            a.bytes("498dbf"); a.word(registryOffset())
+            a.rel("4c8d1d", "!kernelService")
+            a.rel("e8", "!scan")
+            a.bytes("4883c420")
+            if key == "@edge 4" { a.bytes("83f80d"); a.rel("0f84", "!edgeError") }
             a.bytes("50")
             return
         }
@@ -690,6 +994,7 @@ class Backend(a: Image, lines: string[], functions: Routine[], globals: string[]
             a.bytes("50")
             return
         }
+        if key == "@find 2" { strings("!find", "!findType"); return }
         if key == "@split 2" { strings("!split"); return }
         if key == "@replaceAll 3" {
             a.bytes("58"); guard(a, "string"); a.bytes("4989c3")
@@ -726,6 +1031,16 @@ class Backend(a: Image, lines: string[], functions: Routine[], globals: string[]
             a.bytes("4189c0b90100000089ca") // r8d = code, ecx = edx = 1
             a.rel("e8", "!newText")
             a.bytes("44880750") // mov [rdi],r8b; push rax
+            return
+        }
+        if key == "@utf8Char 2" {
+            a.bytes("58"); guard(a, "i32"); a.bytes("89c1") // ecx = size
+            a.bytes("58"); guard(a, "i32"); a.bytes("4189c0") // r8d = word
+            a.bytes("83f901"); a.rel("0f8c", "!utf8CharSize")
+            a.bytes("83f904"); a.rel("0f8f", "!utf8CharSize")
+            a.bytes("ba01000000") // edx = 1 scalar
+            a.rel("e8", "!newText")
+            a.bytes("44890750") // mov [rdi],r8d; push rax
             return
         }
         if key == "@toUpper 1" ? true : key == "@toLower 1" {
@@ -855,7 +1170,7 @@ class Backend(a: Image, lines: string[], functions: Routine[], globals: string[]
         return found
     }
 
-    method(f: Routine, key: string, tail: bool) {
+    method(f: Routine, key: string, tail: bool, guarded: bool) {
         const parts = split(key, " ")
         const done = "!called" + String(a.offset())
         const count = integer(a, parts[1])
@@ -897,7 +1212,9 @@ class Backend(a: Image, lines: string[], functions: Routine[], globals: string[]
                     return
                 }
             }
-            a.fail("unsupported native method " + key)
+            if guarded {
+                failure(a, "!missingMethod" + String(a.offset()), "unknown method '" + parts[0] + "'")
+            } else { a.fail("unsupported native method " + key) }
         }
         if found { a.label(done) }
     }
@@ -927,6 +1244,26 @@ class Backend(a: Image, lines: string[], functions: Routine[], globals: string[]
     }
 
     check(kind: string) {
+        if kind == "#loanScalar" {
+            // Preserve RAX. Accept i32/bool (0..1), text (3) and the two
+            // boxed numeric tags (65538..65539), excluding null and handles.
+            a.bytes("4889c248c1ea2083fa01")
+            a.rel("0f86", "!scalarOK")
+            a.bytes("83fa03")
+            a.rel("0f84", "!scalarOK")
+            a.bytes("81ea0200010083fa01")
+            a.rel("0f87", "!loanScalar")
+            a.label("!scalarOK")
+            a.bytes("c3")
+            failure(a, "!loanScalar", "slot borrow requires a scalar value; use &array[index] for elements")
+            return
+        }
+        if kind == "#loanIndex" {
+            guard(a, "i32", "!loanIndex")
+            a.bytes("c3")
+            failure(a, "!loanIndex", "loan index must be i32")
+            return
+        }
         if kind == "arrayPattern" {
             guard(a, "array", "!arrayPattern")
             a.bytes("c3")
@@ -976,6 +1313,10 @@ class Backend(a: Image, lines: string[], functions: Routine[], globals: string[]
     length() {
         const scalar = "!length" + String(a.offset())
         const done = "!gotLength" + String(a.offset())
+        if leaseTag >= 0 {
+            a.bytes("817c2404"); a.word(leaseTag) // cmp dword [rsp+4], leaseTag
+            a.rel("0f84", "!leaseLength")
+        }
         if layout.dynamic ? true : layout.hasField("length") {
             a.bytes("837c240405") // cmp dword [rsp+4],5
             a.rel("0f82", scalar)
@@ -998,19 +1339,25 @@ class Backend(a: Image, lines: string[], functions: Routine[], globals: string[]
         a.word(8 * (constructor ? f.slots + 1 : f.slots))
         const offsets: i32[] = []
         const branches: Branch[] = []
+        // In a nullish branch a missing member can be unreachable. Keep
+        // ordinary unguarded diagnostics and defer only conditional reads.
+        let guardedUntil = f.start
         for i in f.start..f.end {
             offsets.push(a.offset())
             const line = lines[i]
             const space = line.indexOf(" ")
             const op = space < 0 ? line : line.slice(0, space)
             const key = space < 0 ? "" : line.slice(space + 1, line.length)
+            // This loop visits every instruction. Direct comparisons avoid
+            // retaining a padded string for each opcode set test in the arena.
+            const boolean = op == "true" ? true : op == "false"
             if op == "number" ? floatLiteral(key) : false {
                 a.bytes("41ffb7")
                 a.word((globals.length + slot(floats, key)) * 8)
             } else if op == "number" ? longLiteral(key) : false { emitLong(a, key) }
-            else if inSet(op, " number bits true false ") {
+            else if boolean ? true : op == "number" ? true : op == "bits" {
                 a.bytes("b8")
-                if inSet(op, " true false ") {
+                if boolean {
                     a.word(op == "true" ? 1 : 0)
                     a.bytes("4c09e0")
                 } else { a.word(integer(a, key, op == "bits")) }
@@ -1034,7 +1381,7 @@ class Backend(a: Image, lines: string[], functions: Routine[], globals: string[]
             } else if op == "arg" {
                 a.bytes("ffb5")
                 a.word(16 + 8 * (f.arity - integer(a, key) - 1))
-            } else if inSet(op, " local store ") {
+            } else if op == "local" ? true : op == "store" {
                 a.bytes(op == "local" ? "ffb5" : "8f85")
                 a.word(-8 * (integer(a, key) + 1))
             } else if op == "uninitialized" ? true : op == "raise" {
@@ -1049,7 +1396,7 @@ class Backend(a: Image, lines: string[], functions: Routine[], globals: string[]
                 a.bytes("58")
                 guard(a, "string", "!throwType")
                 a.rel("e9", "!raise")
-            } else if inSet(op, " defer errdefer ") {
+            } else if op == "defer" ? true : op == "errdefer" {
                 const parts = split(key, " ")
                 registerAction(a, parts[0], integer(a, parts[1]), op == "errdefer")
             } else if op == "leave" {
@@ -1084,7 +1431,7 @@ class Backend(a: Image, lines: string[], functions: Routine[], globals: string[]
             else if op == "dup2" { a.bytes("ff742408ff742408") }
             else if op == "at" { element(false) }
             else if op == "set" { element(true) }
-            else if inSet(op, " required exact ") {
+            else if op == "required" ? true : op == "exact" {
                 // Only freshly parsed objects carry tag 65537. Length counts
                 // both the key and the value of every pair.
                 a.bytes("584889c248c1ea2081fa01000100")
@@ -1102,9 +1449,12 @@ class Backend(a: Image, lines: string[], functions: Routine[], globals: string[]
                 }
             }
             else if line == "get length" { length() }
-            else if inSet(op, " get put ") { layout.access(a, key, op == "put", constructor) }
+            else if op == "get" ? (i < guardedUntil ? (!layout.dynamic ? !layout.hasField(key) : false) : false) : false {
+                failure(a, "!missingField" + String(a.offset()), "missing or uninitialized field")
+            }
+            else if op == "get" ? true : op == "put" { layout.access(a, key, op == "put", constructor) }
             else if op == "items" { collection(line) }
-            else if op == "method" { method(f, key, i + 1 < f.end ? lines[i + 1] == "ret" : false) }
+            else if op == "method" { method(f, key, i + 1 < f.end ? lines[i + 1] == "ret" : false, i < guardedUntil) }
             else if op == "drop" { a.bytes("58") }
             else if op == "guard" {
                 a.bytes("58")
@@ -1113,8 +1463,14 @@ class Backend(a: Image, lines: string[], functions: Routine[], globals: string[]
             }
             else if op == "un" { unary(a, key, layout) }
             else if op == "bin" { operation(f, key) }
-            else if inSet(op, " jump unless ") {
+            else if op == "jump" ? true : op == "unless" {
                 if op == "unless" {
+                    if i >= f.start + 3 {
+                        if lines[i - 3] == "dup" ? lines[i - 2] == "null" : false {
+                            const end = f.start + integer(a, key)
+                            if end > guardedUntil { guardedUntil = end }
+                        }
+                    }
                     a.bytes("58")
                     guard(a, "bool")
                     a.bytes("85c00f84")

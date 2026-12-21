@@ -28,6 +28,7 @@ fn compare(sources: &[&str], driver: &str, expected: String) {
 fn tokens_and_exclusive_spans() {
     let sources = [
         "",
+        "x &&= true; y ||= false; z ??= null; const n: ?i32 = null",
         include_str!("../../compiler/main.jx"),
         include_str!("../../compiler/fmt.jx"),
         include_str!("../../compiler/formatter.jx"),
@@ -194,6 +195,7 @@ fn inspect(source: string) {
 fn trace(e: &Expr, out: &mut String) {
     use Expression::*;
     let (kind, children): (&str, Vec<&Expr>) = match &e.kind {
+        Name(n) if n == "#receiver" => ("Receiver", vec![]),
         Name(_) => ("Name", vec![]),
         Literal(Value::Bool(_) | Value::Null) => ("Literal", vec![]),
         Literal(Value::Text(_)) => ("Text", vec![]),
@@ -201,11 +203,20 @@ fn trace(e: &Expr, out: &mut String) {
         Unary(_, x) => ("Unary", vec![x]),
         Binary(_, x, y) => ("Binary", vec![x, y]),
         Arithmetic(_, args) => ("Binary", args.values.iter().collect()),
+        ShortCircuit(op, x, y) => (
+            match *op {
+                "??" => "Coalesce",
+                "?." => "Optional",
+                _ => "Binary",
+            },
+            vec![x, y],
+        ),
         Choose(x, y, z) => ("Choose", vec![x, y, z]),
         Call(_, args) => ("Call", args.values.iter().collect()),
         MethodCall { args, .. } => ("MethodCall", args.values.iter().collect()),
         Index(x, y) => ("Index", vec![x, y]),
         Property(x, _) => ("Property", vec![x]),
+        Spread(_, xs) => ("Spread", xs.iter().collect()),
         Array(xs) => ("Array", xs.iter().collect()),
         Template(xs) => ("Template", xs.iter().collect()),
         Record(_, _) => unreachable!(),
@@ -227,6 +238,10 @@ fn ordered_expression_trees() {
         "((a.b)[0])",
         "a ? b : c ? d : e",
         "a ? b ? c : d : e",
+        "a?.b.c?.[i].method(x) ?? b ?? c",
+        "x ?? false ? a : y ?? 2 + 3",
+        "a ?? b || c && d == e ? f : !g",
+        "(a?.b).c",
         "f(1, -2, [true, false])[i + 1].map(x).length",
         "!~x != -y",
         "`甲${f(a)}:\n${`b${n}`}`",
