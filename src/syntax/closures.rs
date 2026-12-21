@@ -7,7 +7,13 @@ mod capture;
 #[derive(Default)]
 pub(super) struct Literals {
     sites: HashMap<String, Literal>,
-    inside: bool,
+    inside: Option<ClosureKind>,
+}
+
+#[derive(Clone, Copy)]
+enum ClosureKind {
+    Lambda,
+    Interface,
 }
 
 struct Literal {
@@ -73,7 +79,11 @@ impl Parser<'_> {
     }
 
     pub(super) fn closure(&mut self, pos: Pos, lambda: bool) -> Result<Expression> {
-        if self.closures.inside || self.method_updates.is_some() || self.generics.binding.is_some()
+        let outer = self.closures.inside;
+        if matches!(outer, Some(ClosureKind::Interface))
+            || (outer.is_some() && !lambda)
+            || self.method_updates.is_some()
+            || self.generics.binding.is_some()
         {
             return Err(pos.error("closures cannot be nested in closures or class bodies"));
         }
@@ -83,7 +93,11 @@ impl Parser<'_> {
             self.bump();
             self.name()?
         };
-        self.closures.inside = true;
+        self.closures.inside = Some(if lambda {
+            ClosureKind::Lambda
+        } else {
+            ClosureKind::Interface
+        });
         let literal = if !lambda && self.take("from") {
             Literal {
                 pos,
@@ -149,7 +163,7 @@ impl Parser<'_> {
                 body,
             }
         };
-        self.closures.inside = false;
+        self.closures.inside = outer;
         if self.loan_syntax.is_some() {
             return Err(pos.error("closures cannot capture scoped borrows"));
         }

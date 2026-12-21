@@ -100,6 +100,98 @@ fn replaceRef(next: Lease, cell) {
     dropRef(old)
 }
 
+// Two lists hold saved callbacks and registered arrays respectively.
+// An array can leave scope while one of its callbacks remains elsewhere.
+fn trackCallbacks(states, state) {
+    states[1] = [state, states[1]]
+    return [states, state]
+}
+
+fn stillHeld(states, group) {
+    let saved = states[0]
+    while saved.length > 0 {
+        for j in 1..group.length {
+            if saved[1] == group[j] { return true }
+        }
+        saved = saved[0]
+    }
+    let node = states[1]
+    while node.length > 0 {
+        const items = node[0][0]
+        node = node[1]
+        if items == null { continue }
+        for item in items {
+            for j in 1..group.length {
+                if item == group[j] { return true }
+            }
+        }
+    }
+    return false
+}
+
+fn sweepCallbacks(states, done: bool) {
+    let prev = states
+    while prev[1].length > 0 {
+        const node = prev[1]
+        const state = node[0]
+        let keep = state[0] != null
+        for i in 1..state.length {
+            const group = state[i]
+            if group == null { continue }
+            if done ? false : stillHeld(states, group) { keep = true; continue }
+            release(group[0])
+            state[i] = null
+        }
+        // Remove retired entries so loops do not rescan past iterations.
+        if keep { prev = node } else { prev[1] = node[1] }
+    }
+}
+
+fn leaveCallbacks(entry) {
+    entry[1][0] = null
+    sweepCallbacks(entry[0], false)
+}
+
+fn keepCallback(states, item) {
+    states[0] = [states[0], item]
+    return states
+}
+
+fn forgetCallback(states) {
+    states[0] = states[0][0]
+    sweepCallbacks(states, false)
+}
+
+fn dropCallbackRows(states) { sweepCallbacks(states, false) }
+fn dropCallbacks(states) { sweepCallbacks(states, true) }
+
+// A private caller receives the selected callback, its cleanup tag and
+// just the leases it retains. All other groups still leave with this frame.
+fn takeCallback(states, item, tag) {
+    const leases: Lease[] = []
+    let node = states[1]
+    while node.length > 0 {
+        const state = node[0]
+        node = node[1]
+        for i in 1..state.length {
+            const group = state[i]
+            if group == null { continue }
+            for j in 1..group.length {
+                if item == group[j] {
+                    leases.push(group[0])
+                    state[i] = null
+                    break
+                }
+            }
+        }
+    }
+    return [item, tag, leases]
+}
+
+fn selectCallback(states, item, tag) => takeCallback(states, item, tag)[0]
+
+fn dropTaken(leases) { for value in leases { release(value) } }
+
 export fn transfer(b: Buffer) {
     requireOpen(b)
     if busy(b) { throw "cannot transfer a borrowed buffer" }

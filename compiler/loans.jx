@@ -38,7 +38,8 @@ export class BorrowHelper(name: string, visible: bool, params: string[], borrowe
 }
 
 export fn hasBorrowSyntax(tree: Tree): bool {
-    for n in tree.nodes {
+    for i in 0..tree.nodes.length {
+        const n = tree.nodes[i]
         if n.kind == "Unary" {
             const v = tree.tokens[n.at].value
             if v == "&" ? true : v == "raw" { return true }

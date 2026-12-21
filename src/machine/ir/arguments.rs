@@ -44,7 +44,7 @@ impl Lower<'_> {
             .layout
             .ok_or_else(|| pos.error("JX backend: parameter list exceeds frame limits"))?;
         if !args.spreads.is_empty() || sig.rest && args.named.is_empty() {
-            let packed = self.pack_arguments(args, pos)?;
+            let packed = self.pack_arguments(args, sig, pos)?;
             return self.unpack_arguments(name, packed, sig, layout.masks, pos);
         }
         let count = sig.args.len();
@@ -170,25 +170,50 @@ impl Lower<'_> {
 
     // Collect once in source order, then distribute into the regular ABI.
     // No operand is re-evaluated when a default or a rest suffix is needed.
-    pub(super) fn pack_arguments(&mut self, args: &CallArgs, pos: Pos) -> Result<Slot> {
+    pub(super) fn pack_arguments(
+        &mut self,
+        args: &CallArgs,
+        sig: &Signature,
+        pos: Pos,
+    ) -> Result<Vec<Slot>> {
         use crate::syntax::SpreadKind;
+        // Only the suffix needs dynamic packing. Its last slot is always
+        // the array, so a deferred adapter can capture the same representation.
+        let fixed = args.fixed_prefix(sig.required);
+        let prefix = sig.args[..fixed]
+            .iter()
+            .rposition(|k| matches!(k, Kind::Lease | Kind::Buffer))
+            .map_or(0, |i| i + 1);
+        let mut slots = Vec::with_capacity(prefix + 1);
+        for (arg, &ty) in args.values[..prefix].iter().zip(&sig.args) {
+            let value = self.typed_expr(arg, ty)?;
+            slots.push(value);
+        }
         let flags = if args.spreads.is_empty() {
-            vec![false; args.values.len()]
+            vec![false; args.values.len() - prefix]
         } else {
-            args.spreads.clone()
+            args.spreads[prefix..].to_vec()
         };
         let array = super::arrays::container(Kind::Variant, None, pos)?;
-        self.spread_literal(&SpreadKind::Array(flags), &args.values, Some(array), pos)
+        slots.push(self.spread_literal(
+            &SpreadKind::Array(flags),
+            &args.values[prefix..],
+            Some(array),
+            pos,
+        )?);
+        Ok(slots)
     }
 
     pub(super) fn unpack_arguments(
         &mut self,
         name: &str,
-        packed: Slot,
+        mut slots: Vec<Slot>,
         sig: &Signature,
         masks: usize,
         pos: Pos,
     ) -> Result<Vec<Slot>> {
+        let packed = slots.pop().expect("packed argument suffix");
+        let prefix = slots.len();
         let array = packed.1;
         let len = self.length(packed, pos)?;
         let fixed = sig.args.len() - usize::from(sig.rest);
@@ -197,7 +222,7 @@ impl Lower<'_> {
             if op == "<=" && sig.rest {
                 continue;
             }
-            let bound = self.imm(pos, Kind::Int, count as i32)?;
+            let bound = self.imm(pos, Kind::Int, (count - prefix) as i32)?;
             self.emit(pos, Op::Binary(test, op, len, bound));
             self.emit(
                 pos,
@@ -208,22 +233,21 @@ impl Lower<'_> {
         for _ in 0..masks {
             missing.push(self.imm(pos, Kind::Int, 0)?);
         }
-        let mut slots = Vec::new();
-        for (i, &ty) in sig.args.iter().enumerate() {
+        for (i, &ty) in sig.args.iter().enumerate().skip(prefix) {
             if i == fixed {
                 let tail_ty = if ty == Kind::Variant { array } else { ty };
-                let tail = if fixed == 0 && ty == Kind::Variant {
+                let tail = if fixed == prefix && ty == Kind::Variant {
                     packed
                 } else {
                     let dst = self.slot(tail_ty, pos)?;
                     self.emit(pos, Op::Pack(dst, vec![]));
-                    self.append_suffix(dst, packed, fixed, pos)?;
+                    self.append_suffix(dst, packed, fixed - prefix, pos)?;
                     dst
                 };
                 slots.push(self.convert(tail, ty, pos)?);
                 continue;
             }
-            let index = self.imm(pos, Kind::Int, i as i32)?;
+            let index = self.imm(pos, Kind::Int, (i - prefix) as i32)?;
             let absent = if i >= sig.required {
                 self.emit(pos, Op::Binary(test, "<", index, len));
                 Some(self.emit(pos, Op::Unless(test, 0)))
@@ -382,7 +406,7 @@ impl Lower<'_> {
                 self.constrain_array(slot, p.pos);
             }
             if let Some(pattern) = &p.pattern {
-                self.pattern(pattern, slot, true, false)?;
+                self.pattern(pattern, slot, true, false, self.pending)?;
                 continue;
             }
             let slot = self.binding_storage(&p.name, slot, p.pos)?;

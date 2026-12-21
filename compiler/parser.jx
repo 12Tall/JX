@@ -8,17 +8,19 @@ export class Tree(tokens: Token[], nodes: Node[], root: i32, message: string, li
 fn among(word: string, words: string): bool => words.indexOf(` ${word} `) >= 0
 
 fn precedence(op: string): i32 {
+    // Every expression terminator visits this path. Avoid building a
+    // temporary space-padded string for each level it passes.
     if op == "??" { return 0 }
     if op == "||" { return 1 }
     if op == "&&" { return 2 }
     if op == "|" { return 3 }
     if op == "^" { return 4 }
     if op == "&" { return 5 }
-    if among(op, " == != ") { return 6 }
-    if among(op, " > < >= <= ") { return 7 }
-    if among(op, " << >> >>> ") { return 8 }
-    if among(op, " + - ") { return 9 }
-    if among(op, " * / % ") { return 10 }
+    if op == "==" ? true : op == "!=" { return 6 }
+    if op == ">" ? true : op == "<" ? true : op == ">=" ? true : op == "<=" { return 7 }
+    if op == "<<" ? true : op == ">>" ? true : op == ">>>" { return 8 }
+    if op == "+" ? true : op == "-" { return 9 }
+    if op == "*" ? true : op == "/" ? true : op == "%" { return 10 }
     return -1
 }
 
@@ -414,6 +416,13 @@ class Parser(ts: Token[], nodes: Node[], generic: string[], i: i32 = 0, message:
         return error("expected expression")
     }
 
+    nextCall(left: i32): bool {
+        if key() != "(" ? true : token().line != ts[i - 1].endLine { return false }
+        const target = nodes[left]
+        if target.kind == "MethodCall" { return ts[target.at].value == "call" }
+        return among(target.kind, " Closure Call Invoke ")
+    }
+
     expr(minimum: i32 = 0, context: string = "normal", update: bool = false): i32 {
         if depth >= 64 { return fail(i, "expression nesting limit exceeded") }
         depth++
@@ -435,7 +444,7 @@ class Parser(ts: Token[], nodes: Node[], generic: string[], i: i32 = 0, message:
                 }
                 expect("]")
                 left = node("Index", i - 1, [left, index], true, suffix)
-            } else if !optional ? key() == "(" ? token().line == ts[i - 1].endLine ? among(nodes[left].kind, " Closure Call ") : false : false : false {
+            } else if !optional ? nextCall(left) : false {
                 const argsList = [left]
                 args("call", argsList)
                 left = node("Invoke", suffix, argsList, true)
@@ -1182,13 +1191,17 @@ class Parser(ts: Token[], nodes: Node[], generic: string[], i: i32 = 0, message:
     // closure can precede its interface. Keep the literal in the source AST.
     checkCallbacks() {
         const callbacks: string[] = []
-        for entry in nodes {
+        // Both passes are read-only. Index the arena rather than retaining
+        // two full iteration snapshots for every parsed module.
+        for index in 0..nodes.length {
+            const entry = nodes[index]
             if entry.kind != "Interface" { continue }
             if entry.children.length != 2 { continue }
             const signature = nodes[entry.children[1]]
             if ts[signature.at].value == "call" { callbacks.push(ts[nodes[entry.children[0]].at].value) }
         }
-        for entry in nodes {
+        for index in 0..nodes.length {
+            const entry = nodes[index]
             if entry.kind != "Closure" { continue }
             if nodes[entry.children[0]].kind == "Lambda" { continue }
             if !contains(callbacks, ts[nodes[entry.children[0]].at].value) {

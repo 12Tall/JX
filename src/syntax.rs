@@ -487,6 +487,17 @@ pub struct CallArgs {
     pub named: Vec<(String, Pos)>, // Labels for the suffix of values.
 }
 
+impl CallArgs {
+    /// Positional operands with known slots even when the suffix is packed.
+    pub(crate) fn fixed_prefix(&self, required: usize) -> usize {
+        self.spreads
+            .iter()
+            .position(|spread| *spread)
+            .unwrap_or(self.values.len() - self.named.len())
+            .min(required)
+    }
+}
+
 fn receiver_count(params: &[String]) -> usize {
     usize::from(params.first().is_some_and(|name| name == "#this"))
 }
@@ -2892,7 +2903,8 @@ impl<'a> Parser<'a> {
                     kind: Expression::Index(Box::new(current), Box::new(index)),
                 };
             } else if !optional
-                && matches!(current.kind, Expression::Call(..))
+                && (matches!(current.kind, Expression::Call(..))
+                    || matches!(&current.kind, Expression::MethodCall { method, .. } if method == "call"))
                 && self.last.pos.line == suffix_pos.line
                 && self.take("(")
             {

@@ -23,12 +23,29 @@ struct Solver<'a> {
     // not a wildcard. Keep it distinct from an explicit argument.
     instances: HashMap<usize, Vec<(Vec<Type>, usize)>>,
     array_guards: HashMap<usize, usize>,
+    lambda_sets: HashMap<LambdaSet, StructId>,
+    lambda_views: HashMap<StructId, LambdaView>,
     overrides: HashMap<usize, (usize, Option<StructId>)>,
     override_checks: HashMap<usize, usize>,
     count: usize,
     progress: bool,
     revised: bool,
     remaining: usize,
+}
+
+// Independent arrays can acquire different elements even if their initial
+// contents match. Only alternatives of a single expression or function
+// result (None) share a view when their original layouts agree.
+#[derive(PartialEq, Eq, Hash)]
+struct LambdaSet {
+    owner: Owner,
+    destination: Option<LambdaSite>,
+    layouts: Vec<StructId>,
+}
+
+struct LambdaView {
+    representative: StructId,
+    boxed: bool,
 }
 
 pub(super) fn resolve(
@@ -68,6 +85,8 @@ pub(super) fn resolve(
         operators,
         instances: HashMap::new(),
         array_guards: HashMap::new(),
+        lambda_sets: HashMap::new(),
+        lambda_views: HashMap::new(),
         overrides: HashMap::new(),
         override_checks: HashMap::new(),
         count: 0,
@@ -109,6 +128,7 @@ pub(super) fn resolve(
                 initialized: HashSet::new(),
                 versions: HashMap::new(),
                 depth: 0,
+                controls: Vec::new(),
                 conditional: false,
                 receiver: None,
                 pending: None,
@@ -192,6 +212,138 @@ pub(super) fn resolve(
 }
 
 impl Solver<'_> {
+    fn lambda_layout(&self, ty: &Type) -> Option<StructId> {
+        let Type::Struct(id) = ty else { return None };
+        (poly::bound_id(ty).is_none()
+            && crate::value::closure_interface(&self.defs.structs[id.0].name) == Some("lambda"))
+        .then_some(*id)
+    }
+
+    // Rest creates a new array. Its future writes must not widen the
+    // source array, even when all initial call targets are identical.
+    fn pattern_lambda(
+        &mut self,
+        owner: Owner,
+        step: &PatternRead,
+        inputs: &[&Type],
+    ) -> Option<Type> {
+        let site = LambdaSite::Pattern(step);
+        self.defs.lambda_views.remove(&(owner, site));
+        if !self.defs.machine {
+            return None;
+        }
+        let mut layouts = Vec::new();
+        for input in inputs {
+            let layout = match poly::bound_id(input) {
+                Some(id) => self.lambda_views.get(&id)?.representative,
+                None => self.lambda_layout(input)?,
+            };
+            layouts.push(layout);
+        }
+        let view = self.lambda_view(LambdaSet {
+            owner,
+            destination: Some(site),
+            layouts,
+        });
+        let Type::Struct(id) = view else { return None };
+        for input in inputs {
+            self.lambda_store(&view, input);
+        }
+        self.defs.lambda_views.insert((owner, site), id);
+        Some(view)
+    }
+
+    // A skipped or throwing assignment leaves the old callback live.
+    // Give this binding version its own view so extending its possible
+    // receivers cannot widen the array from which a callback was read.
+    fn lambda_binding(
+        &mut self,
+        owner: Owner,
+        origin: *const str,
+        old: &Type,
+        new: &Type,
+    ) -> Option<Type> {
+        let layout = |ty: &Type| match poly::bound_id(ty) {
+            Some(id) => self.lambda_views.get(&id).map(|v| v.representative),
+            None => self.lambda_layout(ty),
+        };
+        let first = layout(old)?;
+        layout(new)?;
+        let site = LambdaSite::Binding(origin);
+        let view = self.lambda_view(LambdaSet {
+            owner,
+            destination: Some(site),
+            layouts: vec![first],
+        });
+        self.lambda_store(&view, old);
+        self.lambda_store(&view, new);
+        Some(view)
+    }
+
+    // Give a literal's exact set of lambda classes a private nominal view.
+    // This preserves the actual record (including shared cells) and reuses
+    // ordinary virtual dispatch without exposing a source-level interface.
+    fn lambda_view(&mut self, mut set: LambdaSet) -> Type {
+        set.layouts.sort_unstable_by_key(|id| id.0);
+        set.layouts.dedup();
+        if let Some(&id) = self.lambda_sets.get(&set) {
+            return if self.lambda_views[&id].boxed {
+                variant()
+            } else {
+                poly::bound(id)
+            };
+        }
+        let id = StructId(self.defs.structs.len());
+        self.defs
+            .structs
+            .push(StructDef::new(id, "#lambdaArray".into(), vec![]));
+        for &layout in &set.layouts {
+            self.defs.implements.entry(layout).or_default().insert(id);
+        }
+        self.lambda_views.insert(
+            id,
+            LambdaView {
+                representative: set.layouts[0],
+                boxed: false,
+            },
+        );
+        self.lambda_sets.insert(set, id);
+        poly::bound(id)
+    }
+
+    // The element view follows aliases. A new lambda extends the possible
+    // call targets. A non-lambda store restores ordinary dynamic storage.
+    fn lambda_store(&mut self, element: &Type, value: &Type) {
+        let Some(bound) = poly::bound_id(element) else {
+            return;
+        };
+        if *value == Type::Dynamic || value == element || !self.lambda_views.contains_key(&bound) {
+            return;
+        }
+        if let Some(id) = self.lambda_layout(value) {
+            self.revised |= self.defs.implements.entry(id).or_default().insert(bound);
+        } else if let Some(source) = poly::bound_id(value)
+            && self.lambda_views.contains_key(&source)
+        {
+            // The source may itself gain targets on a later pass.
+            let layouts: Vec<_> = self.defs.layouts(source).collect();
+            self.revised |= self
+                .defs
+                .implements
+                .entry(source)
+                .or_default()
+                .insert(bound);
+            for id in layouts {
+                self.revised |= self.defs.implements.entry(id).or_default().insert(bound);
+            }
+        } else if let Some(view) = self.lambda_views.get_mut(&bound)
+            && !view.boxed
+        {
+            view.boxed = true;
+            self.revised = true;
+        }
+    }
+
     // The solver has already visited every module, concrete function and
     // requested instance. An incoming call would have instantiated at least
     // one member. Keep the ordinary missing-signature error for all other
@@ -359,7 +511,9 @@ impl Solver<'_> {
             let c = &self.defs.contracts[contract];
             let (name, pos, module, sig) = (c.name.clone(), c.pos, c.module, c.sig.clone());
             let located = |e| ModuleError::new(&modules[module].module.source, e);
-            let arms = self.dispatch_arms(&name, pos, &sig).map_err(located)?;
+            let arms = self
+                .dispatch_arms(&name, pos, &sig, None)
+                .map_err(located)?;
             self.defs.dispatches.push(poly::Dispatch {
                 hints: sig.params.clone(),
                 sig,
@@ -377,6 +531,7 @@ impl Solver<'_> {
         name: &str,
         pos: Pos,
         sig: &Signature,
+        mut lambda_orders: Option<HashMap<StructId, Vec<usize>>>,
     ) -> Result<Vec<poly::DispatchArm>> {
         let bound = poly::bound_id(&sig.params[0]).expect("virtual receiver bound");
         let layouts: Vec<_> = self.defs.layouts(bound).collect();
@@ -389,7 +544,10 @@ impl Solver<'_> {
                 ))
             })?;
             let f = &self.defs.functions[method.decl];
-            if f.unit != sig.unit || f.required != sig.required || f.param_names != sig.param_names
+            if f.unit != sig.unit
+                || f.required != sig.required
+                || f.params.len() != sig.params.len()
+                || lambda_orders.is_none() && f.param_names != sig.param_names
             {
                 return Err(pos.error(format!(
                     "strict AOT incompatible polymorphic signature for '{name}'"
@@ -397,7 +555,12 @@ impl Solver<'_> {
             }
             let mut inputs = self.omitted(method.decl);
             inputs[0] = Type::Struct(method.receiver);
-            for (i, actual) in sig.params.iter().enumerate().skip(1) {
+            let order = lambda_orders
+                .as_mut()
+                .and_then(|m| m.remove(&layout))
+                .unwrap_or_default();
+            for (i, input) in inputs.iter_mut().enumerate().skip(1) {
+                let actual = &sig.params[order.get(i).copied().unwrap_or(i)];
                 if *actual == Type::Dynamic {
                     continue;
                 } // Omitted at this call site.
@@ -405,8 +568,10 @@ impl Solver<'_> {
                 if *expected == Type::Dynamic
                     || f.specializes_input(self.defs, i) && self.defs.accepts(actual, expected)
                 {
-                    inputs[i] = actual.clone();
-                } else if !self.defs.accepts(actual, expected) {
+                    *input = actual.clone();
+                } else if !self.defs.accepts(actual, expected)
+                    || lambda_orders.is_some() && actual != expected
+                {
                     return Err(pos.error(format!(
                         "strict AOT incompatible polymorphic parameter '{}' of '{name}'",
                         f.param_names[i]
@@ -417,6 +582,8 @@ impl Solver<'_> {
                 layout,
                 target: self.instance(method.decl, name, pos, inputs)?,
                 fields: method.fields,
+                order,
+                box_result: false,
             });
         }
         Ok(arms)
@@ -623,6 +790,8 @@ struct Probe<'a, 'b> {
     initialized: HashSet<usize>,
     versions: HashMap<*const str, Version>,
     depth: usize,
+    // The enclosing statement that can skip or repeat a write at each depth.
+    controls: Vec<Option<*const Stmt>>,
     conditional: bool,
     receiver: Option<Type>,
     pending: Option<Error>,
@@ -831,7 +1000,14 @@ impl Probe<'_, '_> {
             // A later join widens only the last reaching definition. Keep
             // its identity even when this write can reuse the previous slot.
             // Otherwise each pass would widen one earlier write in a chain.
-            if version.ty != ty || self.solver.defs.boxed_slots.contains(&site) {
+            if version.ty != ty
+                || self.solver.defs.boxed_slots.contains(&site)
+                || self
+                    .solver
+                    .defs
+                    .lambda_views
+                    .contains_key(&(self.owner, LambdaSite::Binding(name)))
+            {
                 self.solver.defs.fresh_slots.insert(site);
             }
             let ty = self.binding_type(name, ty);
@@ -848,6 +1024,30 @@ impl Probe<'_, '_> {
             // throw. All paths must see the same storage at the join.
             // Later calls in this pass already see the widened type.
             let origin = version.origin;
+            if let Some(Type::Struct(view)) =
+                self.solver
+                    .lambda_binding(self.owner, origin, &version.ty, &ty)
+            {
+                if version.ty != Type::Struct(view) {
+                    let defs = &mut self.solver.defs;
+                    if let Some(stmt) = self.controls[version.depth] {
+                        let joins = defs.lambda_joins.entry((self.owner, stmt)).or_default();
+                        joins.push(LambdaJoin {
+                            declaration: decl,
+                            name: name.into(),
+                            view,
+                        });
+                    } else {
+                        // A variable declared by a for initializer needs
+                        // shared storage before the first loop test.
+                        defs.lambda_views
+                            .insert((self.owner, LambdaSite::Binding(origin)), view);
+                    }
+                    self.solver.revised = true;
+                }
+                version.ty = Type::Struct(view);
+                return Ok(());
+            }
             let old = std::mem::replace(&mut version.ty, variant());
             self.share_slot(self.owner, origin, old, ty, pos);
         }
@@ -863,6 +1063,13 @@ impl Probe<'_, '_> {
     fn binding_type(&self, name: &str, ty: Type) -> Type {
         if self.solver.defs.boxed_slots.contains(&(self.owner, name)) {
             variant()
+        } else if let Some(&id) = self
+            .solver
+            .defs
+            .lambda_views
+            .get(&(self.owner, LambdaSite::Binding(name)))
+        {
+            Type::Struct(id)
         } else {
             ty
         }
@@ -915,11 +1122,15 @@ impl Probe<'_, '_> {
                 Some(PatternRest::Object(_)) => Type::Named("#object".into()),
                 Some(PatternRest::Array) => {
                     let item = element(parent);
-                    if item != Type::Dynamic {
-                        self.dynamic_layout(item, step.pos);
+                    if let Some(view) = self.solver.pattern_lambda(self.owner, step, &[&item]) {
+                        Type::DynArray(Box::new(view))
+                    } else {
+                        if item != Type::Dynamic {
+                            self.dynamic_layout(item, step.pos);
+                        }
+                        self.dynamic_layout(Type::DynArray(Box::new(variant())), step.pos);
+                        variant()
                     }
-                    self.dynamic_layout(Type::DynArray(Box::new(variant())), step.pos);
-                    variant()
                 }
                 None => match &step.field {
                     Some(name) => {
@@ -942,12 +1153,19 @@ impl Probe<'_, '_> {
                 let saved = std::mem::replace(&mut self.conditional, true);
                 let alt = self.inferred_item(default, vars)?;
                 self.conditional = saved;
-                for ty in [value, alt] {
-                    if ty != Type::Dynamic {
-                        self.dynamic_layout(ty, step.pos);
+                if let Some(view) = self
+                    .solver
+                    .pattern_lambda(self.owner, step, &[&value, &alt])
+                {
+                    value = view;
+                } else {
+                    for ty in [value, alt] {
+                        if ty != Type::Dynamic {
+                            self.dynamic_layout(ty, step.pos);
+                        }
                     }
+                    value = variant();
                 }
-                value = variant();
             }
             if step.nested.is_none() {
                 let binding = leaves.next().unwrap();
@@ -981,6 +1199,20 @@ impl Probe<'_, '_> {
     ) -> Result<()> {
         use Statement::*;
         for stmt in body {
+            self.controls.truncate(self.depth);
+            self.controls.resize(self.depth, None);
+            self.controls.push(Some(stmt));
+            // Keep earlier reads and aliases at their precise layouts.
+            // Revisit the whole branch with a common view on the next pass.
+            if let Some(joins) = self.solver.defs.lambda_joins.get(&(self.owner, stmt)) {
+                for join in joins {
+                    if let Some(version) = self.versions.get_mut(&join.declaration)
+                        && !is_variant(&version.ty)
+                    {
+                        version.ty = Type::Struct(join.view);
+                    }
+                }
+            }
             match &stmt.kind {
                 Define(p, mutable, value) => {
                     let annotation = if p.ty == Type::Dynamic {
@@ -1047,26 +1279,8 @@ impl Probe<'_, '_> {
                         }
                         _ => None,
                     };
-                    let ty = self.expr_hint(e, vars, hint.as_ref(), false)?;
-                    // The two exits of an entry guard may return different
-                    // fixed lease arrays. Keep these out of ordinary variants:
-                    // the selected array and every projection need lexical drops.
-                    if self.result != ty
-                        && fixed_leases(&self.result)
-                        && fixed_leases(&ty)
-                        && let Owner::Function(id) = self.owner
-                        && self
-                            .solver
-                            .array_guards
-                            .contains_key(&self.solver.defs.functions[id].decl)
-                    {
-                        self.dynamic_layout(self.result.clone(), e.pos);
-                        self.dynamic_layout(ty, e.pos);
-                        self.result = Type::Named("#leaseChoice".into());
-                    } else {
-                        self.result =
-                            self.join_values(self.result.clone(), ty, hint.as_ref(), e.pos);
-                    }
+                    let ty = self.expr_at(e, vars, hint.as_ref(), false, None)?;
+                    self.result = self.join_exits(self.result.clone(), ty, hint.as_ref(), e.pos);
                 }
                 Defer {
                     call:
@@ -1101,11 +1315,13 @@ impl Probe<'_, '_> {
                     self.conditional |= update
                         .as_ref()
                         .is_some_and(|u| matches!(u.op, "??" | "&&" | "||"));
-                    if self.solver.defs.machine && is_variant(&element(&base)) {
+                    let item = element(&base);
+                    if self.solver.defs.machine && is_variant(&item) {
                         let ty = self.inferred_item(rhs, vars)?;
                         self.dynamic_layout(ty, rhs.pos);
                     } else {
-                        self.expr(rhs, vars)?;
+                        let value = self.expr(rhs, vars)?;
+                        self.solver.lambda_store(&item, &value);
                     }
                     self.conditional = previous;
                 }
@@ -1194,6 +1410,7 @@ impl Probe<'_, '_> {
                     self.depth += 1;
                     let mut header = SlotScope::new(Some(vars), init);
                     self.statements(init, &mut header, false)?;
+                    self.controls.truncate(self.depth);
                     self.expr(test, &header)?;
                     if let Some(step) = step {
                         self.depth += 1;
@@ -1273,6 +1490,24 @@ impl Probe<'_, '_> {
         self.expr_hint(e, vars, None, discard)
     }
 
+    // A wrapper can forward two different literal specializations. Preserve
+    // the selected layout across control flow, never in an ordinary variant
+    // or a heterogeneous array literal. Each projection needs a lexical drop.
+    fn join_exits(&mut self, a: Type, b: Type, hint: Option<&Type>, pos: Pos) -> Type {
+        if self.solver.defs.machine
+            && hint.is_none()
+            && a != b
+            && lease_result(&a)
+            && lease_result(&b)
+        {
+            self.dynamic_layout(a, pos);
+            self.dynamic_layout(b, pos);
+            Type::Named("#leaseChoice".into())
+        } else {
+            self.join_values(a, b, hint, pos)
+        }
+    }
+
     // At an inferred merge keep the selected value's original tag. Even
     // two numeric widths can differ observably on the next checked operation.
     // Explicit contracts and common nominal views still use their own joins.
@@ -1332,6 +1567,17 @@ impl Probe<'_, '_> {
         vars: &SlotScope,
         hint: Option<&Type>,
         discard: bool,
+    ) -> Result<Type> {
+        self.expr_at(e, vars, hint, discard, Some(e))
+    }
+
+    fn expr_at(
+        &mut self,
+        e: &Expr,
+        vars: &SlotScope,
+        hint: Option<&Type>,
+        discard: bool,
+        destination: Option<*const Expr>,
     ) -> Result<Type> {
         use Expression::*;
         let pos = e.pos;
@@ -1438,8 +1684,8 @@ impl Probe<'_, '_> {
             Choose(test, yes, no) => {
                 self.expr(test, vars)?;
                 let previous = std::mem::replace(&mut self.conditional, true);
-                let mut a = self.expr_hint(yes, vars, hint, false)?;
-                let mut b = self.expr_hint(no, vars, hint, false)?;
+                let mut a = self.expr_at(yes, vars, hint, false, destination)?;
+                let mut b = self.expr_at(no, vars, hint, false, destination)?;
                 self.conditional = previous;
                 // A fixed empty arm has no elements to infer or convert.
                 // Give it a layout only when its sibling establishes a
@@ -1458,7 +1704,7 @@ impl Probe<'_, '_> {
                         self.mark_boxed_expr(arm, true);
                     }
                 }
-                let merged = self.join_values(a, b, hint, pos);
+                let merged = self.join_exits(a, b, hint, pos);
                 if self.solver.defs.machine {
                     self.mark_boxed_expr(e, is_variant(&merged));
                 }
@@ -1537,9 +1783,13 @@ impl Probe<'_, '_> {
                 };
                 let inferred = self.solver.defs.machine && elem.is_none();
                 let mut ty = Type::Dynamic;
+                let mut lambdas = Vec::new();
                 for value in values {
                     ty = if inferred {
                         let other = self.inferred_item(value, vars)?;
+                        if let Some(id) = self.solver.lambda_layout(&other) {
+                            lambdas.push(id);
+                        }
                         self.join_values(ty, other, None, value.pos)
                     } else {
                         let other = self.expr_hint(value, vars, elem, false)?;
@@ -1547,6 +1797,18 @@ impl Probe<'_, '_> {
                     };
                 }
                 if inferred {
+                    let site = (self.owner, LambdaSite::Literal(e));
+                    self.solver.defs.lambda_views.remove(&site);
+                    if is_variant(&ty) && lambdas.len() == values.len() {
+                        ty = self.solver.lambda_view(LambdaSet {
+                            owner: self.owner,
+                            destination: destination.map(LambdaSite::Literal),
+                            layouts: lambdas,
+                        });
+                        if let Type::Struct(id) = ty {
+                            self.solver.defs.lambda_views.insert(site, id);
+                        }
+                    }
                     self.mark_boxed_expr(e, is_variant(&ty));
                 }
                 if let Some(hint) = hint.filter(|_| elem.is_some()) {
@@ -1858,17 +2120,47 @@ impl Probe<'_, '_> {
             self.solver.defs.dispatch_sites.insert(site, id);
             return Ok(sig.result);
         }
+        let lambda = self
+            .solver
+            .lambda_views
+            .get(&bound)
+            .map(|v| v.representative);
         let base = self
             .solver
             .defs
-            .find_method(bound, name, pos)?
+            .find_method(lambda.unwrap_or(bound), name, pos)?
             .ok_or_else(|| pos.error(format!("unknown method '{name}'")))?;
         let mut sig = self.solver.defs.functions[base.decl].clone();
         if sig.unit && !discard && !self.solver.defs.machine {
             return Err(unit_method_value(name, pos));
         }
         let slots = call_slots(name, args, &sig, pos)?;
-        let hints = sig.params.clone();
+        let mut hints = sig.params.clone();
+        let mut orders = lambda.map(|_| HashMap::new());
+        if let Some(orders) = &mut orders {
+            // Match by source argument, including the positional prefix.
+            // The route receives values in the representative's order.
+            let defs = &self.solver.defs;
+            for layout in defs.layouts(bound) {
+                let decl = defs.class_methods[&layout.0][name];
+                let candidate = &defs.functions[decl];
+                let bound_slots = call_slots(name, args, candidate, pos).map_err(|_| {
+                    pos.error(format!(
+                        "strict AOT incompatible polymorphic signature for '{name}'"
+                    ))
+                })?;
+                let mut order = vec![0; slots.len()];
+                for (&src, &dst) in slots.iter().zip(&bound_slots) {
+                    order[dst] = src;
+                    if hints[src] != candidate.params[dst] {
+                        hints[src] = Type::Dynamic;
+                    }
+                }
+                if bound_slots != slots {
+                    orders.insert(layout, order);
+                }
+            }
+        }
         sig.params.fill(Type::Dynamic);
         sig.params[0] = poly::bound(bound);
         let mut ready = true;
@@ -1882,7 +2174,7 @@ impl Probe<'_, '_> {
             self.defer(pos, &format!("arguments of polymorphic method '{name}'"));
             return Ok(Type::Dynamic);
         }
-        let arms = self.solver.dispatch_arms(name, pos, &sig)?;
+        let mut arms = self.solver.dispatch_arms(name, pos, &sig, orders)?;
         if let Some(bound) = &sig.result_bound {
             sig.result = bound.clone();
         } else if sig.inferred_result {
@@ -1893,10 +2185,29 @@ impl Probe<'_, '_> {
                     self.defer(pos, &format!("return type of polymorphic method '{name}'"));
                 } else if sig.result == Type::Dynamic {
                     sig.result = result.clone();
+                } else if lambda.is_some() && sig.result != *result {
+                    // Each arm keeps its original layout, including distinct
+                    // array lengths and record identities. Lowering checks
+                    // captured resources once all field types are known.
+                    if !boxable(&sig.result) || !boxable(result) {
+                        return Err(
+                            pos.error("strict AOT incompatible lambda return types for 'call'")
+                        );
+                    }
+                    sig.result = variant();
                 } else {
                     sig.result = self.solver.defs.join(&sig.result, result).ok_or_else(|| pos.error(format!(
                         "strict AOT incompatible polymorphic return types for '{name}'; add a common return type annotation"
                     )))?;
+                }
+            }
+        }
+        if lambda.is_some() && is_variant(&sig.result) {
+            for arm in &mut arms {
+                let ty = &self.solver.defs.functions[arm.target].result;
+                arm.box_result = !is_variant(ty) && *ty != Type::Dynamic;
+                if arm.box_result {
+                    self.dynamic_layout(ty.clone(), pos);
                 }
             }
         }
@@ -1962,7 +2273,7 @@ impl Probe<'_, '_> {
             if !defs.machine {
                 return Err(pos.error("variadic calls require the default Linux backend"));
             }
-            let inputs = f
+            let mut inputs: Vec<_> = f
                 .params
                 .iter()
                 .map(|ty| {
@@ -1973,6 +2284,13 @@ impl Probe<'_, '_> {
                     }
                 })
                 .collect();
+            // Explicit operands before the first spread have fixed slots.
+            // Keep buffer and lease ownership out of the boxed suffix.
+            for i in 0..args.fixed_prefix(f.required) {
+                if f.params[i] == Type::Dynamic && matches!(values[i], Type::Buffer | Type::Lease) {
+                    inputs[i] = values[i].clone();
+                }
+            }
             for (value, arg) in values.into_iter().zip(&args.values) {
                 self.dynamic_layout(value, arg.pos);
             }
@@ -2096,7 +2414,10 @@ fn known(a: Type, b: Type) -> Type {
     if a == Type::Dynamic { b } else { a }
 }
 
-fn fixed_leases(mut ty: &Type) -> bool {
+fn lease_result(mut ty: &Type) -> bool {
+    if matches!(ty, Type::Named(name) if name == "#leaseChoice") {
+        return true;
+    }
     if !matches!(ty, Type::Array(..)) {
         return false;
     }

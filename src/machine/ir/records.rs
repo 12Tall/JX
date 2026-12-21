@@ -240,8 +240,8 @@ pub(super) fn project(
     Ok(base)
 }
 
-// A route has the same ABI as every implementation and never enters an
-// extra logical frame. The front end enumerates every admissible layout.
+// A route tail-transfers to the implementation or to a small adapter for
+// component projection, argument permutation or result boxing.
 pub(super) fn route(
     abi: super::Convention,
     r: crate::native::Route<'_>,
@@ -263,7 +263,7 @@ pub(super) fn route(
         .map(|(i, t)| {
             if i >= r.required && *t == Type::Dynamic {
                 signatures
-                    .get(&r.arms[0].1)
+                    .get(&r.arms[0].target)
                     .and_then(|sig| sig.args.get(i))
                     .copied()
                     .ok_or_else(|| p.error("missing JX backend virtual default"))
@@ -285,26 +285,32 @@ pub(super) fn route(
     let mut slots = args.clone();
     slots.extend(std::iter::repeat_n(Kind::Int, layout.masks));
     let mut arms = Vec::new();
-    for (id, target, projected) in r.arms {
-        let Some(sig) = signatures.get(&target) else {
+    for arm in r.arms {
+        let id = arm.layout;
+        let Some(sig) = signatures.get(&arm.target) else {
             return Err(p.error("missing JX backend method"));
         };
-        if sig.layout != Some(layout)
-            || sig.args.is_empty()
-            || sig.args[1..] != args[1..]
-            || sig.result != result
+        let reorder = !arm.order.is_empty();
+        let boxed = arm.box_result && result == Kind::Variant;
+        if boxed && !sig.result.can_box(prepared) {
+            return Err(p.error("strict AOT incompatible lambda return types for 'call'"));
+        }
+        if sig.args.len() != args.len()
+            || sig.layout.is_none()
+            || !reorder && (sig.layout != Some(layout) || sig.args[1..] != args[1..])
+            || reorder && (arm.order.len() != args.len() || layout.masks != 0)
+            || !boxed && sig.result != result
             || sig.required != r.required
         {
             return Err(p.error("unsupported JX backend virtual method layout"));
         }
-        let target = if projected.is_empty() {
+        let target = if arm.fields.is_empty() && !reorder && !boxed {
             if sig.args[0] != Kind::Record(id) {
                 return Err(p.error("unsupported JX backend receiver layout"));
             }
             sig.index
         } else {
-            // Forward through a component while the parent is alive. The
-            // ordinary tail transfer retains the child before releasing it.
+            // All arguments have already been evaluated in source order.
             let mut f = super::Function {
                 slots: slots.clone(),
                 params: slots.len(),
@@ -318,9 +324,25 @@ pub(super) fn route(
                 .enumerate()
                 .map(|(i, &k)| Slot(i, k))
                 .collect();
-            call[0] = project(prepared, &mut f, call[0], projected, p)?;
+            if reorder {
+                call = arm.order.iter().map(|&i| call[i]).collect();
+                for (arg, &ty) in call.iter().zip(&sig.args).skip(1) {
+                    arg.expect(ty, p)?;
+                }
+            }
+            call[0] = project(prepared, &mut f, call[0], arm.fields, p)?;
             call[0].expect(sig.args[0], p)?;
-            f.ops.push((p, Op::Call(None, sig.index, call)));
+            if boxed {
+                let value = Slot(f.slots.len(), sig.result);
+                f.slots.push(sig.result);
+                let dst = Slot(f.slots.len(), result);
+                f.slots.push(result);
+                f.ops.push((p, Op::Call(Some(value), sig.index, call)));
+                f.ops.push((p, Op::BoxValue(dst, value)));
+                f.ops.push((p, Op::Return(dst)));
+            } else {
+                f.ops.push((p, Op::Call(None, sig.index, call)));
+            }
             adapters.push(f);
             index + adapters.len()
         };

@@ -25,6 +25,14 @@ impl<'a> Lower<'a> {
             prepared.boxed_slot(module, self.current.and_then(|s| s.instance), name)
         }) {
             self.box_value(slot, pos)
+        } else if let Some(id) = self.module.and_then(|(prepared, module)| {
+            prepared.lambda_element(
+                module,
+                self.current.and_then(|s| s.instance),
+                crate::native::LambdaSite::Binding(name),
+            )
+        }) {
+            self.convert(slot, Kind::Record(id), pos)
         } else {
             Ok(slot)
         }
@@ -38,7 +46,12 @@ impl<'a> Lower<'a> {
         pos: Pos,
     ) -> Result<()> {
         let mark = self.pending;
-        binding.slot = self.binding_storage(name, binding.slot, pos)?;
+        let initial = binding.slot;
+        binding.slot = self.binding_storage(name, initial, pos)?;
+        if initial.0 != binding.slot.0 && self.scoped(initial.1) {
+            self.scope_drop(initial, pos, true);
+            self.leave(pos, mark, true);
+        }
         if self.scoped(binding.slot.1) {
             self.scope_drop(binding.slot, pos, false);
         }
@@ -72,7 +85,10 @@ impl<'a> Lower<'a> {
         } else {
             self.expr(expr)?
         };
-        let value = if g.annotated || expected == Kind::Variant {
+        let value = if g.annotated
+            || expected == Kind::Variant
+            || value.1 == Kind::LeaseChoice && expected == Kind::Lease
+        {
             self.convert(value, expected, pos)?
         } else if value.1 == Kind::Variant {
             self.unbox(value, expected, pos)?
@@ -146,6 +162,7 @@ impl<'a> Lower<'a> {
         rest: &crate::syntax::PatternRest,
         index: usize,
         pos: Pos,
+        element: Kind,
     ) -> Result<Slot> {
         use crate::syntax::PatternRest;
         if let PatternRest::Object(keys) = rest {
@@ -159,9 +176,12 @@ impl<'a> Lower<'a> {
             self.emit(pos, Op::ObjectRest(dst, src, keys.clone()));
             return Ok(dst);
         }
-        let dst = self.slot(super::arrays::container(Kind::Variant, None, pos)?, pos)?;
+        let dst = self.slot(super::arrays::container(element, None, pos)?, pos)?;
         self.emit(pos, Op::Pack(dst, vec![]));
         self.append_suffix(dst, parent, index, pos)?;
+        if element != Kind::Variant {
+            return Ok(dst);
+        }
         // A rest value has no T[] annotation. Use the same resize checks
         // as other unannotated arrays held in a dynamic value.
         self.box_value(dst, pos)
@@ -180,10 +200,15 @@ impl<'a> Lower<'a> {
         let test = self.slot(Kind::Bool, pos)?;
         let head = self.emit(pos, Op::Binary(test, "<", cursor, limit));
         let exit = self.emit(pos, Op::Unless(test, 0));
+        let mark = self.pending;
         let item = self.pattern_index(parent, cursor, pos)?;
-        let stored = self.convert(item, dst.1.element().unwrap(), pos)?;
+        if self.scoped(item.1) {
+            self.scope_drop(item, pos, true);
+        }
+        let stored = self.convert_operand(item, dst.1.element().unwrap(), pos)?;
         let len = self.slot(Kind::Int, pos)?;
         self.emit(pos, Op::Push(len, dst, stored));
+        self.leave(pos, mark, true);
         self.emit(pos, Op::Binary(cursor, "+", cursor, one));
         self.finish_loop(pos, head, exit, Vec::new());
         Ok(())
@@ -278,8 +303,18 @@ impl<'a> Lower<'a> {
 
     fn pattern_read(&mut self, parent: Slot, step: &crate::syntax::PatternRead) -> Result<Slot> {
         let pos = step.pos;
+        let layout = self
+            .module
+            .and_then(|(prepared, module)| {
+                prepared.lambda_element(
+                    module,
+                    self.current.and_then(|s| s.instance),
+                    crate::native::LambdaSite::Pattern(step),
+                )
+            })
+            .map_or(Kind::Variant, Kind::Record);
         if let Some(rest) = &step.rest {
-            return self.pattern_rest(parent, rest, step.index, pos);
+            return self.pattern_rest(parent, rest, step.index, pos, layout);
         }
         let read = |s: &mut Self| {
             if let Some(name) = &step.field {
@@ -303,27 +338,46 @@ impl<'a> Lower<'a> {
             self.emit(pos, Op::Binary(test, "<", index, len));
             test
         };
-        let dst = self.slot(Kind::Variant, pos)?;
+        let dst = self.slot(layout, pos)?;
         let alt = self.emit(pos, Op::Unless(present, 0));
+        let mark = self.pending;
         let selected = read(self)?;
-        let value = self.box_value(selected, pos)?;
+        if self.scoped(selected.1) {
+            self.scope_drop(selected, pos, true);
+        }
+        let value = self.convert_operand(selected, layout, pos)?;
         self.emit(pos, Op::Copy(dst, value));
+        self.leave(pos, mark, true);
         let end = self.emit(pos, Op::Jump(0));
         self.bind(alt);
-        let fallback = self.expr(default)?;
-        let value = self.box_value(fallback, default.pos)?;
+        // A rest element and a saved callback can have different concrete
+        // layouts. Join the arms at the pattern's inferred interface.
+        let value = if layout.record_choice(default) {
+            self.store_expr(default, layout)?
+        } else {
+            let fallback = self.expr(default)?;
+            self.convert_operand(fallback, layout, default.pos)?
+        };
         self.emit(default.pos, Op::Copy(dst, value));
+        self.leave(default.pos, mark, true);
         self.bind(end);
         Ok(dst)
     }
 
     fn read_pattern(&mut self, pattern: &Pattern, base: Slot) -> Result<Vec<Slot>> {
         let base = self.pattern_parent(base, pattern.kind, pattern.pos, false)?;
+        let mark = self.pending;
         let saved = pattern.options().then(|| self.locals.clone());
         let mut leaves = pattern.bindings.iter();
         let result = crate::syntax::PatternRead::select(&pattern.reads, base, |&parent, step| {
             let pos = step.pos;
             let mut slot = self.pattern_read(parent, step)?;
+            // A later subscript can throw into a catch in this same frame.
+            // Earlier reads must be cleared there, even before any binding
+            // is published. Defaults may still borrow those slots by name.
+            if self.scoped(slot.1) {
+                self.scope_drop(slot, pos, false);
+            }
             if let Some((kind, at)) = step.nested {
                 return self.pattern_parent(slot, kind, at, true);
             }
@@ -349,7 +403,26 @@ impl<'a> Lower<'a> {
         if let Some(saved) = saved {
             self.locals = saved;
         }
-        result
+        self.finish_pattern_reads(result?, mark, pattern.pos)
+    }
+
+    // Keep every staged read in the cleanup stack until the last one
+    // succeeds. Only then transfer the values to the new bindings.
+    pub(super) fn finish_pattern_reads(
+        &mut self,
+        mut selected: Vec<Slot>,
+        mark: usize,
+        pos: Pos,
+    ) -> Result<Vec<Slot>> {
+        if self.pending > mark {
+            for slot in &mut selected {
+                if self.scoped(slot.1) {
+                    *slot = self.snapshot(*slot, pos)?;
+                }
+            }
+            self.leave(pos, mark, true);
+        }
+        Ok(selected)
     }
 
     fn dynamic_array_pattern(&mut self, pattern: &Pattern, base: Slot) -> Result<Vec<Slot>> {
@@ -387,6 +460,7 @@ impl<'a> Lower<'a> {
         base: Slot,
         mutable: bool,
         module_scope: bool,
+        mark: usize,
     ) -> Result<()> {
         let selected = if !pattern.requires_reads()
             && matches!(pattern.kind, PatternKind::Array)
@@ -396,6 +470,9 @@ impl<'a> Lower<'a> {
         } else {
             self.read_pattern(pattern, base)?
         };
+        // Selected slots now retain their own values. Retire the RHS before
+        // installing lexical bindings so omitted elements can be dropped.
+        self.leave(pattern.pos, mark, true);
         for (b, slot) in pattern.bindings.iter().zip(selected) {
             self.define(
                 &b.name,

@@ -20,7 +20,7 @@ export class Symbol(name: string, target: string, kind: string, visible: bool,
     required: i32 = 0, total: i32 = 0, annotation: string = "", labels: string[] = [], types: string[] = [],
     classes: ClassInfo[] = [], node: i32 = -1, literal: string = "", unit: bool = false, complete: bool = false,
     component: string = "", callback: bool = false, pair: i32 = 0, maybeNull: bool = false, live: bool = false, inferred: i32 = -1,
-    writes: ArrayWrite[] = [], defaults: DefaultEffect[] = [], handlePrefix: string = "", returnsLambda: bool = false) {
+    writes: ArrayWrite[] = [], defaults: DefaultEffect[] = [], handlePrefix: string = "", lambdaDepth: i32 = 0) {
     affectsArrays(): bool {
         if writes.length > 0 { return true }
         for d in defaults { if d.writes.length > 0 { return true } }
@@ -69,6 +69,30 @@ export class Unit(path: string, tag: string, tree: Tree, names: Symbol[], number
     }
 
     plain(id: i32): i32 => kind(id) == "Export" ? kids(id)[0] : id
+
+    // Number of successive calls known to return a lambda. Follow only
+    // a single return and local const aliases, never arbitrary control flow.
+    returnedLambdas(body: i32): i32 {
+        const suite = kids(body)
+        if suite.length == 0 { return 0 }
+        const block = kind(body) == "Block"
+        const end = block ? suite[suite.length - 1] : body
+        if kind(end) != "Return" ? true : kids(end).length != 1 { return 0 }
+        let value = kids(end)[0]
+        let i = block ? suite.length - 1 : 0
+        while i > 0 {
+            i--
+            const stmt = suite[i]
+            if kind(stmt) == "Assign" { continue }
+            if kind(stmt) != "Define" { return 0 }
+            const pair = kids(stmt)
+            if word(stmt) == "const" ? kind(value) == "Name" ? word(pair[0]) == word(value) : false : false {
+                value = pair[pair.length - 1]
+            }
+        }
+        if kind(value) != "Closure" ? true : kind(kids(value)[0]) != "Lambda" { return 0 }
+        return 1 + returnedLambdas(kids(value)[2])
+    }
 
     optional(param: i32): bool {
         const parts = kids(param)
@@ -180,17 +204,7 @@ export class Unit(path: string, tag: string, tree: Tree, names: Symbol[], number
                 const s = names[find(names, word(parts[0]))]
                 if kind(id) == "Function" ? parts.length == 4 : false { s.annotation = typeName(parts[2]) }
                 if kind(id) == "Function" ? parts.length == 3 : false {
-                    let body = parts[2]
-                    if kind(body) == "Block" ? kids(body).length > 0 : false {
-                        const suite = kids(body)
-                        let single = true
-                        for i in 0..(suite.length - 1) { if kind(suite[i]) != "Define" { single = false; break } }
-                        if single { body = suite[suite.length - 1] }
-                    }
-                    if kind(body) == "Return" ? kids(body).length == 1 : false {
-                        const value = kids(body)[0]
-                        if kind(value) == "Closure" { s.returnsLambda = kind(kids(value)[0]) == "Lambda" }
-                    }
+                    s.lambdaDepth = returnedLambdas(parts[2])
                 }
                 if kind(id) != "Function" {
                     nodes.push(id)
@@ -226,15 +240,20 @@ export class Unit(path: string, tag: string, tree: Tree, names: Symbol[], number
                 continue
             }
             const value = parts[parts.length - 1]
-            if kind(value) == "Closure" { s.callback = true; continue }
+            if kind(value) == "Closure" {
+                s.callback = true
+                if kind(kids(value)[0]) == "Lambda" { s.lambdaDepth = returnedLambdas(kids(value)[2]) }
+                continue
+            }
             if !inSet(kind(value), " Name Call ") { continue }
             const source = find(names, word(value))
             if source < 0 { continue }
             const origin = names[source]
             s.maybeNull = origin.maybeNull ? true : origin.annotation.indexOf("?") == 0
-            if kind(value) == "Name" { s.callback = origin.callback }
-            if kind(value) == "Call" ? names[source].kind == "Function" : false {
-                s.callback = origin.returnsLambda ? true : callbackType(origin.annotation)
+            if kind(value) == "Name" { s.callback = origin.callback; s.lambdaDepth = origin.lambdaDepth }
+            if kind(value) == "Call" {
+                s.callback = origin.lambdaDepth > 0 ? true : origin.kind == "Function" ? callbackType(origin.annotation) : false
+                if origin.lambdaDepth > 0 { s.lambdaDepth = origin.lambdaDepth - 1 }
             }
         }
         for s, i in layouts {
@@ -809,7 +828,8 @@ export class Graph(units: Unit[], order: i32[], error: string = "", bytes: i32 =
         // A group may only call an imported helper. It still needs the
         // same std.task instance and its initializer before the block.
         if embedded == "" {
-            for node in tree.nodes {
+            for i in 0..tree.nodes.length {
+                const node = tree.nodes[i]
                 if node.kind != "ParallelAll" ? node.kind != "Parallel" : false { continue }
                 if load("std.task", embeddedSource("std.task")) < 0 { return -1 }
                 break

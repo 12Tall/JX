@@ -2709,7 +2709,7 @@ CLASS_ERRORS = {
     "generic-nested": ("class A<T>(value:T)\nclass B<T>(value:A<T>)", "nested generic classes"),
     "generic-shadow-inner": (STEP + "class Box<T>(x:T)\nconst f=fn Step(n){const Box=42;return Box(1).x}",
                              "shadows generic class 'Box'"),
-    "lambda-nested": ("const f=x=>y=>x+y", "cannot be nested"),
+    "lambda-nested": ("const f=x=>{const k=x;return y=>{k=y;return k}}", "cannot assign to const 'k'"),
     "lambda-duplicate": ("const f=(a,a)=>a", "duplicate parameter"),
     "lambda-missing": ("const f=x=>{if x>0{return x}}", "lambda must return on all paths"),
     "lambda-default": ("const f=(a=1)=>a", "simple required names"),
@@ -2724,6 +2724,8 @@ CLASS_ERRORS = {
     "closure-default": (STEP + "fn f(x:Step=fn Step(n)=>n)=>x(1)", "closures are not supported in parameter defaults"),
     "closure-shadow": (STEP + "fn bad():Step {const k=1;return fn Step(n){k=n;return k}}", "cannot assign to const 'k'"),
     "closure-pattern": (STEP + "fn bad():Step {let [k]=[1];return fn Step(n)=>n+k}", "destructured bindings cannot be captured"),
+    "closure-pattern-default": ("{const [a,b=x=>x+a]=[2];print(b.call(5))}",
+                                "destructured bindings cannot be captured"),
     "closure-nested": (STEP + "const f=fn Step(n)=>fn Step(n)=>n", "cannot be nested"),
     "closure-class": (STEP + "class C {get():Step=>fn Step(n)=>n}", "class bodies"),
     "closure-optional": (STEP + "const f=fn Step(n=1)=>n", "simple required names"),
@@ -3075,6 +3077,30 @@ print(count,holder.root.index,holder.root.next.index)
     exe = standalone(out, native, source)
     require(run(out, [exe], address_mib=8) == (b"90000 89999 89998\n", b""), "graph scratch")
     print("Native cycle traversal restores 90000 nodes and reuses scratch")
+
+
+def join_boundaries(out, host, native, bytecode):
+    # Seven values keep chunk boundaries out of phase with the pattern.
+    pieces = ["a", "中文", "", "😀", "end", "9", "_"]
+    sizes = [0, 1, 2, 3, 7, 8, 9, 15, 16, 17, 31, 32, 33, 63, 64, 65, 95, 96, 97,
+             1023, 1024, 1025, 32767, 32768, 32769, 32831, 32832, 32833, 36863, 36864, 36865, 65536]
+    source = out / "join-boundaries.jx"
+    source.write_text(f'''import {{ join }} from "./compiler/lexer"
+fn probe(n:i32) {{
+    const pieces = {json.dumps(pieces, ensure_ascii=False)}
+    const parts: string[] = []
+    for i in 0..n {{ parts.push(pieces[i % pieces.length]) }}
+    print(join(parts))
+}}
+for n in {sizes} {{ probe(n) }}
+''')
+    expected = "".join("".join(pieces[i % len(pieces)] for i in range(n)) + "\n" for n in sizes).encode()
+    obj = source.with_suffix(".jxb")
+    run(out, [native, source, obj])
+    require(run(out, [host, "run", obj]) == (expected, b""), "JXB join boundaries")
+    for exe in native_build(out, host, [native, bytecode], source, source.stem):
+        require(run(out, [exe]) == (expected, b""), "native join boundaries")
+    print(f"Verified {len(sizes)} UTF-8 join sizes across batch boundaries")
 
 
 def native_capacity(out, host, native, bytecode):
@@ -5172,6 +5198,7 @@ import {slot,submit,pending,status,cancel,shutdown} from "std.task"
 """)
     (out / "branch-depth.jx").write_text(imports + """export fn select(a,r,c){if c{return [[r]]}else{return [share(a)]}}
 """)
+    (out / "branch-borrow.jx").write_text("export fn wrap(r)=>[r]\n")
     buffers = """const a=buffer(1);const b=buffer(1)
 """
     # Exercise both exits on separate buffers. Retaining even one lease
@@ -5309,6 +5336,179 @@ print(tryClose(a),tryClose(b),read(r,0),release(r),tryClose(b))
 {const v=pick(a,b,deep);deep=true;print(read(v[0],0),tryClose(b))}
 print(tryClose(a),tryClose(b))
 """,
+        """import {select as pick} from "./branch-depth"
+fn flip(a,r,c)=>pick(c:!c,r:r,a:a)
+fn wrap(r,c,a){const v=flip(a,r,c);return v}
+""" + buffers + """const r=share(b)
+{const v=wrap(c:true,a:a,r:r);print(read(v[0],0),tryClose(a))}
+{const v=wrap(a:a,r:r,c:false);print(read(v[0][0],0),tryClose(b))}
+print(tryClose(a),tryClose(b),read(r,0),release(r),tryClose(b))
+""",
+        """fn pick(a,r,c){if c{return [[share(a)]]};return [r]}
+fn trace(c){print("select",c);return c}
+fn relay(a,r,c)=>pick(a,r,trace(c))
+fn owned(a,r)=>relay(a,r,true)
+fn borrowed(a,r)=>relay(a,r,false)
+""" + buffers + """const r=share(b)
+{const v=borrowed(a,r);print(read(v[0],0),tryClose(b))}
+{const v=owned(a,r);print(read(v[0][0],0),tryClose(a))}
+print(tryClose(a),tryClose(b),read(r,0),release(r),tryClose(b))
+""",
+        """fn pick(a,r,c){if c{return [[share(a)]]};return [r]}
+fn relay(a,r,c,flip){if flip{return pick(a,r,!c)};return pick(a,r,c)}
+""" + buffers + """const r=share(b)
+{const v=relay(a,r,false,true);print(read(v[0][0],0),tryClose(a))}
+{const v=relay(a,r,false,false);print(read(v[0],0),tryClose(b))}
+print(tryClose(a),tryClose(b),read(r,0),release(r),tryClose(b))
+""",
+        # Each exit calls the same factory at a different literal specialization.
+        """fn pick(a,r,c){if c{return [[share(a)]]};return [r]}
+fn relay(a,r,c){if c{return pick(a,r,true)};return pick(a,r,false)}
+fn choose(a,r,c)=>c?pick(a,r,true):pick(a,r,false)
+""" + buffers + """const r=share(b)
+for i in 0..2 {
+    const c=i==0
+    const x=relay(a,r,c)
+    const y=choose(a,r,c)
+    if c {print(read(x[0][0],0),read(y[0][0],0),tryClose(a))}
+    else {print(read(x[0],0),read(y[0],0),tryClose(b))}
+}
+print(tryClose(a),tryClose(b),read(r,0),release(r),tryClose(b))
+""",
+        # The fixed resource arguments precede the spread. Empty spreads
+        # still select defaults and an oversized suffix must not enter pick.
+        """fn pick(a,r,c){if c{return [[share(a)]]};return [r]}
+fn relay(a,r,c=false)=>pick(a,r,...[c])
+""" + buffers + """const r=share(b)
+{const v=relay(a,r,...[]);print(read(v[0],0))}
+{const v=relay(a,r,...[true]);print(read(v[0][0],0),tryClose(a))}
+try {const v=pick(a,r,...[true,false]);print("wrong")} catch(e){
+    if e!="wrong argument count for 'pick'" {print("wrong")}
+}
+print(tryClose(a),tryClose(b),read(r,0),release(r),tryClose(b))
+""",
+        # An indexed lease that escapes into an outer binding stays live.
+        """fn pick(a,r,c){if c{return [[share(a)]]};return [r]}
+fn relay(a,r,c)=>pick(a,r,!c)
+""" + buffers + """const r=share(b)
+let saved=share(buffer(1))
+{const v=relay(a,r,false);saved=v[0][0]}
+print(tryClose(a),read(saved,0),release(saved))
+print(tryClose(a),tryClose(b),read(r,0),release(r),tryClose(b))
+""",
+        # Reading a temporary projection must clean its root before the
+        # next call. Repeated writes expose even one lingering read lease.
+        """fn pick(a,r,c){if c{return [[share(a)]]};return [r]}
+fn relay(a,r,c)=>pick(a,r,!c)
+""" + buffers + """const r=share(b)
+for i in 0..16 {
+    {const w=lock(a);write(w,0,i)}
+    if read(relay(a,r,false)[0][0],0)!=i {print("wrong")}
+}
+try {print(read(relay(a,r,false)[1][0],0))} catch(e){print(e)}
+print(tryClose(a),tryClose(b),read(r,0),release(r),tryClose(b))
+""",
+        """fn inspect(n,x,...tail){print(n,read(x,0),tail.length)}
+fn consume(x,n=5,...tail){print(read(x,0),n,tail.length)}
+fn pick(a,r,c){if c{return [[share(a)]]};return [r]}
+fn relay(a,r,c)=>pick(a,r,!c)
+""" + buffers + """const r=share(b)
+inspect(7,r,...[1,2,3])
+inspect(7,r,1,2,3)
+{defer consume(r);defer consume(r,1,2,3)}
+{defer consume(r,...[1,2,3]);defer consume(r,...[]);print("ready")}
+{const v=relay(a,r,false);print(read(v[0][0],0))}
+print(tryClose(a),tryClose(b),read(r,0),release(r),tryClose(b))
+""",
+    ]
+    # The same depth can mean an owned or a borrowed lease depending on
+    # which factory was called. Exercise every combination in each relay.
+    factories = """fn left(a,r,c){if c{return [[share(a)]]};return [r]}
+fn right(a,r,c){if c{return [[r]]};return [share(a)]}
+"""
+    routes = [
+        """fn relay(a,r,c,x){if x{return left(a,r,c)};return right(a,r,c)}
+""",
+        """fn trace(label,c){print(label,c);return c}
+fn relay(a,r,c,x)=>trace("route",x)?left(a,r,trace("left",c)):right(a,r,trace("right",c))
+""",
+        """fn pick(a,r,c,x){if x{const v=left(a,r,c);return v};const w=right(a,r,c);return w}
+fn relay(a,r,c,x){const v=pick(a,r,c,x);const alias=v;return alias}
+""",
+    ]
+    arrays += [factories + route + buffers + """write(lock(a),0,7)
+write(lock(b),0,9)
+const r=share(b)
+{const v=relay(a,r,true,true);print(read(v[0][0],0),tryClose(a))}
+{const v=relay(a,r,true,false);print(read(v[0][0],0),tryClose(b))}
+{const v=relay(a,r,false,true);print(read(v[0],0),tryClose(b))}
+{const v=relay(a,r,false,false);print(read(v[0],0),tryClose(a))}
+print(tryClose(a),tryClose(b),read(r,0),release(r),tryClose(b))
+""" for route in routes]
+    arrays += [
+        # The private adapter must preserve the omitted argument, and
+        # only the selected factory can run its default expression.
+        """fn trace(){print("default");return 1}
+fn make(a,n=trace())=>[share(a)]
+fn pick(a,r,c){if c{return [[share(a)]]};return [r]}
+fn relay(a,r,c,x)=>x?pick(a,r,c):make(a)
+""" + buffers + """const r=share(b)
+{const v=relay(a,r,true,true);print(read(v[0][0],0))}
+{const v=relay(a,r,false,true);print(read(v[0],0))}
+{const v=relay(a,r,false,false);print(read(v[0],0))}
+print(tryClose(a),tryClose(b),read(r,0),release(r),tryClose(b))
+""",
+        # Resolve wrappers declared later and use the imported factory's
+        # cleanup even when a projection throws during argument evaluation.
+        """import {select as right} from "./branch-depth"
+fn relay(a,r,c,x)=>x?wrap(a,r,c):pass(a,r,c)
+fn wrap(a,r,c)=>left(a,r,c)
+fn pass(a,r,c)=>right(a,r,c)
+fn left(a,r,c){if c{return [[share(a)]]};return [r]}
+""" + buffers + """const r=share(b)
+print(read(relay(a,r,true,true)[0][0],0))
+try {print(read(relay(a,r,false,false)[1],0))}catch(e){print(e)}
+print(tryClose(a),tryClose(b),read(r,0),release(r),tryClose(b))
+""",
+        factories + routes[0] + buffers + """const r=share(b)
+let saved=share(buffer(1))
+{const v=relay(a,r,true,true);saved=v[0][0]}
+print(tryClose(a),read(saved,0),release(saved))
+print(tryClose(a),tryClose(b),read(r,0),release(r),tryClose(b))
+""",
+        """fn one(a)=>[share(a)]
+fn two(a)=>[[share(a)]]
+fn relay(a,c)=>c?one(a):two(a)
+""" + buffers + """{const v=relay(a,true);print(read(v[0],0))}
+{const v=relay(b,false);print(read(v[0][0],0))}
+print(tryClose(a),tryClose(b))
+""",
+        """import {wrap as bare} from "./branch-borrow"
+fn fresh(a)=>[[share(a)]]
+fn relay(a,r,c){if c{return fresh(a)};return bare(r)}
+""" + buffers + """const r=share(b)
+{const v=relay(a,r,true);print(read(v[0][0],0),tryClose(a))}
+{const v=relay(a,r,false);print(read(v[0],0),tryClose(a),tryClose(b))}
+print(tryClose(b),read(r,0),release(r),tryClose(b))
+""",
+        """fn bare(r)=>[[r]]
+fn fresh(a)=>[share(a)]
+fn relay(a,r,c)=>c?bare(r):fresh(a)
+""" + buffers + """const r=share(b)
+{const v=relay(a,r,true);print(read(v[0][0],0),tryClose(b))}
+{const v=relay(a,r,false);print(read(v[0],0),tryClose(a))}
+print(tryClose(a),tryClose(b),read(r,0),release(r),tryClose(b))
+""",
+        # Equal depths still need different cleanup through local aliases.
+        """fn bare(r)=>[[r]]
+fn fresh(a)=>[[share(a)]]
+fn pick(a,r,c){if c{const v=bare(r);return v};const w=fresh(a);return w}
+fn relay(a,r,c){const v=pick(a,r,c);const alias=v;return alias}
+""" + buffers + """const r=share(b)
+{const v=relay(a,r,false);print(read(v[0][0],0),tryClose(a))}
+{const v=relay(a,r,true);print(read(v[0][0],0),tryClose(a),tryClose(b))}
+print(tryClose(b),read(r,0),release(r),tryClose(b))
+""",
     ]
     worker_cases(seed, out, host, stages[-1], "branch-array", imports, [(body, "") for body in arrays], production=True)
     makers = [
@@ -5346,6 +5546,13 @@ print(tryClose(a),g(0))
 print(tryClose(b),read(r,0),release(r),tryClose(b))
 """,
     ]
+    callbacks.append("""fn one(x):Step {const q=share(x);return fn Step(i)=>read(q,i)}
+fn two(x):Step {const rs=[share(x)];return fn Step(i)=>read(rs[0],i)}
+fn wrap(a,b,c):Step {if c{return one(a)};return two(b)}
+""" + buffers + """{const f=wrap(a,b,true);print(f(0),tryClose(a))}
+{const f=wrap(a,b,false);print(f(0),tryClose(b))}
+print(tryClose(a),tryClose(b))
+""")
     worker_cases(seed, out, host, stages[-1], "branch-callback", imports + "interface Step {call(i:i32):i32}\n",
                  [(body, "") for body in callbacks], production=True)
     print("Branch return cleanup and borrowed alternatives verified")
@@ -5355,6 +5562,7 @@ def lambda_expressions(seed, out, host, stages):
     (out / "lambda-lib.jx").write_text("""export fn apply(f,x)=>f(x)
 export fn shift(n)=>x=>x+n
 """)
+    (out / "lambda-nested-lib.jx").write_text("export fn add(x)=>y=>z=>x+y+z\n")
     cases = [
         "const f=x=>x+1\nprint(f(2),f.call(3),f)",
         "const sum=(a,b)=>a+b\nprint(sum(2,3),sum(b:5,a:7))",
@@ -5387,6 +5595,1800 @@ fn make(b){const r=[share(b)];return i=>read(r[0],i)}
 fn relay(b)=>make(b)
 const b=buffer(1)
 try {const f=relay(b);print(f.call(0));throw "exit"} catch(e){print(e,tryClose(b))}
+""",
+        "const add=x=>y=>x+y\nprint(add(2)(3),(x=>y=>x+y)(4)(5))",
+        "const add=x=>y=>x+y\nconst plus=add(7)\nprint(plus(3),plus.call(5))",
+        """const make=n=>{
+    let total=n
+    const add=v=>{total+=v;return total}
+    total++
+    return add
+}
+const a=make(1)
+const b=make(10)
+print(a(2),a(3),b(1))
+""",
+        """fn counters(total){
+    const scale=step=>n=>{total+=step*n;return total}
+    const first=scale(2)
+    const second=scale(3)
+    print(first(4),second(5),total)
+    return total
+}
+counters(1)
+""",
+        "const pick=x=>x=>x+1\nprint(pick(9)(3))",
+        "const sum=x=>y=>z=>x+y+z\nprint(sum(1)(2)(3))",
+        "const add=x=>y=>x+y;const alias=add;const plus=alias(1)\nprint(plus(3),add.call(2)(3))",
+        """import {add as make} from "./lambda-nested-lib"
+const f=make(2)
+const g=f.call(3)
+print(g.call(4),make(2)(3)(5))
+""",
+        """const make=x=>y=>z=>{x+=z;y+=x;return y}
+const outer=make(1)
+const inner=outer(5)
+const other=outer(2)
+print(inner(3),inner(5),other(1))
+""",
+        """import {buffer,borrowRead,tryClose,read} from "std.resource"
+fn make(b){const r=borrowRead(b);return x=>y=>read(r,x)+y}
+const b=buffer(1)
+{const f=make(b);print(f(0)(3),tryClose(b))}
+print(tryClose(b))
+""",
+        # Calling the outer closure transfers the lease to a different
+        # capture slot in the returned closure. It must survive relay.
+        """import {buffer,borrowRead,tryClose,read} from "std.resource"
+fn make(b){const r=borrowRead(b);return x=>y=>x+read(r,0)+y}
+fn relay(b){const f=make(b);return f(1)}
+const b=buffer(1)
+{const g=relay(b);print(g.call(3),tryClose(b))}
+print(tryClose(b))
+""",
+        """const make=(n:i32)=>{
+    let t:i32=n
+    const add=(k:i32)=>{t+=k;return t}
+    const dec=(k:i32)=>{t-=k;return t}
+    return [add,dec]
+}
+const fs=make(5)
+print(fs[0].call(2),fs[1].call(1))
+""",
+        """const f=x=>x+1;const g=x=>x*2
+const fs=[f,g];const alias=fs
+let cursor=0
+fn next(){const i=cursor;cursor++;return i}
+fn arg(){print("arg",cursor);return 4}
+print(alias[next()].call(arg()),fs[next()].call(arg()),cursor)
+""",
+        """const fs=[(x,y)=>x-y,(x,y)=>x+y]
+for i in 0..2 {
+    const h=fs[i]
+    print(h.call(y:2,x:9))
+}
+""",
+        """const fs=[x=>x+1,x=>x*2]
+fn arg(){print("late");return 4}
+for i in [-1,2] {
+    try {print(fs[i].call(arg()))} catch(e){print(e)}
+}
+print(fs[1].call(5))
+""",
+        """const fs=[x=>x+1,y=>y*3]
+const alias=fs
+alias[0]=z=>z-2
+print(fs[0].call(5),alias[1].call(4))
+const other=[x=>x*2,y=>y-3]
+alias[1]=other[0]
+print(fs[1].call(5))
+""",
+        """const a=(x:i32)=>x+1;const b=(y:i32)=>y*3
+const fs=[a,b];const other=[b,a]
+fs[0]=42;print(fs[0],other[1].call(5))
+""",
+        """import {buffer,borrowRead,read,tryClose} from "std.resource"
+fn make(b){const r=borrowRead(b);return [x=>read(r,0)+x,y=>read(r,0)+y*2]}
+const b=buffer(1)
+{const fs=make(b);print(fs[0].call(3),fs[1].call(4),tryClose(b))}
+print(tryClose(b))
+""",
+        """const fs=[x=>x+x,y=>y+y]
+print(fs[0].call(2),fs[1].call("a"))
+""",
+        """const a=x=>x+1;const b=y=>y*3;const fs=[a,b]
+print(a==fs[0],a==fs[1],fs,fs[0].call(7))
+""",
+        """import {buffer,borrowRead,read,tryClose} from "std.resource"
+fn make(b){
+    const r=borrowRead(b)
+    const a=x=>read(r,0)+x
+    const c=y=>read(r,0)+y*2
+    return [a,c]
+}
+const b=buffer(1)
+{const fs=make(b);print(fs[0].call(3),fs[1].call(4),tryClose(b))}
+print(tryClose(b))
+""",
+        """import {buffer,borrowRead,read,tryClose} from "std.resource"
+fn make(b){
+    const r=borrowRead(b)
+    const a=x=>read(r,0)+x
+    const c=y=>read(r,0)+y*2
+    const fs=[c,a]
+    return fs
+}
+const b=buffer(1)
+try {const fs=make(b);print(fs[0].call(3),fs[1].call(4),tryClose(b));throw "exit"}
+catch(e){print(e,tryClose(b))}
+""",
+        """import {buffer,borrowRead,read,tryClose} from "std.resource"
+fn make(b){const r=borrowRead(b);const a=x=>read(r,0)+x;return [a,a]}
+const b=buffer(1)
+{const fs=make(b);print(fs[0]==fs[1],fs[0].call(3),fs[1].call(4),tryClose(b))}
+print(tryClose(b))
+""",
+        """import {buffer,borrowRead,read,tryClose} from "std.resource"
+fn make(b,d){
+    const r=borrowRead(b);const s=borrowRead(d)
+    const a=x=>read(r,0)+x
+    const c=y=>read(s,0)+y*2
+    return [a,c]
+}
+const b=buffer(1);const d=buffer(1)
+{const fs=make(b,d);print(fs[0].call(3),fs[1].call(4),tryClose(b),tryClose(d))}
+print(tryClose(b),tryClose(d))
+""",
+        """import {buffer,borrowRead,read,release,tryClose} from "std.resource"
+fn make(b,s){
+    const r=borrowRead(b)
+    const a=x=>read(r,0)+x
+    const c=y=>read(s,0)+y*2
+    return [c,a]
+}
+const b=buffer(1);const d=buffer(1);const s=borrowRead(d)
+{const fs=make(b,s);print(fs[0].call(3),fs[1].call(4),tryClose(b),tryClose(d))}
+print(tryClose(b),tryClose(d),read(s,0),release(s),tryClose(d))
+""",
+        """const fs=[(x,y)=>x-y,(y,x)=>10*x+y]
+fn tag(n){print(n);return n}
+for i in 0..2 {print(fs[tag(i)].call(y:tag(2),x:tag(9)))}
+""",
+        """const fs=[(x:i32,y:string)=>x+y.length,(y:string,x:i32)=>x-y.length]
+for i in 0..2 {
+    const h=fs[i]
+    print(h.call(x:10,y:"abc"),h.call(y:"ab",x:5))
+}
+""",
+        """const fs=[(z,x,y)=>z+x-y,(z,y,x)=>z-x+y]
+for i in 0..2 {print(fs[i].call(10,y:3,x:5),fs[i].call(10,3,5))}
+""",
+        """const fs=[x=>12/x,y=>y*3,x=>x>2,x=>"v"+String(x),x=>i64(x)]
+for i in 0..5 {print(fs[i].call(5))}
+""",
+        """const fs=[(x,y)=>x-y,(y,x)=>"sum"+String(x+y)]
+fn at(i)=>fs[i].call(y:3,x:5)
+for i in 0..2 {print(at(i))}
+""",
+        """const fs=[x=>x,y=>i64(y)]
+for i in 0..2 {
+    try {print(fs[i].call(2147483647)+1)} catch(e){print(e)}
+}
+""",
+        """import {buffer,borrowRead,read,tryClose} from "std.resource"
+fn make(b){
+    const r=borrowRead(b)
+    const a=x=>read(r,0)+x
+    const alias=a
+    const fs=[alias,y=>read(r,0)+y*2]
+    const out=fs
+    return out
+}
+const b=buffer(1)
+{const fs=make(b);print(fs[0].call(3),fs[1].call(4),tryClose(b))}
+print(tryClose(b))
+""",
+    ]
+    shared = """import {buffer,borrowRead,read,tryClose} from "std.resource"
+fn make(b){
+    const r=borrowRead(b)
+    const a=x=>read(r,0)+x
+    const c=y=>read(r,0)+y*2
+    return [a,c]
+}
+const b=buffer(1)
+"""
+    cases += [
+        shared + """{const fs=make(b);fs[0]=fs[1];print(fs[0].call(3),fs[1].call(4),tryClose(b))}
+print(tryClose(b))
+""",
+        shared + """try {
+    const fs=make(b);const alias=fs
+    alias[1]=fs[0]
+    print(alias[0].call(3),fs[1].call(4),tryClose(b))
+    throw "exit"
+} catch(e){print(e,tryClose(b))}
+""",
+        shared + """fn index(i){print("index",i);return i}
+{
+    const fs=make(b);const alias=fs
+    fs[index(0)]=alias[index(1)]
+    print(alias[0].call(3),fs[1].call(4),tryClose(b))
+}
+print(tryClose(b))
+""",
+        shared + """try {
+    const fs=make(b)
+    fs[0]=fs[1]
+    print(fs[0].call(3),tryClose(b))
+    fs[2]=fs[1]
+} catch(e){print(e,tryClose(b))}
+""",
+        """import {buffer,borrowRead,read,tryClose} from "std.resource"
+fn make(b){
+    const r=borrowRead(b);const n=10
+    const a=x=>read(r,0)+x
+    const c=y=>n+read(r,0)+y*2
+    return [a,c]
+}
+const b=buffer(1)
+{const fs=make(b);fs[0]=fs[1];print(fs[0].call(3),fs[1].call(4),tryClose(b))}
+print(tryClose(b))
+""",
+        """import {buffer,borrowRead,read,tryClose} from "std.resource"
+fn make(b,d){
+    const r=borrowRead(b);const s=borrowRead(d)
+    const a=x=>read(r,0)+x
+    const c=y=>read(s,0)+y*2
+    return [a,c]
+}
+const b=buffer(1);const d=buffer(1)
+{
+    const fs=make(b,d)
+    print(tryClose(b),tryClose(d))
+    fs[0]=fs[1]
+    print(fs[0].call(3),fs[1].call(4),tryClose(b),tryClose(d))
+}
+print(tryClose(b),tryClose(d))
+""",
+        """import {buffer,borrowRead,read,tryClose} from "std.resource"
+fn make(b,d){
+    const r=borrowRead(b);const s=borrowRead(d)
+    const a=x=>read(r,0)+x
+    const c=y=>read(s,0)+y*2
+    return [a,c,a]
+}
+const b=buffer(1);const d=buffer(1)
+try {
+    const fs=make(b,d);const alias=fs
+    fs[0]=alias[1]
+    print(fs[2].call(3),tryClose(b),tryClose(d))
+    alias[2]=fs[1]
+    print(tryClose(b),tryClose(d))
+    fs[0]=fs[3]
+} catch(e){print(e,tryClose(b),tryClose(d))}
+""",
+        """const fs=[x=>[x,x+1],x=>["a","v"+String(x),"c"]]
+for i in 0..2 {
+    const a=fs[i].call(7)
+    print(a.length,a[i],a)
+}
+""",
+        """const fs=[x=>[x],y=>y*3]
+for i in 0..2 {print(fs[i].call(7))}
+""",
+        """class A(value:i32)
+class B(flag:bool,value:string)
+const fs=[x=>A(x),x=>B(true,String(x)+"!")]
+for i in 0..2 {print(fs[i].call(4).value)}
+""",
+        """class Box(v:i32)
+const fs=[x=>Box(x),x=>({flag:true,v:"hi"})]
+for i in 0..2 {
+    const a=fs[i].call(7);const alias=a
+    print(a.v)
+    alias.v=10+i
+    print(a.v)
+}
+""",
+        """const fs=[x=>[x,x+1],x=>["v"+String(x),"b"]]
+for i in 0..2 {
+    const a=fs[i].call(3);const alias=a
+    alias[i]=alias[1-i]
+    print(a)
+}
+""",
+        """const fs=[(x,y)=>[[x,y]],(y,x)=>[[x,y,x+y]]]
+for i in 0..2 {print(fs[i].call(y:3,x:5)[0][1+i])}
+""",
+    ]
+    independent = """import {buffer,borrowRead,read,tryClose} from "std.resource"
+fn make(b,d){
+    const r=borrowRead(b);const s=borrowRead(d)
+    const a=x=>read(r,0)+x
+    const c=y=>read(s,0)+y*2
+    return [a,c]
+}
+const b=buffer(1);const d=buffer(1)
+"""
+    pairs = independent + """const e=buffer(1);const f=buffer(1)
+"""
+    cases += [
+        pairs + """{
+    const fs=make(b,d);const gs=make(e,f)
+    fs[0]=gs[1]
+    print(fs[0].call(3),tryClose(b),tryClose(f))
+    gs[1]=fs[1]
+    print(fs[0].call(4),tryClose(d),tryClose(f))
+    fs[0]=gs[0]
+    print(fs[0].call(5),tryClose(e),tryClose(f))
+}
+print(tryClose(b),tryClose(d),tryClose(e),tryClose(f))
+""",
+        pairs + """{
+    const fs=make(b,d);const gs=make(e,f)
+    const left=fs;const right=gs
+    right[0]=left[1]
+    fs[1]=gs[0]
+    left[1]=right[1]
+    print(gs[0].call(4),tryClose(d),tryClose(e),tryClose(f))
+    gs[0]=fs[0]
+    print(right[0].call(5),tryClose(b),tryClose(d))
+}
+print(tryClose(b),tryClose(d),tryClose(e),tryClose(f))
+""",
+        pairs + """try {
+    const fs=make(b,d);const gs=make(e,f)
+    gs[0]=fs[1]
+    fs[1]=gs[1]
+    print(gs[0].call(4),tryClose(d),tryClose(e))
+    fs[0]=gs[2]
+} catch(err){print(err,tryClose(b),tryClose(d),tryClose(e),tryClose(f))}
+""",
+        independent + """{
+    const fs=make(b,d)
+    const saved=fs[0]
+    fs[0]=fs[1]
+    print(saved.call(3),fs[0].call(4),tryClose(b),tryClose(d))
+}
+print(tryClose(b),tryClose(d))
+""",
+        pairs + """{
+    const fs=make(b,d);const gs=make(e,f)
+    const alias=gs
+    const saved=alias[1]
+    fs[0]=gs[1]
+    alias[1]=fs[1]
+    fs[0]=gs[0]
+    print(saved.call(3),fs[0].call(4),tryClose(b),tryClose(f))
+}
+print(tryClose(b),tryClose(d),tryClose(e),tryClose(f))
+""",
+        independent + """fn index(){print("index");return 1}
+try {
+    const fs=make(b,d)
+    const saved=fs[index()]
+    fs[1]=fs[0]
+    print(saved.call(4),fs[1].call(3),tryClose(b),tryClose(d))
+    throw "exit"
+} catch(err){print(err,tryClose(b),tryClose(d))}
+""",
+        independent + """{
+    const fs=make(b,d)
+    {
+        const saved=fs[0]
+        fs[0]=fs[1]
+        print(saved.call(3),fs[0].call(4),tryClose(b),tryClose(d))
+    }
+    print(fs[0].call(5),tryClose(b),tryClose(d))
+}
+print(tryClose(b),tryClose(d))
+""",
+        pairs + """fn pass(b,d)=>make(b,d)
+fn relay(b,d){const a=pass(b,d);return a}
+{
+    const fs=make(b,d);const gs=relay(e,f)
+    {
+        const keep=fs[0];const second=keep
+        fs[0]=gs[1];gs[0]=second
+        print(second.call(1),gs[0].call(2),tryClose(b),tryClose(e))
+    }
+    print(gs[0].call(3),tryClose(b))
+    gs[0]=fs[1]
+    print(tryClose(b),tryClose(d))
+}
+print(tryClose(b),tryClose(d),tryClose(e),tryClose(f))
+""",
+        independent + """{
+    const fs=make(b,d)
+    for i in 0..3 {
+        try {
+            const a=fs[i]
+            fs[0]=fs[1]
+            print(a.call(4),tryClose(b))
+        } catch(err){print(err)}
+    }
+    print(tryClose(b),tryClose(d))
+}
+print(tryClose(b),tryClose(d))
+""",
+        independent + """fn get(b,d,i){const fs=make(b,d);return fs[i]}
+{const h=get(b,d,1);print(h.call(3),tryClose(b),tryClose(d))}
+print(tryClose(b),tryClose(d))
+""",
+        independent + """fn get(b,d,i){const fs=make(b,d);return fs[i]}
+try {const h=get(b,d,2);print(h.call(3))} catch(e){print(e,tryClose(b),tryClose(d))}
+""",
+        independent + """fn get(b,d,i){const fs=make(b,d);const g=fs[i];fs[0]=fs[1];return g}
+fn relay(d,b,i)=>get(b,d,i)
+try {
+    const h=relay(d,b,0)
+    print(h.call(2),tryClose(b),tryClose(d))
+    throw "stop"
+} catch(e){print(e,tryClose(b),tryClose(d))}
+""",
+        independent + """fn get(b,d,i){const fs=make(b,d);fs[0]=fs[1];return fs[i]}
+{const h=get(b,d,0);print(h.call(3),tryClose(b),tryClose(d))}
+print(tryClose(b),tryClose(d))
+""",
+        """import {buffer,borrowRead,read,tryClose} from "std.resource"
+fn make(b,d){
+    const r=borrowRead(b);const s=borrowRead(d)
+    const a=x=>read(r,0)+read(s,0)+x
+    const c=y=>read(s,0)+y*2
+    return [a,c]
+}
+fn get(b,d){const fs=make(b,d);const saved=fs[0];fs[0]=fs[1];return saved}
+const b=buffer(1);const d=buffer(1)
+{const h=get(b,d);print(h.call(1),tryClose(b),tryClose(d))}
+print(tryClose(b),tryClose(d))
+""",
+    ]
+    cases += [
+        independent + """{
+    const fs=make(b,d)
+    {
+        const gs=make(b,d)
+        fs[0]=gs[1];gs[1]=fs[1]
+        print(fs[0].call(3),tryClose(b),tryClose(d))
+    }
+    print(fs[0].call(4),tryClose(b),tryClose(d))
+}
+print(tryClose(b),tryClose(d))
+""",
+        pairs + """{
+    const fs=make(b,d)
+    {
+        const gs=make(e,f)
+        const saved=fs[0]
+        fs[0]=gs[1];gs[1]=saved
+        print(fs[0].call(3),gs[1].call(4),tryClose(b),tryClose(f))
+    }
+    print(fs[0].call(5),tryClose(b),tryClose(e),tryClose(f))
+}
+print(tryClose(d),tryClose(f))
+""",
+        pairs + """{
+    const fs=make(b,d)
+    try {
+        const gs=make(e,f)
+        const alias=fs
+        alias[1]=gs[0]
+        gs[0]=fs[0]
+        print(gs[0].call(3),tryClose(b),tryClose(d),tryClose(e))
+        fs[0]=gs[2]
+    } catch(err){print(err,fs[1].call(4),tryClose(b),tryClose(e),tryClose(f))}
+}
+print(tryClose(b),tryClose(d),tryClose(e),tryClose(f))
+""",
+        independent + """{
+    const fs=make(b,d)
+    {
+        const [first,second]=fs
+        fs[0]=fs[1]
+        print(first.call(3),second.call(4),tryClose(b),tryClose(d))
+    }
+    print(fs[0].call(5),tryClose(b),tryClose(d))
+}
+print(tryClose(b),tryClose(d))
+""",
+        independent + """{
+    const fs=make(b,d)
+    {
+        const alias=fs
+        const [first,second]=alias
+        fs[0]=second;alias[1]=first
+        print(first.call(3),second.call(4))
+    }
+    print(fs[0].call(5),fs[1].call(6),tryClose(b),tryClose(d))
+}
+print(tryClose(b),tryClose(d))
+""",
+        pairs + """{
+    const fs=make(b,d)
+    {
+        const gs=make(e,f)
+        const [first,second]=fs
+        fs[0]=gs[1];fs[1]=gs[0]
+        print(fs[0].call(3),fs[1].call(4),tryClose(b),tryClose(d))
+        fs[0]=first;fs[1]=second
+    }
+    print(fs[0].call(5),fs[1].call(6),tryClose(e),tryClose(f))
+}
+print(tryClose(b),tryClose(d))
+""",
+        independent + """{
+    const fs=make(b,d)
+    for i in 0..2 {
+        const [first,second]=fs
+        fs[0]=second;fs[1]=first
+        print(fs[0].call(3),fs[1].call(4),tryClose(b),tryClose(d))
+    }
+    print(fs[0].call(5),fs[1].call(6))
+}
+print(tryClose(b),tryClose(d))
+""",
+        pairs + """{
+    const fs=make(b,d)
+    for i in 0..2 {
+        const gs=make(e,f)
+        fs[i]=gs[1-i]
+        print(fs[i].call(4),tryClose(b),tryClose(d))
+    }
+    print(fs[0].call(5),fs[1].call(6),tryClose(e),tryClose(f))
+}
+print(tryClose(e),tryClose(f))
+""",
+    ]
+    cases += [
+        independent + """{
+    const [first]=make(b,d)
+    print(first.call(3),tryClose(b),tryClose(d))
+}
+print(tryClose(b),tryClose(d))
+""",
+        independent + """{
+    const [first,second]=make(b,d)
+    print(first.call(3),second.call(4),tryClose(b),tryClose(d))
+}
+print(tryClose(b),tryClose(d))
+""",
+        independent + """fn bad(b,d){
+    const [first,second,third]=make(b,d)
+    print("wrong",first.call(3),second.call(4))
+}
+try {bad(b,d)} catch(err){print(err,tryClose(b),tryClose(d))}
+""",
+        independent + """fn pick(b,d){const fs=make(b,d);const [first]=fs;return first}
+{const saved=pick(b,d);print(saved.call(3),tryClose(b),tryClose(d))}
+print(tryClose(b),tryClose(d))
+""",
+        independent + """fn pick(b,d){const [first]=make(b,d);return first}
+{const saved=pick(b,d);print(tryClose(b),tryClose(d),saved.call(3))}
+print(tryClose(b),tryClose(d))
+""",
+        pairs + """{
+    const fs=make(b,d)
+    {
+        const [first]=make(e,f)
+        fs[1]=first
+        print(tryClose(d),tryClose(e),tryClose(f))
+    }
+    print(fs[1].call(4),tryClose(b),tryClose(e),tryClose(f))
+}
+print(tryClose(b),tryClose(d),tryClose(e),tryClose(f))
+""",
+        independent + """try {
+    const [first,second,third]=make(b,d)
+    print("wrong",first.call(3),second.call(4))
+} catch(err){print(err,tryClose(b),tryClose(d))}
+""",
+    ]
+    cases += [
+        independent + """{
+    const [[a,c]]=[make(b,d)]
+    print(a.call(3),c.call(4),tryClose(b),tryClose(d))
+}
+print(tryClose(b),tryClose(d))
+""",
+        independent + """{
+    const [[first]]=[make(b,d)]
+    print(first.call(3),tryClose(b),tryClose(d))
+}
+print(tryClose(b),tryClose(d))
+""",
+        independent + """fn pick(b,d){const [[a,c]]=[make(b,d)];return c}
+{const h=pick(b,d);print(h.call(3),tryClose(b),tryClose(d))}
+print(tryClose(b),tryClose(d))
+""",
+        independent + """fn pick(b,d){const fs=make(b,d);const [[a]]=[fs];fs[0]=fs[1];return a}
+{const h=pick(b,d);print(h.call(3),tryClose(b),tryClose(d))}
+print(tryClose(b),tryClose(d))
+""",
+        independent + """{
+    const fs=make(b,d)
+    {
+        const [[[a,c]]]=[[fs]]
+        fs[0]=c;fs[1]=a
+    }
+    print(fs[0].call(3),fs[1].call(4),tryClose(b),tryClose(d))
+}
+print(tryClose(b),tryClose(d))
+""",
+        independent + """try {
+    const [[a,c]]=[make(b,d)]
+    print(a.call(3),c.call(4),tryClose(b),tryClose(d))
+    throw "exit"
+} catch(err){print(err,tryClose(b),tryClose(d))}
+""",
+        independent + """try {
+    const [[a,c,f]]=[make(b,d)]
+    print("wrong",a.call(3),c.call(4))
+} catch(err){print(err,tryClose(b),tryClose(d))}
+""",
+        pairs + """{
+    const fs=make(b,d)
+    {
+        const [[a,c]]=[make(e,f)]
+        fs[1]=a
+        print(c.call(4),tryClose(d),tryClose(f))
+    }
+    print(fs[1].call(5),tryClose(b),tryClose(e),tryClose(f))
+}
+print(tryClose(b),tryClose(d),tryClose(e),tryClose(f))
+""",
+        independent + """{
+    const fs=make(b,d)
+    {
+        const [[a]]=[fs]
+        fs[0]=fs[1]
+        print(a.call(3),tryClose(b),tryClose(d))
+    }
+    print(fs[0].call(4),tryClose(b),tryClose(d))
+}
+print(tryClose(b),tryClose(d))
+""",
+    ]
+    cases += [
+        independent + """{
+    const [first,...rest]=make(b,d)
+    print(first.call(3),rest[0].call(4),rest.length,tryClose(b),tryClose(d))
+}
+print(tryClose(b),tryClose(d))
+""",
+        independent + """{
+    const fs=make(b,d)
+    const [first,...rest]=fs
+    fs[1]=first
+    print(fs[1].call(3),rest[0].call(4),tryClose(b),tryClose(d))
+    rest[0]=first
+    print(rest[0].call(5),tryClose(b),tryClose(d))
+}
+print(tryClose(b),tryClose(d))
+""",
+        independent + """{
+    const [first,...rest]=make(b,d)
+    const alias=rest
+    alias[0]=first
+    print(rest[0].call(3),tryClose(b),tryClose(d))
+}
+print(tryClose(b),tryClose(d))
+""",
+        independent + """fn pick(b,d){const [first,...rest]=make(b,d);return rest[0]}
+{const h=pick(b,d);print(h.call(3),tryClose(b),tryClose(d))}
+print(tryClose(b),tryClose(d))
+""",
+        independent + """fn pick(b,d){const fs=make(b,d);const [first,...rest]=fs;return rest[0]}
+{const h=pick(b,d);print(h.call(3),tryClose(b),tryClose(d))}
+print(tryClose(b),tryClose(d))
+""",
+        independent + """{
+    const [a,c,f=a]=make(b,d)
+    print(a.call(3),c.call(4),f.call(5),f==a,tryClose(b),tryClose(d))
+}
+print(tryClose(b),tryClose(d))
+""",
+        independent + """fn pick(b,d){const fs=make(b,d);const [a,c,f=c]=fs;return f}
+{const h=pick(b,d);print(h.call(3),tryClose(b),tryClose(d))}
+print(tryClose(b),tryClose(d))
+""",
+        pairs + """{
+    const [a,...left]=make(b,d)
+    const [c,...right]=make(e,f)
+    const alias=left
+    {
+        const saved=alias[0]
+        left[0]=right[0];right[0]=saved
+    }
+    print(alias[0].call(3),right[0].call(4),tryClose(d),tryClose(f))
+    alias[0]=a;right[0]=c
+    print(tryClose(d),tryClose(f))
+}
+print(tryClose(b),tryClose(e))
+""",
+        independent + """try {
+    const [first,...rest]=make(b,d)
+    print(first.call(3),tryClose(b),tryClose(d))
+    print(rest[1].call(4))
+} catch(err){print(err,tryClose(b),tryClose(d))}
+""",
+        independent + """{
+    const fs=make(b,d)
+    {
+        const [first,...rest]=fs
+        fs[1]=first
+        print(rest[0].call(4),tryClose(b),tryClose(d))
+    }
+    print(fs[1].call(5),tryClose(b),tryClose(d))
+}
+print(tryClose(b),tryClose(d))
+""",
+        independent + """{
+    const [a,c=a]=make(b,d)
+    print(a.call(3),c.call(4),c==a,tryClose(b),tryClose(d))
+}
+print(tryClose(b),tryClose(d))
+""",
+        independent + """{
+    const [a,c,f=c,...empty]=make(b,d)
+    print(a.call(3),f.call(4),f==c,empty.length,tryClose(b),tryClose(d))
+}
+print(tryClose(b),tryClose(d))
+""",
+        independent + """{
+    const [[a,...rest]]=[make(b,d)]
+    print(a.call(3),rest[0].call(4),tryClose(b),tryClose(d))
+}
+print(tryClose(b),tryClose(d))
+""",
+        independent + """{
+    const fs=make(b,d)
+    const [a,c=fs[9],other=fs[0]]=fs
+    fs[0]=c
+    print(a.call(3),c.call(4),other.call(5),tryClose(b),tryClose(d))
+}
+print(tryClose(b),tryClose(d))
+""",
+        independent + """try {
+    const fs=make(b,d)
+    const [a,c,other=fs[9]]=fs
+    print("wrong",a.call(3),c.call(4),other.call(5))
+} catch(err){print(err,tryClose(b),tryClose(d))}
+""",
+        independent + """{
+    let shift=5
+    const [a,c,f=x=>x+shift]=make(b,d)
+    shift=9
+    print(a.call(3),c.call(4),f.call(5))
+}
+print(tryClose(b),tryClose(d))
+""",
+        independent + """{
+    const inc=x=>x+7
+    const [a,c,f=inc]=make(b,d)
+    print(a.call(3),c.call(4),f.call(5))
+}
+print(tryClose(b),tryClose(d))
+""",
+        """fn consume(shift){
+    const [a,b=x=>x+shift]=[x=>x*2]
+    print(a.call(3),b.call(4))
+}
+consume(7)
+""",
+    ]
+    cases += [
+        pairs + """{
+    const [[a],[c]]=[make(b,d),make(e,f)]
+    print(a.call(3),c.call(4),tryClose(b),tryClose(d),tryClose(e),tryClose(f))
+}
+print(tryClose(b),tryClose(e))
+""",
+        pairs + """{
+    const [[a,...left],[c,...right]]=[make(b,d),make(e,f)]
+    print(a.call(3),left[0].call(4),c.call(5),right[0].call(6))
+    left[0]=right[0]
+    print(tryClose(b),tryClose(d),tryClose(e),tryClose(f))
+}
+print(tryClose(b),tryClose(e),tryClose(f))
+""",
+        pairs + """{
+    const fs=make(b,d);const gs=make(e,f)
+    {
+        const [[a],[c]]=[fs,gs]
+        fs[0]=fs[1];gs[0]=gs[1]
+        print(a.call(3),c.call(4),tryClose(b),tryClose(e))
+    }
+    print(fs[0].call(3),gs[0].call(4),tryClose(b),tryClose(e))
+}
+print(tryClose(d),tryClose(f))
+""",
+        pairs + """{
+    const fs=make(b,d);const alias=fs
+    {
+        const [[a],[c,h]]=[alias,make(e,f)]
+        fs[0]=h
+        print(a.call(3),c.call(4),tryClose(b),tryClose(f))
+    }
+    print(alias[0].call(5),tryClose(b),tryClose(e),tryClose(f))
+}
+print(tryClose(d),tryClose(f))
+""",
+        independent + """{
+    const fs=make(b,d)
+    {
+        const [[a],[c,h]]=[fs,fs]
+        fs[0]=h
+        print(a==c,a.call(3),c.call(4),tryClose(b))
+    }
+    print(fs[0].call(5),tryClose(b),tryClose(d))
+}
+print(tryClose(d))
+""",
+        pairs + """try {
+    const [[a],[c,h,missing]]=[make(b,d),make(e,f)]
+    print("wrong",a.call(3),c.call(4),h.call(5))
+} catch(err){print(err,tryClose(b),tryClose(d),tryClose(e),tryClose(f))}
+""",
+        pairs + """fn mark(v){print("second");return v}
+try {
+    const [[a,c,missing],[h]]=[make(b,d),make(mark(e),f)]
+    print("wrong",a.call(3),c.call(4),h.call(5))
+} catch(err){print(err,tryClose(b),tryClose(d),tryClose(e),tryClose(f))}
+""",
+        pairs + """fn pick(b,d,e,f){
+    const [[a],[c,h]]=[make(b,d),make(e,f)]
+    return h
+}
+{const saved=pick(b,d,e,f);print(saved.call(3),tryClose(b),tryClose(d),tryClose(e),tryClose(f))}
+print(tryClose(f))
+""",
+        pairs + """for i in 0..2 {
+    const [[a,c],[h,k]]=[make(b,d),make(e,f)]
+    print(a.call(i),c.call(i),h.call(i),k.call(i))
+}
+print(tryClose(b),tryClose(d),tryClose(e),tryClose(f))
+""",
+        pairs + """fn pick(b,d,e,f){
+    const fs=make(b,d)
+    const [[a,...tail],[c]]=[fs,make(e,f)]
+    return tail[0]
+}
+{const saved=pick(b,d,e,f);print(saved.call(3),tryClose(b),tryClose(d),tryClose(e),tryClose(f))}
+print(tryClose(d))
+""",
+    ]
+    cases += [
+        independent + """fn index(){print("wrong");return 9}
+{
+    const fs=make(b,d)
+    const [a,c=fs[index()]]=fs
+    print(a.call(3),c.call(4),tryClose(b),tryClose(d))
+}
+print(tryClose(b),tryClose(d))
+""",
+        independent + """fn index(){print("index");return 2}
+try {
+    const fs=make(b,d)
+    const [a,c,f=fs[index()]]=fs
+    print("wrong",f.call(3))
+} catch(err){print(err,tryClose(b),tryClose(d))}
+""",
+        independent + """fn index(){print("index");return 1}
+fn pick(b,d){
+    const fs=make(b,d)
+    const [a,c,f=fs[index()]]=fs
+    fs[1]=a
+    return f
+}
+{const saved=pick(b,d);print(saved.call(3),tryClose(b),tryClose(d))}
+print(tryClose(d))
+""",
+        independent + """fn pick(b,d,flag){
+    const fs=make(b,d)
+    const [a,c,f=flag ? a : c]=fs
+    fs[1]=a
+    return f
+}
+{const saved=pick(b,d,false);print(saved.call(3),tryClose(b),tryClose(d))}
+print(tryClose(d))
+""",
+        independent + """fn pick(b,d,flag,i,j){
+    const fs=make(b,d)
+    const [a,c,f=flag ? fs[i] : fs[j]]=fs
+    fs[i]=c
+    return f
+}
+{const saved=pick(b,d,true,0,9);print(saved.call(3),tryClose(b),tryClose(d))}
+print(tryClose(b))
+""",
+        independent + """try {
+    const fs=make(b,d)
+    const i=0;const j=7;const flag=false
+    const [a,c,f=flag ? fs[i] : fs[j]]=fs
+    print("wrong",f.call(3))
+} catch(err){print(err,tryClose(b),tryClose(d))}
+""",
+        independent + """for i in 0..4 {
+    const fs=make(b,d)
+    const flag=i%2==0
+    const [a,c,f=flag ? a : c]=fs
+    print(f.call(i+1))
+}
+print(tryClose(b),tryClose(d))
+""",
+        pairs + """{
+    const gs=make(e,f)
+    {
+        const fs=make(b,d);const flag=false
+        const [a,c,h=flag ? a : c]=fs
+        gs[0]=h
+        fs[1]=a
+    }
+    print(gs[0].call(3),tryClose(b),tryClose(d),tryClose(e))
+}
+print(tryClose(d),tryClose(f))
+""",
+    ]
+    cases += [
+        pairs + """fn pick(b,d,e,f,flag){
+    const [[a],[c]]=[make(b,d),make(e,f)]
+    return flag?a:c
+}
+{const h=pick(b,d,e,f,false);print(h.call(3),tryClose(b),tryClose(d),tryClose(e),tryClose(f))}
+print(tryClose(e))
+""",
+        pairs + """fn pick(b,d,e,f,flag,i,j){
+    const fs=make(b,d);const gs=make(e,f)
+    return flag?fs[i]:gs[j]
+}
+{const h=pick(b,d,e,f,true,1,9);print(h.call(3),tryClose(b),tryClose(d),tryClose(e),tryClose(f))}
+print(tryClose(d))
+""",
+        pairs + """fn index(i){print("index",i);return i}
+fn pick(b,d,e,f,flag,i,j){
+    const fs=make(b,d);const gs=make(e,f)
+    return flag?fs[index(i)]:gs[index(j)]
+}
+try {const h=pick(b,d,e,f,false,0,2);print("wrong",h.call(3))}
+catch(err){print(err,tryClose(b),tryClose(d),tryClose(e),tryClose(f))}
+""",
+        pairs + """fn trace(label,flag){print(label);return flag}
+fn pick(b,d,e,f,x,y){
+    const [[a,c],[g,h]]=[make(b,d),make(e,f)]
+    return trace("outer",x)?(trace("left",y)?a:c):(trace("right",y)?g:h)
+}
+{const saved=pick(b,d,e,f,false,false);print(saved.call(3),tryClose(b),tryClose(d),tryClose(e),tryClose(f))}
+print(tryClose(f))
+""",
+        pairs + """fn pick(b,d,e,f,flag){
+    const [[a,c],[g,h]]=[make(b,d),make(e,f)]
+    return flag?a:h
+}
+for i in 0..4 {
+    const saved=pick(b,d,e,f,i%2==0)
+    print(saved.call(i+1))
+}
+print(tryClose(b),tryClose(d),tryClose(e),tryClose(f))
+""",
+        pairs + """fn left(b,d)=>make(b,d)
+fn pick(b,d,e,f,flag){
+    const fs=left(b,d);const gs=right(e,f)
+    return flag?fs[0]:gs[1]
+}
+fn right(e,f){const result=make(e,f);return result}
+{const h=pick(b,d,e,f,false);print(h.call(3),tryClose(b),tryClose(d),tryClose(e),tryClose(f))}
+print(tryClose(f))
+""",
+        pairs + """fn fail(v){throw "stop";return v}
+try {
+    const [[a],[c]]=[make(b,d),make(fail(e),f)]
+    print("wrong",a.call(3),c.call(4))
+} catch(err){print(err,tryClose(b),tryClose(d),tryClose(e),tryClose(f))}
+""",
+        pairs + """fn select(flag){print("select",flag);return flag}
+fn index(i){print("index",i);return i}
+fn pick(b,d,e,f,flag){
+    const fs=make(b,d);const gs=make(e,f)
+    return select(flag)?fs[index(8)]:gs[index(0)]
+}
+{const h=pick(b,d,e,f,false);print(h.call(3),tryClose(b),tryClose(d),tryClose(e),tryClose(f))}
+print(tryClose(e))
+""",
+    ]
+    # Reading the array or a saved callback while making the selection
+    # must not keep the unselected lease alive after pick returns.
+    cases += [independent + "fn pick(b,d){const fs=make(b,d);" + selection + """}
+{const t=pick(b,d);print(t.call(3),tryClose(b),tryClose(d))}
+print(tryClose(b),tryClose(d))
+""" for selection in [
+        "return fs[fs.length-1]",
+        "return fs[fs[0].call(1)]",
+        "const [a,c]=fs;return fs[a.call(1)]",
+        "return fs.length==2?fs[1]:fs[0]",
+        "const [a,c,z=fs[fs.length-1]]=fs;return z",
+        "const [a,c,z=fs.length==2?a:c]=fs;return z",
+        "const [a,c]=fs;return a==c?a:c",
+    ]]
+    cases += [
+        pairs + """{
+    const flag=true
+    const [a,...tail]=flag?make(b,d):make(e,f)
+    print(a.call(3),tail[0].call(4),tryClose(b),tryClose(d),tryClose(e),tryClose(f))
+}
+print(tryClose(b),tryClose(d))
+""",
+        pairs + """{
+    const fs=make(b,d);const gs=make(e,f)
+    {
+        const flag=false
+        const [a,...tail]=flag?fs:gs
+        gs[0]=fs[0];gs[1]=fs[1]
+        print(a.call(3),tail[0].call(4),tryClose(e),tryClose(f))
+    }
+    print(tryClose(b),tryClose(d),tryClose(e),tryClose(f))
+}
+print(tryClose(b),tryClose(d))
+""",
+        pairs + """{
+    const fs=make(b,d)
+    {
+        const flag=false
+        const [a,c]=flag?fs:make(e,f)
+        fs[0]=c
+        print(a.call(3),tryClose(b),tryClose(e))
+    }
+    print(fs[0].call(4),tryClose(e),tryClose(f))
+}
+print(tryClose(d),tryClose(f))
+""",
+        pairs + """fn test(tag,v){print(tag);return v}
+{
+    const [a,c]=test("if",false)?make(test("wrong",b),d):make(e,test("else",f))
+    print(a.call(3),c.call(4),tryClose(b),tryClose(d),tryClose(e),tryClose(f))
+}
+print(tryClose(e),tryClose(f))
+""",
+        pairs + """fn choose(label,x){print(label);return x}
+{
+    const [a]=choose("outer",false)?make(b,d):(choose("inner",true)?make(e,f):make(d,b))
+    print(a.call(3),tryClose(b),tryClose(d),tryClose(e),tryClose(f))
+}
+print(tryClose(e))
+""",
+        pairs + """{
+    const x=true;const y=false
+    const [[a],[c]]=[x?make(b,d):make(e,f),y?make(b,d):make(e,f)]
+    print(a.call(3),c.call(4),tryClose(b),tryClose(d),tryClose(e),tryClose(f))
+}
+print(tryClose(b),tryClose(e))
+""",
+        pairs + """try {
+    const flag=true
+    const [a,c,missing]=flag?make(b,d):make(e,f)
+    print("wrong",a.call(3),c.call(4))
+} catch(err){print(err,tryClose(b),tryClose(d),tryClose(e),tryClose(f))}
+""",
+        pairs + """for i in 0..4 {
+    const [a,...tail]=i%2==0?make(b,d):make(e,f)
+    print(a.call(i),tail[0].call(i))
+}
+print(tryClose(b),tryClose(d),tryClose(e),tryClose(f))
+""",
+        pairs + """fn pick(b,d,e,f,flag){
+    const [a,...tail]=flag?make(b,d):make(e,f)
+    return tail[0]
+}
+{const saved=pick(b,d,e,f,false);print(saved.call(3),tryClose(b),tryClose(d),tryClose(e),tryClose(f))}
+print(tryClose(f))
+""",
+        pairs + """fn pick(b,d,e,f,flag){
+    const fs=make(b,d);const gs=make(e,f)
+    const [a,c]=flag?fs:gs
+    fs[0]=gs[1]
+    return a
+}
+{const saved=pick(b,d,e,f,true);print(saved.call(3),tryClose(b),tryClose(d),tryClose(e),tryClose(f))}
+print(tryClose(b))
+""",
+        pairs + """{
+    const fs=make(b,d);const flag=true
+    const [a,c,h=c]=flag?fs:make(e,f)
+    fs[1]=a
+    print(h.call(3),tryClose(b),tryClose(d),tryClose(e),tryClose(f))
+}
+print(tryClose(b),tryClose(d))
+""",
+        pairs + """{
+    const fs=make(b,d);const flag=false
+    const [[a,...tail],[c,h]]=[flag?fs:make(e,f),flag?make(e,f):fs]
+    print(a.call(3),tail[0].call(4),c.call(5),h.call(6))
+}
+print(tryClose(b),tryClose(d),tryClose(e),tryClose(f))
+""",
+    ]
+    cases += [
+        independent + """fn consume(b,d){
+    let a=x=>x;
+    [a]=make(b,d)
+    print(a.call(3),tryClose(b),tryClose(d))
+    return 0
+}
+consume(b,d)
+print(tryClose(b),tryClose(d))
+""",
+        independent + """fn run(b,d){
+    const fs=make(b,d)
+    let a=x=>x;
+    [a]=fs
+    fs[0]=fs[1]
+    print(a.call(3),fs[0].call(4),tryClose(b),tryClose(d))
+    return 0
+}
+run(b,d)
+print(tryClose(b),tryClose(d))
+""",
+        pairs + """{
+    const fs=make(b,d);const gs=make(e,f)
+    let a=fs[1];
+    [a]=fs
+    fs[0]=fs[1]
+    print(a.call(3),tryClose(b),tryClose(d));
+    [a]=gs
+    gs[0]=gs[1]
+    print(a.call(4),tryClose(b),tryClose(e))
+}
+print(tryClose(d),tryClose(e),tryClose(f))
+""",
+        pairs + """{
+    let [a]=make(b,d)
+    print(a.call(3),tryClose(b),tryClose(d));
+    [a]=make(e,f)
+    print(a.call(4),tryClose(b),tryClose(e),tryClose(f))
+}
+print(tryClose(e))
+""",
+        pairs + """{
+    let [a,c]=make(b,d);
+    [a,a]=make(e,f)
+    print(a.call(3),c.call(4),tryClose(b),tryClose(d),tryClose(e),tryClose(f))
+}
+print(tryClose(d),tryClose(f))
+""",
+        pairs + """{
+    let [a]=make(b,d)
+    const saved=a;
+    [a]=make(e,f)
+    print(saved.call(3),a.call(4),tryClose(b),tryClose(d),tryClose(e),tryClose(f))
+}
+print(tryClose(b),tryClose(e))
+""",
+        pairs + """{
+    let [a]=make(b,d)
+    for i in 0..3 {
+        [a]=make(e,f)
+        print(a.call(i+1))
+    }
+    print(tryClose(b),tryClose(d),tryClose(e),tryClose(f))
+}
+print(tryClose(e))
+""",
+        independent + """fn pick(b,d){
+    const fs=make(b,d)
+    let a=fs[1];
+    [a]=fs
+    fs[0]=fs[1]
+    return a
+}
+{const saved=pick(b,d);print(saved.call(3),tryClose(b),tryClose(d))}
+print(tryClose(b))
+""",
+        independent + """fn run(b,d){
+    const fs=make(b,d)
+    let a=fs[1];let c=fs[0];let h=fs[0];
+    [a,c,h=a]=fs
+    print(a.call(3),c.call(4),h.call(5),h==a,h==c,tryClose(b),tryClose(d))
+    return 0
+}
+run(b,d)
+print(tryClose(b),tryClose(d))
+""",
+        independent + """fn run(b,d){
+    const fs=make(b,d)
+    let a=fs[1];let c=fs[0];
+    [a,c=fs[4]]=fs
+    print(a.call(3),c.call(4),tryClose(b),tryClose(d))
+    return 0
+}
+run(b,d)
+print(tryClose(b),tryClose(d))
+""",
+        independent + """fn run(b,d){
+    const fs=make(b,d)
+    let a=fs[1];let c=fs[0];let h=fs[0];
+    [a,c,h=fs[1]]=fs
+    fs[1]=a
+    print(a.call(3),c.call(4),h.call(5),h==c,tryClose(b),tryClose(d))
+    return 0
+}
+run(b,d)
+print(tryClose(b),tryClose(d))
+""",
+        pairs + """{
+    let [a,c]=make(b,d)
+    let h=c
+    try {
+        [a,c,h]=make(e,f)
+        print("wrong")
+    } catch(err){
+        print(err,a.call(3),c.call(4),h.call(5),tryClose(b),tryClose(d),tryClose(e),tryClose(f))
+    }
+}
+print(tryClose(b),tryClose(d))
+""",
+        pairs + """{
+    let [a]=make(b,d)
+    {
+        const fs=make(e,f);
+        [a]=fs
+        fs[0]=fs[1]
+        print(a.call(3),tryClose(b),tryClose(e),tryClose(f))
+    }
+    print(a.call(4),tryClose(d),tryClose(f))
+}
+print(tryClose(e))
+""",
+        independent + """fn run(b,d){
+    let [a,c]=make(b,d)
+    let h=c;
+    [a,c,h=a]=[c,a]
+    print(a.call(3),c.call(4),h.call(5),h==a,h==c)
+    return 0
+}
+run(b,d)
+print(tryClose(b),tryClose(d))
+""",
+    ]
+    cases += [
+        pairs + """{
+    let [a]=make(b,d)
+    let h=a;
+    [a,h=a]=[make(e,f)[0]]
+    print(a.call(3),h.call(4),tryClose(b),tryClose(d),tryClose(e),tryClose(f))
+}
+print(tryClose(b),tryClose(e))
+""",
+        pairs + """fn run(b,d,e,f){
+    let [a,c]=make(b,d)
+    let h=c;
+    [a,c,h]=[make(e,f)[0],a,a]
+    print(a.call(3),c.call(4),h.call(5),tryClose(b),tryClose(d))
+    return 0
+}
+run(b,d,e,f)
+print(tryClose(b),tryClose(e),tryClose(f))
+""",
+        pairs + """fn pick(b,d,e,f){
+    let [a]=make(b,d);
+    [a]=make(e,f)
+    return a
+}
+{const saved=pick(b,d,e,f);print(saved.call(3),tryClose(b),tryClose(d),tryClose(e),tryClose(f))}
+print(tryClose(e))
+""",
+        pairs + """{
+    let [a,...tail]=make(b,d);
+    [a,...tail]=make(e,f)
+    print(a.call(3),tail[0].call(4),tryClose(b),tryClose(d),tryClose(e),tryClose(f))
+}
+print(tryClose(e),tryClose(f))
+""",
+        independent + """{
+    let a=x=>x;
+    [a]=make(b,d)
+    print(a.call(3),tryClose(b))
+}
+print(tryClose(b),tryClose(d))
+""",
+        independent + """{
+    let a=x=>x;
+    const fs=make(b,d);a=fs[0]
+    print(a.call(3),tryClose(b))
+}
+print(tryClose(b),tryClose(d))
+""",
+        independent + """{
+    let a=x=>x;
+    {const fs=make(b,d);[a]=fs;fs[0]=fs[1]}
+    print(a.call(3),tryClose(b))
+}
+print(tryClose(b),tryClose(d))
+""",
+        pairs + """{
+    let [a,c]=make(b,d)
+    try {
+        [a,c]=[make(e,f)[2],make(e,f)[0]]
+        print("wrong")
+    } catch(err){
+        print(err,a.call(3),c.call(4),tryClose(b),tryClose(d),tryClose(e),tryClose(f))
+    }
+}
+print(tryClose(b),tryClose(d))
+""",
+        pairs + """{
+    const fs=make(b,d);const gs=make(e,f)
+    let a=fs[1];
+    [a]=fs;
+    [a]=gs;
+    [a]=fs
+    fs[0]=gs[1];gs[0]=gs[1]
+    print(a.call(3),fs[0].call(4),tryClose(b),tryClose(e))
+}
+print(tryClose(b),tryClose(d),tryClose(f))
+""",
+        # A failed second projection must release the first temporary
+        # without overwriting either existing binding.
+        pairs + """{
+    let [a,c]=make(b,d)
+    try {
+        [a,c]=[make(e,f)[0],make(e,f)[2]]
+        print("wrong")
+    } catch(err){
+        print(err,a.call(3),c.call(4),tryClose(b),tryClose(d),tryClose(e),tryClose(f))
+    }
+}
+print(tryClose(b),tryClose(d))
+""",
+    ]
+    cases += [
+        independent + """fn use(fs,i){return fs[i].call(3)}
+{const fs=make(b,d);print(use(fs,1),fs[0].call(2),tryClose(b),tryClose(d))}
+print(tryClose(b),tryClose(d))
+""",
+        independent + """fn size(fs)=>fs.length
+{const fs=make(b,d);print(size(fs),fs[0].call(3),tryClose(b),tryClose(d))}
+print(tryClose(b),tryClose(d))
+""",
+        independent + """fn use(fs,i)=>fs[i].call(3)
+{
+    const fs=make(b,d);const alias=fs
+    for i in 0..2 {print(use(alias,i))}
+    print(fs[0].call(2),tryClose(b),tryClose(d))
+}
+print(tryClose(b),tryClose(d))
+""",
+        independent + """fn use(fs,i){const h=fs[i];return h.call(3)}
+{const fs=make(b,d);print(use(fs,1),fs[0].call(2),tryClose(b),tryClose(d))}
+print(tryClose(b),tryClose(d))
+""",
+        independent + """fn use(fs,i)=>relay(i:i,arr:fs)
+fn relay(arr,i){const alias=arr;return alias[i].call(5)}
+{const fs=make(b,d);print(use(fs,1),fs[0].call(2),tryClose(b),tryClose(d))}
+print(tryClose(b),tryClose(d))
+""",
+        independent + """fn use(fs,i){const [a,c]=fs;return a.call(i)+c.call(i)}
+{const fs=make(b,d);print(use(fs,1),fs[0].call(2),tryClose(b),tryClose(d))}
+print(tryClose(b),tryClose(d))
+""",
+        independent + """fn use(fs,i){const [first,...tail]=fs;return first.call(i)+tail[0].call(i)}
+{const fs=make(b,d);print(use(fs,2),fs[0].call(2),tryClose(b),tryClose(d))}
+print(tryClose(b),tryClose(d))
+""",
+        independent + """fn use(fs,i){print(fs[i].call(3));throw "stop"}
+try {const fs=make(b,d);use(fs,1)} catch(err){print(err,tryClose(b),tryClose(d))}
+""",
+        independent + """fn use(fs,i){print(fs[i].call(3));throw "stop"}
+{
+    const fs=make(b,d)
+    try {use(fs,1)} catch(err){print(err,fs[0].call(2),tryClose(b),tryClose(d))}
+}
+print(tryClose(b),tryClose(d))
+""",
+        independent + """fn use(fs,i){return fs[i].call(3)}
+try {const fs=make(b,d);use(fs,2)} catch(err){print(err,tryClose(b),tryClose(d))}
+""",
+        independent + """fn use(xs,ys)=>xs[0].call(3)+ys[1].call(4)
+{
+    const fs=make(b,d)
+    print(use(fs,fs),tryClose(b),tryClose(d))
+}
+print(tryClose(b),tryClose(d))
+""",
+        independent + """fn use(fs,i)=>fs[i].call(3)
+{
+    const fs=make(b,d)
+    print(use(fs,0))
+    fs[0]=fs[1]
+    print(use(fs,0),tryClose(b),tryClose(d))
+}
+print(tryClose(d))
+""",
+        independent + """fn use(fs,i)=>fs[i].call(3)
+fn pick(b,d){
+    const fs=make(b,d)
+    print(use(fs,1))
+    return fs[0]
+}
+{const h=pick(b,d);print(h.call(2),tryClose(b),tryClose(d))}
+print(tryClose(b))
+""",
+        independent + """fn use(fs,i){return fs[i].call(3)}
+print(use(make(b,d),1))
+print(tryClose(b),tryClose(d))
+""",
+        independent + """fn use(fs,i){const [first,second,other=first]=fs;return other.call(i)}
+print(use(make(b,d),3))
+print(tryClose(b),tryClose(d))
+""",
+        independent + """fn use(fs,i){print(fs[i].call(3));throw "stop"}
+try {use(make(b,d),1)} catch(err){print(err,tryClose(b),tryClose(d))}
+""",
+        independent + """fn use(fs,i){return fs[i].call(3)}
+try {use(make(b,d),2)} catch(err){print(err,tryClose(b),tryClose(d))}
+""",
+        independent + """fn use(fs,i)=>fs[i].call(3)
+fn fail(){throw "stop";return 0}
+try {print(use(make(b,d),fail()))} catch(err){print(err,tryClose(b),tryClose(d))}
+""",
+        pairs + """fn use(xs,ys)=>xs[0].call(3)+ys[1].call(4)
+{
+    const fs=make(b,d)
+    print(use(fs,make(e,f)))
+    print(fs[1].call(3),tryClose(b),tryClose(d),tryClose(e),tryClose(f))
+}
+print(tryClose(b),tryClose(d))
+""",
+        independent + """fn use(fs,i)=>fs[i].call(3)
+fn count(fs)=>fs.length
+{const fs=make(b,d);print(use(fs,0))}
+print(count(make(b,d)))
+print(tryClose(b),tryClose(d))
+""",
+    ]
+    (out / "lambda-reader.jx").write_text("export fn invoke(fs,i)=>fs[i].call(3)\n")
+    cases += [
+        independent + """import {invoke as callAt} from "./lambda-reader"
+{const fs=make(b,d);print(callAt(fs,1),fs[0].call(2),tryClose(b),tryClose(d))}
+print(tryClose(b),tryClose(d))
+""",
+        independent + """import {invoke as callAt} from "./lambda-reader"
+fn relay(i,data)=>callAt(i:i,fs:data)
+print(relay(data:make(b,d),i:0))
+print(tryClose(b),tryClose(d))
+""",
+        pairs + """fn mark(label,x){print(label);return x}
+fn use(xs,ys)=>xs[0].call(3)+ys[1].call(4)
+print(use(ys:make(mark("right",e),f),xs:make(mark("left",b),d)))
+print(tryClose(b),tryClose(d),tryClose(e),tryClose(f))
+""",
+        pairs + """fn fail(){throw "stop";return 0}
+fn use(xs,ys,i)=>xs[i].call(3)+ys[i].call(4)
+try {print(use(ys:make(e,f),xs:make(b,d),i:fail()))}
+catch(err){print(err,tryClose(b),tryClose(d),tryClose(e),tryClose(f))}
+""",
+        pairs + """fn fail(v){throw "stop";return v}
+fn use(xs,ys)=>xs[0].call(3)+ys[1].call(4)
+try {print(use(ys:make(e,f),xs:make(b,fail(d))))}
+catch(err){print(err,tryClose(b),tryClose(d),tryClose(e),tryClose(f))}
+""",
+        independent + """fn show(fs,i){print(fs[i].call(3))}
+{
+    const fs=make(b,d)
+    defer show(fs,1)
+    print(fs[0].call(2),tryClose(b),tryClose(d))
+}
+print(tryClose(b),tryClose(d))
+""",
+        independent + """fn show(fs,i){print(fs[i].call(3))}
+{
+    defer show(make(b,d),1)
+    print(tryClose(b),tryClose(d))
+}
+print(tryClose(b),tryClose(d))
+""",
+        """import {buffer,borrowRead,read,tryClose} from "std.resource"
+fn make(b,d){
+    const r=borrowRead(b);const s=borrowRead(d)
+    const a=x=>read(r,0)+x
+    const c=y=>read(s,0)+y*2
+    return [a,c]
+}
+fn run(b,d,e,f,i){
+    let [a,c]=make(b,d)
+    let h=c
+    try {
+        const fs=make(e,f);
+        [a,c,h=fs[i]]=fs
+    } catch(err){print(err)}
+    print(a.call(3),c.call(4),h.call(5),tryClose(b),tryClose(d),tryClose(e),tryClose(f))
+    return 0
+}
+for i in [4,0] {
+    const b=buffer(1);const d=buffer(1)
+    const e=buffer(1);const f=buffer(1)
+    run(b,d,e,f,i)
+    print(tryClose(b),tryClose(d),tryClose(e),tryClose(f))
+}
+""",
+        """import {buffer,borrowRead,read,tryClose} from "std.resource"
+fn make(b,n){const r=borrowRead(b);return (x:i32)=>read(r,0)+x+n}
+const b=buffer(1)
+{
+    let f=(x:i32)=>x
+    for i in 0..3 {
+        if i==0 {f=make(b,10)}
+        if i==2 {f=(x:i32)=>x*2}
+        print(f.call(3),tryClose(b))
+    }
+}
+print(tryClose(b))
+""",
+    ]
+    cases += [
+        pairs + """fn use(xs,ys){print(xs[0].call(3));return ys[1]}
+{
+    const fs=make(b,d);const gs=make(e,f)
+    const h=use(fs,gs)
+    print(h.call(4),tryClose(b),tryClose(f))
+}
+print(tryClose(b),tryClose(d),tryClose(e),tryClose(f))
+""",
+        pairs + """fn use(xs,ys){print(xs[0].call(3));return ys[1]}
+{
+    const h=use(make(b,d),make(e,f))
+    print(h.call(4),tryClose(b),tryClose(d),tryClose(e),tryClose(f))
+}
+print(tryClose(f))
+""",
+        pairs + """fn use(xs,ys){print(xs[0].call(3));return ys}
+{
+    const gs=make(e,f)
+    const alias=use(make(b,d),gs)
+    print(alias[1].call(4),tryClose(b),tryClose(d),tryClose(e),tryClose(f))
+}
+print(tryClose(e),tryClose(f))
+""",
+        independent + """fn use(xs,ys){print(xs[0].call(3));return ys[1]}
+{
+    const fs=make(b,d)
+    const h=use(xs:fs,ys:fs)
+    print(h.call(4),tryClose(b),tryClose(d))
+}
+print(tryClose(b),tryClose(d))
+""",
+        pairs + """fn use(xs,ys){print(xs[0].call(3));return ys[1]}
+{
+    const gs=make(e,f)
+    const h=use(ys:gs,xs:make(b,d))
+    print(h.call(4),tryClose(b),tryClose(d),tryClose(e),tryClose(f))
+}
+print(tryClose(e),tryClose(f))
+""",
+    ]
+    cases += [
+        independent + """fn replace(fs){fs[0]=fs[1]}
+{
+    const fs=make(b,d)
+    replace(fs)
+    print(fs[0].call(3),tryClose(b),tryClose(d))
+}
+print(tryClose(d))
+""",
+        independent + """fn replace(fs,i,j){fs[i]=fs[j]}
+{
+    const fs=make(b,d);const alias=fs
+    replace(alias,1,0)
+    print(fs[1].call(4),alias[0].call(5),tryClose(b),tryClose(d))
+}
+print(tryClose(b))
+""",
+        independent + """fn mark(i){print(i);return i}
+fn replace(fs,i,j){fs[i]=fs[j]}
+{
+    const fs=make(b,d)
+    replace(j:mark(1),fs:fs,i:mark(0))
+    print(fs[0].call(3),tryClose(b),tryClose(d))
+}
+print(tryClose(d))
+""",
+        independent + """fn replace(fs,i,j){fs[i]=fs[j]}
+{
+    const fs=make(b,d)
+    {
+        const saved=fs[0]
+        replace(fs,0,1)
+        print(saved.call(3),fs[0].call(4),tryClose(b),tryClose(d))
+    }
+    print(tryClose(b),tryClose(d))
+}
+print(tryClose(d))
+""",
+        independent + """fn replace(fs,i,j){fs[i]=fs[j];return fs[i].call(3)}
+print(replace(make(b,d),1,0),tryClose(b),tryClose(d))
+""",
+        independent + """fn replace(fs,i,j){fs[i]=fs[j];throw "stop"}
+{
+    const fs=make(b,d)
+    try {replace(fs,0,1)} catch(err){
+        print(err,fs[0].call(4),tryClose(b),tryClose(d))
+    }
+}
+print(tryClose(d))
+""",
+        independent + """fn replace(fs,i,j){fs[i]=fs[j]}
+{
+    const fs=make(b,d)
+    try {replace(fs,0,2)} catch(err){
+        print(err,fs[0].call(3),fs[1].call(4),tryClose(b),tryClose(d))
+    }
+}
+print(tryClose(b),tryClose(d))
+""",
+        independent + """fn replace(fs,i,j){fs[i]=fs[j];return fs[i].call(3)}
+try {print("wrong",replace(make(b,d),2,0))} catch(err){print(err,tryClose(b),tryClose(d))}
+""",
+        independent + """fn replace(fs,i,j){fs[i]=fs[j]}
+{
+    const fs=make(b,d)
+    replace(fs,0,0)
+    print(fs[0].call(3),tryClose(b),tryClose(d))
+    replace(fs,0,1)
+    replace(fs,1,0)
+    print(fs[1].call(4),tryClose(b),tryClose(d))
+}
+print(tryClose(d))
+""",
+        independent + """fn replace(fs,i,j){fs[i]=fs[j];print(fs[i].call(3));throw "stop"}
+try {replace(make(b,d),0,1)} catch(err){print(err,tryClose(b),tryClose(d))}
+""",
+        independent + """fn replace(fs,i,j){fs[i]=fs[j]}
+for i in 0..4 {
+    const fs=make(b,d)
+    replace(fs,i%2,1-i%2)
+    print(fs[0].call(i+1))
+}
+print(tryClose(b),tryClose(d))
+""",
+    ]
+    cases += [
+        independent + """fn replace(fs,i,j){fs[i]=fs[j];return fs[i].call(3)}
+try {print("wrong",replace(make(b,d),2,0))} catch(err){print(err,tryClose(b),tryClose(d))}
+""",
+        independent + """fn replace(fs,i,j){fs[i]=fs[j];print(fs[i].call(3));throw "stop"}
+try {replace(make(b,d),0,1)} catch(err){print(err,tryClose(b),tryClose(d))}
+""",
+        independent + """fn replace(fs,i,j){fs[i]=fs[j];print(fs[i].call(3),tryClose(b),tryClose(d))}
+replace(make(b,d),0,1)
+print(tryClose(b),tryClose(d))
+""",
+        independent + """fn replace(fs,i,j){fs[i]=fs[j];return fs[i].call(3)}
+fn fail(){throw "stop";return 0}
+try {print("wrong",replace(make(b,d),0,fail()))} catch(err){print(err,tryClose(b),tryClose(d))}
+""",
+        independent + """fn replace(fs,i,j){fs[i]=fs[j];return fs[i].call(3)}
+fn mark(i){print(i);return i}
+print(replace(j:mark(1),fs:make(b,d),i:mark(0)),tryClose(b),tryClose(d))
+""",
+    ]
+    cases += [
+        independent + """fn replace(fs,i,j){fs[i]=fs[j];return fs[i]}
+{
+    const saved=replace(make(b,d),0,1)
+    print(saved.call(3),tryClose(b),tryClose(d))
+}
+print(tryClose(d))
+""",
+        independent + """fn replace(fs,i,j){const saved=fs[i];fs[i]=fs[j];return saved}
+{
+    const saved=replace(make(b,d),0,1)
+    print(saved.call(3),tryClose(b),tryClose(d))
+}
+print(tryClose(b))
+""",
+        independent + """fn replace(fs,i,j){fs[i]=fs[j];return fs}
+{
+    const alias=replace(make(b,d),1,0)
+    print(alias[1].call(3),tryClose(b),tryClose(d))
+}
+print(tryClose(b))
+""",
+    ]
+    cases += [
+        independent + """fn replace(fs){fs[0]=fs[1];print(tryClose(b),tryClose(d))}
+{
+    const fs=make(b,d)
+    replace(fs)
+    print(fs[0].call(3))
+}
+print(tryClose(d))
+""",
+        independent + """fn replace(fs,i,j){fs[i]=fs[j];return fs[i]}
+{
+    const fs=make(b,d)
+    const item=replace(fs,0,1)
+    print(item.call(3),tryClose(b),tryClose(d))
+}
+print(tryClose(d))
+""",
+        independent + """fn replace(fs,i,j){const saved=fs[i];fs[i]=fs[j];return saved}
+{
+    const fs=make(b,d)
+    {const item=replace(fs,0,1);print(item.call(3),tryClose(b),tryClose(d))}
+    print(tryClose(b),tryClose(d))
+}
+print(tryClose(d))
+""",
+        independent + """fn replace(fs,i,j){fs[i]=fs[j];return fs}
+{
+    const fs=make(b,d)
+    const alias=replace(fs,0,1)
+    print(alias[0].call(3),tryClose(b),tryClose(d))
+}
+print(tryClose(d))
+""",
+        independent + """fn replace(fs,i,j){fs[i]=fs[j];print(tryClose(b),tryClose(d))}
+{
+    const fs=make(b,d)
+    {defer replace(fs,0,1);print(tryClose(b),tryClose(d))}
+    print(fs[0].call(3))
+}
+print(tryClose(d))
+""",
+        independent + """fn replace(fs,i,j){fs[i]=fs[j];print(fs[i].call(3),tryClose(b),tryClose(d))}
+{defer replace(make(b,d),0,1);print(tryClose(b),tryClose(d))}
+print(tryClose(d))
+""",
+        independent + """fn replace(fs,i,j){fs[i]=fs[j];return fs[i+4]}
+{
+    const fs=make(b,d)
+    try {const item=replace(fs,0,1);print(item.call(3))} catch(e){print(e,tryClose(b),tryClose(d))}
+}
+print(tryClose(d))
+""",
+        independent + """fn replace(fs,i,j){if i!=j {fs[i]=fs[j]}}
+{
+    const fs=make(b,d)
+    replace(fs,0,0)
+    print(tryClose(b),tryClose(d))
+    replace(fs,0,1)
+    print(fs[0].call(3),tryClose(b),tryClose(d))
+}
+print(tryClose(d))
+""",
+        independent + """fn replace(fs,i,j){fs[i]=fs[j]}
+{
+    const fs=[1,2];replace(fs,0,1);print(fs)
+}
+{
+    const fs=make(b,d)
+    replace(fs,0,1)
+    print(fs[0].call(3),tryClose(b),tryClose(d))
+}
+print(tryClose(d))
+""",
+        independent + """fn replace(fs,i,j){fs[i]=fs[j]}
+fn relay(a)=>replace(a,0,1)
+{
+    const fs=make(b,d)
+    relay(fs)
+    print(fs[0].call(3),tryClose(b),tryClose(d))
+}
+print(tryClose(d))
+""",
+        independent + """fn replace(fs,i,j){const old=fs[i];fs[i]=fs[j];print(old.call(3),tryClose(b),tryClose(d))}
+{
+    const fs=make(b,d)
+    replace(fs,0,1)
+    print(tryClose(b),tryClose(d))
+}
+print(tryClose(d))
+""",
+        independent + """fn replace(fs,i,j){fs[i]=fs[j];print(tryClose(b),tryClose(d));return fs[i]}
+{
+    const item=replace(make(b,d),0,1)
+    print(item.call(3),tryClose(b),tryClose(d))
+}
+print(tryClose(d))
 """,
     ]
     worker_cases(seed, out, host, stages[-1], "lambda", "", [(body, "") for body in cases],
@@ -6458,6 +8460,7 @@ print(closeSocket(u1), closeSocket(u1))
     run(out, [compilers[1], DRIVER, "cross.jxe", "--native"])
     compare([out / "cross.jxe", out / "native1.jxe"])
     print("Native and bytecode compilers agree on both compiler images")
+    join_boundaries(out, host, native[-1], compilers[-1])
     native_capacity(out, host, native[-1], compilers[-1])
 
     def build(source, stem, drivers=stages):

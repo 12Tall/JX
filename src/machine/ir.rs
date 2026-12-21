@@ -142,6 +142,9 @@ impl Kind {
         }
         self
     }
+    fn lease_result(self) -> bool {
+        self == Self::LeaseChoice || self.array() && self.fixed_leaf() == Self::Lease
+    }
     pub(super) fn fixed_numeric_array(self) -> bool {
         self.fixed_len().is_some()
             && matches!(self.fixed_leaf(), Self::Int | Self::Long | Self::Float)
@@ -154,6 +157,13 @@ impl Kind {
             Self::Record(id) => Some(id),
             _ => None,
         }
+    }
+    fn can_box(self, prepared: &crate::native::Prepared<'_>) -> bool {
+        self.reusable()
+            && !self.scoped()
+            && !self
+                .record_leaf()
+                .is_some_and(|id| prepared.scoped_record(id))
     }
     // Layout-independent cases. Lower::scoped also checks nominal fields.
     fn scoped(self) -> bool {
@@ -702,21 +712,29 @@ impl Function {
     // Structured loops have one forward entry. At joins intersect all reachable
     // predecessors; a backedge must preserve everything known at its header.
     pub(super) fn verify(&self) -> std::result::Result<(), &'static str> {
-        if self.params > self.slots.len() {
+        self.verify_slots(self.slots.len(), |i| self.slots[i])
+    }
+
+    fn verify_slots(
+        &self,
+        slots: usize,
+        kind_at: impl Fn(usize) -> Kind,
+    ) -> std::result::Result<(), &'static str> {
+        if self.params > slots {
             return Err("invalid IR frame");
         }
         let count = self.ops.len() + 1;
-        if self.slots.len() > 256 {
+        if slots > 256 {
             let mut table: Vec<Option<Vec<u64>>> = vec![None; count];
-            return self.verify_edges(&mut table);
+            return self.verify_edges(&mut table, slots, kind_at);
         }
         // Avoid a syscall for small functions. Larger control-flow tables have
         // a bounded lifetime and are released before we allocate executable code.
         if count <= 32 {
-            return self.verify_edges::<[u64; 4]>(&mut [None; 32][..count]);
+            return self.verify_edges::<[u64; 4]>(&mut [None; 32][..count], slots, kind_at);
         }
         super::memory::with_scratch(count, None, |table: &mut [Incoming]| {
-            self.verify_edges(table)
+            self.verify_edges(table, slots, kind_at)
         })
         .ok_or("JX backend: IR scratch capacity exceeded or mapping failed")?
     }
@@ -1045,8 +1063,10 @@ impl Function {
     fn verify_edges<R: BitRow>(
         &self,
         incoming: &mut [Option<R>],
+        slots: usize,
+        kind_at: impl Fn(usize) -> Kind,
     ) -> std::result::Result<(), &'static str> {
-        let words = self.slots.len().div_ceil(64).max(1);
+        let words = slots.div_ceil(64).max(1);
         // Wide frames use heap bitsets. Only backedge targets need to keep
         // their incoming state once the instruction has been verified.
         let mut headers = Vec::new();
@@ -1075,7 +1095,7 @@ impl Function {
                 incoming[pc].take()
             };
             let check = |slot: Slot| {
-                if self.slots.get(slot.0) != Some(&slot.1) {
+                if slot.0 >= slots || kind_at(slot.0) != slot.1 {
                     return Err("invalid IR slot");
                 }
                 Ok((slot.0 / 64, 1u64 << (slot.0 % 64)))
@@ -1348,8 +1368,15 @@ mod tests {
         let pos = Pos { line: 1, col: 1 };
         let flag = Slot(0, Kind::Bool);
         let value = Slot(MAX_SLOTS - 1, Kind::Int);
+        // Exercise the real bitsets at the frame boundary without allocating
+        // a second, multi-GiB table of identical slot types.
+        let kind_at = |i| match i {
+            0 => Kind::Bool,
+            MAX_SLOTS => Kind::Float,
+            _ => Kind::Int,
+        };
         let mut f = Function {
-            slots: vec![Kind::Int; MAX_SLOTS],
+            slots: vec![],
             params: 1,
             result: Some(Kind::Int),
             ops: vec![
@@ -1359,14 +1386,20 @@ mod tests {
                 (pos, Op::Return(value)),
             ],
         };
-        f.slots[0] = Kind::Bool;
-        assert_eq!(f.verify(), Err("uninitialized IR slot"));
+        assert_eq!(
+            f.verify_slots(MAX_SLOTS, kind_at),
+            Err("uninitialized IR slot")
+        );
         f.ops.insert(0, (pos, Op::Imm(value, 0)));
         f.ops[1].1 = Op::Unless(flag, 4);
         f.ops[3].1 = Op::Jump(1);
-        f.verify().unwrap();
-        f.slots.push(Kind::Float);
-        f.verify().unwrap(); // The ELF byte limit applies after allocation.
+        f.verify_slots(MAX_SLOTS, kind_at).unwrap();
+        // The ELF byte limit applies after allocation.
+        f.verify_slots(MAX_SLOTS + 1, kind_at).unwrap();
+        assert_eq!(
+            f.verify_slots(MAX_SLOTS - 1, kind_at),
+            Err("invalid IR slot")
+        );
     }
 
     #[test]
@@ -1447,7 +1480,7 @@ struct LoopJumps {
     pending: usize,
 }
 
-// Each deferred packed call captures one array. A small adapter unpacks it
+// Deferred packed calls capture a fixed prefix and one array. An adapter unpacks it
 // at cleanup time and tail-calls the callee, including its omission masks.
 type CleanupAdapters = Vec<(usize, Function)>;
 
@@ -1462,6 +1495,7 @@ struct Lower<'a> {
     pending: usize,
     protected: usize,
     drops: Vec<usize>,
+    scoped_versions: Vec<(String, Slot)>,
     batch_blocks: u32,
     f: Function,
 }
@@ -1483,6 +1517,7 @@ impl<'a> Lower<'a> {
             pending: 0,
             protected: 0,
             drops: Vec::new(),
+            scoped_versions: Vec::new(),
             batch_blocks: 0,
             f: Function::default(),
         }
@@ -1601,6 +1636,11 @@ impl<'a> Lower<'a> {
     fn convert(&mut self, value: Slot, ty: Kind, pos: Pos) -> Result<Slot> {
         match (value.1, ty) {
             (_, Kind::Variant) => self.box_value(value, pos),
+            (Kind::LeaseChoice, Kind::Lease) => {
+                let lease = self.unbox(value, Kind::Lease, pos)?;
+                self.scope_drop(lease, pos, true);
+                Ok(lease)
+            }
             (Kind::Variant, Kind::Int | Kind::Long | Kind::Float) => {
                 self.dynamic_cast(value, ty, false, pos)
             }
@@ -1638,6 +1678,16 @@ impl<'a> Lower<'a> {
             }
             _ => value.expect(ty, pos),
         }
+    }
+
+    // A nominal upcast creates its own root. Retire that view after the
+    // copy or store, without dropping an unchanged local used as the RHS.
+    fn convert_operand(&mut self, value: Slot, ty: Kind, pos: Pos) -> Result<Slot> {
+        let result = self.convert(value, ty, pos)?;
+        if result.0 != value.0 && matches!(ty, Kind::Record(_)) && self.scoped(ty) {
+            self.scope_drop(result, pos, true);
+        }
+        Ok(result)
     }
     fn parse_target(&self, e: &Expr) -> bool {
         let E::MethodCall { method, args } = &e.kind else {
@@ -1691,7 +1741,7 @@ impl<'a> Lower<'a> {
             if value.1 == Kind::LeaseChoice {
                 return Ok(value);
             }
-            if !value.1.array() || value.1.fixed_leaf() != Kind::Lease {
+            if !value.1.lease_result() {
                 return Err(pos.error("expected fixed lease array"));
             }
             let dst = self.slot(Kind::LeaseChoice, pos)?;
@@ -1849,6 +1899,11 @@ impl<'a> Lower<'a> {
             self.emit(e.pos, Op::Copy(dst, no));
             self.leave(e.pos, mark, true);
             self.bind(end);
+            // A write copies the joined record again. Retire this snapshot
+            // after the write, including at each nested conditional.
+            if literals == LiteralContext::Write && self.scoped(ty) {
+                self.scope_drop(dst, e.pos, true);
+            }
             return Ok(dst);
         }
         if ty.array()
@@ -1872,7 +1927,11 @@ impl<'a> Lower<'a> {
         let value =
             self.contextual_expr(e, ty == Kind::Long && literals == LiteralContext::Declared)?;
         if value.1 == Kind::Variant || matches!(ty, Kind::Record(_) | Kind::Long | Kind::Variant) {
-            self.convert(value, ty, e.pos)
+            if literals == LiteralContext::Write {
+                self.convert_operand(value, ty, e.pos)
+            } else {
+                self.convert(value, ty, e.pos)
+            }
         } else if ty == Kind::Float {
             self.widen(value, e.pos)
         } else {
@@ -2048,7 +2107,14 @@ impl<'a> Lower<'a> {
             }
             E::Spread(kind, values) => self.spread_literal(kind, values, None, p),
             E::Array(items) => {
-                let expected = if self.boxed_expr(e) {
+                let expected = if let Some((prepared, module)) = self.module
+                    && let Some(id) = prepared.lambda_element(
+                        module,
+                        self.current.and_then(|s| s.instance),
+                        crate::native::LambdaSite::Literal(e),
+                    ) {
+                    Some(arrays::container(Kind::Record(id), Some(items.len()), p)?)
+                } else if self.boxed_expr(e) {
                     Some(arrays::container(Kind::Variant, Some(items.len()), p)?)
                 } else {
                     None
@@ -2324,15 +2390,16 @@ impl<'a> Lower<'a> {
                 let ty = if yes.1 == Kind::Variant || other.1 == Kind::Variant || self.boxed_expr(e)
                 {
                     Kind::Variant
+                } else if yes.1 != other.1 && yes.1.lease_result() && other.1.lease_result() {
+                    Kind::LeaseChoice
                 } else {
                     yes.1
                 };
                 let dst = self.slot(ty, p)?;
                 let store = |value: Slot, pos| -> Result<Op> {
-                    if ty == Kind::Variant
-                        && value.1 != ty
-                        && value.1.reusable()
-                        && !self.scoped(value.1)
+                    if value.1 != ty
+                        && (ty == Kind::LeaseChoice
+                            || ty == Kind::Variant && value.1.reusable() && !self.scoped(value.1))
                     {
                         Ok(Op::BoxValue(dst, value))
                     } else {
@@ -2794,15 +2861,18 @@ impl<'a> Lower<'a> {
                 let layout = s
                     .layout
                     .ok_or_else(|| pos.error("JX backend: parameter list exceeds frame limits"))?;
-                let packed = self.pack_arguments(actual, pos)?;
+                let packed = self.pack_arguments(actual, s, pos)?;
                 let mut thunk = Lower::new(self.resolve, None, self.module);
-                thunk.f.params = 1;
+                thunk.f.params = packed.len();
                 thunk.f.result = Some(s.result);
-                let input = thunk.slot(packed.1, pos)?;
+                let input = packed
+                    .iter()
+                    .map(|slot| thunk.slot(slot.1, pos))
+                    .collect::<Result<Vec<_>>>()?;
                 let values = thunk.unpack_arguments(name, input, s, layout.masks, pos)?;
                 thunk.emit(pos, Op::Call(None, s.index, values));
                 adapter = Some(thunk.f);
-                vec![packed]
+                packed
             } else {
                 self.arguments(name, actual, s, pos, Mode::Deferred)?
             }
@@ -2861,9 +2931,31 @@ impl<'a> Lower<'a> {
             .map(|name| (name, self.locals.get(name).copied()))
             .collect();
         let mark = self.pending;
+        let versions = self.scoped_versions.len();
         self.statements(body, false)?;
         if let Some(last) = body.last() {
+            // Destructuring assignments use an inner block for their reads.
+            // Carry a replacement of an outer binding past that block, but
+            // let shadowed and superseded versions expire here.
+            let mut carry = Vec::new();
+            for (name, slot) in self.scoped_versions.split_off(versions) {
+                if self
+                    .locals
+                    .get(&name)
+                    .is_some_and(|b| b.is_some_and(|b| b.slot.0 == slot.0))
+                    && !shadowed.iter().any(|(local, _)| *local == name)
+                {
+                    carry.push((name, self.snapshot(slot, last.pos)?));
+                }
+            }
             self.leave(last.pos, mark, true);
+            for (name, slot) in carry {
+                let binding = self.binding(&name, last.pos)?;
+                self.locals
+                    .insert(name.clone(), Some(Binding { slot, ..binding }));
+                self.scope_drop(slot, last.pos, false);
+                self.scoped_versions.push((name, slot));
+            }
         }
         for (name, old) in shadowed {
             if let Some(binding) = old {
@@ -2874,6 +2966,19 @@ impl<'a> Lower<'a> {
         }
         Ok(())
     }
+    fn replace_binding(&mut self, name: &str, target: Binding, slot: Slot, mark: usize, p: Pos) {
+        if self.scoped(target.slot.1) {
+            self.scope_drop(target.slot, p, true);
+        }
+        self.locals
+            .insert(name.into(), Some(Binding { slot, ..target }));
+        self.leave(p, mark, true);
+        if self.scoped(slot.1) {
+            self.scope_drop(slot, p, false);
+            self.scoped_versions.push((name.into(), slot));
+        }
+    }
+
     fn statements(&mut self, body: &[Stmt], module_scope: bool) -> Result<()> {
         for stmt in body {
             if !matches!(stmt.kind, S::Define(..) | S::DefinePattern(..)) {
@@ -2887,6 +2992,19 @@ impl<'a> Lower<'a> {
         }
         for stmt in body {
             let p = stmt.pos;
+            if let Some((prepared, module)) = self.module {
+                for join in
+                    prepared.lambda_joins(module, self.current.and_then(|s| s.instance), stmt)
+                {
+                    let target = self.binding(&join.name, p)?;
+                    if target.slot.1 == Kind::Variant || target.slot.1 == Kind::Record(join.view) {
+                        continue;
+                    }
+                    let mark = self.pending;
+                    let slot = self.convert(target.slot, Kind::Record(join.view), p)?;
+                    self.replace_binding(&join.name, target, slot, mark, p);
+                }
+            }
             match &stmt.kind {
                 S::DefinePattern(pattern, mutable, expr) => {
                     if let E::Array(items) = &expr.kind
@@ -2908,9 +3026,13 @@ impl<'a> Lower<'a> {
                             } else {
                                 self.expr(item)?
                             };
-                            snapshots.push(self.snapshot(v, item.pos)?);
+                            let saved = self.snapshot(v, item.pos)?;
+                            if self.scoped(saved.1) {
+                                self.scope_drop(saved, item.pos, true);
+                            }
+                            snapshots.push(saved);
                         }
-                        self.leave(p, mark, true);
+                        let snapshots = self.finish_pattern_reads(snapshots, mark, p)?;
                         for (b, slot) in pattern.bindings.iter().zip(snapshots) {
                             self.define(
                                 &b.name,
@@ -2926,8 +3048,9 @@ impl<'a> Lower<'a> {
                         }
                         continue;
                     }
+                    let mark = self.pending;
                     let base = self.expr(expr)?;
-                    self.pattern(pattern, base, *mutable, module_scope)?;
+                    self.pattern(pattern, base, *mutable, module_scope, mark)?;
                 }
                 S::Define(param, mutable, expr) => {
                     let join = match &param.ty {
@@ -3030,17 +3153,24 @@ impl<'a> Lower<'a> {
                             prepared.fresh_slot(module, self.current.and_then(|s| s.instance), name)
                         })
                     {
-                        let value = self.binding_storage(name, value, p)?;
-                        let slot = self.snapshot(value, p)?;
-                        self.locals
-                            .insert(name.clone(), Some(Binding { slot, ..target }));
-                        self.leave(p, mark, true);
+                        let storage = self.binding_storage(name, value, p)?;
+                        let slot = if storage.0 != value.0 && self.scoped(storage.1) {
+                            storage
+                        } else {
+                            self.snapshot(storage, p)?
+                        };
+                        self.replace_binding(name, target, slot, mark, p);
                         continue;
                     }
-                    let value = if target.constrained || target.slot.1 == Kind::Variant {
+                    let value = if target.constrained
+                        || target.slot.1 == Kind::Variant
+                        || value.1 == Kind::LeaseChoice && target.slot.1 == Kind::Lease
+                    {
                         self.convert(value, target.slot.1, p)?
                     } else if value.1 == Kind::Variant {
                         self.unbox(value, target.slot.1, p)?
+                    } else if matches!(target.slot.1, Kind::Record(_)) {
+                        self.convert_operand(value, target.slot.1, p)?
                     } else {
                         value.expect(target.slot.1, expr.pos)?
                     };
@@ -3300,6 +3430,9 @@ fn lower<'a>(
     lower.parameters(params, sig, pos)?;
     lower.f.result = Some(sig.result);
     lower.block(body)?;
+    // Destructured parameters can install drops before the body scope.
+    // Close that outer scope too, including the pads for exceptional exits.
+    lower.leave(pos, 0, true);
     if sig.result == Kind::Unit || sig.result == Kind::Variant && crate::syntax::falls_through(body)
     {
         let empty = lower.imm(pos, sig.result, 0)?;

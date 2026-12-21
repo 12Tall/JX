@@ -10,8 +10,8 @@ use crate::lexer::{Pos, Result};
 use crate::module::{Module, ModuleError, ModuleGraph, ModuleResult};
 use crate::scope::{Local, Scope as SlotScope};
 use crate::syntax::{
-    CallArgs, Expr, Expression, NESTING_LIMIT, Param, Pattern, PatternKind, RecordDecl, RecordKind,
-    Statement, Stmt, bind_named,
+    CallArgs, Expr, Expression, NESTING_LIMIT, Param, Pattern, PatternKind, PatternRead,
+    RecordDecl, RecordKind, Statement, Stmt, bind_named,
 };
 use crate::value::{
     ArrayMethod, BuiltinMethod, StringMethod, StructDef, StructId, Type, Unsigned, Value,
@@ -249,6 +249,10 @@ struct Definitions {
     boxed_slots: HashSet<(Owner, *const str)>,
     // A conditional or an array literal can need tags in just one specialization.
     boxed_exprs: HashSet<(Owner, *const Expr)>,
+    // Literals, pattern reads and mutable bindings can see different
+    // closure classes in each specialization.
+    lambda_views: HashMap<(Owner, LambdaSite), StructId>,
+    lambda_joins: HashMap<(Owner, *const Stmt), Vec<LambdaJoin>>,
     resources: bool,
     tasks: bool,
     cleanup: bool,
@@ -2604,7 +2608,15 @@ pub(crate) struct Route<'a> {
     pub result: &'a Type,
     pub unit: bool,
     pub required: usize,
-    pub arms: Vec<(StructId, usize, &'a [usize])>,
+    pub arms: Vec<RouteArm<'a>>,
+}
+
+pub(crate) struct RouteArm<'a> {
+    pub layout: StructId,
+    pub target: usize,
+    pub fields: &'a [usize],
+    pub order: &'a [usize],
+    pub box_result: bool,
 }
 
 /// A read-only view of one specialization. Both backends use the same
@@ -2622,7 +2634,43 @@ pub(crate) struct Instance<'a> {
     pub pos: Pos,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum LambdaSite {
+    Literal(*const Expr),
+    Pattern(*const PatternRead),
+    Binding(*const str),
+}
+
+pub(crate) struct LambdaJoin {
+    declaration: *const str,
+    pub name: String,
+    pub view: StructId,
+}
+
 impl Prepared<'_> {
+    pub(crate) fn lambda_joins(
+        &self,
+        module: usize,
+        caller: Option<usize>,
+        stmt: &Stmt,
+    ) -> &[LambdaJoin] {
+        let owner = caller.map_or(Owner::Module(module), Owner::Function);
+        self.defs
+            .lambda_joins
+            .get(&(owner, stmt))
+            .map_or(&[], Vec::as_slice)
+    }
+
+    pub(crate) fn lambda_element(
+        &self,
+        module: usize,
+        caller: Option<usize>,
+        site: LambdaSite,
+    ) -> Option<StructId> {
+        let owner = caller.map_or(Owner::Module(module), Owner::Function);
+        self.defs.lambda_views.get(&(owner, site)).copied()
+    }
+
     pub(crate) fn boxed_expr(&self, module: usize, caller: Option<usize>, e: &Expr) -> bool {
         let owner = caller.map_or(Owner::Module(module), Owner::Function);
         self.defs.boxed_exprs.contains(&(owner, e))
@@ -2761,7 +2809,13 @@ impl Prepared<'_> {
                 arms: d
                     .arms
                     .iter()
-                    .map(|a| (a.layout, a.target, a.fields.as_slice()))
+                    .map(|a| RouteArm {
+                        layout: a.layout,
+                        target: a.target,
+                        fields: &a.fields,
+                        order: &a.order,
+                        box_result: a.box_result,
+                    })
                     .collect(),
             }
         })

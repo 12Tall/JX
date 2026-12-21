@@ -1327,6 +1327,34 @@ for i in 0..2 {
 print(tryClose(a), tryClose(b), release(r), tryClose(b)) // true false true true
 ```
 
+转交函数可以计算条件，例如 `fn flip(a, r, flat) => pick(a, r, !flat)`。也可以用提前返回或 `?:` 在 `pick(a, r, true)` 和 `pick(a, r, false)` 之间选择。
+
+写成 `pick(a, r, ...[deep])` 时，缓冲区和租约要在第一次展开前显式传给必选参数。条件只求值一次。离开作用域时，只有本次调用新建的租约会自动释放。
+
+转交函数也可以选择不同的来源。下面两次调用都返回二维数组。第一次使用新租约，第二次借用已有的 `r`。两个局部变量离开作用域后，只有 `a` 能立即关闭。
+
+```jx
+import {buffer, borrowRead, read, release, tryClose} from "std.resource"
+fn left(a, r, deep) {
+    if deep { return [[borrowRead(a)]] }
+    return [r]
+}
+fn right(a, r, deep) {
+    if deep { return [[r]] }
+    return [borrowRead(a)]
+}
+fn choose(a, r, first, deep) => first ? left(a, r, deep) : right(a, r, deep)
+const a = buffer(1)
+const b = buffer(1)
+const r = borrowRead(b)
+{
+    const x = choose(a, r, true, true)
+    const y = choose(a, r, false, true)
+    print(read(x[0][0], 0), read(y[0][0], 0)) // 0 0
+}
+print(tryClose(a), tryClose(b), release(r), tryClose(b)) // true false true true
+```
+
 运行时可取数组的 `.length`、按下标读取或将取得的租约交给 `read`、`write`、`release`。下标越界、多取一层或把数组交给 `read` 都会报错，可用 `try` 捕获。
 
 这项支持限于元素最终为租约的定长数组。不同层数的结果不能当成任意动态对象使用。Rust 参考后端仍要求各路径返回同一静态类型。
@@ -1623,7 +1651,175 @@ print(a(1), same(2), b(4)) // 11 13 4
 
 例如同时调用 `counter(0)` 和 `counter(i64(0))` 时，严格 AOT 会报告捕获类型不一致。需要统一为宽整数时，可显式写成 `fn counter(n: i64) => delta => { n += delta; return n }`。
 
-Lambda 参数须为普通必选参数，调用时不能用 `...` 展开实参。与接口闭包一样，当前不支持嵌套闭包、类体或默认参数内的闭包。可直接运行[完整示例](../examples/lambdas.jx)。
+箭头函数可以返回另一个箭头函数。下面的 `twice` 和 `thrice` 共享同一个 `total`，各自保留不同的 `step`。再次调用 `counter` 会创建独立的计数器。
+
+```jx
+const counter = total => step => n => {
+    total += step * n
+    return total
+}
+const scale = counter(1)
+const twice = scale(2)
+const thrice = scale(3)
+print(twice(4), thrice(5)) // 9 24
+print(counter(1)(2)(4))    // 9
+```
+
+内层参数与外层同名时，优先读取内层参数。跨层捕获的 `const` 仍不能重新赋值。
+
+生产版 AOT 支持用下标选择数组中的不同箭头函数。用 `.call` 调用时，每个函数保留自己的捕获环境。下面的两个函数共享同一次调用创建的 `total`。
+
+```jx
+const make = (n: i32) => {
+    let total: i32 = n
+    const add = (k: i32) => { total += k; return total }
+    const sub = (k: i32) => { total -= k; return total }
+    return [add, sub]
+}
+const fs = make(5)
+print(fs[0].call(2), fs[1].call(1)) // 7 6
+```
+
+使用这种调用方式时，数组字面量须全部由箭头函数组成。每个候选函数都要能接收本次调用的全部实参，参数个数和对应的类型须一致。
+
+位置实参按位置绑定，具名实参按名称绑定。不同函数可以用不同的顺序声明具名参数。实参仍按调用处的书写顺序各求值一次。
+
+```jx
+const describe = [
+    (x, y) => x - y,
+    (y, x) => "sum" + String(x + y)
+]
+for i in 0..2 {
+    print(describe[i].call(y: 3, x: 5)) // 依次输出 2 和 sum8
+}
+```
+
+返回类型可以不同。生产版 AOT 支持在同一个调用点混合返回 `i32`、`i64`、浮点数、布尔值、字符串、数组、记录和动态对象。实际返回值保留原有类型和整数溢出行为。
+
+下面两个函数返回的数组长度和元素类型都不同。下标按选中数组的实际长度检查，给别名写入新值也会改变原数组。
+
+```jx
+const makeRow = [x => [x, x + 1], x => ["a", String(x), "c"]]
+for i in 0..2 {
+    const row = makeRow[i].call(7)
+    const alias = row
+    alias[0] = row[1]
+    print(row) // 依次输出 [8, 8] 和 [7, 7, c]
+}
+```
+
+混合返回值仍受资源生命周期限制。缓冲区、租约、任务槽以及持有租约的闭包不能和普通值混合返回。需要转交这些资源时，应让各候选函数返回同一种类型。
+
+通过别名替换元素会改变原数组的调用目标。两个独立创建的数组即使初始元素相同，也可以分别修改。写入数字等非函数值后，生产版仍支持读写该混合数组，但无法保证其元素可调用。
+
+用 `const saved = fs[i]` 保存的是当时取出的函数。即使随后覆盖该元素，`saved` 仍能访问原来的捕获值。下面的内层作用域结束时，只有 `saved` 持有的读租约随之释放。
+
+```jx
+import {buffer, borrowRead, read, tryClose} from "std.resource"
+fn callbacks(b, d) {
+    const r = borrowRead(b)
+    const s = borrowRead(d)
+    return [x => read(r, 0) + x, x => read(s, 0) + 2 * x]
+}
+const b = buffer(1)
+const d = buffer(1)
+{
+    const fs = callbacks(b, d)
+    {
+        const saved = fs[0]
+        fs[0] = fs[1]
+        print(saved.call(3), fs[0].call(3), tryClose(b)) // 3 6 false
+    }
+    print(tryClose(b), tryClose(d)) // true false
+}
+print(tryClose(d)) // true
+```
+
+也可以用 `const [first] = callbacks(e, f)` 只保留第一个回调。若第二个回调独占一份租约，这份租约会立即释放。把 `first` 写进外层数组后，它持有的租约会继续有效。
+
+```jx
+import {buffer, borrowRead, read, tryClose} from "std.resource"
+fn callbacks(b, d) {
+    const r = borrowRead(b)
+    const s = borrowRead(d)
+    return [x => read(r, 0) + x, x => read(s, 0) + 2 * x]
+}
+const b = buffer(1)
+const d = buffer(1)
+const e = buffer(1)
+const f = buffer(1)
+{
+    const fs = callbacks(b, d)
+    {
+        const [first] = callbacks(e, f)
+        fs[1] = first
+        print(tryClose(d), tryClose(e), tryClose(f)) // true false true
+    }
+    print(fs[1].call(4), tryClose(e)) // 4 false
+}
+print(tryClose(b), tryClose(e)) // true true
+```
+
+解构时，`...tail` 新建数组，初始元素仍指向原来的回调。改写 `tail[0]` 不会改写原数组或先前取出的 `second`。缺少元素时，默认项可以创建捕获外层变量的箭头函数。
+
+```jx
+fn demo() {
+    let delta = 1
+    const fs = [x => x + 1, x => x * 2]
+    const [first, ...tail] = fs
+    const [second, missing = x => x + delta] = tail
+    tail[0] = first
+    delta = 10
+    print(fs[1].call(3), tail[0].call(3)) // 6 4
+    print(second.call(3), missing.call(3)) // 6 13
+}
+demo()
+```
+
+局部解构中，后面的默认项可以直接复用前面取出的回调，例如 `const [a, b = a] = fs`。新闭包仍不能捕获局部解构绑定。
+
+嵌套解构可以从多个数组中挑选回调。下面第二个数组只有两个元素，所以 `selected` 使用默认值。传入 `false` 时，只取 `other`，不会访问越界的 `tail[9]`。
+
+```jx
+fn make(n) => [x => x + n, x => x * n]
+fn pick(flag, i) {
+    const [[first, ...tail], [other, second, selected = flag ? tail[i] : other]] =
+        [make(2), make(10)]
+    return selected
+}
+print(pick(false, 9).call(3)) // 13
+print(pick(true, 0).call(3))  // 6
+```
+
+也可以用条件表达式选择要解构的数组。给已有变量赋值时，先读取所有元素和默认值，再依次写入。下面的 `saved` 仍指向第一次取出的回调。
+
+```jx
+fn make(n) => [x => x + n, x => x * n]
+fn demo(flag) {
+    let [a, b] = make(2)
+    const saved = a;
+    [a, b] = flag ? make(4) : make(5);
+    [a, b] = [b, a]
+    print(saved.call(3), a.call(3), b.call(3))
+}
+demo(true)  // 5 12 7
+demo(false) // 5 15 8
+```
+
+在分支里替换回调时，先前保存的别名仍可用原参数名调用。下面的 `alias` 始终接受 `x`。分支后的 `f` 可能接受 `x` 或 `y`，这里按位置传参。
+
+```jx
+fn run(flag) {
+    let f = x => x + 1
+    const alias = f
+    if flag { f = y => y * 2 }
+    print(alias.call(x: 3), f.call(3))
+}
+run(true)  // 4 6
+run(false) // 4 4
+```
+
+Lambda 参数须为普通必选参数，调用时不能用 `...` 展开实参。嵌套仅限箭头函数。类体和函数参数默认值中不能定义闭包。可直接运行[完整示例](../examples/lambdas.jx)。
 
 ### 函数值与闭包（开发版）
 
@@ -1664,7 +1860,7 @@ print(add(2), apply(alias, 3), twice(4)) // 12 15 8
 
 最后一个引用释放后，捕获的状态随之释放。形成循环引用的写入会被拒绝。打印回调只显示接口，例如 `fn Step {}`。
 
-首版不支持嵌套闭包、在类方法或参数默认值中定义闭包，也不支持捕获解构绑定。闭包参数必须是普通必选参数。闭包和局部借用不能出现在同一函数中。
+显式接口闭包不能与其他闭包嵌套，不能在类方法或参数默认值中定义，也不能捕获解构绑定。闭包参数必须是普通必选参数。闭包和局部借用不能出现在同一函数中。
 
 两个 AOT 后端沿用各自的记录布局限制。要编译成独立程序，请给捕获的局部变量和外层函数参数标明类型。后台任务仍只接受既有的封闭标量函数。
 
@@ -1790,6 +1986,10 @@ fn score({x: left, y}: Point2D, [a, b]: [i32; 2], extra: i32 = left): i32 =>
 print(score(Point2D(2, 3), [4, 5]))           // 25
 print(score(Point2D(2, 3), [4, 5], extra: 1)) // 24
 ```
+
+在 VM 和生产版中，若 `make()` 返回含两份独立租约的临时数组，局部声明 `const [a] = make()` 只保留第一份租约。若另有变量持有原数组，第二份租约仍由它持有。
+
+函数参数解构会在调用期间保留传入的数组。例如 `fn consume([a]) { ... }` 只绑定第一项，但调用 `consume(make())` 时，第二份租约也会保留到函数退出。
 
 #### 嵌套解构
 
@@ -2922,4 +3122,4 @@ jx build answer.jx -o ./answer
 - **约束**：变量推断出的类型不能在之后赋值时改变；三元表达式两支需要统一的类型，可以是共同的父类或显式指定的接口。条件必须是 `bool`，索引与切片端点必须是 `i32`。函数可访问定义模块的顶层绑定。需要反复赋值 `[]` 时应显式标注数组类型，不能只靠先前值的推断类型。对于嵌套数组，`[row]` 中的 `row` 即使是 `i32[]`，也不会自动约束外层数组。若希望 `rows[0] = [1]` 写入可扩容的行，请明确标注 `rows: [i32[]; 1]`，或先把新行声明为 `i32[]` 再写入。严格 AOT 无法证明约束时会拒绝该写入。无待执行清理、可确定目标且返回类型一致的直接或相互尾递归会编译成循环。非尾递归使用原生栈，未使用清理的严格 AOT 程序没有 VM 的 1024 层检查；深层遍历建议用循环。共享对象按每个引用展开显示，打印整个对象图可能产生大量输出。
 - **不支持**：动态对象、浮点签名与数组、显式数值转换外的浮点字面量和内置除法、`null`、无法推断出完整静态签名的函数、隐式收窄或隐式字符串拼接。即使代码在未执行的分支里，也要通过静态检查。遇到不支持的代码直接报错，不回退到 VM，不留下残缺的输出文件。
 
-完整 ECMAScript、Node.js API、嵌套闭包、完整语言的热点 JIT、混合 AOT、挂起帧跨线程迁移与完整标准库不属于当前版本的能力。
+完整 ECMAScript、Node.js API、嵌套接口闭包、完整语言的热点 JIT、混合 AOT、挂起帧跨线程迁移与完整标准库不属于当前版本的能力。

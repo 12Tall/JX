@@ -73,7 +73,10 @@ impl Lower<'_> {
         if src.1 == Kind::Variant {
             return Ok(src);
         }
-        if !src.1.reusable() || self.scoped(src.1) || self.module.is_none() {
+        if !self
+            .module
+            .is_some_and(|(prepared, _)| src.1.can_box(prepared))
+        {
             return Err(pos.error("unsupported JX backend dynamic property type"));
         }
         let dst = self.slot(Kind::Variant, pos)?;

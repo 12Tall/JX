@@ -71,6 +71,9 @@ pub(super) struct DispatchArm {
     pub layout: StructId,
     pub target: usize,
     pub fields: Vec<usize>,
+    // Nonempty only when a named lambda call needs a slot permutation.
+    pub order: Vec<usize>,
+    pub box_result: bool,
 }
 
 pub(super) struct Contract {
@@ -444,10 +447,11 @@ impl Definitions {
                         )),
                     )
                 };
-                if !sig.unit && !self.accepts(&callee.result, &sig.result) {
+                if !sig.unit && !arm.box_result && !self.accepts(&callee.result, &sig.result) {
                     return Err(error("return type"));
                 }
-                for (actual, expected) in sig.params.iter().zip(&callee.params).skip(1) {
+                for (i, expected) in callee.params.iter().enumerate().skip(1) {
+                    let actual = &sig.params[arm.order.get(i).copied().unwrap_or(i)];
                     if *actual != Type::Dynamic && !self.accepts(actual, expected) {
                         return Err(error("parameter type"));
                     }

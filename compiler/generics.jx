@@ -267,7 +267,8 @@ class Expansion(tree: Tree, templates: Template[], instances: string[], items: i
 }
 
 export fn specialize(tree: Tree, collections: Collection[]) {
-    for node in tree.nodes {
+    for i in 0..tree.nodes.length {
+        const node = tree.nodes[i]
         if node.kind == "Import" {
             if tree.tokens[tree.nodes[node.children[node.children.length - 1]].at].value != "std.collections" { continue }
         } else if node.kind != "TypeArgs" { continue }

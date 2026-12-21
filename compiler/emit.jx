@@ -41,15 +41,34 @@ class Cleanup(name: string, instruction: string, count: i32, packed: Symbol[])
 class Rebinding(node: i32, cleanup: string, prefix: string = "")
 class CreatedHandle(call: i32, cleanup: string)
 class HeldField(closure: i32, binding: i32, field: string, shared: bool)
-class ReturnCleanup(target: string, routine: string, guard: i32 = -1)
-class FactoryCall(node: i32, target: string)
-class Forwarder(origin: string, wrapper: string, declaration: i32)
+class DropPath(lines: string[])
+class CallbackLease(indices: i32[], field: string, prefix: string)
+class CallbackCell(leaf: i32, slot: string = "", changes: i32[] = [])
+class CallbackWatch(slot: i32, prefix: string, roots: i32[] = [], writes: i32[] = [],
+    pins: i32[] = [], saved: string[] = [], picks: i32[] = [], together: bool = false,
+    cells: CallbackCell[] = [], arrays: i32[] = [], calls: i32[] = []) {
+    selects(id: i32): bool {
+        for site in picks { if site == id { return true } }
+        return false
+    }
+}
+class ReturnCleanup(target: string, routine: string, sites: i32[] = [], adapted: bool = false, inner: string = "", leases: CallbackLease[] = [])
+class FactoryCall(node: i32, callee: Symbol)
+// A mutable temporary keeps its own watch. An array whose elements
+// escape instead joins the watch of the receiving declaration.
+class CallbackArguments(watch: i32 = -1, row: string = "", held: i32[] = [], selected: i32 = -1,
+    mutable: i32 = -1, writer: i32 = -1) {
+    needsSlots(): bool => mutable >= 0 ? true : selected >= 0 ? true : held.length > 0
+}
+const plainCall = CallbackArguments()
+class CallbackParameter(target: string, parameter: i32, result: string, changes: CallbackWatch[] = [])
+class Forwarder(wrapper: string, calls: FactoryCall[], annotation: string, applied: bool = false, pick: i32 = -1)
 
 class Code(u: Unit, out: string[], locals: Symbol[], members: Symbol[],
     exits: i32[], steps: i32[], records: Symbol[], needed: string[], units: Unit[], parents: Symbol[] = [],
     base: i32 = 0, owner: string = "", resultType: string = "", inDefault: bool = false,
     actions: Cleanup[] = [], pending: i32 = 0, breakBase: i32 = 0, stepBase: i32 = 0,
-    outer: Symbol[] = [], boxed: i32[] = [], deferredCode: string[] = [], callbackBody: bool = false,
+    outer: Symbol[] = [], boxed: i32[] = [], deferredCode: string[] = [], callbackBody: bool = false, arrowBody: bool = false,
     proven: i32[] = [], nullable: bool = false, known: string[] = [],
     probing: bool = false, inferred: i32 = -2, reads: i32[] = [], arrays: ArrayBinding[] = [],
     writing: bool = false, parameters: string[] = [], depths: i32[] = [], delayed: ArrayView[] = [], nullableSource: i32 = -1, mayWrite: bool = false,
@@ -58,7 +77,8 @@ class Code(u: Unit, out: string[], locals: Symbol[], members: Symbol[],
     rebindings: Rebinding[] = [], discovering: bool = false,
     escaping: i32[] = [], localCallback: i32 = -1, created: CreatedHandle[] = [],
     heldFields: HeldField[] = [], products: ReturnCleanup[] = [], factoryCalls: FactoryCall[] = [],
-    guardNode: i32 = -1, guardSlot: string = "") {
+    dropPaths: DropPath[] = [], ownedCall: i32 = -1, forwardSites: i32[] = [], redirects: i32[] = [],
+    watches: CallbackWatch[] = [], selections: CallbackWatch[] = [], callbackParams: CallbackParameter[] = []) {
     // Facts use declaration identity so shadowing a name cannot inherit its
     // outer guard. Only facts true on every continuing path survive a join.
     identity(s: Symbol): string {
@@ -338,8 +358,6 @@ class Code(u: Unit, out: string[], locals: Symbol[], members: Symbol[],
     // The callee's writes still take effect only after the last operand.
     argument(s: Symbol, pos: i32, node: i32, expected: string, args: ArrayArgument[]) {
         expression(node, expected)
-        // Capture the argument before any later argument can change it.
-        if node == guardNode { emit("dup"); emit("store " + guardSlot) }
         if !nullable ? true : !s.affectsArrays() { return }
         args.push(snapshotArgument(pos, node, state(node), false))
     }
@@ -629,6 +647,10 @@ class Code(u: Unit, out: string[], locals: Symbol[], members: Symbol[],
 
     unwind(mark: i32) {
         while locals.length > mark { locals.pop() }
+        while watches.length > 0 {
+            if watches[watches.length - 1].slot < mark { break }
+            watches.pop()
+        }
     }
 
     bind(label: string, k: string, annotation: string = ""): string {
@@ -681,6 +703,7 @@ class Code(u: Unit, out: string[], locals: Symbol[], members: Symbol[],
             false, 0, 0, source.annotation)
         slot.node = source.node
         slot.callback = source.callback
+        slot.lambdaDepth = source.lambdaDepth
         slot.inferred = source.inferred
         members.push(slot)
         return slot
@@ -721,7 +744,8 @@ class Code(u: Unit, out: string[], locals: Symbol[], members: Symbol[],
 
     read(id: i32, s: Symbol) {
         if s.pair > 0 { checked(id, s) }
-        if s.kind == "Field" { emit("self"); emit("get " + s.name) }
+        if s.kind == "Local" ? true : s.kind == "Mutable" { emit("local " + s.target) }
+        else if s.kind == "Field" { emit("self"); emit("get " + s.name) }
         else if inSet(s.kind, " Component Captured ") { emit("self"); emit("get " + s.target) }
         else if inSet(s.kind, " Cell CapturedCell ") { cell(s); emit("get #value") }
         else if s.kind == "Self" { emit("self") }
@@ -729,7 +753,6 @@ class Code(u: Unit, out: string[], locals: Symbol[], members: Symbol[],
         else if inSet(s.kind, " const let ") { emit("global " + s.target) }
         else if s.kind == "Pending" { emit("uninitialized " + s.name) }
         else if s.kind == "Unbound" { emit("raise unknown variable '" + s.name + "'") }
-        else if inSet(s.kind, " Local Mutable ") { emit("local " + s.target) }
         else { u.fail(id, "expected a value") }
         if u.handles {
             const prefix = cellPrefix(s)
@@ -738,25 +761,38 @@ class Code(u: Unit, out: string[], locals: Symbol[], members: Symbol[],
     }
 
     // The caller evaluates explicit arguments in source order. Only
-    // named arguments need temporary slots. Defaults stay in the callee.
-    named(id: i32, s: Symbol, parts: i32[], args: ArrayArgument[] = []) {
+    // named arguments normally need slots. Park the entire prefix when
+    // a later argument can install a cleanup on the operand stack.
+    named(id: i32, s: Symbol, parts: i32[], args: ArrayArgument[] = [], flow: CallbackArguments = plainCall) {
         const names: string[] = []
         for arg in parts { if u.kind(arg) == "Named" { names.push(u.word(arg)) } }
         const plan = arrange(s.name, s.labels, s.required, parts.length, names)
         if plan.error != "" { u.fail(plan.at < 0 ? id : parts[plan.at], plan.error); return }
         const mark = locals.length
         const prefix = parts.length - names.length
+        const first = flow.needsSlots() ? 0 : prefix
+        let next = 0
         for arg, i in parts {
             let pos = i
             if i >= prefix {
                 for src, j in plan.slots { if src == i { pos = j; break } }
             }
-            argument(s, pos, i < prefix ? arg : u.kids(arg)[0], pos < s.types.length ? s.types[pos] : "", args)
-            if i >= prefix { emit("store " + bind("", "Local")) }
+            const value = i < prefix ? arg : u.kids(arg)[0]
+            if value == flow.mutable { holdCallbacks(value, flow.writer) }
+            else if value == flow.selected {
+                if flow.row != "" { emit("local " + flow.row); emit("number 0") }
+                holdCallbacks(value, flow.watch, true)
+                if flow.row != "" { emit("set"); emit("local " + flow.row); emit("number 0"); emit("at") }
+            }
+            else if next < flow.held.length ? flow.held[next] == value : false {
+                hold(value)
+                next++
+            } else { argument(s, pos, value, pos < s.types.length ? s.types[pos] : "", args) }
+            if i >= first { emit("store " + bind("", "Local")) }
         }
-        for i in prefix..s.total {
+        for i in first..s.total {
             const src = plan.slots[i]
-            emit(src < 0 ? "omit" : "local " + String(mark + src - prefix))
+            emit(src < 0 ? "omit" : "local " + String(mark + src - first))
         }
         unwind(mark)
     }
@@ -947,11 +983,12 @@ class Code(u: Unit, out: string[], locals: Symbol[], members: Symbol[],
         return ""
     }
 
-    invoke(id: i32, paired: bool = false, standalone: bool = false, capture: Symbol[] = [], delaying: bool = false) {
+    invoke(id: i32, paired: bool = false, standalone: bool = false, capture: Symbol[] = [], delaying: bool = false,
+        watch: i32 = -1, row: string = "") {
         const parts = u.kids(id)
         const s = resolve(id)
         if discovering ? s.kind == "Function" ? s.target.indexOf("m") == 0 : false : false {
-            factoryCalls.push(FactoryCall(id, s.target))
+            factoryCalls.push(FactoryCall(id, s))
         }
         if discovering ? s.target.indexOf("s") == 0 : false {
             const cleanup = destructor(id)
@@ -1042,8 +1079,37 @@ class Code(u: Unit, out: string[], locals: Symbol[], members: Symbol[],
         let count = parts.length
         let guaranteed = -1
         const rest = s.labels.length > 0 ? s.labels[s.labels.length - 1] == "#rest" : false
-        if count > 0 ? u.kind(parts[count - 1]) == "Named" : false {
-            named(id, s, parts, args)
+        const track = callbackParams.length > 0 ? !spread ? s.kind == "Function" : false : false
+        const flow = track ? CallbackArguments(watch, row) : plainCall
+        const markBeforeCall = locals.length
+        const owned = automatic
+        if track {
+            if row != "" { flow.writer = watch }
+            for plan, index in watches {
+                for call in plan.calls { if call == id { flow.writer = index } }
+            }
+            for arg, i in parts {
+                const value = u.kind(arg) == "Named" ? u.kids(arg)[0] : arg
+                if u.kind(value) != "Call" { continue }
+                const use = parameterUse(s, arg, i)
+                if use == "read" ? callbackFactory(value) >= 0 : false { flow.held.push(value) }
+                if use == "write" {
+                    const factory = callbackFactory(value)
+                    if factory >= 0 {
+                        // Save the original groups before the first overwrite,
+                        // even if a later argument throws before the call.
+                        flow.mutable = value
+                        flow.writer = watches.length
+                        const plan = CallbackWatch(locals.length, products[factory].leases[0].prefix)
+                        watches.push(plan)
+                        startWatch(plan)
+                    }
+                }
+                if watch >= 0 ? inSet(use, " item array ") : false { flow.selected = value }
+            }
+        }
+        if flow.needsSlots() ? true : count > 0 ? u.kind(parts[count - 1]) == "Named" : false {
+            named(id, s, parts, args, flow)
             count = s.total
         } else if spread ? true : rest {
             const packed: SpreadOperand[] = []
@@ -1069,14 +1135,25 @@ class Code(u: Unit, out: string[], locals: Symbol[], members: Symbol[],
                 // Hold a direct temporary before evaluating the remaining
                 // arguments. Deferred calls keep it until the action runs.
                 if u.handles ? i == 0 ? holdArgument(id, arg) : false : false {
-                    hold(arg)
+                    holdOperand(arg)
                 } else { argument(s, i, arg, i < s.types.length ? s.types[i] : "", args) }
             }
         }
         if nullable ? s.kind == "Function" : false { callWrites(s, args, delaying, guaranteed) }
         if s.kind == "Method" { emit("method " + s.name + " " + String(count)) }
-        else { emit("call " + s.constructor() + " " + String(count)) }
+        else {
+            if forwardSites.length > 0 {
+                for site in forwardSites { if site == id { redirects.push(out.length); break } }
+            }
+            const prefix = id == ownedCall ? "#owned" : ""
+            if flow.writer >= 0 {
+                emit("local " + String(watches[flow.writer].slot))
+                count++
+            }
+            emit("call " + prefix + s.constructor() + " " + String(count))
+        }
         if !delaying ? pending > saved : false { finishConsumption(saved, false) }
+        if flow.mutable >= 0 { automatic = owned; unwind(markBeforeCall) }
     }
 
     // A lexical super call selects one implementation but passes the live
@@ -1273,7 +1350,7 @@ class Code(u: Unit, out: string[], locals: Symbol[], members: Symbol[],
         fix(done, 0)
     }
 
-    expression(id: i32, expected: string = "") {
+    expression(id: i32, expected: string = "", rowWatch: i32 = -1) {
         if u.error != "" { return }
         const k = u.kind(id)
         const parts = u.kids(id)
@@ -1422,7 +1499,8 @@ class Code(u: Unit, out: string[], locals: Symbol[], members: Symbol[],
             if guard > 0 { proven.push(guard) }
             const before = nullable ? facts() : known
             assume(parts[0], true)
-            expression(parts[1])
+            if rowWatch >= 0 { holdCallbacks(parts[1], rowWatch, true) }
+            else { expression(parts[1]) }
             const yes = known
             known = before
             if guard > 0 { proven.pop() }
@@ -1430,7 +1508,8 @@ class Code(u: Unit, out: string[], locals: Symbol[], members: Symbol[],
             patch(no)
             if guard < 0 { proven.push(-guard) }
             assume(parts[0], false)
-            expression(parts[2])
+            if rowWatch >= 0 { holdCallbacks(parts[2], rowWatch, true) }
+            else { expression(parts[2]) }
             if nullable { intersect(yes) }
             if guard < 0 { proven.pop() }
             patch(end)
@@ -1539,7 +1618,11 @@ class Code(u: Unit, out: string[], locals: Symbol[], members: Symbol[],
             skip = emit("unless")
         }
         if parts.length == 1 { emit("number 1") }
-        else { expression(parts[1]) }
+        else {
+            const watch = callbackRoot(id)
+            if watch >= 0 { holdCallbacks(parts[1], watch, true) }
+            else { expression(parts[1]) }
+        }
         if nullable ? u.kind(left) == "Index" ? parts.length == 2 : false : false {
             writeItem(target[0], parts[1], op == "=" ? target[1] : -1)
         }
@@ -1574,6 +1657,31 @@ class Code(u: Unit, out: string[], locals: Symbol[], members: Symbol[],
             patch(skip)
             for i in 0..saved { emit("drop") }
             if done >= 0 { patch(done) }
+        }
+        refreshCallbacks(id)
+    }
+
+    // Publish all changed bindings together. Failed reads never reach this
+    // point, and a swap must not retire the first value between stores.
+    refreshCallbacks(id: i32) {
+        for watch in watches {
+            for site in watch.writes {
+                if site != id { continue }
+                for cell in watch.cells {
+                    for change in cell.changes {
+                        if change != id { continue }
+                        emit("local " + cell.slot)
+                        emit("number 0")
+                        emit("local " + resolve(cell.leaf).target)
+                        emit("set")
+                        break
+                    }
+                }
+                emit("local " + String(watch.slot))
+                emit("false")
+                emit("call " + watch.prefix + "sweepCallbacks 2")
+                emit("drop")
+            }
         }
     }
 
@@ -1623,7 +1731,7 @@ class Code(u: Unit, out: string[], locals: Symbol[], members: Symbol[],
 
     // Every descent consumes just its child. The parent stays on the
     // operand stack for subsequent siblings, including after empty patterns.
-    readPattern(pattern:i32, assigning:bool) {
+    readPattern(pattern:i32, assigning:bool, top:bool) {
         const array = u.word(pattern) == "["
         emit(array ? "guard arrayPattern" : "guard objectPattern")
         const fields = u.kids(pattern)
@@ -1659,13 +1767,18 @@ class Code(u: Unit, out: string[], locals: Symbol[], members: Symbol[],
                     patch(end)
                 }
             }
-            if u.kind(child) == "Pattern" { readPattern(child, assigning) }
-            else { emit("store " + bind(assigning ? "" : u.word(child), "Local")) }
+            if u.kind(child) == "Pattern" { readPattern(child, assigning, top) }
+            else {
+                emit("store " + bind(assigning ? "" : u.word(child), "Local"))
+                // Later defaults see these temporary names. Apply the same
+                // capture rules as for the final local bindings.
+                if !top { locals[locals.length - 1].node = pattern }
+            }
         }
         emit("drop")
     }
 
-    unpack(pattern: i32, mode: string, top: bool = false, source: i32 = -1) {
+    unpack(pattern: i32, mode: string, top: bool = false, source: i32 = -1, watch: i32 = -1) {
         const leaves:i32[] = []
         u.patternNames(pattern, leaves)
         const targets: Symbol[] = []
@@ -1678,10 +1791,11 @@ class Code(u: Unit, out: string[], locals: Symbol[], members: Symbol[],
                 }
                 targets.push(target)
             }
-            expression(source)
+            if watch >= 0 { holdRows(source, watch) }
+            else { expression(source) }
         }
         const mark = locals.length
-        readPattern(pattern, mode == "Assign")
+        readPattern(pattern, mode == "Assign", top)
         // Defaults can see preceding leaves. Hide these temporary names
         // before resolving the actual declaration slots.
         for i in mark..locals.length { locals[i].name = "" }
@@ -1703,10 +1817,45 @@ class Code(u: Unit, out: string[], locals: Symbol[], members: Symbol[],
         unwind(mark)
     }
 
-    define(id: i32, top: bool, owned: bool = false) {
+    // Both arms must leave the same number of defers, even when one
+    // borrows a row and the other creates several.
+    holdRows(source: i32, watch: i32, projected: bool = false) {
+        const plan = watches[watch]
+        emit("local " + String(plan.slot))
+        const changes = projected ? mutation(resolve(source).target) : -1
+        if changes >= 0 ? callbackParams[changes].result != "write" : false {
+            // A writer may sweep while its temporary input is still live.
+            // Retire that row on success without sweeping until the caller
+            // pins its result. On failure leaveCallbacks does both.
+            const row = bind("", "Local")
+            emit("null")
+            emit("array 1")
+            emit("dup")
+            emit("store " + row)
+            emit("call " + plan.prefix + "trackCallbacks 2")
+            registerDrop(plan.prefix + "leaveCallbacks")
+            automatic++
+            emit("drop")
+            invoke(source, watch: watch, row: row)
+            emit("local " + row)
+            emit("number 0")
+            emit("null")
+            emit("set")
+            locals.pop()
+            return
+        }
+        registerDrop(plan.prefix + "dropCallbackRows")
+        automatic++
+        emit("drop")
+        if projected { invoke(source, watch: watch) }
+        else { holdCallbacks(source, watch, true) }
+    }
+
+    define(id: i32, top: bool, owned: bool = false, watch: i32 = -1) {
         const parts = u.kids(id)
         if u.kind(parts[0]) == "Pattern" {
-            expression(parts[1])
+            if watch >= 0 { holdRows(parts[1], watch) }
+            else { expression(parts[1]) }
             unpack(parts[0], u.word(id) == "let" ? "Mutable" : "Local", top)
             return
         }
@@ -1730,6 +1879,9 @@ class Code(u: Unit, out: string[], locals: Symbol[], members: Symbol[],
             // A returned callback can still observe the final value after
             // the factory frame is gone. Replacements still retire old values.
             if !top ? !escapes(parts[0]) : false { registerDrop(prefix + "dropCell"); automatic++ }
+        } else if watch >= 0 {
+            if projectedArgument(value) >= 0 { holdRows(value, watch, true) }
+            else { holdCallbacks(value, watch, u.word(id) == "let") }
         } else if owned {
             const saved = pending
             hold(value)
@@ -1768,11 +1920,21 @@ class Code(u: Unit, out: string[], locals: Symbol[], members: Symbol[],
                 }
                 if !pair ? annotation == "" : false {
                     const local = locals[find(locals, name)]
-                    if u.kind(value) == "Closure" { local.callback = true }
-                    if u.kind(value) == "Name" { local.callback = resolve(value).callback }
+                    if u.kind(value) == "Closure" {
+                        local.callback = true
+                        if u.kind(u.kids(value)[0]) == "Lambda" { local.lambdaDepth = u.returnedLambdas(u.kids(value)[2]) }
+                    }
+                    if u.kind(value) == "Name" {
+                        const source = resolve(value)
+                        local.callback = source.callback
+                        local.lambdaDepth = source.lambdaDepth
+                    }
                     if u.kind(value) == "Call" {
                         const callee = resolve(value)
-                        if callee.kind == "Function" { local.callback = callee.returnsLambda ? true : u.callbackType(callee.annotation) }
+                        if callee.lambdaDepth > 0 {
+                            local.callback = true
+                            local.lambdaDepth = callee.lambdaDepth - 1
+                        } else if callee.kind == "Function" { local.callback = u.callbackType(callee.annotation) }
                     }
                 }
             }
@@ -1857,8 +2019,26 @@ class Code(u: Unit, out: string[], locals: Symbol[], members: Symbol[],
     }
 
     holdArgument(id: i32, arg: i32): bool {
+        if u.kind(arg) == "Index" {
+            if !consumable(id) { return false }
+            let root = arg
+            while u.kind(root) == "Index" { root = u.kids(root)[0] }
+            return productIndex(root) >= 0
+        }
         if !inSet(u.kind(arg), " Call Name ") { return false }
         return consumable(id) ? ownedCleanup(arg) != "" : false
+    }
+
+    // A projection borrowed by a consuming call needs its entire temporary
+    // owner until that call finishes, including during index evaluation.
+    holdOperand(id: i32) {
+        if u.kind(id) != "Index" { hold(id); return }
+        const parts = u.kids(id)
+        if nullable { requirePresent(parts[0]) }
+        holdOperand(parts[0])
+        if nullable { requirePresent(parts[1]) }
+        expression(parts[1])
+        emit("at")
     }
 
     destructor(id: i32): string {
@@ -1874,30 +2054,16 @@ class Code(u: Unit, out: string[], locals: Symbol[], members: Symbol[],
         return target.slice(0, target.length - op.length) + (op == "slot" ? "shutdown" : "release")
     }
 
-    // A named argument's position in the source need not be its parameter slot.
-    guardArgument(id: i32, s: Symbol, slot: i32): i32 {
-        const args = u.kids(id)
-        if args.length != s.total ? true : slot >= s.labels.length { return -1 }
-        let selected = -1
-        for arg, i in args {
-            if u.kind(arg) == "Spread" { return -1 }
-            if u.kind(arg) == "Named" {
-                if u.word(arg) == s.labels[slot] { selected = u.kids(arg)[0] }
-            } else if i == slot { selected = arg }
-        }
-        return selected
-    }
-
     // Resolve return ownership by the actual function, never just its
     // source spelling. A factory is not itself a replaceable cell.
-    productIndex(id: i32): i32 {
+    productIndex(id: i32, nested: bool = false): i32 {
         if products.length > 0 ? u.kind(id) == "Call" : false {
             const name = u.word(id)
             const i = find(u.names, name)
             if i >= 0 ? localHandle(name) : false {
                 for p, j in products {
-                    if p.target != u.names[i].target { continue }
-                    if p.guard < 0 ? true : guardArgument(id, u.names[i], p.guard) >= 0 { return j }
+                    if p.target != u.names[i].target ? true : p.routine == "#borrowed" { continue }
+                    if nested ? true : p.inner == "" { return j }
                 }
             }
         }
@@ -1928,25 +2094,418 @@ class Code(u: Unit, out: string[], locals: Symbol[], members: Symbol[],
         return false
     }
 
-    // Track only local aliases. Mutation, forwarding to arbitrary calls,
-    // returning the handle or capturing it invalidates the whole proof.
-    localUse(id: i32, names: string[], consumed: bool = false, capture: bool = false): bool {
+    callbackIndex(id: i32, names: string[]): bool {
+        if u.kind(id) != "Index" { return false }
+        const base = u.kids(id)[0]
+        return u.kind(base) == "Name" ? aliasPath(base, names) : false
+    }
+
+    // The first call identifies the resource module. Validate every other
+    // source against the same watch before publishing the plan.
+    callbackOrigin(source: i32): i32 {
+        if u.kind(source) == "Call" { return source }
+        if u.kind(source) == "Index" {
+            const base = u.kids(source)[0]
+            return u.kind(base) == "Call" ? base : -1
+        }
+        if inSet(u.kind(source), " Array Choose ") {
+            for item, i in u.kids(source) {
+                if i == 0 ? u.kind(source) == "Choose" : false { continue }
+                const call = callbackOrigin(item)
+                if call >= 0 { return call }
+            }
+        }
+        return -1
+    }
+
+    callbackAlias(source: i32, names: string[]): bool {
+        if u.kind(source) == "Name" { return aliasPath(source, names) }
+        if inSet(u.kind(source), " Array Choose ") {
+            for item, i in u.kids(source) {
+                if i == 0 ? u.kind(source) == "Choose" : false { continue }
+                if callbackAlias(item, names) { return true }
+            }
+        }
+        return false
+    }
+
+    // Conditions and indices may read lengths or call a saved callback.
+    // Captures and factory arguments must stay independent of the watch.
+    callbackOperand(id: i32, names: string[], plan: CallbackWatch, capture: bool = false): bool {
+        if !localUse(id, names, capture: capture) { return false }
+        return localUse(id, plan.saved, capture: capture)
+    }
+
+    callbackDefault(id: i32, names: string[], plan: CallbackWatch): bool {
+        const parts = u.kids(id)
+        if callbackIndex(id, names) { return callbackOperand(parts[1], names, plan) }
+        if u.kind(id) == "Closure" { return callbackOperand(id, names, plan, true) }
+        if u.kind(id) == "Choose" {
+            if !callbackOperand(parts[0], names, plan) { return false }
+            if !callbackDefault(parts[1], names, plan) { return false }
+            return callbackDefault(parts[2], names, plan)
+        }
+        return u.kind(id) == "Name" ? !aliasPath(id, names) : false
+    }
+
+    // Match nested patterns to literal rows. A row may be an existing
+    // array (including a repeated alias) or a newly owned factory result.
+    callbackRows(pattern: i32, source: i32, names: string[], plan: CallbackWatch): bool {
+        if u.kind(pattern) != "Pattern" ? true : u.word(pattern) != "[" { return false }
+        if u.kind(source) == "Choose" {
+            const arms = u.kids(source)
+            if !callbackOperand(arms[0], names, plan) { return false }
+            if !callbackRows(pattern, arms[1], names, plan) { return false }
+            return callbackRows(pattern, arms[2], names, plan)
+        }
+        if u.kind(source) == "Array" {
+            const rows = u.kids(source)
+            if rows.length != u.kids(pattern).length { return false }
+            for row, i in rows {
+                if !callbackRows(u.kids(pattern)[i], row, names, plan) { return false }
+            }
+            return true
+        }
+        if u.kind(source) == "Name" {
+            if !aliasPath(source, names) { return false }
+        } else {
+            const index = callbackFactory(source)
+            if index < 0 ? true : products[index].leases[0].prefix != plan.prefix { return false }
+            if !callbackOperand(source, names, plan, true) { return false }
+        }
+        for field in u.kids(pattern) {
+            if !inSet(u.kind(u.bindingName(field)), " Name Rest ") { return false }
+        }
+        return true
+    }
+
+    // All sources are evaluated before any binding is visible. Check the
+    // defaults and publish each name once, regardless of the chosen arm.
+    callbackBindings(pattern: i32, names: string[], plan: CallbackWatch, mutable: bool): bool {
+        for field in u.kids(pattern) {
+            const leaf = u.bindingName(field)
+            if u.kind(leaf) == "Pattern" {
+                if !callbackBindings(leaf, names, plan, mutable) { return false }
+                continue
+            }
+            for name in names { if name == u.word(leaf) { return false } }
+            for name in plan.saved { if name == u.word(leaf) { return false } }
+            if handleOp(u.word(leaf)) != "" { return false }
+            if u.kind(field) == "Alias" {
+                if !callbackDefault(u.kids(field)[1], names, plan) { return false }
+            }
+            if u.kind(leaf) == "Rest" { names.push(u.word(leaf)) }
+            else { plan.saved.push(u.word(leaf)) }
+            if mutable { plan.cells.push(CallbackCell(leaf)) }
+        }
+        return true
+    }
+
+    savePattern(id: i32, names: string[], plan: CallbackWatch): bool {
+        const pair = u.kids(id)
+        if !callbackRows(pair[0], pair[1], names, plan) { return false }
+        if !callbackBindings(pair[0], names, plan, u.word(id) == "let") { return false }
+        if callbackOrigin(pair[1]) >= 0 { plan.roots.push(id) }
+        plan.pins.push(id)
+        return true
+    }
+
+    mutableCallback(leaf: i32, plan: CallbackWatch, names: string[]): i32 {
+        const rest = u.kind(leaf) == "Rest"
+        if rest {
+            let found = false
+            for name in names { if name == u.word(leaf) { found = true } }
+            if !found { return -1 }
+        } else if u.kind(leaf) != "Name" ? true : !aliasPath(leaf, plan.saved) { return -1 }
+        let i = plan.cells.length
+        while i > 0 {
+            i--
+            const target = plan.cells[i].leaf
+            if u.word(target) == u.word(leaf) ? u.kind(target) == u.kind(leaf) : false { return i }
+        }
+        return -1
+    }
+
+    replaceCallbacks(id: i32, names: string[], plan: CallbackWatch): bool {
+        const pair = u.kids(id)
+        const fields = u.kids(pair[0])
+        const source = pair[1]
+        if u.word(pair[0]) != "[" { return false }
+        // Stage literal elements before any write. A projected factory
+        // result owns its omitted callbacks only until the final sweep.
+        if u.kind(source) == "Array" {
+            for item in u.kids(source) {
+                if u.kind(item) == "Name" ? aliasPath(item, plan.saved) : false { continue }
+                if u.kind(item) != "Index" { return false }
+                const parts = u.kids(item)
+                if !callbackIndex(item, names) {
+                    const factory = callbackFactory(parts[0])
+                    if factory < 0 ? true : products[factory].leases[0].prefix != plan.prefix { return false }
+                    if !callbackOperand(parts[0], names, plan, true) { return false }
+                }
+                if !callbackOperand(parts[1], names, plan) { return false }
+            }
+        } else if !callbackRows(pair[0], source, names, plan) { return false }
+        for field in fields {
+            const index = mutableCallback(u.bindingName(field), plan, names)
+            if index < 0 { return false }
+            if u.kind(field) == "Alias" {
+                if !callbackDefault(u.kids(field)[1], names, plan) { return false }
+            }
+            plan.cells[index].changes.push(id)
+        }
+        if callbackOrigin(source) >= 0 { plan.roots.push(id) }
+        plan.writes.push(id)
+        return true
+    }
+
+    parameterUse(s: Symbol, arg: i32, position: i32): string {
+        let slot = position
+        if u.kind(arg) == "Named" {
+            slot = -1
+            for name, i in s.labels { if name == u.word(arg) { slot = i; break } }
+        }
+        for param in callbackParams {
+            if param.target == s.target ? param.parameter == slot : false { return param.result }
+        }
+        return ""
+    }
+
+    // A named argument's source position need not equal its parameter.
+    // Spread arguments lack a static mapping and cannot participate.
+    argumentUse(id: i32, position: i32): string {
+        const args = u.kids(id)
+        for arg in args { if u.kind(arg) == "Spread" { return "" } }
+        for site in factoryCalls {
+            if site.node == id { return parameterUse(site.callee, args[position], position) }
+        }
+        return ""
+    }
+
+    projectedArgument(id: i32, result: string = ""): i32 {
+        if u.kind(id) != "Call" { return -1 }
+        for arg, i in u.kids(id) {
+            const use = argumentUse(id, i)
+            if result == "" ? inSet(use, " item array ") : use == result {
+                return u.kind(arg) == "Named" ? u.kids(arg)[0] : arg
+            }
+        }
+        return -1
+    }
+
+    // A projection must be the only exit. Earlier statements can read
+    // the parameter but must not publish or replace it.
+    parameterResult(body: i32, label: string, watch: i32): string {
+        const names = [label]
+        let end = body
+        if u.kind(body) == "Block" {
+            const stmts = u.kids(body)
+            if stmts.length == 0 { return "read" }
+            end = stmts[stmts.length - 1]
+            for i in 0..(stmts.length - 1) {
+                if !inSet(u.kind(stmts[i]), " Define Print Assign ") { return localUse(body, names, watch: watch) ? "read" : "" }
+            }
+            for i in 0..(stmts.length - 1) {
+                if !localUse(stmts[i], names, watch: watch) { return "" }
+            }
+        }
+        if u.kind(end) == "Return" ? u.kids(end).length == 1 : false {
+            const value = u.kids(end)[0]
+            if u.kind(value) == "Name" ? u.word(value) == label : false { return "array" }
+            if u.kind(value) == "Name" {
+                // A saved element can be returned after its slot changes.
+                // Only accept a direct immutable selection from this array.
+                for pin in watches[watch].pins {
+                    const pair = u.kids(pin)
+                    if u.word(pin) != "const" ? true : u.kind(pair[0]) != "Name" { continue }
+                    if u.word(pair[0]) == u.word(value) ? callbackIndex(pair[1], names) : false { return "item" }
+                }
+            }
+            if u.kind(value) == "Index" {
+                const parts = u.kids(value)
+                if u.kind(parts[0]) == "Name" ? u.word(parts[0]) == label : false {
+                    return localUse(parts[1], names, watch: watch) ? "item" : ""
+                }
+            }
+        }
+        return localUse(end, names, watch: watch) ? "read" : ""
+    }
+
+    mutation(target: string): i32 {
+        for param, i in callbackParams {
+            if param.target == target ? param.changes.length > 0 : false { return i }
+        }
+        return -1
+    }
+
+    // Only resolved direct calls participate. Prove each parameter
+    // separately, starting with leaves so cycles cannot prove themselves.
+    findCallbackParameters() {
+        let prefix = ""
+        for unit in units {
+            if unit.path == "std.resource" { prefix = unit.tag + "."; break }
+        }
+        let changed = true
+        while changed {
+            changed = false
+            for s in u.names {
+                if s.kind != "Function" ? true : s.node < 0 ? true : s.total != s.required { continue }
+                const parts = u.kids(s.node)
+                let plain = true
+                for label in s.labels { if label == "" ? true : label == "#rest" { plain = false } }
+                if !plain { continue }
+                for label, pos in s.labels {
+                    let knownParameter = false
+                    for param in callbackParams {
+                        if param.target == s.target ? param.parameter == pos : false { knownParameter = true; break }
+                    }
+                    if knownParameter { continue }
+                    const plan = CallbackWatch(-1, prefix)
+                    watches.push(plan)
+                    const result = parameterResult(parts[parts.length - 1], label, watches.length - 1)
+                    watches.pop()
+                    if result == "" ? true : plan.roots.length != 0 { continue }
+                    if plan.writes.length > 0 ? true : plan.calls.length > 0 {
+                        // Only same-array copies can be made without
+                        // importing leases from another argument.
+                        if prefix == "" ? true : plan.cells.length > 0 ? true : mutation(s.target) >= 0 { continue }
+                        // A saved result must survive the callee's final
+                        // unpin. Let the receiving declaration sweep it.
+                        if result == "item" ? plan.pins.length > 0 : false {
+                            callbackParams.push(CallbackParameter(s.target, pos, result))
+                        } else {
+                            callbackParams.push(CallbackParameter(s.target, pos, result == "read" ? "write" : result, [plan]))
+                        }
+                    } else { callbackParams.push(CallbackParameter(s.target, pos, result)) }
+                    changed = true
+                }
+            }
+        }
+    }
+
+    // Keep whole-array aliases separate from saved callbacks. A saved
+    // callback can be called or copied back, but cannot itself be indexed.
+    localUse(id: i32, names: string[], consumed: bool = false, capture: bool = false, watch: i32 = -1): bool {
         const k = u.kind(id)
         const parts = u.kids(id)
-        if k == "Name" { return aliasPath(id, names) ? !capture ? consumed : false : true }
+        if k == "Name" {
+            if aliasPath(id, names) ? true : watch >= 0 ? aliasPath(id, watches[watch].saved) : false {
+                return !capture ? consumed : false
+            }
+            return true
+        }
         if capture ? k == "Call" : false {
             for name in names { if u.word(id) == name { return false } }
+            if watch >= 0 {
+                for name in watches[watch].saved { if u.word(id) == name { return false } }
+            }
         }
         if k == "Define" ? !capture : false {
+            if watch >= 0 ? u.kind(parts[0]) == "Pattern" ? callbackAlias(parts[1], names) : false : false {
+                return savePattern(id, names, watches[watch])
+            }
             if u.kind(parts[0]) == "Name" ? parts.length == 2 : false {
                 const label = u.word(parts[0])
                 if handleOp(label) != "" ? true : aliasPath(parts[0], names) { return false }
-                if aliasPath(parts[1], names) { names.push(label); return true }
+                if watch >= 0 {
+                    const plan = watches[watch]
+                    if aliasPath(parts[0], plan.saved) { return false }
+                    const selected = projectedArgument(parts[1])
+                    if selected >= 0 ? u.kind(selected) == "Name" ? aliasPath(selected, names) : false : false {
+                        if u.word(id) != "const" { return false }
+                        for arg, i in u.kids(parts[1]) {
+                            const value = u.kind(arg) == "Named" ? u.kids(arg)[0] : arg
+                            if value == selected { continue }
+                            const read = argumentUse(parts[1], i) == "read"
+                            if !localUse(value, names, read, watch: watch) { return false }
+                        }
+                        // Even a borrowed source may have been overwritten.
+                        // Sweep after pinning the result, or on unwind.
+                        plan.roots.push(id)
+                        pinProjection(id, names, plan)
+                        return true
+                    }
+                    const indexed = callbackIndex(parts[1], names)
+                    const copied = u.kind(parts[1]) == "Name" ? aliasPath(parts[1], plan.saved) : false
+                    const initial = u.word(id) == "let" ? u.kind(parts[1]) == "Closure" : false
+                    if indexed ? true : copied ? true : initial {
+                        if !callbackDefault(parts[1], names, plan) { return false }
+                        plan.saved.push(label)
+                        plan.pins.push(id)
+                        if u.word(id) == "let" { plan.cells.push(CallbackCell(parts[0])) }
+                        return true
+                    }
+                }
+                if aliasPath(parts[1], names) {
+                    if watch >= 0 {
+                        if u.kind(parts[1]) != "Name" ? true : u.word(id) != "const" { return false }
+                        const plan = watches[watch]
+                        for cell in plan.cells {
+                            if u.kind(cell.leaf) == "Rest" ? u.word(cell.leaf) == u.word(parts[1]) : false {
+                                plan.pins.push(id)
+                                plan.arrays.push(parts[0])
+                                break
+                            }
+                        }
+                    }
+                    names.push(label)
+                    return true
+                }
             }
+        }
+        if watch >= 0 ? !capture : false {
+            const plan = watches[watch]
+            if k == "Destructure" {
+                const leaves: i32[] = []
+                u.patternNames(parts[0], leaves)
+                for leaf in leaves {
+                    if mutableCallback(leaf, plan, names) >= 0 { return replaceCallbacks(id, names, plan) }
+                }
+            }
+            if k == "Assign" {
+                const index = mutableCallback(parts[0], plan, names)
+                if index >= 0 {
+                    if u.word(id) != "=" { return false }
+                    if !callbackDefault(parts[1], names, plan) {
+                        const factory = callbackFactory(parts[1], true)
+                        if factory < 0 ? true : products[factory].leases[0].prefix != plan.prefix { return false }
+                        if !callbackOperand(parts[1], names, plan, true) { return false }
+                        plan.roots.push(id)
+                    }
+                    plan.cells[index].changes.push(id)
+                    plan.writes.push(id)
+                    return true
+                }
+            }
+        }
+        if k == "Assign" ? watch >= 0 ? callbackIndex(parts[0], names) : false : false {
+            if capture ? true : u.word(id) != "=" { return false }
+            for part, i in parts {
+                if callbackIndex(part, names) {
+                    if !localUse(u.kids(part)[1], names, watch: watch) { return false }
+                } else {
+                    if i == 0 ? true : u.kind(part) != "Name" { return false }
+                    if !aliasPath(part, watches[watch].saved) { return false }
+                }
+            }
+            watches[watch].writes.push(id)
+            return true
         }
         const inner = capture ? true : k == "Closure"
         const mark = names.length
+        const pins = watch < 0 ? 0 : watches[watch].saved.length
         for child, i in parts {
+            if k == "Call" ? !inner ? watch >= 0 : false : false {
+                const arg = u.kind(child) == "Named" ? u.kids(child)[0] : child
+                if u.kind(arg) == "Name" ? aliasPath(arg, names) : false {
+                    const use = argumentUse(id, i)
+                    if use == "read" { continue }
+                    if use == "write" ? watches[watch].prefix != "" : false {
+                        watches[watch].calls.push(id)
+                        continue
+                    }
+                }
+            }
             let safe = inSet(k, " Print Template ")
             if k == "Binary" { safe = inSet(u.word(id), " == != ") }
             if k == "Index" { safe = i == 0 ? consumed : false }
@@ -1956,10 +2515,30 @@ class Code(u: Unit, out: string[], locals: Symbol[], members: Symbol[],
                 safe = consumable(id)
             }
             if u.kind(child) == "Name" ? handleOp(u.word(child)) != "" : false { return false }
-            if !localUse(child, names, safe, inner) { return false }
+            if !localUse(child, names, safe, inner, watch) { return false }
+            if k == "Block" ? !inner ? watch >= 0 ? watches[watch].together : false : false : false {
+                if !addCallbackRoot(child, names, watches[watch]) { return false }
+            }
         }
         if k == "Block" {
             while names.length > mark { names.pop() }
+            if watch >= 0 {
+                const saved = watches[watch].saved
+                while saved.length > pins { saved.pop() }
+            }
+        }
+        return true
+    }
+
+    // An inner callback can outlive its factory. Keep the outer cleanup
+    // only for direct calls that also consume the returned callback.
+    appliedHere(id: i32, name: string, calls: i32 = 0): bool {
+        const k = u.kind(id)
+        if k == "Name" ? u.word(id) == name : false { return calls >= 2 }
+        if k == "Call" ? u.word(id) == name ? calls == 0 : false : false { return false }
+        const invoke = k == "Invoke" ? true : k == "MethodCall" ? u.word(id) == "call" : false
+        for child, i in u.kids(id) {
+            if !appliedHere(child, name, invoke ? i == 0 ? calls + 1 : 0 : 0) { return false }
         }
         return true
     }
@@ -1967,9 +2546,13 @@ class Code(u: Unit, out: string[], locals: Symbol[], members: Symbol[],
     localOwner(body: i32[], at: i32): bool {
         const parts = u.kids(body[at])
         if u.kind(parts[0]) != "Name" ? true : parts.length != 2 { return false }
-        if !fresh(parts[1]) { return false }
+        const index = productIndex(parts[1], true)
+        if index < 0 ? !fresh(parts[1]) : false { return false }
         const names = [u.word(parts[0])]
         for i in (at + 1)..body.length {
+            if index >= 0 ? products[index].inner != "" : false {
+                if !appliedHere(body[i], names[0]) { return false }
+            }
             if !localUse(body[i], names) { return false }
         }
         return true
@@ -1998,18 +2581,17 @@ class Code(u: Unit, out: string[], locals: Symbol[], members: Symbol[],
             emit("array " + String(u.kids(id).length))
             return
         }
-        const index = productIndex(id)
-        if index >= 0 ? products[index].guard >= 0 : false {
-            const product = products[index]
-            const savedNode = guardNode
-            const savedSlot = guardSlot
-            guardNode = guardArgument(id, u.names[find(u.names, u.word(id))], product.guard)
-            guardSlot = bind("", "Local")
+        const index = productIndex(id, true)
+        if index >= 0 ? products[index].routine == "#dropSelected" : false {
+            // Only the owning call requests the private [value, cleanup]
+            // pair. Save it for cleanup and expose just the user's value.
+            const saved = ownedCall
+            ownedCall = id
             expression(id)
-            registerDrop(product.routine, guardSlot)
-            locals.pop()
-            guardSlot = savedSlot
-            guardNode = savedNode
+            ownedCall = saved
+            registerDrop(products[index].routine)
+            emit("number 0")
+            emit("at")
             return
         }
         const cleanup = index < 0 ? destructor(id) : products[index].routine
@@ -2017,15 +2599,67 @@ class Code(u: Unit, out: string[], locals: Symbol[], members: Symbol[],
         if cleanup != "" { registerDrop(cleanup) }
     }
 
-    registerDrop(cleanup: string, guard: string = "") {
+    // Capture the original handles before any slot changes. State holds
+    // the live array, followed by one [lease, callback...] per declaration.
+    holdCallbacks(id: i32, watch: i32, temporary: bool = false) {
+        if u.kind(id) == "Name" { expression(id); return }
+        if u.kind(id) == "Choose" { expression(id, rowWatch: watch); return }
+        if u.kind(id) == "Index" {
+            const parts = u.kids(id)
+            holdCallbacks(parts[0], watch, true)
+            expression(parts[1])
+            emit("at")
+            return
+        }
+        if u.kind(id) == "Array" {
+            for item in u.kids(id) { holdCallbacks(item, watch, true) }
+            emit("array " + String(u.kids(id).length))
+            return
+        }
+        const plan = watches[watch]
+        const leases = products[productIndex(id)].leases
+        expression(id)
+        const slot = bind("", "Local")
+        emit("store " + slot)
+        emit("local " + String(plan.slot))
+        emit(temporary ? "null" : "local " + slot)
+        for lease in leases {
+            emit("local " + slot)
+            if lease.indices.length == 0 {
+                // A single callback owns its captures directly.
+                emit("get " + lease.field)
+                emit("local " + slot)
+                emit("array 2")
+                continue
+            }
+            emit("number " + String(lease.indices[lease.indices.length - 1]))
+            emit("at")
+            emit("get " + lease.field)
+            for i in lease.indices {
+                emit("local " + slot)
+                emit("number " + String(i))
+                emit("at")
+            }
+            emit("array " + String(lease.indices.length + 1))
+        }
+        emit("array " + String(leases.length + 1))
+        emit("call " + plan.prefix + "trackCallbacks 2")
+        if !temporary {
+            registerDrop(plan.prefix + "leaveCallbacks")
+            automatic++
+        }
+        emit("drop")
+        emit("local " + slot)
+        locals.pop()
+    }
+
+    registerDrop(cleanup: string) {
         const slot = bind("", "Local")
         emit("dup")
         emit("store " + slot)
         const label = "#drop" + u.tag + "_" + String(actions.length)
-        const count = guard == "" ? 1 : 2
-        if guard != "" { emit("local " + guard) }
-        actions.push(Cleanup(label, "call " + cleanup + " " + String(count), count, []))
-        emit("defer " + label + " " + String(count))
+        actions.push(Cleanup(label, "call " + cleanup + " 1", 1, []))
+        emit("defer " + label + " 1")
         pending++
         emit("local " + slot)
         locals.pop()
@@ -2086,7 +2720,12 @@ class Code(u: Unit, out: string[], locals: Symbol[], members: Symbol[],
             if u.error != "" { return }
             if packed.length > 0 { count = 1 }
             instruction = out.pop()
-            if inSet(taskCall(resolve(call).target), " after afterBoth afterEither ") { count++ }
+            // Both a task location and a borrowed array's state occupy
+            // one extra argument in the emitted call. A spread call keeps
+            // one packed array whatever arity the callee declares.
+            const target = resolve(call).target
+            if inSet(taskCall(target), " after afterBoth afterEither ") { count++ }
+            else if packed.length > 0 ? false : instruction == "call " + target + " " + String(count + 1) { count++ }
             if instruction.indexOf("call ") != 0 {
                 u.fail(call, "defer requires a direct function call")
                 return
@@ -2340,6 +2979,17 @@ class Code(u: Unit, out: string[], locals: Symbol[], members: Symbol[],
             if guard < 0 { proven.pop() }
         } else {
             if probing { recordResult(returnState(id)) }
+            for watch in watches {
+                if !watch.selects(id) { continue }
+                emit("local " + String(watch.slot))
+                expression(id)
+                const lines = ["arg 0", "number 2", "at", "call " + watch.prefix + "dropTaken 1", "drop"]
+                emit("number " + String(dropIndex(lines)))
+                redirects.push(out.length)
+                emit("call " + watch.prefix + "selectCallback 3")
+                finishReturn()
+                return
+            }
             expression(id, resultType)
             if automatic > 0 ? tailDrop(id) : false { return }
             finishReturn()
@@ -2369,11 +3019,197 @@ class Code(u: Unit, out: string[], locals: Symbol[], members: Symbol[],
         return value
     }
 
+    callbackProduct(id: i32): i32 {
+        if u.kind(id) != "Define" { return -1 }
+        const pair = u.kids(id)
+        if pair.length != 2 ? true : !inSet(u.kind(pair[0]), " Name Pattern ") { return -1 }
+        if u.kind(pair[0]) == "Name" ? u.word(id) == "let" : false { return callbackFactory(pair[1], true) }
+        if u.kind(pair[0]) == "Name" {
+            const selected = projectedArgument(pair[1])
+            if selected >= 0 { return callbackFactory(selected) }
+        }
+        const source = u.kind(pair[0]) == "Pattern" ? callbackOrigin(pair[1]) : pair[1]
+        if source < 0 { return -1 }
+        return callbackFactory(source)
+    }
+
+    callbackFactory(source: i32, scalar: bool = false): i32 {
+        const index = productIndex(source)
+        if index < 0 ? true : products[index].leases.length == 0 { return -1 }
+        if (products[index].leases[0].indices.length == 0) != scalar { return -1 }
+        // Lookahead can cross a shadowing declaration in an inner block.
+        // Check the callee resolved there by the discovery pass.
+        for site in factoryCalls {
+            if site.node == source { return site.callee.target == products[index].target ? index : -1 }
+        }
+        return -1
+    }
+
+    callbackRoot(id: i32): i32 {
+        for plan, i in watches {
+            for root in plan.roots { if root == id { return i } }
+        }
+        return -1
+    }
+
+    pinProjection(id: i32, names: string[], plan: CallbackWatch) {
+        const pair = u.kids(id)
+        plan.pins.push(id)
+        if projectedArgument(pair[1], "array") >= 0 {
+            names.push(u.word(pair[0]))
+            plan.arrays.push(pair[0])
+        } else { plan.saved.push(u.word(pair[0])) }
+    }
+
+    addCallbackRoot(id: i32, names: string[], plan: CallbackWatch): bool {
+        if callbackProduct(id) < 0 { return true }
+        // A mixed pattern was already checked when visiting its alias.
+        for root in plan.roots { if root == id { return true } }
+        const binding = u.kids(id)[0]
+        if u.kind(binding) == "Pattern" { return savePattern(id, names, plan) }
+        plan.roots.push(id)
+        if projectedArgument(u.kids(id)[1]) >= 0 {
+            pinProjection(id, names, plan)
+        } else if u.word(id) == "let" {
+            plan.saved.push(u.word(binding))
+            plan.pins.push(id)
+            plan.cells.push(CallbackCell(binding))
+        } else { names.push(u.word(binding)) }
+        return true
+    }
+
+    // A mutable callback may be declared before its first factory, even
+    // when the factory's array is confined to a nested block.
+    laterFactory(stmt: i32): i32 {
+        if u.kind(stmt) == "Assign" ? u.word(stmt) == "=" : false {
+            return callbackFactory(u.kids(stmt)[1], true)
+        }
+        if inSet(u.kind(stmt), " Block If Try For While DoWhile ForIn ") {
+            for child in u.kids(stmt) {
+                const index = laterFactory(child)
+                if index >= 0 { return index }
+            }
+        } else if u.kind(stmt) == "Destructure" {
+            const origin = callbackOrigin(u.kids(stmt)[1])
+            if origin >= 0 { return callbackFactory(origin) }
+        } else { return callbackProduct(stmt) }
+        return -1
+    }
+
+    // Only join arrays after checking all uses, including those of inner
+    // declarations. Each array leaves independently on its lexical exit.
+    callbackPlan(parts: i32[], at: i32, together: bool): i32 {
+        let first = callbackProduct(parts[at])
+        const initial = first < 0
+        if initial ? together : false {
+            for i in (at + 1)..parts.length {
+                first = laterFactory(parts[i])
+                if first >= 0 { break }
+            }
+        }
+        if first < 0 { return -1 }
+        const plan = CallbackWatch(locals.length, products[first].leases[0].prefix, together: together)
+        const names: string[] = []
+        const index = watches.length
+        watches.push(plan)
+        if initial {
+            if !localUse(parts[at], names, watch: index) { watches.pop(); return -1 }
+        } else if !addCallbackRoot(parts[at], names, plan) { watches.pop(); return -1 }
+        for i in (at + 1)..parts.length {
+            const child = parts[i]
+            if !localUse(child, names, watch: index) { watches.pop(); return -1 }
+            if together ? !addCallbackRoot(child, names, plan) : false { watches.pop(); return -1 }
+        }
+        if initial ? plan.cells.length == 0 ? true : plan.cells[0].changes.length == 0 : false {
+            watches.pop()
+            return -1
+        }
+        startWatch(plan)
+        return index
+    }
+
+    startWatch(plan: CallbackWatch) {
+        // Entry zero is a stack of separately saved callbacks.
+        plan.slot = locals.length
+        const slot = bind("", "Local")
+        emit("array 0")
+        emit("array 0")
+        emit("array 2")
+        registerDrop(plan.prefix + "dropCallbacks")
+        automatic++
+        emit("store " + slot)
+    }
+
     blockItem(parts: i32[], index: i32) {
         const child = parts[index]
-        if u.handles ? u.kind(child) == "Define" ? u.error == "" : false : false {
+        if (u.handles ? true : watches.length > 0) ? u.kind(child) == "Define" ? u.error == "" : false : false {
             if discovering { localCallback = confinedCallback(parts, index) }
-            define(child, false, localOwner(parts, index))
+            let group = -1
+            let pinned = false
+            for plan, i in watches {
+                for root in plan.roots { if root == child { group = i } }
+                for pin in plan.pins { if pin == child { pinned = true } }
+            }
+            for plan in selections {
+                if plan.roots[0] != child { continue }
+                group = watches.length
+                watches.push(plan)
+                startWatch(plan)
+            }
+            const owned = group < 0 ? localOwner(parts, index) : false
+            if !owned ? group < 0 ? callbackProduct(child) >= 0 : false : false {
+                group = callbackPlan(parts, index, false)
+                if group < 0 { group = callbackPlan(parts, index, true) }
+            } else if !pinned ? u.word(child) == "let" : false {
+                const pair = u.kids(child)
+                if pair.length == 2 ? u.kind(pair[0]) == "Name" ? u.kind(pair[1]) == "Closure" : false : false {
+                    callbackPlan(parts, index, true)
+                }
+            }
+            define(child, false, owned, group)
+            for plan in watches {
+                for pin in plan.pins {
+                    if pin != child { continue }
+                    const binding = u.kids(child)[0]
+                    const leaves: i32[] = []
+                    u.patternNames(binding, leaves)
+                    for leaf in leaves {
+                        emit("local " + String(plan.slot))
+                        emit("local " + resolve(leaf).target)
+                        let row = u.kind(leaf) == "Rest"
+                        for alias in plan.arrays { if leaf == alias { row = true } }
+                        if u.word(child) == "let" {
+                            // A mutable pin stores [callback] or [rest].
+                            // In the latter case this is the state itself.
+                            emit("array 1")
+                            for cell in plan.cells {
+                                if cell.leaf != leaf { continue }
+                                cell.slot = bind("", "Local")
+                                emit("dup")
+                                emit("store " + cell.slot)
+                            }
+                            if !row { emit("array 1") }
+                        } else if row { emit("array 1") }
+                        if row ? true : u.word(child) == "let" {
+                            emit("call " + plan.prefix + "trackCallbacks 2")
+                            registerDrop(plan.prefix + "leaveCallbacks")
+                        } else {
+                            emit("call " + plan.prefix + "keepCallback 2")
+                            registerDrop(plan.prefix + "forgetCallback")
+                        }
+                        emit("drop")
+                        automatic++
+                    }
+                    // A destructured factory has no array binding. Release
+                    // the unused suffix once all selected items are pinned.
+                    if group >= 0 {
+                        emit("local " + String(plan.slot))
+                        emit("false")
+                        emit("call " + plan.prefix + "sweepCallbacks 2")
+                        emit("drop")
+                    }
+                }
+            }
             localCallback = -1
         } else { statement(child, false) }
     }
@@ -2440,7 +3276,10 @@ class Code(u: Unit, out: string[], locals: Symbol[], members: Symbol[],
             emit("throw")
         } else if k == "Defer" { registerCleanup(id) }
         else if k == "Define" { define(id, top) }
-        else if k == "Destructure" { unpack(parts[0], "Assign", false, parts[1]) }
+        else if k == "Destructure" {
+            unpack(parts[0], "Assign", false, parts[1], callbackRoot(id))
+            refreshCallbacks(id)
+        }
         else if k == "Assign" ? true : k == "LoanStore" { assign(id) }
         else if k == "Print" {
             if u.handles ? consume(parts, "print " + String(parts.length)) : false { return }
@@ -2551,7 +3390,7 @@ class Code(u: Unit, out: string[], locals: Symbol[], members: Symbol[],
         return slots
     }
 
-    header(s: Symbol) {
+    header(s: Symbol, borrowed: bool = false) {
         resultType = s.annotation
         let suffix = resultType == "" ? "" : resultType.indexOf("?") == 0 ? "" : " " + resultType
         if s.kind == "Method" {
@@ -2559,7 +3398,9 @@ class Code(u: Unit, out: string[], locals: Symbol[], members: Symbol[],
                 suffix += (i == 0 ? " :" : ",") + (label == "" ? "-" : label)
             }
         }
-        begin(s.target, s.required, s.total, suffix)
+        // The public signature still validates only the source arguments.
+        // Untracked callers omit the private final slot.
+        begin(s.target, s.required, borrowed ? s.total + 1 : s.total, suffix)
     }
 
     // Preserve omitted arguments so defaults and patterns run on the
@@ -2602,9 +3443,12 @@ class Code(u: Unit, out: string[], locals: Symbol[], members: Symbol[],
     // so lexical lookup can discover just the fields its body needs.
     closure(id: i32) {
         if inDefault { u.fail(id, "closures are not supported in parameter defaults"); return }
-        if callbackBody ? true : owner != "" { u.fail(id, "closures cannot be nested in closures or class bodies"); return }
         const parts = u.kids(id)
         const lambda = u.kind(parts[0]) == "Lambda"
+        if callbackBody ? (arrowBody ? !lambda : true) : owner != "" {
+            u.fail(id, "closures cannot be nested in closures or class bodies")
+            return
+        }
         const label = lambda ? "lambda" : u.word(parts[0])
         const iface = lambda ? "" : u.names[find(u.names, label)].target
         const req = lambda ? u.signature(id, "", false) : u.names[find(u.names, label)].classes[0].methods[0]
@@ -2618,9 +3462,17 @@ class Code(u: Unit, out: string[], locals: Symbol[], members: Symbol[],
         child.discovering = discovering
         child.products = products
         child.actions = actions
-        child.outer = locals
+        if callbackBody {
+            // Lookup searches from the end, so nearer declarations win.
+            for source in outer { child.outer.push(source) }
+            for source in locals { child.outer.push(source) }
+        } else { child.outer = locals }
         child.boxed = boxed
         child.callbackBody = true
+        child.arrowBody = lambda
+        child.deferredCode = deferredCode
+        child.escaping = escaping
+        child.heldFields = heldFields
         child.nullable = nullable
         child.probing = probing
         if parts.length == 2 {
@@ -2664,7 +3516,8 @@ class Code(u: Unit, out: string[], locals: Symbol[], members: Symbol[],
         deferredCode.push("fn " + name + " " + count + " " + count)
         deferredCode.push("new " + name + (lambda ? "" : ":" + iface))
         for slot, i in captures {
-            const source = locals[find(locals, slot.name)]
+            const local = find(locals, slot.name)
+            const source = local >= 0 ? locals[local] : outer[find(outer, slot.name)]
             if discovering {
                 heldFields.push(HeldField(id, source.node, slot.target, slot.kind == "CapturedCell"))
             }
@@ -2676,7 +3529,14 @@ class Code(u: Unit, out: string[], locals: Symbol[], members: Symbol[],
                 for entry in rebindings { if entry.node == source.node { seen = true; break } }
                 if !seen { rebindings.push(Rebinding(source.node, "self")) }
             }
-            emit("local " + source.target)
+            if local >= 0 { emit("local " + source.target) }
+            else {
+                // Forward the enclosing field itself, not a snapshot of a
+                // mutable cell. Capture it here even if only the child reads it.
+                const index = find(members, slot.name)
+                const field = index < 0 ? capture(id, source) : members[index]
+                emit("self"); emit("get " + field.target)
+            }
             deferredCode.push("self")
             deferredCode.push("arg " + String(i))
             deferredCode.push("put " + slot.target)
@@ -2715,7 +3575,8 @@ class Code(u: Unit, out: string[], locals: Symbol[], members: Symbol[],
         const parts = u.routineParts(id)
         const ctor = s.kind == "Class"
         if s.kind == "Function" ? parts.length == 4 : false { s.annotation = u.typeName(parts[2]) }
-        header(s)
+        const changes = s.kind == "Function" ? mutation(s.target) : -1
+        header(s, changes >= 0)
         if ctor { emit("new " + s.classes[0].lineage) }
         if parts.length > 1 ? u.kind(parts[1]) == "Params" : false {
             const params = u.kids(parts[1])
@@ -2762,6 +3623,23 @@ class Code(u: Unit, out: string[], locals: Symbol[], members: Symbol[],
                 }
             }
         } else if !ctor { u.fail(id, "unsupported function signature"); return }
+        if changes >= 0 {
+            // Reuse the caller's groups on stores, saved local references
+            // and nested calls. Ordinary arrays have no leases to release.
+            const plan = callbackParams[changes].changes[0]
+            plan.slot = locals.length
+            watches.push(plan)
+            emit("has " + String(s.total))
+            const absent = emit("unless")
+            emit("arg " + String(s.total))
+            const ready = emit("jump")
+            patch(absent)
+            emit("array 0")
+            emit("array 0")
+            emit("array 2")
+            patch(ready)
+            emit("store " + bind("", "Local"))
+        }
         if ctor { emit("self") }
         else { statement(parts[parts.length - 1], false); emit("null") }
         emit("ret")
@@ -3196,8 +4074,9 @@ class Code(u: Unit, out: string[], locals: Symbol[], members: Symbol[],
 
     // The capture table is recorded during lexical resolution. Two
     // callbacks may use identical names but different private field slots.
-    callbackDrops(id: i32, declarations: i32[], lines: string[]) {
+    callbackDrops(id: i32, declarations: i32[], lines: string[], use: i32 = -1, leases: CallbackLease[] = []) {
         const parts = u.kids(id)
+        if use < 0 { use = parts[parts.length - 1] }
         for field in heldFields {
             if field.closure != id { continue }
             for decl in declarations {
@@ -3206,7 +4085,7 @@ class Code(u: Unit, out: string[], locals: Symbol[], members: Symbol[],
                 if u.kind(binding[1]) == "Array" {
                     // A captured array must keep its original shape. A
                     // mutable capture wraps it in the ordinary closure cell.
-                    if localUse(parts[parts.length - 1], [u.word(field.binding)]) {
+                    if localUse(use, [u.word(field.binding)]) {
                         arrayDrops(binding[1], [], [], lines, field.field, field.shared)
                     }
                     continue
@@ -3223,7 +4102,11 @@ class Code(u: Unit, out: string[], locals: Symbol[], members: Symbol[],
                     }
                     if !valid { continue }
                     action = cleanup.slice(0, cleanup.indexOf(".") + 1) + "dropCell"
-                } else if !localUse(parts[parts.length - 1], [u.word(field.binding)]) { continue }
+                } else if !localUse(use, [u.word(field.binding)]) { continue }
+                const dot = action.indexOf(".release")
+                if !field.shared ? dot >= 0 : false {
+                    leases.push(CallbackLease([], field.field, action.slice(0, dot + 1)))
+                }
                 lines.push("arg 0")
                 lines.push("get " + field.field)
                 if field.shared { lines.push("get #value") }
@@ -3279,7 +4162,62 @@ class Code(u: Unit, out: string[], locals: Symbol[], members: Symbol[],
         }
     }
 
-    productValue(result: i32, declarations: i32[], lines: string[]): bool {
+    // Only the straight-line declarations accepted by productPath are in
+    // scope here. A parameter or a global stays borrowed.
+    productSource(id: i32, declarations: i32[]): i32 {
+        let value = id
+        let i = declarations.length
+        while i > 0 ? u.kind(value) == "Name" : false {
+            i--
+            const pair = u.kids(declarations[i])
+            if u.word(pair[0]) == u.word(value) { value = pair[1] }
+        }
+        return value
+    }
+
+    // Several callbacks can retain the same lease. Check every use, then
+    // release it through one captured field, once per source declaration.
+    callbackArrayDrops(items: i32[], declarations: i32[], lines: string[], leases: CallbackLease[]) {
+        const callbacks: i32[] = []
+        let leasesOnly = true
+        for item in items {
+            const source = productSource(item, declarations)
+            if u.kind(source) != "Closure" { return }
+            callbacks.push(source)
+        }
+        for decl in declarations {
+            const binding = u.kids(decl)
+            const cleanup = createdBy(binding[1])
+            if cleanup == "" ? true : u.word(decl) != "const" { continue }
+            const indices: i32[] = []
+            let slot = ""
+            for item, i in callbacks {
+                const parts = u.kids(item)
+                if !localUse(parts[parts.length - 1], [u.word(binding[0])]) { slot = ""; break }
+                for field in heldFields {
+                    if field.closure == item ? field.binding == binding[0] : false {
+                        indices.push(i)
+                        slot = field.field
+                    }
+                }
+            }
+            if slot == "" { continue }
+            const dot = cleanup.indexOf(".release")
+            if dot >= 0 { leases.push(CallbackLease(indices, slot, cleanup.slice(0, dot + 1))) }
+            else { leasesOnly = false }
+            lines.push("arg 0")
+            lines.push("number " + String(indices[indices.length - 1]))
+            lines.push("at")
+            lines.push("get " + slot)
+            lines.push("call " + cleanup + " 1")
+            lines.push("drop")
+        }
+        // Do not replace ordinary cleanup for a product that also owns
+        // another kind of resource, such as a task slot.
+        if !leasesOnly { while leases.length > 0 { leases.pop() } }
+    }
+
+    productValue(result: i32, declarations: i32[], lines: string[], leases: CallbackLease[] = []): bool {
         if u.kind(result) == "Choose" {
             const parts = u.kids(result)
             if !simpleTest(parts[0]) { return false }
@@ -3288,19 +4226,29 @@ class Code(u: Unit, out: string[], locals: Symbol[], members: Symbol[],
             if !productValue(parts[2], declarations, other) { return false }
             return sameDrops(lines, 0, other)
         }
-        if u.kind(result) == "Closure" { callbackDrops(result, declarations, lines) }
-        else if simpleProduct(result, true) { arrayDrops(result, declarations, [], lines) }
+        const source = productSource(result, declarations)
+        if u.kind(source) == "Closure" {
+            callbackDrops(source, declarations, lines, leases: leases)
+            // Shared cells, captured arrays and task slots still require
+            // the original full destructor.
+            if lines.length != 4 * leases.length { while leases.length > 0 { leases.pop() } }
+        }
+        else {
+            if u.kind(source) == "Array" { callbackArrayDrops(u.kids(source), declarations, lines, leases) }
+            if lines.length == 0 ? simpleProduct(result, true) : false {
+                arrayDrops(result, declarations, [], lines)
+            }
+        }
         return lines.length > 0
     }
 
     // Every arm must return. Before the first local resource is created,
     // a guard can also return early and leave the suffix as its other arm.
     // Keep declarations private to each path, even for shadowed names.
-    productPath(id: i32, lines: string[]): bool {
+    productPath(id: i32, lines: string[], leases: CallbackLease[] = []): bool {
         let end = id
         const early: string[] = []
         const declarations: i32[] = []
-        let callback = -1
         if u.kind(end) == "Block" {
             const body = u.kids(end)
             if body.length == 0 { return false }
@@ -3318,88 +4266,140 @@ class Code(u: Unit, out: string[], locals: Symbol[], members: Symbol[],
                 }
                 if u.kind(decl) != "Define" { return false }
                 if binding.length != 2 ? true : u.kind(binding[0]) != "Name" { return false }
-                if u.kind(binding[1]) == "Closure" {
-                    if i != body.length - 2 { return false }
-                    callback = decl
-                } else if simpleProduct(binding[1]) { declarations.push(decl) }
-                else { return false }
+                const source = productSource(binding[1], declarations)
+                const kind = u.kind(source)
+                if u.word(decl) == "const" ? inSet(kind, " Number Text Literal RadixInt ") : false { continue }
+                if source != binding[1] ? u.word(decl) != "const" : false { return false }
+                if kind == "Closure" {
+                    if u.word(decl) != "const" ? i != body.length - 2 : false { return false }
+                } else if !simpleProduct(binding[1]) {
+                    if kind != "Array" ? true : u.word(decl) != "const" { return false }
+                    for item in u.kids(source) {
+                        if u.kind(productSource(item, declarations)) != "Closure" { return false }
+                    }
+                }
+                declarations.push(decl)
             }
         }
         const parts = u.kids(end)
         if u.kind(end) == "If" {
-            if declarations.length > 0 ? true : callback >= 0 ? true : parts.length != 3 { return false }
+            if declarations.length > 0 ? true : parts.length != 3 { return false }
             const other: string[] = []
             if !productPath(parts[1], lines) { return false }
             if !productPath(parts[2], other) { return false }
             if !sameDrops(lines, 0, other) { return false }
         } else {
             if u.kind(end) != "Return" ? true : parts.length != 1 { return false }
-            let result = parts[0]
-            if callback >= 0 {
-                const binding = u.kids(callback)
-                if u.kind(result) != "Name" ? true : u.word(result) != u.word(binding[0]) { return false }
-                result = binding[1]
-            }
-            if !productValue(result, declarations, lines) { return false }
+            if !productValue(parts[0], declarations, lines, early.length == 0 ? leases : []) { return false }
         }
         return early.length == 0 ? true : sameDrops(lines, 0, early)
     }
 
     // Only forward an unchanged result. An indexed read, a new container
     // or a store through any alias would invalidate the original cleanup.
-    forwarded(id: i32): string {
+    forwarded(id: i32, calls: FactoryCall[]): bool {
         const k = u.kind(id)
         const parts = u.kids(id)
         if k == "Call" {
-            for site in factoryCalls { if site.node == id { return site.target } }
+            for site in factoryCalls { if site.node == id { calls.push(site); return true } }
         } else if k == "Return" ? parts.length == 1 : false {
-            return forwarded(parts[0])
+            return forwarded(parts[0], calls)
         } else if inSet(k, " Choose If ") ? parts.length == 3 : false {
-            const target = forwarded(parts[1])
-            if target != "" ? target == forwarded(parts[2]) : false { return target }
+            return forwarded(parts[1], calls) ? forwarded(parts[2], calls) : false
         } else if k == "Block" ? parts.length > 0 : false {
             const end = parts[parts.length - 1]
-            if parts.length == 1 { return forwarded(end) }
-            const first = parts[0]
-            if u.kind(first) == "If" ? parts.length == 2 ? u.kids(first).length == 2 : false : false {
-                const target = forwarded(u.kids(first)[1])
-                return target == forwarded(end) ? target : ""
+            let start = 0
+            while start < parts.length - 1 {
+                const stmt = parts[start]
+                if u.kind(stmt) != "If" ? true : u.kids(stmt).length != 2 { break }
+                if !forwarded(u.kids(stmt)[1], calls) { return false }
+                start++
             }
-            if u.kind(end) != "Return" ? true : u.kids(end).length != 1 { return "" }
+            if start == parts.length - 1 { return forwarded(end, calls) }
+            if u.kind(end) != "Return" ? true : u.kids(end).length != 1 { return false }
             let value = u.kids(end)[0]
             let i = parts.length - 1
-            while i > 0 {
+            while i > start {
                 i--
                 const decl = parts[i]
-                if u.kind(decl) != "Define" ? true : u.word(decl) != "const" { return "" }
+                if u.kind(decl) != "Define" ? true : u.word(decl) != "const" { return false }
                 const pair = u.kids(decl)
-                if pair.length != 2 ? true : u.kind(pair[0]) != "Name" { return "" }
-                if u.kind(value) != "Name" ? true : u.word(value) != u.word(pair[0]) { return "" }
+                if pair.length != 2 ? true : u.kind(pair[0]) != "Name" { return false }
+                if u.kind(value) != "Name" ? true : u.word(value) != u.word(pair[0]) { return false }
                 value = pair[1]
             }
-            return forwarded(value)
+            return forwarded(value, calls)
         }
-        return ""
+        return false
     }
 
-    emitProduct(target: string, name: string, lines: string[], guard: i32 = -1, other: string[] = []) {
-        products.push(ReturnCleanup(target, name, guard))
-        const arity = guard < 0 ? "1 1" : "2 2"
-        deferredCode.push("fn " + name + " " + arity)
-        const start = deferredCode.length
-        if guard >= 0 {
-            deferredCode.push("arg 1")
-            deferredCode.push("unless")
-        }
+    emitDrop(name: string, lines: string[]) {
+        deferredCode.push("fn " + name + " 1 1")
         for line in lines { deferredCode.push(line) }
         deferredCode.push("null")
         deferredCode.push("ret")
-        if guard >= 0 {
-            deferredCode[start + 1] += " " + String(deferredCode.length - start)
-            for line in other { deferredCode.push(line) }
-            deferredCode.push("null")
-            deferredCode.push("ret")
+    }
+
+    // A private result carries a cleanup index, never a guess based on
+    // array depth. Zero is borrowed. Identical access paths share an index.
+    dropIndex(lines: string[]): i32 {
+        if lines.length == 0 { return 0 }
+        for path, i in dropPaths { if sameDrops(path.lines, 0, lines) { return i + 1 } }
+        return dropPaths.push(DropPath(lines))
+    }
+
+    emitSelectedDrop() {
+        if dropPaths.length == 0 { return }
+        begin("#dropSelected", 1, 1)
+        emit("arg 0"); emit("number 1"); emit("at"); emit("store 0")
+        for path, i in dropPaths {
+            emit("local 0"); emit("number " + String(i + 1)); emit("bin ==")
+            const next = emit("unless")
+            for line in path.lines { emit(line) }
+            emit("null"); emit("ret")
+            patch(next)
         }
+        emit("null"); emit("ret")
+    }
+
+    // Named and spread arguments are already bound. The public call and
+    // the cleanup decision read the same argument, without replaying it.
+    emitGuarded(target: string, count: i32, slot: i32, yes: string[], no: string[]) {
+        products.push(ReturnCleanup(target, "#dropSelected"))
+        begin("#owned" + target, count, count)
+        for i in 0..count { emit("arg " + String(i)) }
+        emit("call " + target + " " + String(count))
+        emit("arg " + String(slot))
+        const other = emit("unless")
+        emit("number " + String(dropIndex(yes)))
+        const done = emit("jump")
+        patch(other)
+        emit("number " + String(dropIndex(no)))
+        patch(done)
+        emit("array 2"); emit("ret")
+    }
+
+    // Only a merge of different cleanups needs a private adapter for
+    // a plain factory. Preserve omissions so its defaults still run once.
+    adaptProduct(product: ReturnCleanup, s: Symbol) {
+        if product.adapted ? true : product.routine == "#dropSelected" { return }
+        product.adapted = true
+        begin("#owned" + product.target, s.required, s.total)
+        for i in 0..s.total {
+            if i < s.required { emit("arg " + String(i)); continue }
+            emit("has " + String(i))
+            const absent = emit("unless")
+            emit("arg " + String(i))
+            const done = emit("jump")
+            patch(absent); emit("omit"); patch(done)
+        }
+        emit("call " + product.target + " " + String(s.total))
+        if product.routine == "#borrowed" { emit("number 0") }
+        else {
+            const lines = ["arg 0", "number 0", "at", "call " + product.routine + " 1", "drop"]
+            emit("number " + String(dropIndex(lines)))
+        }
+        emit("array 2"); emit("ret")
     }
 
     // A captured argument selects cleanup only when the first test reads the
@@ -3415,7 +4415,7 @@ class Code(u: Unit, out: string[], locals: Symbol[], members: Symbol[],
         return u.kind(value) == "Array" ? value : -1
     }
 
-    guardedProducts(target: string, name: string, params: i32[], body: i32) {
+    guardedProducts(target: string, params: i32[], body: i32) {
         if u.kind(body) != "Block" { return }
         const statements = u.kids(body)
         if statements.length == 0 ? true : u.kind(statements[0]) != "If" { return }
@@ -3434,11 +4434,58 @@ class Code(u: Unit, out: string[], locals: Symbol[], members: Symbol[],
         if yes < 0 ? true : no < 0 { return }
         const taken: string[] = []
         const other: string[] = []
-        if simpleProduct(yes, true) { arrayDrops(yes, [], [], taken) }
-        if simpleProduct(no, true) { arrayDrops(no, [], [], other) }
+        // Element zero of the private pair holds the original array.
+        if simpleProduct(yes, true) { arrayDrops(yes, [], [0], taken) }
+        if simpleProduct(no, true) { arrayDrops(no, [], [0], other) }
         if taken.length + other.length > 0 {
-            emitProduct(target, name, taken, slot, other)
+            emitGuarded(target, params.length, slot, taken, other)
         }
+    }
+
+    // A literal containing only required parameters cannot introduce a
+    // fresh lease. Do not mistake a local, a default or a call for a borrow.
+    borrowedItems(value: i32, params: i32[]): bool {
+        if u.kind(value) == "Array" {
+            for item in u.kids(value) { if !borrowedItems(item, params) { return false } }
+            return true
+        }
+        if u.kind(value) != "Name" { return false }
+        for param in params {
+            const label = u.kids(param)[0]
+            if u.kind(label) == "Name" ? u.word(label) == u.word(value) : false { return !u.optional(param) }
+        }
+        return false
+    }
+
+    // A direct pair of arrows can hold the same lease in different
+    // capture slots. Build a drop for each layout from the binding identity.
+    nestedProduct(target: string, name: string, body: i32): bool {
+        if u.kind(body) != "Block" { return false }
+        const suite = u.kids(body)
+        if suite.length != 2 { return false }
+        const decl = suite[0]
+        if u.kind(decl) != "Define" ? true : u.word(decl) != "const" { return false }
+        const binding = u.kids(decl)
+        if binding.length != 2 ? true : u.kind(binding[0]) != "Name" { return false }
+        if !simpleProduct(binding[1]) { return false }
+        let end = suite[1]
+        const pair: i32[] = []
+        for i in 0..2 {
+            if u.kind(end) != "Return" ? true : u.kids(end).length != 1 { return false }
+            const callback = u.kids(end)[0]
+            if u.kind(callback) != "Closure" ? true : u.kind(u.kids(callback)[0]) != "Lambda" { return false }
+            pair.push(callback)
+            end = u.kids(callback)[2]
+        }
+        const outerLines: string[] = []
+        const innerLines: string[] = []
+        callbackDrops(pair[0], [decl], outerLines, end)
+        callbackDrops(pair[1], [decl], innerLines)
+        if outerLines.length == 0 ? true : innerLines.length == 0 { return false }
+        emitDrop(name, outerLines)
+        emitDrop(name + "_inner", innerLines)
+        products.push(ReturnCleanup(target, name, inner: name + "_inner"))
+        return true
     }
 
     returnedProduct(id: i32, edges: Forwarder[]) {
@@ -3447,48 +4494,160 @@ class Code(u: Unit, out: string[], locals: Symbol[], members: Symbol[],
         const body = parts[parts.length - 1]
         const lines: string[] = []
         const name = "#returned" + u.tag + "_" + String(id)
-        if productPath(body, lines) {
-            emitProduct(target, name, lines)
+        const leases: CallbackLease[] = []
+        if productPath(body, lines, leases) {
+            emitDrop(name, lines)
+            products.push(ReturnCleanup(target, name, leases: leases))
         } else {
-            guardedProducts(target, name, u.kids(parts[1]), body)
-            const origin = forwarded(body)
-            if origin != "" { edges.push(Forwarder(origin, target, id)) }
+            if nestedProduct(target, name, body) { return }
+            const value = arrayExit(body)
+            if value >= 0 ? borrowedItems(value, u.kids(parts[1])) : false {
+                products.push(ReturnCleanup(target, "#borrowed"))
+                return
+            }
+            guardedProducts(target, u.kids(parts[1]), body)
+            const calls: FactoryCall[] = []
+            if forwarded(body, calls) {
+                const annotation = parts.length == 4 ? u.typeName(parts[2]) : ""
+                edges.push(Forwarder(target, calls, annotation))
+            } else if u.kind(body) == "Block" ? u.kids(body).length >= 2 : false {
+                const decl = u.kids(body)[0]
+                const end = u.kids(body)[u.kids(body).length - 1]
+                if u.kind(decl) != "Define" { return }
+                if u.kind(end) != "Return" ? true : u.kids(end).length != 1 { return }
+                const call = u.kids(end)[0]
+                const binding = u.kids(decl)
+                if binding.length != 2 ? true : !inSet(u.kind(binding[0]), " Name Pattern ") { return }
+                if u.kind(binding[0]) == "Name" ? u.word(decl) != "const" : false { return }
+                const source: FactoryCall[] = []
+                const origin = u.kind(binding[0]) == "Pattern" ? callbackOrigin(binding[1]) : binding[1]
+                if origin >= 0 ? u.kind(origin) == "Call" ? forwarded(origin, source) : false : false {
+                    if parts.length == 3 ? inSet(u.kind(call), " Index Name Choose ") : false {
+                        edges.push(Forwarder(target, source, "", pick: body))
+                    } else if u.kids(body).length == 2 ? u.kind(call) == "Call" ? u.word(call) == u.word(binding[0]) : false : false {
+                        edges.push(Forwarder(target, source, "", true))
+                    }
+                }
+            }
         }
     }
 
-    // forwarded has already verified the returned value is unchanged.
-    // Only propagate a guard through a single call with plain arguments.
-    forwardedGuard(id: i32, slot: i32): i32 {
+    // Record the leaves in emission order. returned() evaluates the
+    // condition once and transfers only the callback on the taken path.
+    callbackPick(id: i32, names: string[], plan: CallbackWatch): bool {
         const parts = u.kids(id)
-        let node = parts[parts.length - 1]
-        if u.kind(node) == "Block" {
-            const first = u.kids(node)[0]
-            node = u.kind(first) == "Define" ? u.kids(first)[1] : first
+        if u.kind(id) == "Choose" {
+            if !callbackOperand(parts[0], names, plan) { return false }
+            if !callbackPick(parts[1], names, plan) { return false }
+            return callbackPick(parts[2], names, plan)
         }
-        if u.kind(node) == "Return" { node = u.kids(node)[0] }
-        if u.kind(node) != "Call" { return -1 }
-        const index = find(u.names, u.word(node))
-        if index < 0 { return -1 }
-        const arg = guardArgument(node, u.names[index], slot)
-        if arg < 0 ? true : u.kind(arg) != "Name" { return -1 }
-        for item in u.kids(node) {
-            const value = u.kind(item) == "Named" ? u.kids(item)[0] : item
-            if u.kind(value) != "Name" { return -1 }
+        if callbackIndex(id, names) {
+            if !callbackOperand(parts[1], names, plan) { return false }
+        } else if u.kind(id) != "Name" ? true : !aliasPath(id, plan.saved) { return false }
+        plan.picks.push(id)
+        return true
+    }
+
+    // Wait for later factories as well as the first one. Only publish
+    // the plan after validating all local uses and all return branches.
+    selectedProduct(edge: Forwarder, source: ReturnCleanup): bool {
+        if source.leases.length == 0 { return true }
+        const body = u.kids(edge.pick)
+        const result = u.kids(body[body.length - 1])[0]
+        const names: string[] = []
+        const plan = CallbackWatch(-1, source.leases[0].prefix)
+        if !addCallbackRoot(body[0], names, plan) ? true : plan.roots.length == 0 { return false }
+        const index = watches.length
+        watches.push(plan)
+        for i in 1..(body.length - 1) {
+            const stmt = body[i]
+            if !inSet(u.kind(stmt), " Define Assign Destructure Print ") { watches.pop(); return false }
+            if !localUse(stmt, names, watch: index) { watches.pop(); return false }
+            if !addCallbackRoot(stmt, names, plan) { watches.pop(); return false }
         }
-        let guard = -1
-        for param, i in u.kids(parts[1]) {
-            const label = u.kids(param)[0]
-            if u.optional(param) ? true : u.kind(label) != "Name" { return -1 }
-            if u.word(label) == u.word(arg) { guard = i }
+        watches.pop()
+        if !callbackPick(result, names, plan) { return false }
+        selections.push(plan)
+        products.push(ReturnCleanup(edge.wrapper, "#dropSelected", plan.picks))
+        return true
+    }
+
+    // Wait for every exit. Unresolved calls and cycles cannot acquire
+    // a partial cleanup merely because one branch has a known factory.
+    resolveForwarder(edge: Forwarder): bool {
+        const sources: ReturnCleanup[] = []
+        const sites: i32[] = []
+        let routine = ""
+        for call, index in edge.calls {
+            for p in products {
+                if p.target != call.callee.target { continue }
+                if edge.pick >= 0 { return selectedProduct(edge, p) }
+                if edge.applied ? p.inner == "" : false { return false }
+                if p.inner != "" {
+                    if edge.calls.length != 1 { return false }
+                    products.push(ReturnCleanup(edge.wrapper, edge.applied ? p.inner : p.routine,
+                        inner: edge.applied ? "" : p.inner))
+                    return true
+                }
+                sources.push(p)
+                sites.push(call.node)
+                if routine == "" { routine = p.routine }
+                else if routine != p.routine { routine = "#dropSelected" }
+                break
+            }
+            if sites.length == index { return false }
         }
-        return guard
+        if routine == "#dropSelected" {
+            // Only omit the wrapper's return guard when each callee
+            // enforces the same contract on the original value.
+            if edge.annotation != "" {
+                if edge.annotation.indexOf("?") == 0 { return false }
+                for call in edge.calls { if call.callee.annotation != edge.annotation { return false } }
+            }
+            for source, i in sources { adaptProduct(source, edge.calls[i].callee) }
+        }
+        products.push(ReturnCleanup(edge.wrapper, routine, sites,
+            leases: routine == "#dropSelected" ? [] : sources[0].leases))
+        return true
+    }
+
+    // Copy the compiled wrapper, redirecting only the calls whose results
+    // flow unchanged to the return. Instruction counts and jumps stay intact.
+    functionBody(id: i32) {
+        const s = u.signature(id, u.tag, false)
+        if products.length > 0 {
+            for product in products {
+                if product.target == s.target ? product.routine == "#dropSelected" : false {
+                    forwardSites = product.sites
+                    break
+                }
+            }
+        }
+        const start = out.length
+        routine(id, s)
+        if forwardSites.length == 0 ? true : u.error != "" { return }
+        if redirects.length != forwardSites.length { u.fail(id, "unresolved cleanup call"); return }
+        const end = out.length
+        deferredCode.push("fn #owned" + s.target + " " + String(s.required) + " " + String(s.total))
+        let next = 0
+        for i in (start + 1)..end {
+            const line = out[i]
+            if next < redirects.length ? redirects[next] == i : false {
+                if line.indexOf("call s") == 0 ? line.indexOf(".selectCallback ") > 0 : false {
+                    deferredCode.push(line.slice(0, line.indexOf(".") + 1) + "takeCallback 3")
+                } else { deferredCode.push("call #owned" + line.slice(5, line.length)) }
+                next++
+            } else { deferredCode.push(line) }
+        }
+        forwardSites = []
+        redirects = []
     }
 
     compile() {
         const items = u.kids(u.tree.root)
         for wrapper in items {
             const id = u.plain(wrapper)
-            if u.kind(id) == "Function" { routine(id, u.signature(id, u.tag, false)) }
+            if u.kind(id) == "Function" { functionBody(id) }
             if u.kind(id) == "Struct" { structure(id, u.signature(id, u.tag, false)) }
             if u.kind(id) == "Class" { classBody(id, u.names[find(u.names, u.word(u.kids(id)[0]))]) }
             if u.error != "" { return }
@@ -3517,8 +4676,12 @@ class Code(u: Unit, out: string[], locals: Symbol[], members: Symbol[],
 export fn generate(graph: Graph, output: string[]) {
     const records: Symbol[] = []
     const products: ReturnCleanup[] = []
+    const callbackParams: CallbackParameter[] = []
+    const dropPaths: DropPath[] = []
     const needed: string[] = []
     const inferred: Symbol[] = []
+    let handles = false
+    for unit in graph.units { if unit.handles { handles = true; break } }
     for index in graph.order {
         const unit = graph.units[index]
         for s in unit.names {
@@ -3526,6 +4689,8 @@ export fn generate(graph: Graph, output: string[]) {
         }
         const code = Code(unit, output, [], [], [], [], records, needed, graph.units)
         code.products = products
+        code.callbackParams = callbackParams
+        code.dropPaths = dropPaths
         if products.length > 0 {
             for s in unit.names {
                 for p in products { if s.target == p.target { unit.handles = true; break } }
@@ -3533,40 +4698,48 @@ export fn generate(graph: Graph, output: string[]) {
         }
         code.prepareResults(inferred)
         if unit.error != "" { graph.error = unit.error; return }
-        // Skip discovery for modules without closures or handles.
+        // A helper module may only package parameters, with the actual
+        // resource operations confined to the importer.
+        if handles ? !unit.handles : false {
+            for s in unit.names {
+                if !s.visible ? true : s.kind != "Function" { continue }
+                const parts = unit.kids(s.node)
+                const value = code.arrayExit(parts[parts.length - 1])
+                if value >= 0 ? code.borrowedItems(value, unit.kids(parts[1])) : false {
+                    products.push(ReturnCleanup(s.target, "#borrowed"))
+                }
+            }
+        }
+        // An imported helper may use no handles of its own.
+        const checkParameters = handles ? unit.tag[0] == "m" : false
         for i in 0..unit.tree.nodes.length {
             const kind = unit.tree.nodes[i].kind
-            if kind != "Closure" ? !unit.handles : false { continue }
+            if kind != "Closure" ? !unit.handles ? !checkParameters : false : false { continue }
             const probe = Code(unit, [], [], [], [], [], records, [], graph.units)
-            probe.discovering = unit.handles
+            probe.discovering = checkParameters ? true : unit.handles
             probe.nullable = code.nullable
             probe.compile()
             if unit.error != "" { graph.error = unit.error; return }
             code.boxed = probe.boxed
             code.rebindings = probe.rebindings
             code.escaping = probe.escaping
+            code.factoryCalls = probe.factoryCalls
+            if checkParameters { code.findCallbackParameters() }
             if unit.handles {
                 code.created = probe.created
                 code.heldFields = probe.heldFields
-                code.factoryCalls = probe.factoryCalls
                 const edges: Forwarder[] = []
                 for wrapper in unit.kids(unit.tree.root) {
                     const id = unit.plain(wrapper)
                     if unit.kind(id) == "Function" { code.returnedProduct(id, edges) }
                     if unit.kind(id) == "Define" ? unit.word(id) == "let" : false { code.enableCell(id) }
                 }
-                // One origin per wrapper. Only real factories seed the
-                // queue, so a forwarding cycle cannot add itself.
-                let next = 0
-                while next < products.length {
-                    const p = products[next]
-                    next++
-                    for edge in edges {
-                        if edge.origin != p.target { continue }
-                        const guard = p.guard < 0 ? -1 : code.forwardedGuard(edge.declaration, p.guard)
-                        if p.guard >= 0 ? guard < 0 : false { continue }
-                        products.push(ReturnCleanup(edge.wrapper, p.routine, guard))
-                    }
+                let pending = edges
+                while pending.length > 0 {
+                    const unresolved: Forwarder[] = []
+                    for edge in pending { if !code.resolveForwarder(edge) { unresolved.push(edge) } }
+                    if unresolved.length == pending.length { break }
+                    pending = unresolved
                 }
                 // Importers are compiled later in dependency order. Their
                 // read-only names point to the defining module's live cell.
@@ -3582,6 +4755,8 @@ export fn generate(graph: Graph, output: string[]) {
         if unit.error != "" { graph.error = unit.error; return }
     }
     const helpers = Code(graph.units[0], output, [], [], [], [], records, needed, graph.units)
+    helpers.dropPaths = dropPaths
+    helpers.emitSelectedDrop()
     let i = 0
     while i < needed.length {
         helpers.decoder(needed[i])

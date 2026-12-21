@@ -167,7 +167,9 @@ impl Code {
         let mut objects = false;
         for (_, op) in program.functions.iter().flat_map(|f| &f.ops) {
             match op {
-                Op::BoxValue(_, value) => {
+                // Scoped lease choices share the tag table but never flow
+                // into the ordinary dynamic-property printer.
+                Op::BoxValue(dst, value) if dst.1 == Kind::Variant => {
                     boxed.insert(value.1);
                 }
                 Op::JsonParse(_, _, array, _) => {

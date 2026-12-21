@@ -52,7 +52,8 @@ pub(super) struct Pass<'a> {
     parents: &'a mut HashMap<String, Parent>,
     functions: HashMap<String, (Vec<Type>, Type)>,
     scopes: Vec<HashMap<String, Binding>>,
-    env: Option<Environment>,
+    environments: Vec<Environment>,
+    lambda_results: HashMap<String, Type>,
     cells: HashSet<Pos>,
     generated: Vec<Stmt>,
     rewriting: bool,
@@ -70,29 +71,55 @@ impl<'a> Pass<'a> {
             parents,
             functions: HashMap::new(),
             scopes: vec![],
-            env: None,
+            environments: vec![],
+            lambda_results: HashMap::new(),
             cells: HashSet::new(),
             generated: vec![],
             rewriting: false,
         }
     }
 
+    // A single return after straight-line statements is enough to know
+    // that the result can be called. It does not constrain its static type.
+    fn returned_lambda(&self, body: &[Stmt]) -> Option<Type> {
+        let (stmt, prefix) = body.split_last()?;
+        let Statement::Return(result) = &stmt.kind else {
+            return None;
+        };
+        let mut value = result;
+        for prior in prefix.iter().rev() {
+            match &prior.kind {
+                Statement::Define(p, false, rhs) if matches!(&value.kind, Expression::Name(n) if n == &p.name) =>
+                {
+                    value = rhs;
+                }
+                Statement::Define(..) | Statement::Assign(..) => {}
+                _ => return None,
+            }
+        }
+        if let Expression::Call(site, _) = &value.kind
+            && self.sites.get(site).is_some_and(|l| l.interface.is_empty())
+        {
+            return Some(Type::Named(site.clone()));
+        }
+        None
+    }
+
     pub(super) fn convert(&mut self, body: &mut Vec<Stmt>) -> Result<()> {
+        for (name, literal) in self.sites.iter() {
+            if literal.interface.is_empty()
+                && let Some(result) = self.returned_lambda(&literal.body)
+            {
+                self.lambda_results.insert(name.clone(), result);
+            }
+        }
         for s in body.iter() {
             if let Statement::Function(name, params, result, body) = &s.kind {
                 let mut result = result.clone();
-                // Infer direct invocation only for a single exit returning a
-                // lambda. Keep the declared return type dynamic.
                 if result == Type::Dynamic
-                    && let Some((stmt, prefix)) = body.split_last()
-                    && prefix
-                        .iter()
-                        .all(|s| matches!(s.kind, Statement::Define(..)))
-                    && let Statement::Return(value) = &stmt.kind
-                    && let Expression::Call(site, _) = &value.kind
-                    && self.sites.get(site).is_some_and(|l| l.interface.is_empty())
+                    && let Some(ty) = self.returned_lambda(body)
                 {
-                    result = Type::Named(site.clone());
+                    result = ty;
                 }
                 self.functions.insert(
                     name.clone(),
@@ -123,12 +150,22 @@ impl<'a> Pass<'a> {
     }
 
     fn enter(&mut self, body: &[Stmt]) {
-        let mut scope = HashMap::new();
+        let mut scope: HashMap<String, Binding> = HashMap::new();
         for s in body {
             match &s.kind {
                 Statement::Define(p, mutable, rhs) => {
                     // Knowing a call target does not constrain a dynamic let.
                     let mut ty = p.ty.clone();
+                    if !self.rewriting
+                        && ty == Type::Dynamic
+                        && let Expression::Name(name) = &rhs.kind
+                        && let Some(source) = scope
+                            .get(name)
+                            .or_else(|| self.lookup(name).map(|(_, b)| b))
+                        && source.callback
+                    {
+                        ty = source.ty.clone();
+                    }
                     if !self.rewriting
                         && ty == Type::Dynamic
                         && let Expression::Call(name, _) = &rhs.kind
@@ -139,6 +176,15 @@ impl<'a> Pass<'a> {
                             } else {
                                 l.interface.clone()
                             });
+                        } else if let Some(binding) = scope
+                            .get(name)
+                            .or_else(|| self.lookup(name).map(|(_, b)| b))
+                        {
+                            if let Type::Named(site) = &binding.ty
+                                && let Some(result) = self.lambda_results.get(site)
+                            {
+                                ty = result.clone();
+                            }
                         } else if let Some((_, result)) = self.functions.get(name)
                             && self.callable(result)
                         {
@@ -247,7 +293,9 @@ impl<'a> Pass<'a> {
         if b.storage == Storage::Global {
             return Ok(None);
         }
-        let cell = if let Some(env) = &self.env {
+        let cell = if !self.rewriting
+            && let Some(env) = self.environments.last()
+        {
             if level >= env.boundary {
                 return Ok(None);
             }
@@ -260,19 +308,25 @@ impl<'a> Pass<'a> {
                 return Err(pos.error(format!("cannot assign to const '{name}'")));
             }
             let field = b.field();
-            let env = self.env.as_mut().unwrap();
-            if env.seen.insert(b.pos) {
-                let ty = if constant {
-                    b.ty.clone()
-                } else {
-                    Type::Named(b.cell())
-                };
-                env.fields.push(param(field.clone(), ty, b.pos));
-                env.arguments.push(variable(&b.slot(name), pos));
+            // Thread the original cell through each intervening closure,
+            // even when only the innermost body reads the binding.
+            let mut source = variable(&b.slot(name), pos);
+            for env in &mut self.environments {
+                if level < env.boundary {
+                    if env.seen.insert(b.pos) {
+                        let ty = if constant {
+                            b.ty.clone()
+                        } else {
+                            Type::Named(b.cell())
+                        };
+                        env.fields.push(param(field.clone(), ty, b.pos));
+                        env.arguments.push(source);
+                    }
+                    source = property(variable("#this", pos), field.clone());
+                }
             }
-            let field = property(variable("#this", pos), field);
             if constant {
-                return Ok(Some(field));
+                return Ok(Some(source));
             }
             if self.cells.insert(b.pos) {
                 let value = FieldDecl {
@@ -285,7 +339,7 @@ impl<'a> Pass<'a> {
                     kind: Statement::StructDecl(b.cell(), vec![value], RecordDecl::Struct),
                 });
             }
-            field
+            source
         } else if self.rewriting && self.cells.contains(&b.pos) {
             variable(&b.slot(name), pos)
         } else {
@@ -331,14 +385,22 @@ impl<'a> Pass<'a> {
                 }),
             });
         }
-        self.env = Some(Environment {
+        let prior_cells = self.cells.len();
+        self.environments.push(Environment {
             boundary: self.scopes.len(),
             seen: HashSet::new(),
             fields: vec![],
             arguments: vec![],
         });
         self.function(&literal.args, &mut literal.body)?;
-        let env = self.env.take().unwrap();
+        let env = self.environments.pop().unwrap();
+        // Generated methods are outside the module's second walk. Rewrite
+        // their own captured parameters and locals before moving the body.
+        if self.cells.len() != prior_cells {
+            self.rewriting = true;
+            self.function(&literal.args, &mut literal.body)?;
+            self.rewriting = false;
+        }
         args.values = env.arguments;
         literal.emit(class.into(), env.fields, &mut self.generated, self.parents);
         Ok(())
@@ -401,6 +463,11 @@ impl<'a> Pass<'a> {
                     }
                 }
                 self.expr(rhs)?;
+                // Defaults are expressions in the declaring scope. Visit
+                // them on both the capture and the cell-rewriting passes.
+                for default in pattern.defaults_mut() {
+                    self.expr(default)?;
+                }
             }
             AssignIndex {
                 target, index, rhs, ..
@@ -541,7 +608,7 @@ impl<'a> Pass<'a> {
                             method: "call".into(),
                             args,
                         };
-                    } else if self.env.as_ref().is_some_and(|e| level < e.boundary)
+                    } else if self.environments.last().is_some_and(|e| level < e.boundary)
                         && b.storage != Storage::Global
                     {
                         return Err(pos.error(format!(
