@@ -6,6 +6,12 @@ must agree. A backend may reject a program at compile time ("rejected"), but
 it may never produce a different result silently. Timeouts, signals and
 resource failures are reported separately from real differences. Mismatches
 are shrunk to a smaller program with the same divergence and written out.
+
+With --corpus, existing programs (for example examples/) are compared instead
+of generated ones. Each run uses a fresh copy of the program's directory, so
+imports and data files resolve and writes do not leak between runs. A program
+whose two VM runs disagree (clocks, randomness, scheduling) is reported as
+"unstable" and not compared.
 """
 import argparse
 from dataclasses import dataclass, field
@@ -22,8 +28,8 @@ ROOT = Path(__file__).resolve().parents[1]
 JX = ROOT / "target/x86_64-unknown-linux-musl/release/jx"
 TIMEOUT = 10
 # Build failures that mean "this backend does not support the program".
-REJECTIONS = ("unsupported", "strict AOT", "cannot infer", "requires", "not supported", "exceeds",
-              "print individual fields or elements")
+REJECTIONS = ("unsupported", "strict AOT", "cannot infer", "requires", "require the ", "not supported", "exceeds",
+              "print individual fields or elements", "runtime service unavailable")
 RESOURCE = ("Cannot allocate memory", "mapping failed", "Resource temporarily unavailable", "scratch capacity")
 EDGES = [0, 1, -1, 2, 3, 7, 31, 32, 100, -100, 2147483647, -2147483647, 65535, 46341]
 
@@ -543,7 +549,10 @@ class VM(Backend):
             try:
                 report = json.loads(p.stderr.decode().strip().splitlines()[-1])
             except (ValueError, IndexError):
-                return Outcome("invalid", p.returncode, p.stdout, detail=p.stderr.decode(errors="replace")[-300:])
+                # The program wrote to stderr itself, as a usage message does.
+                return Outcome("ok", p.returncode, p.stdout, normalize(p.stderr))
+            if not isinstance(report, dict):
+                return Outcome("ok", p.returncode, p.stdout, normalize(p.stderr))
             if report.get("phase") in ("compile", "file"):
                 return Outcome("invalid", p.returncode, p.stdout, detail=report.get("message", ""))
             error = (report.get("line"), report.get("column"), report.get("message"))
@@ -551,21 +560,27 @@ class VM(Backend):
 
 
 class Command(Backend):
-    """Optional build steps, then one run command. {src} and {out} are substituted."""
+    """Optional build steps, then one run command.
+
+    {src}, {out} and {dir} are substituted. Build products go to outdir when
+    given, so a program that lists its own directory does not see them.
+    """
 
     def __init__(self, name, builds, runner, level="full", build_env=None):
         super().__init__(name, level)
         self.builds, self.runner, self.build_env = builds, runner, build_env
 
-    def run(self, source, cwd):
+    def run(self, source, cwd, outdir=None):
+        prefix = f"{outdir}/" if outdir else "./"
+
+        def fill(step, index):
+            return [str(a).format(src=source, out=f"{prefix}{self.name}.{index}", dir=prefix) for a in step]
+
         for index, step in enumerate(self.builds):
-            out = f"{self.name}.{index}"
-            p = execute([str(a).format(src=source, out=out) for a in step], cwd, env=self.build_env)
-            failure = build_outcome(p)
+            failure = build_outcome(execute(fill(step, index), cwd, env=self.build_env))
             if failure:
                 return failure
-        return runtime_outcome(execute([str(a).format(src=source, out=f"{self.name}.{len(self.builds) - 1}")
-                                        for a in self.runner], cwd), self.level)
+        return runtime_outcome(execute(fill(self.runner, len(self.builds) - 1), cwd), self.level)
 
 
 class Control(Backend):
@@ -588,22 +603,25 @@ def backends(jx, jxc=None, jxb=None, rust=False, qemu=None):
     found = [
         Command("jit", [], [jx, "run", "{src}", "--jit"]),
         Command("jit-hot", [], [jx, "run", "{src}", "--jit-hot=1"]),
-        Command("elf", [[jx, "build", "{src}", "-o", "{out}"]], ["./{out}"]),
+        Command("elf", [[jx, "build", "{src}", "-o", "{out}"]], ["{out}"]),
     ]
     if rust:
-        found.append(Command("rust", [[jx, "build", "{src}", "-o", "{out}", "--backend=rust"]], ["./{out}"],
+        found.append(Command("rust", [[jx, "build", "{src}", "-o", "{out}", "--backend=rust"]], ["{out}"],
                              build_env={"PATH": os.environ.get("PATH", "")}))
     if jxc and jxb:
         found.append(Command("jxb", [[jxc, "{src}", "{out}"]], [jxb, "run", "{out}"], level="message"))
-        found.append(Command("native", [[jxc, "{src}", "native.jxe", "--native"], [jxb, "link", "native.jxe", "{out}"]],
-                             ["./{out}"], level="message"))
+        found.append(Command("native", [[jxc, "{src}", "{dir}native.jxe", "--native"], [jxb, "link", "{dir}native.jxe", "{out}"]],
+                             ["{out}"], level="message"))
     if qemu:
         found.append(Command("aarch64", [[jx, "build", "{src}", "-o", "{out}", "--backend=jx", "--target=aarch64-linux"]],
-                             [qemu, "./{out}"]))
+                             [qemu, "{out}"]))
     return found
 
 
 # ---------------------------------------------------------------- comparison
+
+SELF_HOSTED = ("jxb", "native")
+
 
 def expected_for(reference, level):
     if level == "message" and reference.error:
@@ -614,7 +632,11 @@ def expected_for(reference, level):
 def compare(reference, outcomes, levels):
     """Divergences from the VM: {backend: (aspect, detail)}. Rejections are not divergences."""
     found = {}
+    production_rejects = outcomes.get("elf") is not None and outcomes["elf"].kind == "rejected"
     for name, outcome in outcomes.items():
+        if outcome.kind == "build-error" and name in SELF_HOSTED and production_rejects:
+            # The self-hosted compiler only has to build what the production compiler builds.
+            outcome.kind = "rejected"
         if outcome.kind == "rejected":
             continue
         if outcome.kind == "build-error" and reference.error and outcome.detail.endswith(": " + str(reference.error[-1])):
@@ -703,6 +725,63 @@ def run_seed(seed, vm, chosen, workdir, out, budget, do_shrink=True, profile="ge
     return row
 
 
+# ---------------------------------------------------------------- corpus
+
+def corpus_files(paths):
+    """(root, file) pairs: every *.jx directly inside a directory argument, or a single file."""
+    found = []
+    for path in paths:
+        path = path.resolve()
+        if path.is_dir():
+            found.extend((path, f) for f in sorted(path.glob("*.jx")))
+        else:
+            found.append((path.parent, path))
+    return found
+
+
+def run_fresh(backend, root, path, workdir):
+    """Run one backend on path inside a fresh copy of root."""
+    rel = path.relative_to(root)
+    with tempfile.TemporaryDirectory(dir=workdir) as tmp:
+        copy, products = Path(tmp) / "w", Path(tmp) / "out"
+        shutil.copytree(root, copy, symlinks=True)
+        products.mkdir()
+        if isinstance(backend, Command):
+            return backend.run(rel.name, copy / rel.parent, products)
+        return backend.run(rel.name, copy / rel.parent)
+
+
+def describe(outcome):
+    return {"kind": outcome.kind, "status": outcome.status,
+            "stdout": outcome.stdout.decode(errors="replace"), "error": list(outcome.error), "detail": outcome.detail}
+
+
+def run_file(root, path, vm, chosen, workdir, out):
+    name = path.name if root == path.parent else str(path.relative_to(root))
+    first = run_fresh(vm, root, path, workdir)
+    if first.kind != "ok":
+        return {"file": name, "result": "vm-rejected" if first.kind == "invalid" else f"vm-{first.kind}",
+                "detail": first.detail}
+    second = run_fresh(vm, root, path, workdir)
+    if (second.kind, second.status, second.stdout, second.error) != (first.kind, first.status, first.stdout, first.error):
+        return {"file": name, "result": "unstable"}
+    outcomes = {b.name: run_fresh(b, root, path, workdir) for b in chosen}
+    found = compare(first, outcomes, {b.name: b.level for b in chosen})
+    row = {"file": name, "result": "match" if not found else "mismatch",
+           "kinds": {n: o.kind for n, o in outcomes.items()}}
+    rejected = {n: o.detail for n, o in outcomes.items() if o.kind in ("rejected", "early-error")}
+    if rejected:
+        row["rejected"] = rejected
+    if found:
+        row["divergence"] = {n: list(v) for n, v in found.items()}
+        case = out / name.replace("/", "__")
+        case.mkdir(parents=True, exist_ok=True)
+        (case / "vm.json").write_text(json.dumps(describe(first), indent=1, ensure_ascii=False))
+        for n in found:
+            (case / f"{n}.json").write_text(json.dumps(describe(outcomes[n]), indent=1, ensure_ascii=False))
+    return row
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--jx", type=Path, default=JX)
@@ -718,6 +797,8 @@ def main():
     parser.add_argument("--control", action="store_true", help="add a deliberately wrong backend to prove detection")
     parser.add_argument("--out", type=Path, required=True, help="new directory for the report and cases")
     parser.add_argument("--show", type=int, help="print the program for one seed and exit")
+    parser.add_argument("--corpus", type=Path, nargs="+", metavar="PATH",
+                        help="compare existing programs: each *.jx in a directory, or single files")
     args = parser.parse_args()
     if args.show is not None:
         print(generate(args.show, args.budget, args.profile).render(), end="")
@@ -729,7 +810,14 @@ def main():
     if args.control:
         chosen.append(Control(vm))
     rows = []
-    for seed in range(args.seed, args.seed + args.count):
+    if args.corpus:
+        for root, path in corpus_files(args.corpus):
+            row = run_file(root, path, vm, chosen, args.out, args.out)
+            rows.append(row)
+            if row["result"] != "match":
+                print(row["file"], row["result"],
+                      json.dumps(row.get("divergence", row.get("detail", "")), ensure_ascii=False))
+    for seed in range(args.seed, args.seed + args.count) if not args.corpus else ():
         row = run_seed(seed, vm, chosen, args.out, args.out, args.budget, not args.no_shrink, args.profile)
         rows.append(row)
         if row["result"] != "match":
@@ -742,7 +830,9 @@ def main():
         for name, kind in row.get("kinds", {}).items():
             per_backend.setdefault(name, {}).setdefault(kind, 0)
             per_backend[name][kind] += 1
-    report = {"seed": args.seed, "count": args.count, "budget": args.budget, "profile": args.profile,
+    source = ({"corpus": [str(p) for p in args.corpus]} if args.corpus else
+              {"seed": args.seed, "count": args.count, "budget": args.budget, "profile": args.profile})
+    report = {**source,
               "backends": ["vm"] + [b.name for b in chosen], "unavailable": unavailable(args),
               "totals": totals, "per_backend": per_backend, "rows": rows}
     (args.out / "report.json").write_text(json.dumps(report, indent=1, ensure_ascii=False))
