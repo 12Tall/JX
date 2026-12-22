@@ -7492,8 +7492,159 @@ print(tryClose(b),tryClose(d))
 print(tryClose(b),tryClose(d))
 """,
     ]
+    cases += [
+        independent + """fn use(a){return a.call(1)}
+{
+    const fs=make(b,d)
+    print(use(fs[0]),tryClose(b),tryClose(d))
+}
+print(tryClose(b),tryClose(d))
+""",
+        independent + """fn use(a,n){return a.call(n)}
+{
+    const fs=make(b,d)
+    print(use(fs[1],2))
+}
+print(tryClose(b),tryClose(d))
+""",
+        independent + """fn use(a){return a.call(1)}
+{
+    const fs=make(b,d)
+    const g=fs[0]
+    print(use(g))
+}
+print(tryClose(b),tryClose(d))
+""",
+        independent + """fn walk(a,c,n){if n==0 {return a.call(1)} return walk(c,a,n-1)}
+{
+    const fs=make(b,d)
+    print(walk(fs[0],fs[1],3),tryClose(b),tryClose(d))
+}
+print(tryClose(b),tryClose(d))
+""",
+        independent + """fn use(a){return a.call(1)}
+{
+    const fs=make(b,d)
+    try {print(use(fs[4]))} catch(e){print(e,tryClose(b),tryClose(d))}
+}
+print(tryClose(b),tryClose(d))
+""",
+        independent + """fn use(a){return a.call(1)}
+fn idx(){print("i");return 1}
+{
+    const fs=make(b,d)
+    print(use(fs[idx()]),tryClose(b),tryClose(d))
+}
+print(tryClose(b),tryClose(d))
+""",
+        independent + """fn use(a){return a.call(1)}
+{
+    const fs=make(b,d)
+    print(use(a:fs[1]),tryClose(b),tryClose(d))
+}
+print(tryClose(b),tryClose(d))
+""",
+    ]
+    cases += [
+        independent + """{
+    const fs=make(b,d)
+    for f in fs {print(f.call(1))}
+    print(tryClose(b),tryClose(d))
+}
+print(tryClose(b),tryClose(d))
+""",
+        independent + """fn total(xs){let t=0;for f in xs {t+=f.call(1)};return t}
+{
+    const fs=make(b,d)
+    print(total(fs))
+    print(tryClose(b),tryClose(d))
+}
+print(tryClose(b),tryClose(d))
+""",
+        independent + """{
+    const fs=make(b,d)
+    for f, i in fs {print(i,f.call(i))}
+    print(tryClose(b),tryClose(d))
+}
+print(tryClose(b),tryClose(d))
+""",
+        independent + """{
+    const fs=make(b,d)
+    let s=0
+    for f in fs {if s>100 {break}
+ s+=f.call(1)}
+    print(s)
+    print(tryClose(b),tryClose(d))
+}
+print(tryClose(b),tryClose(d))
+""",
+        independent + """{
+    const fs=make(b,d)
+    for f, i in fs {if i==1 {print(f.call(2),tryClose(b),tryClose(d))}}
+}
+print(tryClose(b),tryClose(d))
+""",
+        independent + """fn use(f){return f.call(1)}
+{
+    const fs=make(b,d)
+    for f in fs {print(use(f))}
+    print(tryClose(b),tryClose(d))
+}
+print(tryClose(b),tryClose(d))
+""",
+        independent + """{
+    const fs=make(b,d)
+    try {for f in fs {print(f.call(1));throw "x"}} catch(e){print(e,tryClose(b),tryClose(d))}
+}
+print(tryClose(b),tryClose(d))
+""",
+    ]
     worker_cases(seed, out, host, stages[-1], "lambda", "", [(body, "") for body in cases],
                  production=True)
+    # The production backend rejects spread callback arrays, so these
+    # self-hosted cleanups are checked against the seed VM alone.
+    spread = [
+        independent + """fn two(a,c){print(a.call(1),c.call(2))}
+{
+    const fs=make(b,d)
+    two(...fs)
+    print(tryClose(b),tryClose(d))
+}
+print(tryClose(b),tryClose(d))
+""",
+        independent + """fn use(xs){print(xs[0].call(3))}
+{
+    const fs=make(b,d)
+    use(...[fs])
+    print(tryClose(b),tryClose(d))
+}
+print(tryClose(b),tryClose(d))
+""",
+        independent + """let keep=[(x:i32)=>x]
+fn use(xs){keep=xs;return 0}
+{
+    const fs=make(b,d)
+    use(...[fs])
+}
+print(keep[1].call(1),tryClose(b),tryClose(d))
+""",
+        independent + """fn two(a,c){print(a.call(1),c.call(2))}
+{
+    const fs=make(b,d)
+    try {two(...fs,...fs)} catch(e){print("arity",tryClose(b),tryClose(d))}
+}
+print(tryClose(b),tryClose(d))
+""",
+        independent + """fn three(x,a,c){print(x,a.call(1),c.call(2))}
+{
+    const fs=make(b,d)
+    three(7,...fs)
+    print(tryClose(b),tryClose(d))
+}
+print(tryClose(b),tryClose(d))
+""",
+    ]
+    worker_cases(seed, out, host, stages[-1], "lambda-spread", "", [(body, "") for body in spread])
     print("Lambda syntax, captures, higher-order calls and cleanup verified")
 
 

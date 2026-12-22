@@ -2435,6 +2435,36 @@ class Code(u: Unit, out: string[], locals: Symbol[], members: Symbol[],
         return false
     }
 
+    changeCount(plan: CallbackWatch): i32 {
+        let total = plan.writes.length + plan.calls.length + plan.roots.length
+        for cell in plan.cells { total += cell.changes.length }
+        return total
+    }
+
+    held(id: i32, names: string[]): bool {
+        for name in names { if name == "#" + u.word(id) { return true } }
+        return false
+    }
+
+    // A spread operand has no static parameter. Accept it only when every
+    // parameter of the resolved callee is proven to read its argument.
+    readOnlyCall(id: i32): bool {
+        for site in factoryCalls {
+            if site.node != id { continue }
+            const s = site.callee
+            if s.labels.length == 0 { return false }
+            for label, pos in s.labels {
+                let read = false
+                for param in callbackParams {
+                    if param.target == s.target ? param.parameter == pos : false { read = param.result == "read"; break }
+                }
+                if !read { return false }
+            }
+            return true
+        }
+        return false
+    }
+
     // A local const closure may read a tracked array when the closure
     // itself is only called in place. Its result cannot be an alias, so
     // the array and the closure leave together at the block exit.
@@ -2561,17 +2591,42 @@ class Code(u: Unit, out: string[], locals: Symbol[], members: Symbol[],
             watches[watch].writes.push(id)
             return true
         }
+        if k == "ForIn" ? !capture ? aliasPath(parts[1], names) : false : false {
+            // Each element is lent to the body like a reading closure.
+            const loop = u.kids(parts[0])
+            if u.kind(loop[0]) != "Name" { return false }
+            const top = names.length
+            names.push("#" + u.word(loop[0]))
+            // The runtime sweep cannot see a loop variable, so the body may
+            // not replace an element while the loop still holds one.
+            const before = watch < 0 ? 0 : changeCount(watches[watch])
+            let ok = localUse(parts[2], names, watch: watch)
+            if ok ? watch >= 0 : false { ok = changeCount(watches[watch]) == before }
+            while names.length > top { names.pop() }
+            return ok
+        }
         const inner = capture ? true : k == "Closure"
         const mark = names.length
         const pins = watch < 0 ? 0 : watches[watch].saved.length
         for child, i in parts {
             if k == "Call" ? !inner ? watch >= 0 : false : false {
+                if u.kind(child) == "Spread" ? aliasPath(u.kids(child)[0], names) ? readOnlyCall(id) : false : false { continue }
                 const arg = u.kind(child) == "Named" ? u.kids(child)[0] : child
                 if u.kind(arg) == "Name" ? aliasPath(arg, names) : false {
                     const use = argumentUse(id, i)
                     if use == "read" { continue }
                     if use == "write" ? watches[watch].prefix != "" : false {
                         watches[watch].calls.push(id)
+                        continue
+                    }
+                }
+                // A single element or saved callback lent to a reading
+                // parameter stays owned by this array's groups.
+                const element = callbackIndex(arg, names)
+                const lent = u.kind(arg) == "Name" ? aliasPath(arg, watches[watch].saved) ? true : held(arg, names) : false
+                if element ? true : lent {
+                    if argumentUse(id, i) == "read" {
+                        if element ? !localUse(u.kids(arg)[1], names, watch: watch) : false { return false }
                         continue
                     }
                 }
