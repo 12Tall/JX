@@ -350,7 +350,89 @@ class LeaseGenerator:
         return Program([Node(LEASE_PRELUDE.rstrip("\n"))], main)
 
 
-PROFILES = {"general": Generator, "leases": LeaseGenerator}
+EFFECT_PRELUDE = """fn note(n:i32):i32 { print("note", n); return n }
+fn boom(n:i32, t:i32):i32 { if n > t { throw "boom" + String(n) } return n }
+"""
+
+
+class EffectGenerator:
+    """Default parameters, named arguments and cleanup that prints, throws or overflows."""
+
+    def __init__(self, seed, budget=16):
+        self.rng = random.Random(seed)
+        self.budget = budget
+        self.functions = []  # (name, params, required)
+
+    def small(self, names):
+        r = self.rng.random()
+        if names and r < 0.45:
+            name = self.rng.choice(names)
+            return self.rng.choice([name, f"({name} + {self.rng.randint(-2, 3)})", f"({name} * {self.rng.choice([2, 3, 46341])})"])
+        if r < 0.6:
+            return str(self.rng.choice([2147483647, -2147483647, 65535]))
+        return str(self.rng.randint(-3, 5))
+
+    def effect(self, names):
+        r = self.rng.random()
+        if r < 0.35:
+            return f"note({self.small(names)})"
+        if r < 0.6:
+            return f"boom({self.small(names)}, {self.rng.randint(0, 4)})"
+        return self.small(names)
+
+    def function(self, index):
+        name = f"f{index}"
+        params, required, body = [], 0, []
+        for i in range(self.rng.randint(1, 4)):
+            p = f"p{i}"
+            if params and self.rng.random() < 0.6 or (i > 0 and len(params) > required):
+                params.append((p, self.effect([q for q, _ in params])))
+            else:
+                params.append((p, None))
+                required += 1
+        names = [p for p, _ in params]
+        for _ in range(self.rng.randint(1, 4)):
+            r = self.rng.random()
+            if r < 0.25:
+                body.append(Node(f'defer print("d{index}", {self.small(names)})'))
+            elif r < 0.4:
+                # defer takes a direct call; note and boom have observable effects.
+                call = self.rng.choice([f"note({self.small(names)})", f"boom({self.small(names)}, {self.rng.randint(0, 4)})"])
+                body.append(Node(f"defer {call}"))
+            elif r < 0.52:
+                body.append(Node(f'errdefer print("e{index}", {self.small(names)})'))
+            elif r < 0.64:
+                body.append(Node(f'if {self.rng.choice(names)} > {self.rng.randint(0, 4)} {{', [Node(f'throw "t{index}"')]))
+            elif r < 0.8 and self.functions:
+                body.append(Node(f"print({self.call(names)})"))
+            else:
+                body.append(Node(f'print("f{index}", {", ".join(self.small(names) for _ in range(2))})'))
+        body.append(Node(f"return {self.small(names)} + {self.small(names)}"))
+        decl = ", ".join(f"{p}:i32" + (f" = {d}" if d is not None else "") for p, d in params)
+        self.functions.append((name, [p for p, _ in params], required))
+        return Node(f"fn {name}({decl}):i32 {{", body)
+
+    def call(self, names):
+        name, params, required = self.rng.choice(self.functions)
+        if self.rng.random() < 0.4:
+            chosen = params[:required] + [p for p in params[required:] if self.rng.random() < 0.5]
+            self.rng.shuffle(chosen)
+            return f"{name}({', '.join(f'{p}: {self.effect(names)}' for p in chosen)})"
+        count = self.rng.randint(required, len(params))
+        return f"{name}({', '.join(self.effect(names) for _ in range(count))})"
+
+    def program(self):
+        functions = [self.function(i) for i in range(1, self.rng.randint(2, 5))]
+        main = []
+        for _ in range(self.budget):
+            if self.rng.random() < 0.5:
+                main.append(Node("try {", [Node(f"print({self.call([])})")], [Node('print("caught", e)')], "} catch(e) {"))
+            else:
+                main.append(Node(f"print({self.call([])})"))
+        return Program([Node(EFFECT_PRELUDE.rstrip("\n"))] + functions, main)
+
+
+PROFILES = {"general": Generator, "leases": LeaseGenerator, "effects": EffectGenerator}
 
 
 def generate(seed, budget=24, profile="general"):
