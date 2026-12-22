@@ -407,6 +407,17 @@ class LoanChecker(tree: Tree, flow: LoanFlow, layouts: BorrowLayout[], expected:
         }
         for c, i in ch {
             if k == "ForIn" ? i == 2 : false { for item in kids(ch[0]) { hide(item) } }
+            if k == "For" ? (i == 0 ? true : i == 2) ? kind(c) == "Evaluate" : false : false {
+                // A classic for init or step is a standalone statement too.
+                const own: i32[] = []
+                expand(kids(c)[0], helpers, own, c)
+                if tree.message != "" { return }
+                if own.length > 0 {
+                    own.push(c)
+                    ch[i] = makeNode("Block", tree.nodes[c].at, tree.nodes[c].pos, own)
+                }
+                continue
+            }
             const init = k == "Define" ? i == ch.length - 1 : false
             expand(c, helpers, pre, -1, init)
             if tree.message != "" { return }
@@ -632,6 +643,13 @@ class LoanChecker(tree: Tree, flow: LoanFlow, layouts: BorrowLayout[], expected:
         }
     }
 
+    // A plain store happens after the final RHS read, like the seed VM. An
+    // update also loads the old value first, which an exclusive loan forbids.
+    finalStore(id: i32, l: Loan, update: bool): bool {
+        if !flow.last(id, l.index) { return false }
+        return !update ? true : !l.write
+    }
+
     conflict(l: Loan, write: bool): string {
         const mode = l.write ? "exclusive write" : "shared read"
         const action = write ? "element write" : "element read"
@@ -640,13 +658,14 @@ class LoanChecker(tree: Tree, flow: LoanFlow, layouts: BorrowLayout[], expected:
 
     // A plain subscript also has to respect an active loan. Wrap the
     // subscript, not the array operation, so a compound update reads it once.
-    point(id: i32, loans: Loan[], write: bool) {
+    point(id: i32, loans: Loan[], write: bool, update: bool = false) {
         const parts = kids(id)
         const target = parts[0]
         const index = flow.literal(parts[1])
         for l in loans {
             if l.idxVar == "" { continue }
             if !write ? !l.write : false { continue }
+            if write ? finalStore(id, l, update) : false { continue }
             if index >= 0 ? (l.low >= 0 ? l.high >= l.low : false) : false {
                 if index < l.low ? true : index >= l.high { continue }
                 if same(l, target) { fail(id, conflict(l, write)); return }
@@ -745,7 +764,7 @@ class LoanChecker(tree: Tree, flow: LoanFlow, layouts: BorrowLayout[], expected:
                     return
                 }
                 bound(kids(id)[1], loans)
-                point(id, loans, isWrite)
+                point(id, loans, isWrite, update)
                 return
             }
         }
@@ -758,8 +777,10 @@ class LoanChecker(tree: Tree, flow: LoanFlow, layouts: BorrowLayout[], expected:
                     return
                 }
                 if l.owner == n {
+                    if isWrite ? finalStore(id, l, update) : false { continue }
                     if isWrite {
-                        const action = l.kind == "field" ? "object rebind" : "write"
+                        // An update reads the old value before it stores.
+                        const action = l.kind == "field" ? "object rebind" : update ? l.write ? "read" : "write" : "write"
                         const owner = l.kind == "field" ? n + "." + l.field : n
                         fail(id, `borrow conflict: ${action} conflicts with ${l.write ? "exclusive write" : "shared read"} borrow of '${owner}' at ${String(l.line)}:${String(l.col)}`)
                         return
@@ -802,12 +823,8 @@ class LoanChecker(tree: Tree, flow: LoanFlow, layouts: BorrowLayout[], expected:
                     if l.kind != "field" ? true : l.field != fld { continue }
                     if !isWrite ? !l.write : false { continue }
                     let action = isWrite ? "field write" : "field read"
-                    if isWrite ? flow.last(id, l.index) : false {
-                        // A plain store happens after the final RHS read.
-                        // An update also loads the receiver's old field first.
-                        if !update ? true : !l.write { continue }
-                        action = "field read for update"
-                    }
+                    if isWrite ? finalStore(id, l, update) : false { continue }
+                    if isWrite ? flow.last(id, l.index) : false { action = "field read for update" }
                     tree.nodes[id].children[0] = fieldGuard(id, kids(id)[0], roots[recv], l, action)
                 }
                 if exclusive ? (!isWrite ? !known : false) : false { guardScalar(id) }

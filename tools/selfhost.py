@@ -1525,6 +1525,34 @@ restored 7
 1
 2
 '''
+# A store may follow a borrow's final read in the same statement, and a
+# writing helper may run as a classic for init or step, like the seed VM.
+BORROW_LAST_USE = '''struct P {x:i32,y:i32}
+fn inc(p){raw p[0]++;}
+fn twice(p){raw p[0]+=2;}
+const a:i32[]=[0,0]
+{const r=&a[0];a[0]=raw r[0]+1;print("element",a)}
+{const r=&a[0];a[raw r[0]]=7;print("index",a)}
+{let n=3;const p=&n;n=raw p[0]+1;print("slot",n)}
+{let n=1;const r=&n;n+=raw r[0];print("update",n)}
+{const w=&a[0];raw w[0]=1;a[0]=raw w[0]+1;print("exclusive",a)}
+{const p=P{x:1,y:0};const r=&p.x;p.x=raw r[0]+1;print("field",p.x)}
+{let x=0;for (inc(&x);x<3;inc(&x)) {print("step",x)};print("after",x)}
+{let x=0;for (let i=0;i<3;twice(&x)) {i++};print("twice",x)}
+{const p=P{x:0,y:0};for (;p.x<2;inc(&p.x)) {};print("field step",p.x,p.y)}
+'''
+BORROW_LAST_USE_OUTPUT = b'''element [1, 0]
+index [1, 7]
+slot 4
+update 2
+exclusive [2, 7]
+field 2
+step 1
+step 2
+after 3
+twice 6
+field step 2 0
+'''
 
 STEP = "interface Step {call(n:i32):i32}\n"
 # Only jxc supports exception syntax. Check explicit output independently
@@ -8928,6 +8956,7 @@ print(closeSocket(u1), closeSocket(u1))
         ("borrow-dynamic", BORROW_DYNAMIC, BORROW_DYNAMIC_OUTPUT),
         ("borrow-nested", BORROW_NESTED, BORROW_NESTED_OUTPUT),
         ("borrow-patterns", BORROW_PATTERNS, BORROW_PATTERNS_OUTPUT),
+        ("borrow-last-use", BORROW_LAST_USE, BORROW_LAST_USE_OUTPUT),
     ]
     for case in borrow_cases:
         stem, text, expected = case
