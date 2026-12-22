@@ -832,16 +832,39 @@ class Code(u: Unit, out: string[], locals: Symbol[], members: Symbol[],
 
     // Keep the original array construction and spread instructions. Record
     // each literal element immediately, before evaluating its siblings.
-    packItems(parts: i32[], packed: SpreadOperand[], limit: i32, literal: bool = false) {
+    // Evaluate operands in packItems order into locals. A temporary factory
+    // result lent to a reading callee registers its cleanup here, while the
+    // stack holds no partly built argument array.
+    preloadItems(parts: i32[], limit: i32, loaded: string[]) {
+        for part in parts {
+            const spread = u.kind(part) == "Spread"
+            const node = spread ? u.kids(part)[0] : part
+            const k = u.kind(node)
+            if spread ? limit >= 0 ? inSet(k, " Array SpreadArray ") : false : false {
+                preloadItems(u.kids(node), limit, loaded)
+            } else {
+                if lendable(node) { hold(node) } else { expression(node) }
+                const slot = bind("", "Local")
+                emit("store " + slot)
+                loaded.push(slot)
+            }
+        }
+    }
+
+    packItems(parts: i32[], packed: SpreadOperand[], limit: i32, literal: bool = false, loaded: string[] = [],
+        at: i32[] = []) {
         if !literal { emit("array 0") }
         for part in parts {
             const spread = u.kind(part) == "Spread"
             const node = spread ? u.kids(part)[0] : part
             const k = u.kind(node)
             if spread ? limit >= 0 ? inSet(k, " Array SpreadArray ") : false : false {
-                packItems(u.kids(node), packed, limit, k == "Array")
+                packItems(u.kids(node), packed, limit, k == "Array", loaded, at)
             } else {
-                expression(node)
+                if loaded.length > 0 {
+                    emit("local " + loaded[at[0]])
+                    at[0] = at[0] + 1
+                } else { expression(node) }
                 if limit >= 0 {
                     const status = state(node)
                     const width = spread ? spreadWidth(node, limit) : 1
@@ -1114,7 +1137,16 @@ class Code(u: Unit, out: string[], locals: Symbol[], members: Symbol[],
         } else if spread ? true : rest {
             const packed: SpreadOperand[] = []
             const track = nullable ? s.kind == "Function" : false
-            packItems(parts, packed, track ? rest ? 2147483647 : s.total : -1)
+            const limit = track ? rest ? 2147483647 : s.total : -1
+            const loaded: string[] = []
+            if delaying ? false : spread ? readOnlyCall(id) : false {
+                let lends = false
+                for part in parts {
+                    if u.kind(part) == "Spread" ? lendable(u.kids(part)[0]) : false { lends = true }
+                }
+                if lends { preloadItems(parts, limit, loaded) }
+            }
+            packItems(parts, packed, limit, false, loaded, [0])
             if track { guaranteed = spreadArguments(s, packed, args, rest) }
             if delaying {
                 capture.push(s)
@@ -2538,6 +2570,14 @@ class Code(u: Unit, out: string[], locals: Symbol[], members: Symbol[],
     held(id: i32, names: string[]): bool {
         for name in names { if name == "#" + u.word(id) { return true } }
         return false
+    }
+
+    lendable(id: i32): bool {
+        if u.kind(id) == "Array" {
+            for item in u.kids(id) { if lendable(item) { return true } }
+            return false
+        }
+        return callbackFactory(id) >= 0
     }
 
     // A spread operand has no static parameter. Accept it only when every

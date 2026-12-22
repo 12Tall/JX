@@ -7732,6 +7732,41 @@ fn all(...gs){keep=gs;return 0}
 print(keep[1].call(1),tryClose(b),tryClose(d))
 """,
     ]
+    # Temporary factory results lent through a spread to a reading callee.
+    spread += [
+        independent + """fn two(a,c){print(a.call(1),c.call(2))}
+two(...make(b,d))
+print(tryClose(b),tryClose(d))
+""",
+        independent + """fn use(xs){print(xs[1].call(3))}
+use(...[make(b,d)])
+print(tryClose(b),tryClose(d))
+""",
+        independent + """fn all(...gs){print(gs[1].call(1))}
+all(...make(b,d))
+print(tryClose(b),tryClose(d))
+""",
+        independent + """fn two(a,c){print(a.call(1),c.call(2));throw "stop"}
+try {two(...make(b,d))} catch(e){print(e,tryClose(b),tryClose(d))}
+print(tryClose(b),tryClose(d))
+""",
+        independent + """fn two(a,c){return a.call(1)+c.call(2)}
+{
+    const n=two(...make(b,d))
+    print(n,tryClose(b),tryClose(d))
+}
+print(tryClose(b),tryClose(d))
+""",
+        independent + """fn two(a,c){print(a.call(1),c.call(2))}
+fn fail(){throw "x";return [(x:i32)=>x]}
+try {two(...make(b,d),...fail())} catch(e){print(e,tryClose(b),tryClose(d))}
+print(tryClose(b),tryClose(d))
+""",
+        independent + """fn two(a,c){return a.call(1)+c.call(2)}
+const fs=[1]
+print(7,two(...make(b,d)),tryClose(b),tryClose(d))
+""",
+    ]
     worker_cases(seed, out, host, stages[-1], "lambda-spread", "", [(body, "") for body in spread])
     print("Lambda syntax, captures, higher-order calls and cleanup verified")
 
