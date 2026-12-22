@@ -198,7 +198,13 @@ impl super::compare::DeepValue for V {
                 }
                 (Rc::as_ptr(a) as usize, Rc::as_ptr(b) as usize, len)
             }
-            (Object(a), Object(b)) if !a.callback() && !b.callback() => {
+            // Resource and task handles compare by identity, like the seed VM.
+            (Object(a), Object(b))
+                if !a.callback()
+                    && !b.callback()
+                    && a.handle_label().is_none()
+                    && b.handle_label().is_none() =>
+            {
                 if a.class() != b.class() || a.field_count() != b.field_count() {
                     return Pair::Leaf(false);
                 }

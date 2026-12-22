@@ -773,10 +773,11 @@ class Backend(a: Image, lines: string[], functions: Routine[], globals: string[]
         a.bytes("4c09e0c3") // tag the 0/1 result as bool
         failure(a, "!deepLimit", "deep comparison limit exceeded")
         failure(a, "!deepMemory", "deep comparison allocation failed")
-        // Include private component fields. Functions compare by identity.
+        // Include private component fields. Functions and resource or
+        // task handles compare by identity.
         a.label("!deepFields")
         for shape in layout.shapes {
-            a.word(shape.name.indexOf("#fn") == 0 ? -1 : shape.fields.length)
+            a.word(shape.name.indexOf("#fn") == 0 ? -1 : shape.handle() != "" ? -1 : shape.fields.length)
         }
         deepService(a)
     }

@@ -16,6 +16,14 @@ class Shape(name: string, fields: string[], kinds: string[], lineage: string[]) 
         for label, i in fields { if key == label { return i } }
         return -1
     }
+
+    // Resource and task handles print as a label and compare by identity.
+    handle(): string {
+        if name[0] != "s" { return "" }
+        const short = name.slice(name.indexOf(".") + 1, name.length)
+        return short == "Buffer" ? "<buffer>" : short == "Lease" ? "<lease>" :
+            short == "Slot" ? "<task slot>" : short == "Ticket" ? "<ticket>" : short == "Work" ? "<work>" : ""
+    }
 }
 
 fn literal(a: Image, text: string) {
@@ -31,17 +39,14 @@ fn display(a: Image, shape: Shape, id: i32) {
     a.rel("0f85", next)
     const dot = shape.name.indexOf(".")
     const name = shape.name.slice(dot + 1, shape.name.length)
-    if shape.name[0] == "s" {
-        const label = name == "Buffer" ? "<buffer>" : name == "Lease" ? "<lease>" :
-            name == "Slot" ? "<task slot>" : name == "Ticket" ? "<ticket>" : name == "Work" ? "<work>" : ""
-        if label != "" {
-            a.rel("8d05", a.stringLabel(label))
-            // String(handle) needs a tagged string even though print only
-            // uses the low word as a pointer.
-            a.rel("e9", "!tagText")
-            a.label(next)
-            return
-        }
+    const label = shape.handle()
+    if label != "" {
+        a.rel("8d05", a.stringLabel(label))
+        // String(handle) needs a tagged string even though print only
+        // uses the low word as a pointer.
+        a.rel("e9", "!tagText")
+        a.label(next)
+        return
     }
     a.bytes("41ffc24183fa40") // inc r10d; cmp r10d,64
     a.rel("0f87", "!nesting")
