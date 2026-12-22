@@ -130,6 +130,7 @@ export class LoanFlow(tree: Tree, sites: Site[] = [], at: i32[] = []) {
     // For a loan live on entry, the current use is final only if no
     // successor (including loop and exception edges) needs the same loan.
     last(id: i32, index: i32): bool {
+        if at[id] < 0 { return false }
         for n in sites[at[id]].liveOut { if n == index { return false } }
         return true
     }
