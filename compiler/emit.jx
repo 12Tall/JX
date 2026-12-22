@@ -2381,6 +2381,71 @@ class Code(u: Unit, out: string[], locals: Symbol[], members: Symbol[],
                 }
             }
         }
+        if prefix != "" { assumeReadCycles(prefix) }
+    }
+
+    // A recursive helper cannot prove itself leaf-first. Assume every
+    // remaining plain parameter only reads, then withdraw each assumption
+    // its own body breaks until the rest agree. A survivor is only read
+    // or passed on to another survivor, so the caller keeps its leases.
+    assumeReadCycles(prefix: string) {
+        const first = callbackParams.length
+        for s in u.names {
+            if !cycleCandidate(s) { continue }
+            for label, pos in s.labels {
+                let known = false
+                for i in 0..first {
+                    const param = callbackParams[i]
+                    if param.target == s.target ? param.parameter == pos : false { known = true; break }
+                }
+                if !known { callbackParams.push(CallbackParameter(s.target, pos, "read")) }
+            }
+        }
+        let shrinking = callbackParams.length > first
+        while shrinking {
+            shrinking = false
+            const kept: CallbackParameter[] = []
+            for i in first..callbackParams.length {
+                const param = callbackParams[i]
+                if readsOnly(param, prefix) { kept.push(param) } else { shrinking = true }
+            }
+            while callbackParams.length > first { callbackParams.pop() }
+            for param in kept { callbackParams.push(param) }
+        }
+    }
+
+    // The same plain shape that the leaf-first pass accepts.
+    cycleCandidate(s: Symbol): bool {
+        if s.kind != "Function" ? true : s.node < 0 ? true : s.total != s.required { return false }
+        for label in s.labels { if label == "" ? true : label == "#rest" { return false } }
+        return true
+    }
+
+    readsOnly(param: CallbackParameter, prefix: string): bool {
+        for s in u.names {
+            if s.target != param.target ? true : s.kind != "Function" { continue }
+            const parts = u.kids(s.node)
+            const plan = CallbackWatch(-1, prefix)
+            watches.push(plan)
+            const result = parameterResult(parts[parts.length - 1], s.labels[param.parameter], watches.length - 1)
+            watches.pop()
+            if result != "read" ? true : plan.roots.length > 0 ? true : plan.writes.length > 0 { return false }
+            return plan.calls.length == 0
+        }
+        return false
+    }
+
+    // A local const closure may read a tracked array when the closure
+    // itself is only called in place. Its result cannot be an alias, so
+    // the array and the closure leave together at the block exit.
+    readingClosure(id: i32, names: string[]): bool {
+        const parts = u.kids(id)
+        if u.word(id) != "const" ? true : u.kind(parts[1]) != "Closure" { return false }
+        if localUse(parts[1], names, capture: true) { return false }
+        for child in u.kids(parts[1]) {
+            if !localUse(child, names) { return false }
+        }
+        return true
     }
 
     // Keep whole-array aliases separate from saved callbacks. A saved
@@ -2392,10 +2457,11 @@ class Code(u: Unit, out: string[], locals: Symbol[], members: Symbol[],
             if aliasPath(id, names) ? true : watch >= 0 ? aliasPath(id, watches[watch].saved) : false {
                 return !capture ? consumed : false
             }
+            for name in names { if name == "#" + u.word(id) { return !capture ? consumed : false } }
             return true
         }
         if capture ? k == "Call" : false {
-            for name in names { if u.word(id) == name { return false } }
+            for name in names { if u.word(id) == name ? true : name == "#" + u.word(id) { return false } }
             if watch >= 0 {
                 for name in watches[watch].saved { if u.word(id) == name { return false } }
             }
@@ -2407,6 +2473,10 @@ class Code(u: Unit, out: string[], locals: Symbol[], members: Symbol[],
             if u.kind(parts[0]) == "Name" ? parts.length == 2 : false {
                 const label = u.word(parts[0])
                 if handleOp(label) != "" ? true : aliasPath(parts[0], names) { return false }
+                if watch >= 0 ? readingClosure(id, names) : false {
+                    names.push("#" + label)
+                    return true
+                }
                 if watch >= 0 {
                     const plan = watches[watch]
                     if aliasPath(parts[0], plan.saved) { return false }

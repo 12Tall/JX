@@ -7391,6 +7391,107 @@ print(tryClose(d))
 print(tryClose(d))
 """,
     ]
+    cases += [
+        independent + """{
+    const fs=make(b,d)
+    const g=()=>fs[0].call(1)
+    print(g(),tryClose(b),tryClose(d))
+}
+print(tryClose(b),tryClose(d))
+""",
+        independent + """{
+    const fs=make(b,d)
+    const g=(i:i32)=>fs[i].call(1)
+    print(g(1))
+}
+print(tryClose(b),tryClose(d))
+""",
+        independent + """fn walk(fs,n){if n==0 {return fs[0].call(1)} return walk(fs,n-1)}
+{
+    const fs=make(b,d)
+    print(walk(fs,3),tryClose(b),tryClose(d))
+}
+print(tryClose(b),tryClose(d))
+""",
+        independent + """fn walk(fs,n){if n==0 {return fs[1].call(1)} return walk(fs,n-1)}
+print(walk(make(b,d),3),tryClose(b),tryClose(d))
+print(tryClose(b),tryClose(d))
+""",
+        independent + """fn ping(fs,n){if n==0 {return fs[0].call(1)} return pong(fs,n-1)}
+fn pong(fs,n){return ping(fs,n)}
+{
+    const fs=make(b,d)
+    print(ping(fs,3))
+}
+print(tryClose(b),tryClose(d))
+""",
+        independent + """fn walk(fs,gs,n){if n==0 {return fs[0].call(1)} return walk(gs,fs,n-1)}
+{
+    const fs=make(b,d)
+    print(walk(fs,[(x:i32)=>x],1),tryClose(b),tryClose(d))
+}
+print(tryClose(b),tryClose(d))
+""",
+        independent + """fn walk(fs,n){if n==0 {return 0} print(fs[0].call(n));return walk(fs,n-1)}
+{
+    const fs=make(b,d)
+    walk(fs,2)
+    print(tryClose(b),tryClose(d))
+    print(fs[1].call(1))
+}
+print(tryClose(b),tryClose(d))
+""",
+        independent + """let keep=(x:i32)=>x
+{
+    const fs=make(b,d)
+    const g=(x:i32)=>fs[0].call(x)
+    keep=g
+}
+print(keep.call(1),tryClose(b),tryClose(d))
+""",
+        independent + """fn mk(){
+    const fs=make(b,d)
+    const g=(x:i32)=>fs[1].call(x)
+    return g
+}
+const h=mk()
+print(h.call(1),tryClose(b),tryClose(d))
+""",
+        independent + """let keep=[(x:i32)=>x]
+{
+    const fs=make(b,d)
+    const g=(x:i32)=>fs[0].call(x)
+    keep=[g]
+}
+print(keep[0].call(1),tryClose(b),tryClose(d))
+""",
+        independent + """let keep=(x:i32)=>x
+{
+    const fs=make(b,d)
+    const g=(x:i32)=>fs[0].call(x)
+    const h=(x:i32)=>g(x)+1
+    keep=h
+}
+print(keep.call(1),tryClose(b),tryClose(d))
+""",
+        independent + """{
+    const fs=make(b,d)
+    const g=(x:i32)=>fs[0].call(x)+fs.length
+    {
+        print(g(1),g(2))
+    }
+    print(tryClose(b),tryClose(d))
+}
+print(tryClose(b),tryClose(d))
+""",
+        independent + """{
+    const fs=make(b,d)
+    const g=(i:i32)=>fs[i].call(1)
+    try {print(g(5))} catch(e){print(e,tryClose(b),tryClose(d))}
+}
+print(tryClose(b),tryClose(d))
+""",
+    ]
     worker_cases(seed, out, host, stages[-1], "lambda", "", [(body, "") for body in cases],
                  production=True)
     print("Lambda syntax, captures, higher-order calls and cleanup verified")
