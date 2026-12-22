@@ -52,7 +52,8 @@ class CallbackWatch(slot: i32, prefix: string, roots: i32[] = [], writes: i32[] 
         return false
     }
 }
-class ReturnCleanup(target: string, routine: string, sites: i32[] = [], adapted: bool = false, inner: string = "", leases: CallbackLease[] = [])
+class ReturnCleanup(target: string, routine: string, sites: i32[] = [], adapted: bool = false, inner: string = "", leases: CallbackLease[] = [],
+    lines: string[] = [])
 class FactoryCall(node: i32, callee: Symbol)
 // A mutable temporary keeps its own watch. An array whose elements
 // escape instead joins the watch of the receiving declaration.
@@ -1935,6 +1936,7 @@ class Code(u: Unit, out: string[], locals: Symbol[], members: Symbol[],
         const parts = u.kids(id)
         if u.kind(parts[0]) == "Pattern" {
             if watch >= 0 { holdRows(parts[1], watch) }
+            else if owned { holdPattern(parts[0], parts[1]) }
             else { expression(parts[1]) }
             unpack(parts[0], u.word(id) == "let" ? "Mutable" : "Local", top)
             return
@@ -2879,6 +2881,72 @@ class Code(u: Unit, out: string[], locals: Symbol[], members: Symbol[],
         return true
     }
 
+    // A const array pattern of plain names over a fresh factory result or
+    // array literal. Every name stays local, as for localOwner.
+    patternOwner(body: i32[], at: i32): bool {
+        const decl = body[at]
+        if u.kind(decl) != "Define" ? true : u.word(decl) != "const" { return false }
+        const parts = u.kids(decl)
+        if parts.length != 2 ? true : u.kind(parts[0]) != "Pattern" { return false }
+        if u.word(parts[0]) != "[" { return false }
+        const names: string[] = []
+        for leaf in u.kids(parts[0]) {
+            if u.kind(leaf) != "Name" { return false }
+            names.push(u.word(leaf))
+        }
+        const value = parts[1]
+        const index = productIndex(value, true)
+        if index >= 0 {
+            const p = products[index]
+            if p.inner != "" ? true : p.leases.length > 0 ? true : p.lines.length == 0 { return false }
+        } else if u.kind(value) != "Array" ? true : !fresh(value) { return false }
+        for i in (at + 1)..body.length { if !localUse(body[i], names) { return false } }
+        return true
+    }
+
+    // Like the seed VM, the temporary array is gone once its items are
+    // bound: release each lease no name selects now, and the rest when the
+    // scope ends or an error unwinds it. Releasing a lease twice is harmless.
+    holdPattern(pattern: i32, value: i32) {
+        const saved = pending
+        hold(value)
+        automatic += pending - saved
+        const count = u.kids(pattern).length
+        const lines: string[] = []
+        const index = productIndex(value, true)
+        if index >= 0 {
+            const source = products[index].lines
+            let start = 0
+            while start < source.length {
+                let end = start
+                while end < source.length ? source[end] != "drop" : false { end++ }
+                const call = end > start ? source[end - 1] : ""
+                const item = start + 2 < end ? source[start + 1] : ""
+                const position = item.indexOf("number ") == 0 ? item.slice(7, item.length) : ""
+                if source[start] == "arg 0" ? position != "" ? call.indexOf("release 1") > 0 : false : false {
+                    let n = 0
+                    for ch in position { n = n * 10 + "0123456789".indexOf(ch) }
+                    if n >= count { for i in start..(end + 1) { lines.push(source[i]) } }
+                }
+                start = end + 1
+            }
+        } else {
+            for item, i in u.kids(value) {
+                if i < count { continue }
+                const cleanup = destructor(item)
+                if cleanup.indexOf("release") < 0 { continue }
+                lines.push("arg 0"); lines.push("number " + String(i)); lines.push("at")
+                lines.push("call " + cleanup + " 1"); lines.push("drop")
+            }
+        }
+        if lines.length == 0 { return }
+        const slot = bind("", "Local")
+        emit("dup")
+        emit("store " + slot)
+        for line in lines { emit(line == "arg 0" ? "local " + slot : line) }
+        locals.pop()
+    }
+
     ownsItems(source: i32, item: i32, body: i32): bool {
         if u.kind(source) != "Array" ? true : u.kind(item) != "Name" { return false }
         return fresh(source) ? localUse(body, [u.word(item)]) : false
@@ -3478,7 +3546,7 @@ class Code(u: Unit, out: string[], locals: Symbol[], members: Symbol[],
                 watches.push(plan)
                 startWatch(plan)
             }
-            const owned = group < 0 ? localOwner(parts, index) : false
+            const owned = group < 0 ? localOwner(parts, index) ? true : patternOwner(parts, index) : false
             if !owned ? group < 0 ? callbackProduct(child) >= 0 : false : false {
                 group = callbackPlan(parts, index, false)
                 if group < 0 { group = callbackPlan(parts, index, true) }
@@ -4821,7 +4889,7 @@ class Code(u: Unit, out: string[], locals: Symbol[], members: Symbol[],
         const leases: CallbackLease[] = []
         if productPath(body, lines, leases) {
             emitDrop(name, lines)
-            products.push(ReturnCleanup(target, name, leases: leases))
+            products.push(ReturnCleanup(target, name, leases: leases, lines: lines))
         } else {
             if nestedProduct(target, name, body) { return }
             const value = arrayExit(body)
@@ -4931,7 +4999,8 @@ class Code(u: Unit, out: string[], locals: Symbol[], members: Symbol[],
             for source, i in sources { adaptProduct(source, edge.calls[i].callee) }
         }
         products.push(ReturnCleanup(edge.wrapper, routine, sites,
-            leases: routine == "#dropSelected" ? [] : sources[0].leases))
+            leases: routine == "#dropSelected" ? [] : sources[0].leases,
+            lines: routine == "#dropSelected" ? [] : sources[0].lines))
         return true
     }
 
