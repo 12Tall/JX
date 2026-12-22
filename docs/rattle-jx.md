@@ -338,6 +338,7 @@ python3 -B tools/oracle.py --seed 1 --count 300 --out target/oracle/general
 python3 -B tools/oracle.py --profile leases --budget 14 --seed 1 --count 2000 \
     --jxc "$work/boot/native3" --jxb "$work/boot/jxb" --out target/oracle/leases
 python3 -B tools/oracle.py --profile effects --budget 12 --seed 1 --count 1000 --out target/oracle/effects
+python3 -B tools/oracle.py --profile scalar --qemu "$(command -v qemu-aarch64)" --count 1000 --out target/oracle/aarch64
 python3 -B tools/oracle.py --show 8 --out /dev/null   # 只打印种子 8 的程序
 ```
 
@@ -345,6 +346,7 @@ python3 -B tools/oracle.py --show 8 --out /dev/null   # 只打印种子 8 的程
 | --- | --- |
 | `general` | 带类型的 `i32`/`bool`、受检算术、位运算与移位、比较和逻辑、`if`/`while`/`for`、函数、动态数组、`try`/`catch`/`throw`/`defer`。约一半程序以越界、溢出、移位次数或零余数结束 |
 | `effects` | 带默认值的参数（默认值可引用前面的参数，调用可能打印或抛错）、按名称乱序传参、打印、抛错或溢出的 `defer` 与 `errdefer`、条件抛错，调用包在 `try` 中 |
+| `scalar` | 同 `general`，但不生成字符串、`try`/`throw`、`defer`，打印数组时只打印长度。即 [AArch64 Linux 目标](manual.md#交叉生成-linux-aarch64-elf实验)接受的子集 |
 | `leases` | 只用自举版承诺支持的回调数组写法：工厂数组、已保存回调、元素传给只读函数、`for f in fs`、只读方法和闭包、剩余参数与展开、循环外改写、`try`。每组使用独立缓冲区，用 `tryClose` 观察租约是否已经释放 |
 
 默认对照即时 JIT、热点 JIT 和默认 ELF。`--rust` 加入严格 Rust AOT，`--jxc`/`--jxb` 加入自举字节码和自举 ELF，`--qemu` 加入 AArch64 交叉目标。缺少的后端写进报告的 `unavailable`，不会静默跳过。
@@ -354,7 +356,7 @@ python3 -B tools/oracle.py --show 8 --out /dev/null   # 只打印种子 8 的程
 | 类别 | 含义 | 是否算差异 |
 | --- | --- | --- |
 | `ok` | 与 VM 逐项比较 | 任一项不同即为 `mismatch` |
-| `rejected` | 编译时明确拒绝不支持的程序 | 否，记录原因 |
+| `rejected` | 编译时明确拒绝不支持的程序（含 AArch64 的“只能逐项打印字段或元素”） | 否，记录原因 |
 | `early-error` | 编译时报出与 VM 运行时相同的错误 | 否 |
 | `build-error` | 编译器以其他原因失败 | 是 |
 | `timeout`、`signal`、`resource` | 超时、信号、资源失败 | 是，单独计数 |
@@ -362,7 +364,7 @@ python3 -B tools/oracle.py --show 8 --out /dev/null   # 只打印种子 8 的程
 
 出现差异时，逐条删除语句，直到再删任一条都会改变差异签名（哪些后端、哪一方面不同）为止。原程序和缩减结果分别写入 `seed-N/original.jx`、`seed-N/shrunk.jx`。`--control` 加入一个故意改写 VM 最后一行输出的后端，用来确认检测与缩减都有效。
 
-[单元测试](../tools/test_oracle.py)覆盖生成确定性、错误规范化、分类、比较和缩减。若存在不早于 Rust 源码的 `target/debug/jx`，每次 CI 另跑三个档案各 12 个种子。
+[单元测试](../tools/test_oracle.py)覆盖生成确定性、错误规范化、分类、比较和缩减。若存在不早于 Rust 源码的 `target/debug/jx`，每次 CI 另跑四个档案各 12 个种子；`PATH` 中有 `qemu-aarch64` 时，再在 AArch64 上跑 12 个 `scalar` 种子。
 
 **本轮结果。** 对当前 VM、两种 JIT、默认 ELF、自举字节码和自举 ELF，`general` 1,300 个程序（其中 300 个另加 Rust AOT）和 `leases` 2,150 个程序全部一致。生成器自身的一个错误（声明引用自身）被默认 ELF 的静态检查发现后已修正。
 
@@ -372,13 +374,15 @@ python3 -B tools/oracle.py --show 8 --out /dev/null   # 只打印种子 8 的程
 
 **灵敏度。** 用本轮修复前的自举编译器跑 `leases` 前 200 个种子，147 个报告差异。第 1 个种子缩减后只剩把元素传给类方法这一处泄漏，正是后来修复的问题。
 
-本机没有 QEMU 和 libLLVM 19，AArch64 和 LLVM 后端尚未实测。
+**AArch64 交叉目标。** 用 QEMU 10.0.13 用户态执行器实测。三个原有档案都用到字符串或 `try`，在 AArch64 上全部被拒绝，对照为空，因此新增 `scalar` 档案。1,000 个程序在 VM、两种 JIT、默认 ELF 与 AArch64 上一致，另 200 个加严格 Rust AOT 也一致；`--control` 10 个种子全部报出差异。200 个样本中 139 个以运行时错误结束（越界 72、溢出 43、移位次数 17、零余数 7），AArch64 产物报出相同的行、列和消息。[P2-04 验收工具](../tools/aarch64_probe.py)的 22 项同样通过。
+
+本机没有 libLLVM 19，LLVM 后端尚未实测。
 
 ## 对现有计划的建议顺序
 
 | 计划项 | 建议交付物 | 验收与退回条件 |
 | --- | --- | --- |
-| 1 · `JX-RATTLE-ORACLE` | 已有固定种子生成、失败样本缩减和 JIT 对照（见上节）。下一批做默认参数、异常清理失败、跨模块别名、缺失键，并在有 QEMU 的环境实测 AArch64 | 每个差异都能独立复现。超时、信号、资源失败单列 |
+| 1 · `JX-RATTLE-ORACLE` | 已有固定种子生成、失败样本缩减和 JIT 对照（见上节）。已补默认参数、异常清理失败与 AArch64 实测。下一批做跨模块别名、缺失键 | 每个差异都能独立复现。超时、信号、资源失败单列 |
 | 2 · `JX-RATTLE-TRUST-BOUNDARY` | 源位置与构建结果分开的记录 | 对照借用助手、四种链接来源及终端服务。实际链接与记录不一致时停止发布该结论 |
 | 3 · `JX-RATTLE-SUMMARY` | 仅观察的效果摘要，先复用现有小函数，再测递归和 LSP 增量 | 和全量分析逐项对照。诊断不一致就停用该缓存，保留现有兜底 |
 | 4 · `JX-RATTLE-CONTRACTS` | 先报告可省略的检查，再评估原生后端的一小类数组访问 | 证据复核、反例、跨引擎输出和性能测量均通过后才启用。没有可靠收益就保留诊断功能 |
