@@ -2924,7 +2924,12 @@ def require(condition, reason):
         raise RuntimeError(reason)
 
 
-def run(cwd, args, status=0, *, address_mib=None):
+# The seed interprets the whole compiler once per generation chain. A debug
+# seed on a shared CI runner can take several times longer than a native one.
+SEED_TIMEOUT = 300
+
+
+def run(cwd, args, status=0, *, address_mib=None, timeout=120):
     def bound_address_space():
         limit = address_mib << 20
         resource.setrlimit(resource.RLIMIT_AS, (limit, limit))
@@ -2932,7 +2937,7 @@ def run(cwd, args, status=0, *, address_mib=None):
     # Only rustc, invoked separately before bootstrapping, inherits PATH.
     result = subprocess.run(args, cwd=cwd, env={}, stdin=subprocess.DEVNULL,
                             preexec_fn=bound_address_space if address_mib else None,
-                            capture_output=True, timeout=120)
+                            capture_output=True, timeout=timeout)
     require(result.returncode == status and (status or not result.stderr),
             f"{args}: status {result.returncode}, stderr {result.stderr[:500]!r}")
     return result.stdout, result.stderr
@@ -3187,7 +3192,8 @@ def native_generations(seed, out):
     for i in range(1, 4):
         obj = out / f"native{i}.jxe"
         exe = out / f"native{i}"
-        require(run(out, [*driver, DRIVER, obj, "--native"]) == (b"", b""), "native rebuild")
+        require(run(out, [*driver, DRIVER, obj, "--native"], timeout=SEED_TIMEOUT if i == 1 else 120)
+                == (b"", b""), "native rebuild")
         decode_native(obj, exe, objects[0] if objects else None)
         compilers.append(exe)
         objects.append(obj)
@@ -8691,7 +8697,8 @@ print(closeSocket(u1), closeSocket(u1))
     for i in range(1, 4):
         image = out / f"stage{i}.jxb"
         compiler = out / f"stage{i}"
-        require(run(out, [*driver, DRIVER, image]) == (b"", b""), "unexpected compiler output")
+        require(run(out, [*driver, DRIVER, image], timeout=SEED_TIMEOUT if i == 1 else 120)
+                == (b"", b""), "unexpected compiler output")
         run(out, [host, "link", image, compiler])
         images.append(image)
         compilers.append(compiler)
