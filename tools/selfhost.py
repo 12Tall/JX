@@ -2127,6 +2127,14 @@ class Other(n: i32)
 const other = Other(0)
 other.n = -1
 print(counter.n>>>1,other.n>>>1)
+// Integer literals widen in i64 destinations, as in the seed VM.
+fn mix(x: i64, y: i32 = 0): i64 => x + y
+const ctx: i64 = 2147483647 + 1
+const ctxRows: [[i64;1];2] = [[2147483647 + 1], [true ? -2147483648 - 1 : 0]]
+fn widest(): i64 { let v: i64 = 0; v = 2147483647 + 1; v += 0x7fffffff + 1; return v }
+fn wideDefault(a: i64 = 2147483647 * 2): i64 => a
+struct WideBox { w: i64 }
+print(ctx, ctxRows, mix(2147483647 + 1), mix(x: 1, y: 2), widest(), wideDefault(), WideBox{w: 2147483647 + 1}.w)
 '''
 
 FLOAT64 = r'''fn half(x: f64): f64 => x / 2
