@@ -5132,6 +5132,41 @@ print(tryClose(b))
 """,
     ]
     worker_cases(seed, out, host, stages[-1], "owned-array", imports, [(body, "") for body in arrays], production=True)
+    # A const array pattern releases leases no name selects at once, and
+    # the rest at scope exit or when binding fails.
+    destructured = [
+        """fn make(b,d)=>[share(b),share(d)]
+const e=buffer(1);const f=buffer(1)
+{const [a]=make(e,f);print(read(a,0),tryClose(e),tryClose(f))}
+print(tryClose(e))
+""",
+        """fn make(b,d)=>[share(b),share(d)]
+const g=buffer(1);const h=buffer(1)
+try {const [x,y,z]=make(g,h);print("wrong")}
+catch(err){print(err,tryClose(g),tryClose(h))}
+""",
+        """fn make(b,d)=>[share(b),share(d)]
+const e=buffer(1);const f=buffer(1)
+for i in 0..3 {const [a]=make(e,f);const w=lock(f);print(i,read(a,0),state(f))}
+print(tryClose(e),tryClose(f))
+""",
+        """fn nest(b,d)=>[[share(b)],[lock(d)]]
+const e=buffer(1);const f=buffer(1)
+{const [a]=nest(e,f);print(read(a[0],0),tryClose(e),tryClose(f))}
+print(tryClose(e))
+""",
+        """const e=buffer(1);const f=buffer(1)
+{const [a]=[share(e),lock(f)];print(read(a,0),tryClose(e),tryClose(f))}
+print(tryClose(e))
+""",
+        """fn make(b,d)=>[share(b),share(d)]
+const e=buffer(1);const f=buffer(1)
+{const [a,c]=make(e,f);print(release(a),read(c,0),tryClose(e),tryClose(f))}
+print(tryClose(e),tryClose(f))
+""",
+    ]
+    worker_cases(seed, out, host, stages[-1], "destructured-array", imports,
+                 [(body, "") for body in destructured], production=True)
     callbacks = [
         """fn make(b):Step {let r=share(b);return fn Step(i)=>read(r,i)}
 const b=buffer(1)
