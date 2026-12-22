@@ -2,7 +2,7 @@
 // The low word is the address of its contiguous fields. Never derive a
 // displacement from a source name without checking the receiver's tag.
 import { Image } from "./elf"
-import { failure } from "./print64"
+import { enterDisplay, failure } from "./print64"
 import { arrayLiteral } from "./array64"
 
 class Shape(name: string, fields: string[], kinds: string[], lineage: string[]) {
@@ -48,8 +48,7 @@ fn display(a: Image, shape: Shape, id: i32) {
         a.label(next)
         return
     }
-    a.bytes("41ffc24183fa40") // inc r10d; cmp r10d,64
-    a.rel("0f87", "!nesting")
+    enterDisplay(a)
     a.bytes("4189c0") // r8d = fields base
     const prefix = shape.name.indexOf("#fn") == 0 ? "fn " : ""
     literal(a, prefix + name + " {")
@@ -117,8 +116,7 @@ fn dynamicFields(a: Image) {
 // Never stringify into the original descriptor, even for nested objects.
 fn dynamicDisplay(a: Image) {
     a.label("!showDynamic")
-    a.bytes("41ffc24183fa40")
-    a.rel("0f87", "!nesting")
+    enterDisplay(a)
     a.bytes("89c08b08488b70088d4c0902") // rsi = data, ecx = 2 * length + 2
     a.rel("e8", "!allocate")
     a.bytes("504889d7") // save template descriptor, rdi = output

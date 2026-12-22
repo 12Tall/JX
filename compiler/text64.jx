@@ -2,7 +2,7 @@
 // u32 scalar count, u32 UTF-8 byte count, then the exact bytes (no NUL).
 // Only literals, scalar-boundary copies and ASCII conversions produce text.
 import { Image } from "./elf"
-import { failure } from "./print64"
+import { enterDisplay, failure } from "./print64"
 
 export fn comparisons(a: Image) {
     // Check both tags without destroying the operands. ZF means two strings.
@@ -305,8 +305,7 @@ export fn conversion(a: Image, objects: bool) {
     a.rel("e8", "!copyText")
     a.bytes("4883c420c3") // add rsp,32; ret
     a.label("!stringifyArray")
-    a.bytes("41ffc24183fa40") // inc r10d; cmp r10d,64
-    a.rel("0f87", "!nesting")
+    enterDisplay(a)
     a.rel("e8", "!snapshot")
     a.rel("e8", "!stringifyItems")
     a.rel("8d0d", a.stringLabel(", "))

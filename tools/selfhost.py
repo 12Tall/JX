@@ -3620,6 +3620,72 @@ def typed_failures(seed, out, host, stages):
     print(f"{len(cases)} typed failures confirmed on seed, bytecode and native")
 
 
+def runtime_messages(seed, out, host, stages):
+    imports = """import {buffer,borrowRead as share,borrowWrite as lock,read,write as put,
+release,close,tryClose,state} from "std.resource"
+import {slot,pending,status} from "std.task"
+import {argCount} from "std.process"
+"""
+    # Caught errors carry the seed VM's text, including a mistyped argument
+    # to a standard library function that the compiler writes in JX.
+    cases = [
+        """fn pick(a,r,c){if c{return [[share(a)]]};return [r]}
+const a=buffer(1);const b=buffer(1)
+const r=share(b)
+const deep=argCount()==0
+try {const v=pick(a,r,!deep);print(read(v[0][0],0))} catch(e){print(e)}
+try {const v=pick(a,r,deep);print(read(v[0],0))} catch(e){print(e)}
+try {const v=pick(a,r,deep);print(release(v[0]))} catch(e){print(e)}
+try {const v=pick(a,r,deep);print(put(v[0],0,1))} catch(e){print(e)}
+print(release(r),tryClose(a),tryClose(b))
+""",
+        """import {findAll} from "std.regex"
+const hits=findAll("[A-Z]+-[0-9]+","JX-42 RX-7")
+for hit in hits {print(hit.text)}
+try {for item in hits[0] {print(item)}} catch(e) {print(e)}
+""",
+        """struct Link { n:i32, next:Link[] }
+let a=Link { n: 0, next: [] }
+for i in 1..2000 { a=Link { n: i, next: [a] } }
+const s=String(a)
+print(s.length, s.slice(0, 18), a.n)
+""",
+    ]
+    worker_cases(seed, out, host, stages[-1], "message", imports, [(body, "") for body in cases], production=True)
+    # The production backend rejects these shapes before running them.
+    dynamic = """fn box(v,c){if c{return [[v]]};return [v]}
+const b=buffer(1)
+const q=slot()
+const deep=argCount()==0
+try {print(tryClose(box(b,deep)[0]))} catch(e){print(e)}
+try {print(state(box(b,deep)[0]))} catch(e){print(e)}
+try {print(share(box(b,deep)[0]))} catch(e){print(e)}
+try {print(pending(box(q,deep)[0]))} catch(e){print(e)}
+try {print(status(box(q,deep)[0]))} catch(e){print(e)}
+"""
+    worker_cases(seed, out, host, stages[-1], "message-dynamic", imports, [(dynamic, "")])
+    # The seed VM displays any depth. Both self-hosted backends open 65536
+    # nested containers, then fail cleanly instead of exhausting the stack.
+    for links in (32768, 32769):
+        name = f"display-depth-{links}"
+        path = name + ".jx"
+        (out / path).write_text(f"""struct Link {{ n:i32, next:Link[] }}
+let a=Link {{ n: 0, next: [] }}
+for i in 1..{links} {{ a=Link {{ n: i, next: [a] }} }}
+try {{ print(String(a).length) }} catch(e) {{ print(e) }}
+""")
+        expected, _ = run(out, [seed, "run", path])
+        if links > 32768:
+            expected = b"display depth limit\n"
+        obj = out / (name + ".jxb")
+        run(out, [stages[-1], path, obj])
+        exe, = native_build(out, host, [stages[-1]], path, name)
+        for cmd in [[host, "run", obj], [exe]]:
+            stdout, _ = run(out, cmd)
+            require(stdout == expected, f"{cmd}: {stdout[:80]!r}")
+    print("Runtime messages and display depth match the seed")
+
+
 def literal_spread(seed, out, host, stages):
     path = "spread.jx"
     (out / path).write_text('''const xs=[1,2]
@@ -9027,6 +9093,7 @@ try {throw "root"} catch(e) {throw e+"!"}
                 and len(stderr.splitlines()) == 1, f"uncaught: {stdout!r} {stderr!r}")
     print("Exceptions, rethrows, cleanup precedence and handler lifetimes verified")
     typed_failures(seed, out, host, stages)
+    runtime_messages(seed, out, host, stages)
     literal_spread(seed, out, host, stages)
     variadic_calls(seed, out, host, stages)
     nullish_calls(seed, out, host, stages)

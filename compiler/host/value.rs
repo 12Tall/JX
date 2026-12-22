@@ -2,6 +2,9 @@ use super::{Error, Result};
 use V::*;
 use std::{cell::RefCell, rc::Rc};
 
+/// Nested containers one display may open, matching the native backend.
+const DISPLAY_DEPTH: usize = 65536;
+
 #[derive(Clone)]
 pub enum V {
     // Private call slot, distinct from an explicitly supplied null.
@@ -382,18 +385,52 @@ impl V {
         }
     }
     pub fn show(&self) -> Result<String> {
-        self.display(0)
-    }
-    fn display(&self, depth: usize) -> Result<String> {
-        if depth > 64 {
-            return Err("display depth limit".into());
+        let mut out = String::new();
+        // Like the seed VM, keep ancestors on the heap rather than the Rust
+        // stack. The native backend shares the nesting limit.
+        let mut frames: Vec<(std::vec::IntoIter<(Option<String>, V)>, &str, bool)> = Vec::new();
+        let mut next = Some(self.clone());
+        loop {
+            if let Some(value) = next.take()
+                && let Some((items, close)) = value.open(&mut out)?
+            {
+                if frames.len() >= DISPLAY_DEPTH {
+                    return Err("display depth limit".into());
+                }
+                frames.push((items.into_iter(), close, true));
+            }
+            let Some((items, close, first)) = frames.last_mut() else {
+                return Ok(out);
+            };
+            match items.next() {
+                Some((key, item)) => {
+                    if !*first {
+                        out.push_str(", ");
+                    }
+                    *first = false;
+                    if let Some(key) = key {
+                        out.push_str(&key);
+                        out.push_str(": ");
+                    }
+                    next = Some(item);
+                }
+                None => {
+                    out.push_str(close);
+                    frames.pop();
+                }
+            }
         }
+    }
+    /// Write a leaf, or open a container and return its labelled children.
+    #[allow(clippy::type_complexity)]
+    fn open(&self, out: &mut String) -> Result<Option<(Vec<(Option<String>, V)>, &'static str)>> {
         if let Object(o) = self
             && let Some(label) = o.handle_label()
         {
-            return Ok(label.into());
+            out.push_str(label);
+            return Ok(None);
         }
-        Ok(match self {
+        let leaf = match self {
             Omitted => return Err("missing argument".into()),
             Null => "null".into(),
             Bool(b) => b.to_string(),
@@ -411,31 +448,32 @@ impl V {
             Text(s) => s.to_string(),
             Regex(_) => "<regex>".into(),
             Socket(_) => "<socket>".into(),
-            Array(a) => format!(
-                "[{}]",
-                a.items
-                    .borrow()
-                    .iter()
-                    .map(|v| v.display(depth + 1))
-                    .collect::<Result<Vec<_>>>()?
-                    .join(", ")
-            ),
+            Array(a) => {
+                out.push('[');
+                let items = a.items.borrow().iter().map(|v| (None, v.clone())).collect();
+                return Ok(Some((items, "]")));
+            }
             Object(o) if o.callback() => {
                 format!("fn {} {{}}", o.class().rsplit('.').next().unwrap())
             }
-            Object(o) => format!(
-                "{}{}{{{}}}",
-                o.class().rsplit('.').next().unwrap(),
-                if o.lineage.is_empty() { "" } else { " " },
-                o.fields
+            Object(o) => {
+                out.push_str(o.class().rsplit('.').next().unwrap());
+                if !o.lineage.is_empty() {
+                    out.push(' ');
+                }
+                out.push('{');
+                let fields = o
+                    .fields
                     .borrow()
                     .iter()
                     .filter(|(key, _)| o.visible(key))
-                    .map(|(k, v)| Ok(format!("{k}: {}", v.display(depth + 1)?)))
-                    .collect::<Result<Vec<_>>>()?
-                    .join(", ")
-            ),
-        })
+                    .map(|(k, v)| (Some(k.clone()), v.clone()))
+                    .collect();
+                return Ok(Some((fields, "}")));
+            }
+        };
+        out.push_str(&leaf);
+        Ok(None)
     }
     fn same(&self, rhs: &Self) -> bool {
         match (self, rhs) {
@@ -482,7 +520,7 @@ impl V {
         match self {
             Text(s) => Ok(array(s.chars().map(|ch| text(ch.to_string())).collect())),
             Array(_) => Ok(self.clone()),
-            _ => Err("expected array or string".into()),
+            _ => Err("for in expects an array, string or i32 range".into()),
         }
     }
     pub fn method(&self, name: &str, args: &[V]) -> Result<V> {

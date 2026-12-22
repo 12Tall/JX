@@ -2,7 +2,7 @@
 // data pointer, u32 element guard address (0 if unbound), i32 size (-1 for T[]).
 // Growth moves the words, never the descriptor shared by aliases.
 import { Image } from "./elf"
-import { failure } from "./print64"
+import { enterDisplay, failure } from "./print64"
 
 // Low addresses fit the payload. RBX points at [end, base, grow] on the
 // initial stack, shared with file and JSON services. R13 is the cursor.
@@ -55,8 +55,7 @@ fn punctuation(a: Image, text: string) {
 
 fn display(a: Image) {
     a.label("!printArray")
-    a.bytes("41ffc24183fa40")
-    a.rel("0f87", "!nesting")
+    enterDisplay(a)
     // Save end and cursor on the stack so nested calls may use scratch regs.
     a.bytes("89c78b0f488b7708488d3cce5756")
     punctuation(a, "[")
@@ -120,6 +119,9 @@ fn constraints(a: Image) {
 export fn arrayHelpers(a: Image) {
     constraints(a)
     failure(a, "!index", "index out of bounds")
+    failure(a, "!nonArray", "cannot index non-array")
+    failure(a, "!stringAssign", "cannot assign to string index")
+    failure(a, "!forIn", "for in expects an array, string or i32 range")
     failure(a, "!empty", "cannot pop an empty array")
     failure(a, "!nesting", "display depth limit")
     display(a)
