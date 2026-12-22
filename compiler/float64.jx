@@ -1,0 +1,116 @@
+// Linux x86-64 binary64. Arithmetic works on register values. Only
+// storing a result needs an arena word, shared with the i64 allocator.
+import { Image } from "./elf"
+import { failure } from "./print64"
+import { inSet } from "./link"
+
+export fn floatLiteral(key: string): bool => key.indexOf(".") >= 0 ? true : key.indexOf("e") >= 0
+
+export fn floatHelpers(a: Image) {
+    failure(a, "!notNumeric", "expected a number")
+    a.label("!boxFloat")
+    a.bytes("66480f7ec0") // movq rax,xmm0
+    a.label("!boxFloatBits")
+    a.rel("e8", "!boxLong")
+    a.bytes("480fbae820c3") // tag 65538 -> 65539
+
+    // The explicit f64(x) conversion is the only way to round an i64.
+    a.label("!toFloat")
+    a.bytes("4889c248c1ea2081fa02000100")
+    a.rel("0f85", "!asFloat")
+    a.bytes("89c0f2480f2a00") // cvtsi2sd xmm0,qword [rax]
+    a.rel("e9", "!boxFloat")
+    a.label("!asFloat")
+    a.bytes("4889c248c1ea2081fa03000100")
+    a.rel("0f84", "!floatReady")
+    a.rel("e8", "!double")
+    a.rel("e9", "!boxFloat")
+    a.label("!floatReady")
+    a.bytes("c3")
+
+    // An i32 annotation may accept an exact f64, never an implicit i64.
+    a.label("!asInt")
+    a.bytes("4889c248c1ea20")
+    a.rel("0f84", "!intReady")
+    a.bytes("81fa03000100")
+    a.rel("0f85", "!type")
+    a.rel("e9", "!toInt")
+
+    // EDI identifies the receiver (zero for slice). Treat large integral
+    // doubles as out of bounds, never as a truncated low-word index.
+    failure(a, "!badArrayIndex", "array index must be an integer")
+    failure(a, "!badStringIndex", "string index must be an integer")
+    failure(a, "!badSliceIndex", "slice bounds must be integers")
+    a.label("!numericIndex")
+    a.bytes("4889c248c1ea20")
+    a.rel("0f84", "!intReady")
+    a.bytes("81fa03000100")
+    a.rel("0f85", "!invalidIndex")
+    a.bytes("89c08b500481e20000f07f") // extract biased exponent
+    a.bytes("81fa0000f07f")
+    a.rel("0f84", "!invalidIndex") // Infinity or NaN
+    a.bytes("81fa00003043")
+    a.rel("0f83", "!largeIndex") // |x| >= 2^52 implies an integer
+    a.bytes("f20f1000f2480f2cc0f2480f2ac8660f2ec1")
+    a.rel("0f85", "!invalidIndex")
+    a.bytes("483dffffff7f")
+    a.rel("0f86", "!intReady")
+    a.label("!largeIndex")
+    a.bytes("b8ffffffffc3") // fails all unsigned index checks
+    a.label("!invalidIndex")
+    a.bytes("85ff")
+    a.rel("0f84", "!badSliceIndex")
+    a.bytes("83ff03")
+    a.rel("0f84", "!badStringIndex")
+    a.rel("e9", "!badArrayIndex")
+
+    // ZF indicates at least one float operand. Retain RAX and RCX.
+    a.label("!hasFloat")
+    a.bytes("4889c248c1ea2081fa03000100")
+    a.rel("0f84", "!floatReady")
+    a.bytes("4889ca48c1ea2081fa03000100c3")
+
+    // Unbox right into xmm1 first, then left into xmm0. Only i32 and
+    // f64 can participate, even when both inputs to division are integers.
+    a.label("!doublePair")
+    a.bytes("4891")
+    a.rel("e8", "!double")
+    a.bytes("660f28c84889c8") // movapd xmm1,xmm0; mov rax,rcx
+    a.label("!double")
+    a.bytes("4889c248c1ea20")
+    a.rel("0f84", "!doubleInt")
+    a.bytes("81fa02000100")
+    a.rel("0f84", "!mixedNumbers")
+    a.bytes("81fa03000100")
+    a.rel("0f85", "!notNumeric")
+    a.bytes("89c0f20f1000c3")
+    a.label("!doubleInt")
+    a.bytes("f20f2ac0c3") // cvtsi2sd xmm0,eax
+
+    // FPREM truncates the quotient toward zero. Repeat partial reductions
+    // until C2 clears, then pop both x87 slots. Preserve a signed zero.
+    a.label("!floatRem")
+    a.bytes("4883ec10f20f110424f20f114c2408")
+    a.bytes("dd442408dd0424d9f8dfe0f6c40475f7")
+    a.bytes("dd1c24ddd8f20f1004244883c410c3")
+}
+
+export fn floatBinary(a: Image, op: string) {
+    a.rel("e8", "!doublePair")
+    if inSet(op, " < <= > >= ") {
+        // Ordered greater-than (or equal) rejects unordered pairs. Reverse
+        // operands for < and <= so NaN yields false in all four cases.
+        a.bytes(inSet(op, " < <= ") ? "660f2ec8" : "660f2ec1")
+        a.bytes(op.length == 1 ? "0f97c0" : "0f93c0")
+        a.bytes("0fb6c04c09e050")
+        return
+    }
+    if op == "+" { a.bytes("f20f58c1") }
+    else if op == "-" { a.bytes("f20f5cc1") }
+    else if op == "*" { a.bytes("f20f59c1") }
+    else if op == "/" { a.bytes("f20f5ec1") }
+    else if op == "%" { a.rel("e8", "!floatRem") }
+    else { a.fail("unsupported floating operator " + op); return }
+    a.rel("e8", "!boxFloat")
+    a.bytes("50")
+}

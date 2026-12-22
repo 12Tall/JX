@@ -61,6 +61,45 @@ fn scalar_image_ignores_unused_services_and_helpers() {
 }
 
 #[test]
+fn straight_line_scalar_reassignments_do_not_require_a_heap() {
+    let dir = Fixture::new();
+    let graph = load(
+        &dir,
+        r#"let value=3
+print(value)
+value=true
+print(value)
+value=4294967296
+print(value)
+fn change(n) {
+    let local=n+1
+    print(n,local)
+    n=false
+    local=true
+    print(n,local)
+    n=4294967297
+    local=4294967298
+    print(n,local)
+}
+change(7)
+"#,
+    );
+    let mut target = LinuxX64::new();
+    target.runtime.heap = false;
+    let binary = image(&target, &graph);
+    assert_eq!(binary, image(&LinuxX64::new(), &graph));
+    let path = dir.0.join("reassign");
+    crate::machine::host::publish(&path, &binary).unwrap();
+    let result = std::process::Command::new(path).output().unwrap();
+    assert!(result.status.success(), "{result:?}");
+    assert_eq!(
+        result.stdout,
+        b"3\ntrue\n4294967296\n7 8\nfalse true\n4294967297 4294967298\n"
+    );
+    assert!(result.stderr.is_empty());
+}
+
+#[test]
 fn file_service_and_helper_are_checked_separately_in_imported_initializers() {
     let dir = Fixture::new();
     dir.write(

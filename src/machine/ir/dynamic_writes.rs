@@ -5,6 +5,41 @@ use crate::lexer::{Pos, Result};
 use crate::syntax::IndexUpdate;
 
 impl Lower<'_> {
+    // The address and old value are already captured. Even the store and
+    // its cleanup must be skipped when the condition fails.
+    pub(super) fn conditional_store(
+        &mut self,
+        old: Slot,
+        op: &'static str,
+        pos: Pos,
+        write: impl FnOnce(&mut Self) -> Result<()>,
+    ) -> Result<()> {
+        let test = if op == "??" {
+            if old.1 != Kind::Variant {
+                return Ok(());
+            }
+            let null = self.imm(pos, Kind::Variant, 0)?;
+            self.equality(pos, "==", old, null)?
+        } else {
+            let flag = self.require_bool(old, pos)?;
+            if !matches!(old.1, Kind::Variant | Kind::Bool) {
+                return Ok(());
+            }
+            if op == "&&" {
+                flag
+            } else {
+                let zero = self.imm(pos, Kind::Bool, 0)?;
+                self.equality(pos, "==", flag, zero)?
+            }
+        };
+        let end = self.emit(pos, Op::Unless(test, 0));
+        let mark = self.pending;
+        write(self)?;
+        self.leave(pos, mark, true);
+        self.bind(end);
+        Ok(())
+    }
+
     pub(super) fn constrain_array(&mut self, array: Slot, pos: Pos) {
         if self.module.is_some() && array.1.fixed_numeric_array() {
             self.emit(pos, Op::ConstrainArray(array));
@@ -27,6 +62,11 @@ impl Lower<'_> {
                 "cannot assign to string index",
             )?;
             let old = self.dynamic_index(base, index, u.index_pos)?;
+            if matches!(u.op, "??" | "&&" | "||") {
+                return self.conditional_store(old, u.op, u.op_pos, |s| {
+                    s.set_dynamic_index(base, index, rhs, None, pos)
+                });
+            }
             let right = self.expr(rhs)?;
             self.dynamic_binary(u.op_pos, u.op, old, right)?
         } else {
@@ -34,8 +74,15 @@ impl Lower<'_> {
             self.reject_layout(base, Kind::Text, pos, "cannot assign to string index")?;
             self.box_value(right, pos)?
         };
-        let arrays = self.dynamic_layouts(pos)?.into_iter().filter(|k| k.array());
+        let arrays = self.dynamic_layouts(pos)?.into_iter().filter(|k| {
+            k.array() || (*k == Kind::Object && matches!(index.1, Kind::Variant | Kind::Text))
+        });
         self.dynamic_branches(base, arrays, pos, "cannot index non-array", |s, array| {
+            if array.1 == Kind::Object {
+                let key = s.json_key(index, pos)?;
+                s.emit(pos, Op::JsonSet(array, key, value));
+                return Ok(());
+            }
             let index = s.checked_subscript(index, false, pos)?;
             let element = array.1.element().unwrap();
             // The RHS may have resized the array. Match Value::set_index
@@ -83,6 +130,11 @@ impl Lower<'_> {
         let value = if let Some((op, at)) = update {
             check_target(self)?;
             let old = self.dynamic_property(base, name, pos)?;
+            if matches!(op, "??" | "&&" | "||") {
+                return self.conditional_store(old, op, at, |s| {
+                    s.set_dynamic_field(base, name, pos, rhs, None)
+                });
+            }
             let right = self.expr(rhs)?;
             self.dynamic_binary(at, op, old, right)?
         } else {
@@ -131,7 +183,17 @@ impl Lower<'_> {
             format!("method '{name}' requires an array"),
             |s, array| {
                 let element = array.1.element().unwrap();
-                if !array.1.dynamic() {
+                if element == Kind::Variant && array.1.dynamic() {
+                    // Parsed, unannotated arrays have no element constraint in the VM.
+                    let never = s.imm(pos, Kind::Bool, 0)?;
+                    s.emit(
+                        pos,
+                        Op::Require(
+                            never,
+                            format!("method '{name}' requires a dynamic array (T[])").into(),
+                        ),
+                    );
+                } else if !array.1.dynamic() {
                     let never = s.imm(pos, Kind::Bool, 0)?;
                     s.emit(
                         pos,

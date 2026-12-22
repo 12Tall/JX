@@ -1,0 +1,154 @@
+// Backward reachability from each scoped borrow use. AST ids map to
+// evaluation sites, not source positions: loop steps and tests have their
+// own sites, and a declaration cuts the backedge to the previous instance.
+import { Tree } from "./parser"
+
+export class Site(expr: i32, next: i32, incoming: i32[] = [], live: i32[] = [], seen: i32 = -1, cleanup: i32 = -1,
+    liveOut: i32[] = [])
+
+class Targets(exit: i32 = -1, step: i32 = -1, handler: i32 = -1)
+
+export class LoanFlow(tree: Tree, sites: Site[] = [], at: i32[] = []) {
+    kind(id: i32): string => tree.nodes[id].kind
+    parts(id: i32): i32[] => tree.nodes[id].children
+    word(id: i32): string => tree.tokens[tree.nodes[id].at].value
+
+    mark(id: i32, pc: i32) {
+        at[id] = pc
+        for child in parts(id) { mark(child, pc) }
+    }
+
+    edge(from: i32, to: i32) {
+        if to >= 0 { sites[to].incoming.push(from) }
+    }
+
+    site(id: i32, next: i32, targets: Targets): i32 {
+        const pc = sites.push(Site(id, next)) - 1
+        if id >= 0 { mark(id, pc) }
+        edge(pc, next)
+        edge(pc, targets.handler)
+        return pc
+    }
+
+    sequence(items: i32[], start: i32, next: i32, targets: Targets): i32 {
+        let head = next
+        let i = items.length
+        while i > start {
+            i--
+            head = statement(items[i], head, targets)
+        }
+        return head
+    }
+
+    // Unknown or out-of-domain endpoints must go through admission first.
+    literal(id: i32): i32 {
+        if kind(id) != "Number" { return -1 }
+        let n = 0
+        for ch in word(id) {
+            const d = "0123456789".indexOf(ch)
+            if d < 0 { return -1 }
+            if n > 214748364 ? true : (n == 214748364 ? d > 7 : false) { return -1 }
+            n = n * 10 + d
+        }
+        return n
+    }
+
+    // Distinguish 0/1 iterations from a possible backedge. Array literals
+    // and simple non-negative decimal endpoints have a known upper bound.
+    iterations(source: i32): i32 {
+        if kind(source) == "Array" { return parts(source).length }
+        if kind(source) != "Range" { return 2 }
+        const bounds = parts(source)
+        const lo = literal(bounds[0])
+        const hi = literal(bounds[1])
+        if lo < 0 ? true : hi < 0 { return 2 }
+        return hi > lo ? hi - lo : 0
+    }
+
+    statement(id: i32, next: i32, t: Targets): i32 {
+        const k = kind(id)
+        const ch = parts(id)
+        if k == "Export" { return statement(ch[0], next, t) }
+        if k == "Block" { return sequence(ch, 0, next, t) }
+        if k == "Function" ? true : k == "Class" { return next }
+        if k == "Break" { return site(id, t.exit, t) }
+        if k == "Continue" { return site(id, t.step, t) }
+        if k == "Throw" ? true : k == "Return" { return site(id, -1, t) }
+        if k == "Try" {
+            const handler = statement(ch[2], next, t)
+            const recovery = site(-1, handler, t)
+            sites[recovery].cleanup = id
+            return statement(ch[0], next, Targets(t.exit, t.step, recovery))
+        }
+        if k == "If" {
+            const yes = statement(ch[1], next, t)
+            const no = ch.length == 3 ? statement(ch[2], next, t) : next
+            const test = site(ch[0], no, t)
+            edge(test, yes)
+            return test
+        }
+        if k == "While" ? true : k == "DoWhile" {
+            const first = k == "DoWhile"
+            const test = site(ch[first ? 1 : 0], next, t)
+            const body = statement(ch[first ? 0 : 1], test, Targets(next, test, t.handler))
+            edge(test, body)
+            return first ? body : test
+        }
+        if k == "For" {
+            const test = site(ch[1], next, t)
+            const step = site(ch[2], test, t)
+            edge(test, statement(ch[3], step, Targets(next, step, t.handler)))
+            return site(ch[0], test, t)
+        }
+        if k == "ForIn" {
+            const count = iterations(ch[1])
+            const advance = count <= 1 ? next : site(-1, next, t)
+            const body = statement(ch[2], advance, Targets(next, advance, t.handler))
+            if count > 1 { edge(advance, body) }
+            return site(ch[1], count == 1 ? body : advance, t)
+        }
+        if k == "Switch" {
+            const dispatch = site(ch[0], next, t)
+            let fall = next
+            let i = ch.length
+            while i > 1 {
+                i--
+                const arm = parts(ch[i])
+                const fallback = word(ch[i]) == "default"
+                fall = sequence(arm, fallback ? 0 : 1, fall, Targets(next, t.step, t.handler))
+                edge(dispatch, fallback ? fall : site(arm[0], fall, t))
+            }
+            return dispatch
+        }
+        return site(id, next, t)
+    }
+
+    body(id: i32) {
+        sequence(parts(id), 0, -1, Targets())
+    }
+
+    // For a loan live on entry, the current use is final only if no
+    // successor (including loop and exception edges) needs the same loan.
+    last(id: i32, index: i32): bool {
+        for n in sites[at[id]].liveOut { if n == index { return false } }
+        return true
+    }
+
+    propagate(index: i32, declaration: i32, uses: i32[]) {
+        const stop = at[declaration]
+        const pending: i32[] = []
+        for use in uses { pending.push(at[use]) }
+        while pending.length > 0 {
+            const pc = pending.pop()
+            if pc == stop { continue }
+            const s = sites[pc]
+            if s.seen == index { continue }
+            s.seen = index
+            s.live.push(index)
+            for prev in s.incoming {
+                sites[prev].liveOut.push(index)
+                pending.push(prev)
+            }
+        }
+    }
+}

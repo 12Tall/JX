@@ -1,6 +1,6 @@
 # std.numeric 数值数组
 
-开发版 Linux x86-64 VM 内置 11 个函数。运行 [`jx run examples/numeric.jx`](../examples/numeric.jx) 可用同一组数据验证均值、方差、频谱和逆变换。
+开发版 Linux x86-64 的 VM 和默认 `jx build` 支持全部 11 个函数。运行 [`jx run examples/numeric.jx`](../examples/numeric.jx) 可用同一组数据验证均值、方差、频谱和逆变换。
 
 ```jx
 import { mean, variance, dot, matmul, solve, fft, ifft, interpolate, trapezoid } from "std.numeric"
@@ -37,7 +37,17 @@ print(interpolate(time, speed, 2), trapezoid(time, speed))
 - 参数按位置传入。数据用连续的一维数组表示，每个元素必须为有限的 `f64` 或 `i32`。`i64` 需要显式转换为 `f64`，大整数可能损失精度。
 - 每个数组最多 1,048,576 项。计算前复制输入，允许两参数指向同一数组。返回数组独立分配，元素为 `f64`。当前没有步长视图或原地更新接口。
 - 数组形状错误、非有限输入或结果、资源超限会在调用位置报错。不会返回部分计算结果。中间值可能溢出，极小结果仍可能舍入为 0。
-- 支持文件、`-e` 与 REPL。`--jit` 和 `--jit-hot` 下本模块调用由 VM 处理。独立 ELF 和 Rust AOT 在导入时提示 `std.numeric requires the VM`。
+- 支持文件、`-e` 与 REPL。`--jit` 和 `--jit-hot` 下本模块调用由 VM 处理。`--backend=rust` 仍在导入时提示 `std.numeric requires the VM`。
+- 实验编译器 [`jxc`](selfhost.md#正则与数值计算) 的 JXB1 和 Linux x86-64 原生 ELF 已支持全部 11 个函数。不同运行方式下的浮点结果可能有末位差异。
+
+### 编译为 Linux x86-64 独立程序
+
+```sh
+jx build examples/numeric.jx -o ./numeric-demo
+./numeric-demo
+```
+
+默认后端只在使用数值函数时嵌入计算代码。矩阵与频谱计算在 CPU 上执行，不依赖外部数学库。返回向量使用连续的双精度数组，改写结果不会改变输入。
 
 ## 统计与采样
 

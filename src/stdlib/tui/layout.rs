@@ -1,45 +1,14 @@
-use super::{MAX_COLS, MAX_ROWS, Result, Value, text};
+use super::alloc::{
+    format,
+    string::{String, ToString},
+    vec,
+    vec::Vec,
+};
+use super::{MAX_COLS, MAX_ROWS, Result, Value, rounded, text};
 
-// Keep the frame a set of printable cells. Terminal commands are emitted
-// exclusively by screen.rs. Use a conservative width for CJK and emoji.
-fn cell(c: char) -> (char, usize) {
-    match c {
-        '\u{0300}'..='\u{036f}'
-        | '\u{200b}'..='\u{200f}'
-        | '\u{202a}'..='\u{202e}'
-        | '\u{2060}'..='\u{206f}'
-        | '\u{fe00}'..='\u{fe0f}'
-        | '\u{feff}' => (' ', 0),
-        '\u{1100}'..='\u{115f}'
-        | '\u{2e80}'..='\u{a4cf}'
-        | '\u{ac00}'..='\u{d7a3}'
-        | '\u{f900}'..='\u{faff}'
-        | '\u{fe10}'..='\u{fe6f}'
-        | '\u{ff01}'..='\u{ff60}'
-        | '\u{1f300}'..='\u{1faff}'
-        | '\u{20000}'..='\u{3fffd}' => (c, 2),
-        _ if c.is_control() || matches!(c, '\u{2028}' | '\u{2029}') => (' ', 1),
-        _ => (c, 1),
-    }
-}
+include!("cells.rs");
 fn width(line: &str) -> usize {
     line.chars().map(|c| cell(c).1).sum()
-}
-pub(super) fn fit(line: &str, cols: usize, pad: char) -> String {
-    let mut left = cols;
-    let mut s = String::new();
-    for c in line.chars() {
-        let (c, n) = cell(c);
-        if n > left {
-            break;
-        }
-        if n > 0 {
-            s.push(c);
-            left -= n
-        }
-    }
-    s.extend(std::iter::repeat_n(pad, left));
-    s
 }
 
 pub(super) fn panel(title: &str, body: &str, w: usize, h: usize, focus: bool) -> String {
@@ -88,11 +57,21 @@ pub(super) fn gauge(f: f64, w: usize) -> Result<String> {
         return Err("expected ratio in 0..1");
     }
     let n = w - 7;
-    let done = (n as f64 * f).round() as usize;
+    let done = rounded(n as f64 * f);
+    // Preserve the original fixed-point display (ties to even and signed
+    // zero) without linking a general float formatter into every widget.
+    let pct = 100.0 * f;
+    let whole = pct as usize;
+    let frac = pct - whole as f64;
+    let percent = whole + usize::from(frac > 0.5 || (frac == 0.5 && whole & 1 != 0));
+    let label = if pct.is_sign_negative() {
+        "-0".into()
+    } else {
+        percent.to_string()
+    };
     Ok(format!(
-        "[{}{}] {:3.0}%",
+        "[{}{}] {label:>3}%",
         "#".repeat(done),
-        "-".repeat(n - done),
-        100.0 * f
+        "-".repeat(n - done)
     ))
 }

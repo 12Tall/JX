@@ -1,0 +1,16 @@
+interface Read {
+    call(n: i32): ?i32
+}
+
+const read = fn Read(n) => n < 0 ? null : n
+const samples = [read(-1), read(0), read(41)]
+
+for i in 0..samples.length {
+    const sample = samples[i]
+    if sample == null {
+        print("missing", i)
+    } else {
+        print("adjusted", sample + 1)
+    }
+}
+print("fallback", read.call(-1) ?? 7)

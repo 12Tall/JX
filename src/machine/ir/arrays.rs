@@ -166,7 +166,9 @@ impl Lower<'_> {
                 Some(binding) => binding.is_some_and(|b| b.constrained),
                 None => self.capture(name).is_some_and(|g| g.annotated),
             },
-            E::Property(..) => true,
+            E::Property(..) => !self
+                .module
+                .is_some_and(|(p, _)| p.inferred_capture_read(target)),
             E::Call(name, _) | E::MethodCall { method: name, .. } => {
                 (self.resolve)(name, target).is_some_and(|sig| !sig.inferred_result)
             }
@@ -183,6 +185,26 @@ impl Lower<'_> {
             _ => kind(t, pos),
         }
     }
+    // A temporary array passed directly to a service has no subsequent
+    // typed reads. Preserve mixed element tags for the kernel to validate.
+    pub(super) fn service_literal(&mut self, items: &[Expr], pos: Pos) -> Result<Slot> {
+        let element = if items
+            .iter()
+            .all(|e| matches!(PackItem::constant(e), Some(PackItem::Int(_))))
+        {
+            Kind::Int
+        } else if items.iter().all(|item| match &item.kind {
+            E::Unary("-", x) => matches!(x.kind, E::Literal(Value::Number(_))),
+            e => matches!(e, E::Literal(Value::Number(_))),
+        }) {
+            Kind::Float
+        } else {
+            Kind::Variant
+        };
+        let array = container(element, Some(items.len()), pos)?;
+        self.literal(Some(array), items, pos, super::LiteralContext::Declared)
+    }
+
     pub(super) fn literal(
         &mut self,
         expected: Option<Kind>,
@@ -225,6 +247,10 @@ impl Lower<'_> {
                 Some(k) if expected.is_none() && k.fixed_leaf().wide() => {
                     self.expr(item)?.expect(k, item.pos)?
                 }
+                Some(Kind::Variant) => {
+                    let raw = self.expr(item)?;
+                    self.box_value(raw, item.pos)?
+                }
                 Some(k) => self.expected_expr(item, k, literals)?,
                 None => self.expr(item)?,
             };
@@ -233,7 +259,7 @@ impl Lower<'_> {
                 packed.push(PackItem::Slot(value));
                 // Only newly computed results put pressure on the frame.
                 // Existing bindings remain live until Pack reads them.
-                if value.0 >= first_id && value.1.stageable() {
+                if value.0 >= first_id && value.1.stageable() && !self.scoped(value.1) {
                     held.push(packed.len() - 1);
                 }
                 if held.len() == BATCH {

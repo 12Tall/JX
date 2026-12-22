@@ -1,0 +1,22 @@
+// Pass a nonempty JSON array of i32 or f64 samples as one argument.
+import { arg, argCount, setExitCode } from "std.process"
+import { writeStderr } from "std.io"
+
+fn fail(message: string): i32 {
+    const _, _ = writeStderr(message + "\n")
+    return 2
+}
+
+fn main(): i32 {
+    if argCount() != 1 { return fail("usage json-mean '[1,2,3.75]'") }
+    const data, err = arg(0)
+    if err != null { return fail(err) }
+    const values: f64[] = JSON.parse(data)
+    if values.length == 0 { return fail("expected at least one sample") }
+    let total: f64 = 0.0
+    for value in values { total += value }
+    print(JSON.stringify({count: values.length, mean: total / values.length}))
+    return 0
+}
+
+setExitCode(main())

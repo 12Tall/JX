@@ -217,7 +217,9 @@ impl Unit {
         };
         self.bodies.insert(open, owner);
         for i in self.direct_children(open) {
-            if self.word(i) && matches!(self.prev(i), "(" | ",") {
+            if self.word(i)
+                && (matches!(self.prev(i), "(" | ",") || !class && self.prev(i) == "...")
+            {
                 if class {
                     self.member(owner, i, Role::Field);
                 } else {
@@ -263,6 +265,14 @@ impl Unit {
                 continue;
             }
             match self.prev(i) {
+                "(" if i >= 3
+                    && self.at(i - 2) == "catch"
+                    && self.at(i - 3) == "}"
+                    && self.at(i + 1) == ")"
+                    && self.at(i + 2) == "{" =>
+                {
+                    self.declare(i, Some(i + 2), Role::Binding);
+                }
                 "for" if self.at(i + 1) == "in" => {
                     if let Some(body) = (i + 2..self.tokens.len()).find(|&j| {
                         self.sites[j].parent == scope && matches!(self.at(j), "{" | ";" | "}")

@@ -49,12 +49,9 @@ impl Body<'_, '_> {
             }
             Statement::DefinePattern(pattern, _, expr) => {
                 let v = self.expr(s, expr)?;
-                for (i, b) in pattern.bindings.iter().enumerate() {
-                    let key = b
-                        .field
-                        .as_ref()
-                        .map_or(Part::Index(i), |n| Part::Field(n.as_str().into()));
-                    self.bind(s, &b.name, b.name_pos, s.get(v, key))?;
+                self.pattern_effects(s, pattern)?;
+                for (b, value) in pattern.bindings.iter().zip(s.pattern_values(v, pattern)?) {
+                    self.bind(s, &b.name, b.name_pos, value)?;
                 }
             }
             Statement::Assign(name, expr) => {
@@ -69,8 +66,7 @@ impl Body<'_, '_> {
             } => {
                 let owner = self.expr(s, target)?;
                 let part = self.value(s, index)?.and_then(Known::index);
-                let v = self.value(s, rhs)?;
-                self.store(s, owner, part, v.filter(|_| update.is_none()), stmt.pos)?;
+                self.update(s, owner, part, rhs, update.as_ref().map(|u| u.op), stmt.pos)?;
             }
             Statement::AssignProperty {
                 target,
@@ -80,12 +76,12 @@ impl Body<'_, '_> {
                 update,
             } => {
                 let owner = self.expr(s, target)?;
-                let v = self.value(s, rhs)?;
-                self.store(
+                self.update(
                     s,
                     owner,
                     Some(Part::Field(name.as_str().into())),
-                    v.filter(|_| update.is_none()),
+                    rhs,
+                    update.map(|(op, _)| op),
                     *access_pos,
                 )?;
             }
@@ -125,6 +121,27 @@ impl Body<'_, '_> {
         }
         Ok(None)
     }
+    // A missing value can run arbitrary code before a later read.
+    // Retain only facts that hold whether or not each fallback ran.
+    pub(super) fn pattern_effects(
+        &mut self,
+        s: &mut State,
+        pattern: &crate::syntax::Pattern,
+    ) -> Result<()> {
+        for default in pattern.defaults() {
+            self.analysis.charge(s.cost(), default.pos)?;
+            let mut other = s.clone();
+            let diagnose = self.diagnose;
+            if self.name.is_some() {
+                self.diagnose = false;
+            }
+            self.value(&mut other, default)?;
+            self.diagnose = diagnose;
+            s.meet(&other);
+        }
+        Ok(())
+    }
+
     fn select(&mut self, s: &State, array: Fact, pos: Pos) -> Result<Fact> {
         let Some(a) = array.filter(|a| a.kind == Kind::Array) else {
             return Ok(None);
@@ -258,6 +275,28 @@ impl Body<'_, '_> {
         }
         Ok(())
     }
+    fn update(
+        &mut self,
+        s: &mut State,
+        owner: Fact,
+        part: Option<Part>,
+        rhs: &Expr,
+        op: Option<&str>,
+        pos: Pos,
+    ) -> Result<()> {
+        if matches!(op, Some("??" | "&&" | "||")) {
+            // A conditional write cannot establish a must-alias fact.
+            self.analysis.charge(s.cost(), pos)?;
+            let mut taken = s.clone();
+            self.value(&mut taken, rhs)?;
+            self.store(&mut taken, owner, part, None, pos)?;
+            s.meet(&taken);
+            return Ok(());
+        }
+        let v = self.value(s, rhs)?;
+        self.store(s, owner, part, v.filter(|_| op.is_none()), pos)
+    }
+
     fn store(
         &mut self,
         s: &mut State,
@@ -421,6 +460,21 @@ impl Body<'_, '_> {
                     return Ok(equal.map(|eq| Known::Bool(eq == (*op == "=="))));
                 }
             }
+            ShortCircuit(op, left, right) => {
+                let value = self.value(s, left)?;
+                if let Some(Known::Bool(flag)) = value
+                    && matches!(*op, "&&" | "||")
+                {
+                    if flag == (*op == "||") {
+                        return Ok(value);
+                    }
+                    return self.value(s, right);
+                }
+                self.analysis.charge(s.cost(), e.pos)?;
+                let mut taken = s.clone();
+                self.value(&mut taken, right)?;
+                s.meet(&taken);
+            }
             Choose(test, a, b) => {
                 if let Some(Known::Bool(t)) = self.value(s, test)? {
                     return self.value(s, if t { a } else { b });
@@ -438,6 +492,18 @@ impl Body<'_, '_> {
                 if yes == no {
                     return Ok(yes);
                 }
+            }
+            Spread(kind, operands) => {
+                // The outer container is new. Neither offsets nor the last
+                // writer of a field are known across a dynamic spread.
+                for operand in operands {
+                    self.value(s, operand)?;
+                }
+                let kind = match kind {
+                    crate::syntax::SpreadKind::Array(_) => Kind::Array,
+                    crate::syntax::SpreadKind::Object(_) => Kind::Record,
+                };
+                return Ok(Some(Known::Ref(self.fresh(e, kind))));
             }
             Array(items) => {
                 let root = self.fresh(e, Kind::Array);

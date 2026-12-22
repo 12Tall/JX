@@ -329,8 +329,8 @@ impl<'a> Printer<'a> {
             ("{", "}") | (_, ":") => false,
             (_, ".") if self.decimal => true, // `1 .field` must not become `1.field`
             (p, "." | "..") if p.ends_with('.') => true, // keep `1. .field` distinct from `1..field`
-            (_, "," | ";" | ")" | "]" | "." | ".." | "++" | "--") => false,
-            ("(" | "[" | "." | ".." | "...", _) => false,
+            (_, "," | ";" | ")" | "]" | "." | "?." | ".." | "++" | "--") => false,
+            ("(" | "[" | "." | "?." | ".." | "...", _) => false,
             ("-", "-") => true,
             _ if self.tight => false,
             (

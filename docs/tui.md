@@ -1,8 +1,36 @@
 # std.tui 终端界面
 
-运行 [`jx run examples/tui.jx`](../examples/tui.jx) 打开模拟电机仪表盘。
+可以用 `jx run examples/tui.jx` 打开[模拟电机仪表盘](../examples/tui.jx)，也可以编译成独立程序。
 
-开发版 Linux x86-64 VM 在 CPU 上生成字符画，无需图形桌面、GPU、Python 或额外 Rust 包。
+```sh
+jx build examples/tui.jx -o dashboard
+./dashboard
+```
+
+在支持 ANSI 控制序列的交互终端里，用方向键旋转模型，按 `q` 退出。运行 `./dashboard > dashboard.txt` 时，示例只输出一帧普通文本。
+
+开发版 Linux x86-64 在 CPU 上生成字符画，无需图形桌面、GPU、Python 或额外 Rust 包。
+
+## 生成独立的单帧程序
+
+[单帧示例](../examples/tui_snapshot.jx)用 `std.numeric.mean` 计算平均负载，输出 60 列的折线图、三维线框和进度条。程序只写普通文本，适合管道、已接好的串口控制台和日志。
+
+```sh
+jx build examples/tui_snapshot.jx -o snapshot
+./snapshot
+./snapshot > dashboard.txt
+```
+
+| 运行方式 | 布局和绘图 | 交互屏幕、键鼠事件 |
+| --- | --- | --- |
+| `jx run`、REPL | 支持 | 支持，取决于终端能力 |
+| Linux x86-64 默认 `jx build` | 支持 | 支持，取决于终端能力 |
+| [自举原生版与字节码版](selfhost.md#终端绘图) | 支持 | 支持，取决于终端能力 |
+| `jx build --backend=rust` | 导入时拒绝 | 导入时拒绝 |
+
+独立程序可以导入 `panel`、`beside`、`menu`、`gauge`、`chart` 和 `wireframe`。这些函数返回字符串，由调用者决定是否打印。默认 ELF 和自举原生版只在用到交互函数时嵌入终端服务。
+
+## 操作交互仪表盘
 
 | 操作 | 键盘 | 支持 SGR 鼠标的终端 |
 | --- | --- | --- |
@@ -62,7 +90,7 @@ q quit   Tab focus   b bars   Arrows rotate   Click / drag / wheel
 
 ### 建议
 
-首版用 Linux x86-64 VM 和 CPU 生成字符画。将布局、图形与终端 I/O 分开，便于先在文件里核对同一帧。串口应用优先减少发出的字节数，按需刷新。
+将布局、图形与终端 I/O 分开，便于先在文件里核对同一帧。串口应用优先减少发出的字节数，按需刷新。
 
 串口沿用已经连接的标准输入和输出。库不猜测设备路径，不打开物理端口，不设置波特率。直接接入串口前须确认对端是交互终端。
 
@@ -148,9 +176,9 @@ print(wireframe(xyz, edges, 0.45, 0.2, 30, 9))
 
 按键和鼠标共用输入流。只有 `openScreen(true)` 才请求 [xterm 鼠标跟踪与 SGR 坐标][xterm]。终端可能忽略请求，应用应保留键盘路径。单独 Esc 等待 80 毫秒，其他不完整序列等待 250 毫秒。
 
-一个交互循环独占标准输入输出，避免同时调用其他读取函数或直接打印。建议在打开成功后立即登记 `defer closeScreen()`。CLI 在执行结束和运行时错误时也会清理。强制终止进程时无法保证恢复。
+一个交互循环独占标准输入输出，避免同时调用其他读取函数或直接打印。建议在打开成功后立即登记 `defer closeScreen()`。VM、默认 ELF 和两种自举后端在正常退出、未捕获的 JX 错误退出时也会清理。进程被强制终止或因系统资源耗尽而中止时，无法保证恢复。
 
-串口控制台应预先设置好速率、校验和数据位，并把同一个终端接到标准输入和输出。只支持文本的对端可以使用 `TERM=dumb`。普通管道和裸机 UART 只适用纯文本输出的思路，本模块目前只在宿主 VM 运行。
+串口控制台应预先设置好速率、校验和数据位，并把同一个终端接到标准输入和输出。只支持文本的对端可以使用 `TERM=dumb`。管道中可以直接运行独立的单帧程序。
 
 ## 复验
 
@@ -159,12 +187,18 @@ cargo test --locked --offline --bin jx --test cli -- tui::
 python3 -B tools/tui_probe.py target/debug/jx --extended
 ```
 
-[伪终端测试](../tools/tui_probe.py)使用 Python 3.11+。测试保留 9600 波特率设置，分段注入 UTF-8、方向键、拖动和滚轮，核验尺寸变化、正常退出和运行时错误后的终端设置。
+[伪终端测试](../tools/tui_probe.py)使用 Python 3.11+，在 VM 和独立 ELF 上分别运行。测试保留 9600 波特率设置，分段注入 UTF-8、方向键、拖动和滚轮，核验尺寸变化、正常退出和运行时错误后的终端设置。
+
+[自举复验](selfhost.md)也会对生成的原生程序和 JXB1 字节码运行同一组事件、仪表盘与重复开关测试。脚本先比对三代编译结果，再为每种运行方式选一份产物连接伪终端。
 
 加上 `--extended` 后，测试还会把 102 帧增量输出还原为完整屏幕，并用独立的组合变换核对 40 组角度和窗口尺寸下的三维顶点位置。
 
+测试还会连续三次打开交互屏幕。前两次显式关闭后核验终端属性，最后一次让程序以退出码 23 自动清理。每轮都验证捕获重复打开错误后仍可继续绘制。
+
+同一组线框会用空 `PATH` 编译成独立 ELF。测试移走源码、清空环境变量后运行程序，逐字节对照 VM 输出。
+
 单色测试首次绘制 `Ready 1` 写出 13 字节，重复绘制为 0，改为 `Ready 2` 写出 7 字节。数字包含光标定位，不含进入和退出屏幕的开销。伪终端没有模拟真实线路的流量、时延或电气特性。
 
-[`--jit-hot` 下的示例与两种 AOT 诊断](../tests/cli/tui.rs)也在验收范围内。调用由 VM 执行，两个原生后端会在构建时报告模块需要 VM。
+[命令行测试](../tests/cli/tui.rs)对照 VM 和默认 ELF 的输出，覆盖控制字符、中文宽度、错误捕获和移走源码后的执行。交互示例还会在 `--jit-hot` 下运行。
 
 [xterm]: https://invisible-island.net/xterm/ctlseqs/ctlseqs.html

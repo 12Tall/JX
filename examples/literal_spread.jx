@@ -1,0 +1,13 @@
+const config = { port: 80, debug: false }
+const local = { ...config, port: 8080 }
+const ports = [80, 443]
+const all = [0, ...ports, local.port]
+
+print(JSON.stringify(local))
+print(JSON.stringify(all))
+
+const { port, ...settings } = local
+const copy = { ...settings, ports: [...all] }
+copy.ports[0] = port
+print(JSON.stringify(copy))
+print(all[0])

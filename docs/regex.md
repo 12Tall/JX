@@ -1,6 +1,6 @@
 # std.regex 正则表达式
 
-开发版 VM 内置这个模块，无需安装依赖。运行 `jx run examples/regex.jx` 试用[车票编号示例](../examples/regex.jx)。
+开发版 VM 和 Linux x86-64 默认 `jx build` 内置这个模块，无需安装依赖。运行 `jx run examples/regex.jx` 试用[车票编号示例](../examples/regex.jx)。
 
 ```jx
 import { compile, find, findAll, replaceAll, test } from "std.regex"
@@ -101,7 +101,16 @@ print(replaceAll("(a)?b", "b ab", "<$1>"))
 
 文件、`-e` 和 REPL 可用。`--jit` 和 `--jit-hot` 下这些调用仍交给 VM。协程及隔离任务仍遵循各自的导入限制。
 
-独立 ELF 与 Rust AOT 在导入时报告 `std.regex requires the VM`。
+在 Linux x86-64 上可直接生成独立 ELF，运行时无需安装 JX。显式指定 `--backend=rust` 仍会在导入时报告 `std.regex requires the VM`。
+
+```sh
+jx build examples/regex.jx -o ./regex-demo
+./regex-demo
+```
+
+默认后端在最后一个引用释放时回收编译好的模式。将单个捕获组或区间保存在外部，不会导致它随原匹配数组一起失效。
+
+实验编译器 [`jxc`](selfhost.md#正则与数值计算) 的 JXB1 和 Linux x86-64 原生 ELF 已支持本模块的全部 6 个函数。
 
 [解析器](../src/stdlib/regex/syntax.rs)先限制模式规模。[匹配器](../src/stdlib/regex/engine.rs)使用有优先级的指令分支和显式路径栈，不按输入长度递归。
 

@@ -1,0 +1,11 @@
+export let latest: ?i32 = null
+
+export fn record(value: i32) {
+    latest = value
+}
+
+export fn take() {
+    const value = latest
+    latest = null
+    return value
+}

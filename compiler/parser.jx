@@ -5,17 +5,22 @@ import { lex, Token } from "./lexer"
 export class Node(kind: string, at: i32, children: i32[], start: i32, end: i32, height: i32, pos: i32)
 export class Tree(tokens: Token[], nodes: Node[], root: i32, message: string, line: i32, col: i32, incomplete: bool)
 
-fn among(word: string, words: string): bool => words.indexOf(" " + word + " ") >= 0
+fn among(word: string, words: string): bool => words.indexOf(` ${word} `) >= 0
 
 fn precedence(op: string): i32 {
-    if op == "|" { return 1 }
-    if op == "^" { return 2 }
-    if op == "&" { return 3 }
-    if among(op, " == != ") { return 4 }
-    if among(op, " > < >= <= ") { return 5 }
-    if among(op, " << >> >>> ") { return 6 }
-    if among(op, " + - ") { return 7 }
-    if among(op, " * / % ") { return 8 }
+    // Every expression terminator visits this path. Avoid building a
+    // temporary space-padded string for each level it passes.
+    if op == "??" { return 0 }
+    if op == "||" { return 1 }
+    if op == "&&" { return 2 }
+    if op == "|" { return 3 }
+    if op == "^" { return 4 }
+    if op == "&" { return 5 }
+    if op == "==" ? true : op == "!=" { return 6 }
+    if op == ">" ? true : op == "<" ? true : op == ">=" ? true : op == "<=" { return 7 }
+    if op == "<<" ? true : op == ">>" ? true : op == ">>>" { return 8 }
+    if op == "+" ? true : op == "-" { return 9 }
+    if op == "*" ? true : op == "/" ? true : op == "%" { return 10 }
     return -1
 }
 
@@ -24,7 +29,7 @@ fn contains(names: string[], name: string): bool {
     return false
 }
 
-fn tooLarge(text: string, limit: string): bool {
+export fn tooLarge(text: string, limit: string): bool {
     let start = 0
     for ch in text { if ch != "0" { break }; start++ }
     if text.length - start != limit.length { return text.length - start > limit.length }
@@ -130,6 +135,16 @@ class Parser(ts: Token[], nodes: Node[], generic: string[], i: i32 = 0, message:
         if level >= 64 { return fail(i, "type nesting limit exceeded") }
         const at = i
         let ty = 0
+        if take("?") {
+            ts[at].layout = "unary"
+            const label = key()
+            if level > 0 ? true : !among(label, " i32 int32 i64 int64 f64 float64 bool string ") {
+                return fail(at, "expected a nullable scalar")
+            }
+            const scalar = node("Type", i, [name()])
+            if key() == "[" { return fail(at, "expected a nullable scalar") }
+            return node("Nullable", at, [scalar])
+        }
         if take("[") {
             const elem = typeRef(level + 1)
             expect(";")
@@ -160,6 +175,10 @@ class Parser(ts: Token[], nodes: Node[], generic: string[], i: i32 = 0, message:
 
     typeArgs(level: i32): i32 {
         const at = bump()
+        if key() == ">" {
+            const what = at >= 2 ? (ts[at - 2].value == "class" ? "parameter" : "argument") : "argument"
+            return fail(at, "'" + ts[at - 1].value + "' expects exactly one type " + what)
+        }
         const args: i32[] = [typeRef(level)]
         while take(",") { args.push(typeRef(level)) }
         expect(">")
@@ -172,9 +191,20 @@ class Parser(ts: Token[], nodes: Node[], generic: string[], i: i32 = 0, message:
 
     fields(kind: string, at: i32, kids: i32[]): i32 {
         const seen: string[] = []
+        let spread = false
         expect("{")
         while !take("}") {
             const pos = i
+            if kind == "Object" ? take("...") : false {
+                spread = true
+                while seen.length > 0 { seen.pop() }
+                kids.push(node("Spread", pos, [expr()]))
+                if message != "" { return nodes.length - 1 }
+                if take("}") { break }
+                expect(",")
+                if message != "" { return nodes.length - 1 }
+                continue
+            }
             if token().kind != "Word" { return error("expected property name") }
             const label = key()
             if contains(seen, label) { return fail(pos, `duplicate field '${label}'`) }
@@ -184,17 +214,19 @@ class Parser(ts: Token[], nodes: Node[], generic: string[], i: i32 = 0, message:
             } else {
                 bump()
                 expect(":")
+                if kind == "Struct" ? key() == "?" : false { return error("nullable fields are not supported") }
                 kids.push(node("Field", pos, [kind == "Struct" ? typeRef() : expr()]))
             }
             if take("}") { break }
             expect(",")
             if done() { return error("expected property name") }
         }
-        return node(kind, at, kids, kind != "Struct")
+        return node(spread ? "SpreadObject" : kind, at, kids, kind != "Struct")
     }
 
-    args(callee: string, kids: i32[]) {
+    args(callee: string, kids: i32[], allowSpread: bool = false) {
         const labels: string[] = []
+        let spread = false
         expect("(")
         if take(")") { return }
         while message == "" {
@@ -207,6 +239,7 @@ class Parser(ts: Token[], nodes: Node[], generic: string[], i: i32 = 0, message:
                 }
             }
             if named {
+                if spread { fail(at, "cannot mix spread and named arguments"); return }
                 const label = key()
                 bump()
                 expect(":")
@@ -217,7 +250,10 @@ class Parser(ts: Token[], nodes: Node[], generic: string[], i: i32 = 0, message:
                 if labels.length > 0 {
                     if !done() { if key() != ")" { fail(i, "positional argument cannot follow a named argument"); return } }
                 }
-                kids.push(expr())
+                if allowSpread ? take("...") : false {
+                    spread = true
+                    kids.push(node("Spread", at, [expr()]))
+                } else { kids.push(expr()) }
             }
             if take(")") { return }
             if done() { error("expected ')' to close argument list"); return }
@@ -266,6 +302,38 @@ class Parser(ts: Token[], nodes: Node[], generic: string[], i: i32 = 0, message:
         return node("Number", at, [], true)
     }
 
+    startsLambda(): bool {
+        let end = 0
+        if key() == "(" {
+            end++
+            while key(end) != ")" {
+                if token(end).kind == "End" ? true : among(key(end), " ( => ; { } ") { return false }
+                end++
+            }
+        }
+        return key(end + 1) == "=>" ? token(end + 1).line == token(end).line : false
+    }
+
+    lambda(): i32 {
+        const at = i
+        const marker = node("Lambda", at, [])
+        let params = -1
+        if key() == "(" { params = parameters("Closure") }
+        else { params = node("Params", at, [node("Param", at, [name()])]) }
+        if message != "" { return params }
+        for p in nodes[params].children {
+            const parts = nodes[p].children
+            const optional = parts.length > 1 ? !among(nodes[parts[parts.length - 1]].kind, " Type Nullable ArrayType FixedArray ") : false
+            if nodes[parts[0]].kind != "Name" ? true : optional {
+                return fail(nodes[p].at, "closure parameters must be simple required names")
+            }
+        }
+        expect("=>")
+        const body = key() == "{" ? functionBlock(params, "dynamic") : node("Return", i, [expr()])
+        if message == "" ? completion(body) != 0 : false { return fail(at, "lambda must return on all paths") }
+        return node("Closure", at, [marker, params, body], true)
+    }
+
     primary(minimum: i32, context: string): i32 {
         const at = i
         const t = token()
@@ -282,6 +350,9 @@ class Parser(ts: Token[], nodes: Node[], generic: string[], i: i32 = 0, message:
             else { functionTail(parts, "Closure") }
             return node("Closure", at, parts, true)
         }
+        if minimum == 0 ? t.kind == "Word" ? key(1) == "=>" : op == "(" : false {
+            if startsLambda() { return lambda() }
+        }
         if t.kind == "Word" {
             if op == "raw" {
                 if token(1).line == t.line {
@@ -296,7 +367,7 @@ class Parser(ts: Token[], nodes: Node[], generic: string[], i: i32 = 0, message:
                 if contains(generic, op) { kids.push(typeArgs(0)) }
             }
             if key() == "(" {
-                args(op, kids)
+                args(op, kids, true)
                 return node("Call", at, kids, true)
             }
             if kids.length > 0 { return error("expected '(' after collection type") }
@@ -315,7 +386,7 @@ class Parser(ts: Token[], nodes: Node[], generic: string[], i: i32 = 0, message:
             bump()
             ts[at].layout = "unary"
             if op == "-" { if token().kind == "Number" { return decimal(at, context) } }
-            return node("Unary", at, [expr(9, op == "&" ? "borrow" : context)], true)
+            return node("Unary", at, [expr(11, op == "&" ? "borrow" : context)], true)
         }
         if take("(") {
             const inner = expr()
@@ -329,16 +400,27 @@ class Parser(ts: Token[], nodes: Node[], generic: string[], i: i32 = 0, message:
         }
         if take("[") {
             const items: i32[] = []
+            let spread = false
             if !take("]") {
                 while message == "" {
-                    items.push(expr())
+                    if take("...") {
+                        spread = true
+                        items.push(node("Spread", i - 1, [expr()]))
+                    } else { items.push(expr()) }
                     if take("]") { break }
                     expect(",")
                 }
             }
-            return node("Array", at, items, true)
+            return node(spread ? "SpreadArray" : "Array", at, items, true)
         }
         return error("expected expression")
+    }
+
+    nextCall(left: i32): bool {
+        if key() != "(" ? true : token().line != ts[i - 1].endLine { return false }
+        const target = nodes[left]
+        if target.kind == "MethodCall" { return ts[target.at].value == "call" }
+        return among(target.kind, " Closure Call Invoke ")
     }
 
     expr(minimum: i32 = 0, context: string = "normal", update: bool = false): i32 {
@@ -346,8 +428,15 @@ class Parser(ts: Token[], nodes: Node[], generic: string[], i: i32 = 0, message:
         depth++
         const at = i
         let left = primary(minimum, context)
+        const guards: i32[] = []
         while message == "" {
             const suffix = i
+            const optional = take("?.")
+            if optional {
+                guards.push(left)
+                guards.push(suffix)
+                left = node("Receiver", suffix, [])
+            }
             if take("[") {
                 let index = expr(0, context == "borrow" ? "bound" : "normal")
                 if context == "borrow" {
@@ -355,8 +444,12 @@ class Parser(ts: Token[], nodes: Node[], generic: string[], i: i32 = 0, message:
                 }
                 expect("]")
                 left = node("Index", i - 1, [left, index], true, suffix)
-            } else if key() == "." ? true : legacy(i - 1, context) {
-                bump()
+            } else if !optional ? nextCall(left) : false {
+                const argsList = [left]
+                args("call", argsList)
+                left = node("Invoke", suffix, argsList, true)
+            } else if optional ? true : key() == "." ? true : legacy(i - 1, context) {
+                if !optional { bump() }
                 if token().kind != "Word" { error("expected property name"); break }
                 const member = bump()
                 const kids: i32[] = [left]
@@ -371,13 +464,17 @@ class Parser(ts: Token[], nodes: Node[], generic: string[], i: i32 = 0, message:
                 break
             }
         }
+        while guards.length > 0 {
+            const op = guards.pop()
+            left = node("Optional", op, [guards.pop(), left], true)
+        }
         while message == "" {
             const level = precedence(key())
             if level < minimum { break }
             if i - at > 512 { fail(at, "expression too long"); break }
             const op = bump()
             const right = expr(level + 1, context)
-            left = node("Binary", op, [left, right], true)
+            left = node(ts[op].value == "??" ? "Coalesce" : "Binary", op, [left, right], true)
         }
         if minimum == 0 {
             if take("?") {
@@ -394,18 +491,41 @@ class Parser(ts: Token[], nodes: Node[], generic: string[], i: i32 = 0, message:
         return left
     }
 
-    pattern(): i32 {
+    pattern(level:i32 = 0): i32 {
+        if level >= 64 { return fail(i, "pattern nesting limit exceeded") }
         const at = bump()
         const close = ts[at].value == "[" ? "]" : "}"
         const names: i32[] = []
         while !take(close) {
             if done() { return error("expected identifier") }
+            if take("...") {
+                const target = name()
+                if message != "" { return target }
+                nodes[target].kind = "Rest"
+                names.push(target)
+                if !take(close) { return error("rest binding must be last and cannot have a default") }
+                break
+            }
             if close == "}" ? key(1) == ":" : false {
                 if token().kind != "Word" { return error("expected property name") }
                 const field = bump()
                 bump()
-                names.push(node("Alias", field, [name()]))
+                const target = among(key(), " [ { ") ? pattern(level + 1) : name()
+                names.push(node("Alias", field, [target]))
+            } else if close == "]" ? among(key(), " [ { ") : false {
+                names.push(pattern(level + 1))
             } else { names.push(name()) }
+            if message != "" { return nodes.length - 1 }
+            if take("=") {
+                const index = names.length - 1
+                const target = names[index]
+                if nodes[target].kind != "Alias" {
+                    names[index] = node("Alias", nodes[target].at, [target])
+                }
+                const fallback = expr()
+                if message != "" { return fallback }
+                nodes[names[index]].children.push(fallback)
+            }
             if take(close) { break }
             expect(",")
         }
@@ -413,6 +533,23 @@ class Parser(ts: Token[], nodes: Node[], generic: string[], i: i32 = 0, message:
     }
 
     binding(): i32 => among(key(), " [ { ") ? pattern() : name()
+
+    // Count a pattern as one argument but reserve every local it binds.
+    checkBinding(id: i32, seen: string[], parameter: bool) {
+        if message != "" { return }
+        const item = nodes[id]
+        if item.kind == "Alias" { checkBinding(item.children[0], seen, parameter); return }
+        if item.kind == "Pattern" {
+            for child in item.children { checkBinding(child, seen, parameter) }
+            return
+        }
+        const label = ts[item.at].value
+        if contains(seen, label) {
+            fail(item.at, parameter ? `duplicate parameter '${label}'` : `'${label}' is already defined`)
+            return
+        }
+        seen.push(label)
+    }
 
     parameters(owner: string): i32 {
         const at = i
@@ -436,14 +573,26 @@ class Parser(ts: Token[], nodes: Node[], generic: string[], i: i32 = 0, message:
                         if among(label, " [ { ") { return error("interface parameters cannot be destructured") }
                         if label == "this" { return fail(pos, "cannot declare 'this' in an interface method") }
                     }
-                    const id = binding()
+                    const rest = owner == "Function" ? take("...") : false
+                    const id = rest ? name() : owner == "Class" ? name() : binding()
                     kids.push(id)
-                    if nodes[id].kind == "Name" {
-                        if contains(seen, label) { return fail(pos, `duplicate parameter '${label}'`) }
-                        seen.push(label)
-                    }
+                    checkBinding(id, seen, true)
                     if owner == "Signature" { expect(":"); kids.push(typeRef()) }
-                    else if take(":") { kids.push(typeRef()) }
+                    else if take(":") {
+                        if owner == "Class" ? key() == "?" : false { return error("nullable fields are not supported") }
+                        kids.push(typeRef())
+                    }
+                    if rest {
+                        if message != "" { return id }
+                        if kids.length == 2 ? nodes[kids[1]].kind != "ArrayType" : false {
+                            return fail(nodes[id].at, "rest parameter requires an array type")
+                        }
+                        if !take(")") { return error("rest parameter must be last and cannot have a default") }
+                        nodes[id].kind = "RestParam"
+                        kids.push(node("Array", pos, []))
+                        params.push(node("Param", pos, kids))
+                        break
+                    }
                     if take("=") {
                         if owner == "Signature" { return fail(i - 1, "interface parameters cannot have defaults") }
                         if nodes[id].kind == "Pattern" { return fail(i - 1, "destructured parameters must be required") }
@@ -460,7 +609,7 @@ class Parser(ts: Token[], nodes: Node[], generic: string[], i: i32 = 0, message:
     }
 
     // Exit bits mirror the reference parser: next statement, break, continue.
-    // No bits means that every reachable path returned a value.
+    // No bits means every reachable path returned a value or threw.
     sequence(ids: i32[], start: i32): i32 {
         let exits = 1
         for k in start..ids.length {
@@ -473,7 +622,8 @@ class Parser(ts: Token[], nodes: Node[], generic: string[], i: i32 = 0, message:
     completion(id: i32): i32 {
         const item = nodes[id]
         const kids = item.children
-        if item.kind == "Return" { return 0 }
+        if among(item.kind, " Return Throw ") { return 0 }
+        if item.kind == "Try" { return completion(kids[0]) | completion(kids[2]) }
         if item.kind == "Break" { return 2 }
         if item.kind == "Continue" { return 4 }
         if item.kind == "If" { return completion(kids[1]) | (kids.length == 3 ? completion(kids[2]) : 1) }
@@ -497,6 +647,20 @@ class Parser(ts: Token[], nodes: Node[], generic: string[], i: i32 = 0, message:
         return entries & 5
     }
 
+    functionBlock(params: i32, returns: string): i32 {
+        const saved = result
+        const outerLoops = loops
+        const outerSwitches = switches
+        result = returns
+        loops = 0
+        switches = 0
+        const suite = block(params)
+        result = saved
+        loops = outerLoops
+        switches = outerSwitches
+        return suite
+    }
+
     functionTail(kids: i32[], owner: string, anchor: i32 = 0) {
         const params = parameters(owner)
         kids.push(params)
@@ -515,22 +679,13 @@ class Parser(ts: Token[], nodes: Node[], generic: string[], i: i32 = 0, message:
             kids.push(node("Return", i, [expr()]))
             if owner != "Closure" { finish() }
         } else if key() == "{" {
-            const saved = result
-            const outerLoops = loops
-            const outerSwitches = switches
-            result = returns
-            loops = 0
-            switches = 0
-            const suite = block(params)
+            const suite = functionBlock(params, returns)
             kids.push(suite)
             if message == "" {
                 if returns == "typed" ? owner != "Closure" : false {
                     if completion(suite) != 0 { fail(anchor, "typed function must return on all paths") }
                 }
             }
-            result = saved
-            loops = outerLoops
-            switches = outerSwitches
         } else if owner == "Closure" { error("expected '{'") }
         else { error("expected '{' or '=>'") }
     }
@@ -552,9 +707,17 @@ class Parser(ts: Token[], nodes: Node[], generic: string[], i: i32 = 0, message:
         const kind = word == "class" ? "Class" : "Interface"
         let parent = false
         const methods: string[] = []
+        const fieldNames: string[] = []
         if kind == "Class" {
             if key() == "<" { generic.push(label); kids.push(typeArgs(0)) }
-            if key() == "(" { kids.push(parameters(kind)) }
+            if key() == "(" {
+                const params = parameters(kind)
+                kids.push(params)
+                for p in nodes[params].children {
+                    const param = nodes[p]
+                    if param.kind == "Param" { fieldNames.push(ts[nodes[param.children[0]].at].value) }
+                }
+            }
             if take(":") {
                 ts[i - 1].spaceBefore = true
                 parent = true
@@ -597,6 +760,7 @@ class Parser(ts: Token[], nodes: Node[], generic: string[], i: i32 = 0, message:
                 method.push(leaf("Operator"))
             } else { method.push(name()) }
             const role = kind == "Class" ? "Method" : "Signature"
+            if contains(fieldNames, methodName) { return fail(pos, "method '" + methodName + "' conflicts with a field") }
             if contains(methods, methodName) { return fail(pos, "duplicate method '" + methodName + "'") }
             methods.push(methodName)
             functionTail(method, role, pos)
@@ -630,11 +794,12 @@ class Parser(ts: Token[], nodes: Node[], generic: string[], i: i32 = 0, message:
         return node("Import", at, names)
     }
 
-    declaration(): i32 {
+    declaration(header: string): i32 {
         const at = bump()
-        const kids: i32[] = [binding()]
-        if take(":") { kids.push(typeRef()) }
-        if take(",") {
+        const kids: i32[] = [header == "" ? binding() : name()]
+        const simpleName = nodes[kids[0]].kind == "Name"
+        if simpleName ? take(":") : false { kids.push(typeRef()) }
+        if simpleName ? take(",") : false {
             if ts[at].value != "const" ? true : kids.length != 1 {
                 return fail(at + 1, "use const value, err = readText(path, limit)")
             }
@@ -654,15 +819,23 @@ class Parser(ts: Token[], nodes: Node[], generic: string[], i: i32 = 0, message:
         const wrapped = key() == "("
         let offset = wrapped ? 1 : 0
         if key(offset) != (wrapped ? "{" : "[") { return false }
-        offset++
-        while token(offset).kind == "Word" ? true : among(key(offset), " , : ") { offset++ }
-        if key(offset) != (wrapped ? "}" : "]") { return false }
+        let level = 1
+        while level > 0 {
+            offset++
+            const k = key(offset)
+            if among(k, " [ { ") { level++ }
+            else if among(k, " ] } ") { level-- }
+            else if i + offset >= ts.length - 1 { return false }
+        }
         return key(offset + 1) == "="
     }
 
     simple(header: string = ""): i32 {
         const at = i
-        if among(key(), " let const ") { return declaration() }
+        if among(key(), " let const ") {
+            if header == "step" { return error("reserved name '" + key() + "'") }
+            return declaration(header)
+        }
         if among(key(), " print console ") {
             if take("console") { expect("."); expect("log") }
             else { bump() }
@@ -686,7 +859,7 @@ class Parser(ts: Token[], nodes: Node[], generic: string[], i: i32 = 0, message:
         }
         const left = expr(0, "normal", true)
         const op = key()
-        if !among(op, " = += -= *= /= %= &= |= ^= <<= >>= >>>= ++ -- ") {
+        if !among(op, " = ??= &&= ||= += -= *= /= %= &= |= ^= <<= >>= >>>= ++ -- ") {
             return node("Evaluate", at, [left])
         }
         const pos = bump()
@@ -723,7 +896,11 @@ class Parser(ts: Token[], nodes: Node[], generic: string[], i: i32 = 0, message:
         const imported: string[] = []
         const exported: string[] = []
         if params >= 0 {
-            for param in nodes[params].children { bound(nodes[param].children[0], seen) }
+            const loop = nodes[params].kind == "Bindings"
+            for param in nodes[params].children {
+                if loop { checkBinding(param, seen, false) }
+                else { bound(nodes[param].children[0], seen) }
+            }
         }
         for id in items {
             const outer = nodes[id]
@@ -808,7 +985,7 @@ class Parser(ts: Token[], nodes: Node[], generic: string[], i: i32 = 0, message:
             const test = condition()
             const suffix = i
             const op = key()
-            if precedence(op) < 0 ? !among(op, " . [ ? ") : false {
+            if precedence(op) < 0 ? !among(op, " . ?. [ ? ") : false {
                 kids.push(test)
                 kids.push(body())
                 parsed = true
@@ -874,7 +1051,7 @@ class Parser(ts: Token[], nodes: Node[], generic: string[], i: i32 = 0, message:
             parts.push(source)
         }
         loops++
-        parts.push(classic ? body() : block())
+        parts.push(classic ? body() : block(parts[0]))
         loops--
         return node(classic ? "For" : "ForIn", at, parts)
     }
@@ -912,6 +1089,15 @@ class Parser(ts: Token[], nodes: Node[], generic: string[], i: i32 = 0, message:
         return id
     }
 
+    // Preserve existing calls like throw(x) and indexed assignments.
+    // A separated parenthesis starts the payload of a throw statement.
+    throwing(): bool {
+        if key() != "throw" { return false }
+        const next = key(1)
+        if among(next, " ( [ ") { return token().endCol != token(1).col }
+        return !among(next, " . = += -= *= /= %= &= |= ^= <<= >>= >>>= ++ -- ")
+    }
+
     readStatement(): i32 {
         const at = i
         const word = key()
@@ -935,6 +1121,18 @@ class Parser(ts: Token[], nodes: Node[], generic: string[], i: i32 = 0, message:
         if among(word, " if while ") { return branch() }
         if word == "for" { return forLoop() }
         if word == "switch" { return selection() }
+        if word == "try" ? key(1) == "{" : false {
+            bump()
+            const body = block()
+            expect("catch")
+            ts[i].spaceBefore = true
+            expect("(")
+            if among(key(), " this super ") { return error("invalid catch binding") }
+            const binding = name()
+            expect(")")
+            const params = node("Bindings", nodes[binding].at, [binding])
+            return node("Try", at, [body, binding, block(params)])
+        }
         if word == "parallel" ? same : false {
             if key(1) == "{" ? true : key(1) == "all" ? key(2) == "{" : false {
                 bump()
@@ -949,6 +1147,13 @@ class Parser(ts: Token[], nodes: Node[], generic: string[], i: i32 = 0, message:
             loops--
             expect("while")
             id = node("DoWhile", at, [suite, condition()])
+        } else if throwing() {
+            bump()
+            if !same ? true : done() ? true : among(key(), " ; } ") {
+                return fail(at, "throw needs an expression on the same line")
+            }
+            ts[i].spaceBefore = true
+            id = node("Throw", at, [expr()])
         } else if take("return") {
             if result == "" { return fail(at, "return outside a function") }
             const values: i32[] = []
@@ -986,14 +1191,19 @@ class Parser(ts: Token[], nodes: Node[], generic: string[], i: i32 = 0, message:
     // closure can precede its interface. Keep the literal in the source AST.
     checkCallbacks() {
         const callbacks: string[] = []
-        for entry in nodes {
+        // Both passes are read-only. Index the arena rather than retaining
+        // two full iteration snapshots for every parsed module.
+        for index in 0..nodes.length {
+            const entry = nodes[index]
             if entry.kind != "Interface" { continue }
             if entry.children.length != 2 { continue }
             const signature = nodes[entry.children[1]]
             if ts[signature.at].value == "call" { callbacks.push(ts[nodes[entry.children[0]].at].value) }
         }
-        for entry in nodes {
+        for index in 0..nodes.length {
+            const entry = nodes[index]
             if entry.kind != "Closure" { continue }
+            if nodes[entry.children[0]].kind == "Lambda" { continue }
             if !contains(callbacks, ts[nodes[entry.children[0]].at].value) {
                 fail(entry.at, "closure requires a local interface with a single 'call' method")
                 return
@@ -1026,6 +1236,18 @@ class Parser(ts: Token[], nodes: Node[], generic: string[], i: i32 = 0, message:
         if message == "" { checkCallbacks() }
         return node("Program", 0, items)
     }
+}
+
+// Reuse the parser's control-flow analysis for inherited return types.
+export fn returnsValue(tree: Tree, body: i32): bool {
+    const parser = Parser(tree.tokens, tree.nodes, [])
+    return parser.completion(body) == 0
+}
+
+// A break or continue also removes the path to the next statement.
+export fn fallsThrough(tree: Tree, body: i32): bool {
+    const parser = Parser(tree.tokens, tree.nodes, [])
+    return (parser.completion(body) & 1) != 0
 }
 
 export fn parse(source: string, migrate: bool = false): Tree {

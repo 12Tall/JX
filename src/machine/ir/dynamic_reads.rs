@@ -5,6 +5,63 @@ use crate::lexer::{Pos, Result};
 use std::collections::HashSet;
 
 impl Lower<'_> {
+    // Keep the tag on an indexed result. A second subscript or a resource
+    // operation will check it before accessing the selected payload.
+    pub(super) fn lease_projection(
+        &mut self,
+        base: Slot,
+        index: Option<Slot>,
+        pos: Pos,
+    ) -> Result<Slot> {
+        let mut layouts = Vec::new();
+        let mut seen = HashSet::new();
+        let (prepared, _) = self
+            .module
+            .ok_or_else(|| pos.error("JIT cannot read a lease array"))?;
+        for ty in prepared.dynamic_layouts() {
+            let mut layout = kind(ty, pos)?;
+            if layout.fixed_leaf() != Kind::Lease {
+                continue;
+            }
+            while let Some(inner) = layout.element() {
+                if !seen.insert(layout) {
+                    break;
+                }
+                layouts.push(layout);
+                layout = inner;
+            }
+        }
+        let dst = self.slot(
+            if index.is_some() {
+                Kind::LeaseChoice
+            } else {
+                Kind::Int
+            },
+            pos,
+        )?;
+        let error = if index.is_some() {
+            "cannot index non-array"
+        } else {
+            "property 'length' not found"
+        };
+        self.dynamic_branches(base, layouts, pos, error, |lower, array| {
+            let mark = lower.pending;
+            lower.scope_drop(array, pos, true);
+            if let Some(index) = index {
+                let item = lower.slot(array.1.element().unwrap(), pos)?;
+                lower.emit(pos, Op::Index(item, array, index));
+                lower.scope_drop(item, pos, true);
+                lower.emit(pos, Op::BoxValue(dst, item));
+            } else {
+                let len = lower.length(array, pos)?;
+                lower.emit(pos, Op::Copy(dst, len));
+            }
+            lower.leave(pos, mark, true);
+            Ok(())
+        })?;
+        Ok(dst)
+    }
+
     // Include layouts reachable through another read, e.g. rows[0][i] or
     // a record's array field. The queue fixes emission order. The set only
     // prevents duplicate work, including through recursive record types.
@@ -15,7 +72,11 @@ impl Lower<'_> {
         let mut layouts = vec![Kind::Object, Kind::Text];
         let mut seen = HashSet::from([Kind::Object, Kind::Text]);
         let mut add = |layouts: &mut Vec<Kind>, k: Kind| {
-            if (k.array() || matches!(k, Kind::Record(_))) && k.reusable() && seen.insert(k) {
+            if (k.array() || matches!(k, Kind::Record(_)))
+                && k.reusable()
+                && !self.scoped(k)
+                && seen.insert(k)
+            {
                 layouts.push(k);
             }
         };
@@ -120,15 +181,33 @@ impl Lower<'_> {
         }
     }
 
+    pub(super) fn json_key(&mut self, key: Slot, pos: Pos) -> Result<Slot> {
+        if key.1 == Kind::Text {
+            return Ok(key);
+        }
+        let ok = self.is_kind(key, Kind::Text, pos)?;
+        self.emit(pos, Op::Require(ok, "cannot index non-array".into()));
+        self.unbox(key, Kind::Text, pos)
+    }
     pub(super) fn dynamic_index(&mut self, base: Slot, index: Slot, pos: Pos) -> Result<Slot> {
         let mut layouts = self.dynamic_layouts(pos)?;
-        layouts.retain(|k| k.array() || *k == Kind::Text);
+        layouts.retain(|k| {
+            k.array()
+                || *k == Kind::Text
+                || (*k == Kind::Object && matches!(index.1, Kind::Variant | Kind::Text))
+        });
         self.dynamic_read(
             base,
             layouts,
             pos,
             "cannot index non-array",
             |lower, receiver| {
+                if receiver.1 == Kind::Object {
+                    let key = lower.json_key(index, pos)?;
+                    let dst = lower.slot(Kind::Variant, pos)?;
+                    lower.emit(pos, Op::JsonGet(dst, receiver, key));
+                    return Ok(dst);
+                }
                 let index = lower.checked_subscript(index, receiver.1 == Kind::Text, pos)?;
                 if let Some(element) = receiver.1.element() {
                     let dst = lower.slot(element, pos)?;

@@ -39,6 +39,7 @@ impl Code {
                 self.data_address(1, self.process_state.expect("process state"));
                 self.emit(&[0x89, 0x41, 8, 0x31, 0xc0]);
             }
+            Numeric(_) | Regex(_) | Tui(_) => return self.library_call(dst, b, args, pos),
             DeepEqual => return self.deep_equal(dst, args[0], args[1], pos),
             Abs | AbsI64 | AbsF64 | Clamp | ClampI64 | ClampF64 | IsNaN | IsFinite | IsInfinite
             | IsNormal | IsSubnormal | IsNegativeZero | Floor | Ceil | Trunc | Round | Sqrt => {

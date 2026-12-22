@@ -12,15 +12,65 @@ fn layout<'a>(prepared: &'a Prepared<'_>, id: StructId, pos: Pos) -> Result<&'a 
         .ok_or_else(|| pos.error("unsupported JX backend polymorphic layout"))
 }
 
-fn field_kind(def: &StructDef, i: usize, pos: Pos) -> Result<Kind> {
+pub(super) fn field_kind(def: &StructDef, i: usize, pos: Pos) -> Result<Kind> {
     match def.field_types().get(i) {
+        Some(ty @ (Type::Buffer | Type::Lease | Type::TaskSlot | Type::Ticket | Type::Number))
+            if crate::value::capture_layout(&def.name) =>
+        {
+            super::kind(ty, pos)
+        }
         Some(Type::I32) => Ok(Kind::Int),
         Some(Type::I64) => Ok(Kind::Long),
+        Some(Type::Number) if !def.is_class && !def.is_interface => Ok(Kind::Float),
         Some(Type::Bool) => Ok(Kind::Bool),
         Some(Type::String) => Ok(Kind::Text),
         Some(ty @ (Type::DynArray(_) | Type::Array(..) | Type::Struct(_))) => super::kind(ty, pos),
         _ => Err(pos.error("unsupported JX backend record field layout")),
     }
+}
+
+// A parsed record need not have any constructor sites in the program.
+// Validate every reachable layout, even through empty or recursive arrays.
+pub(super) fn json_layouts(
+    prepared: &Prepared<'_>,
+    root: Kind,
+    pos: Pos,
+    seen: &mut std::collections::HashSet<StructId>,
+    displays: &mut std::collections::BTreeMap<usize, super::DisplayLayout>,
+) -> Result<()> {
+    let mut queue = vec![root];
+    while let Some(mut ty) = queue.pop() {
+        while let Some(elem) = ty.element() {
+            ty = elem;
+        }
+        let Kind::Record(id) = ty else { continue };
+        if !seen.insert(id) {
+            continue;
+        }
+        let def = prepared
+            .record_fields(id)
+            .filter(|def| !def.is_class && !def.is_interface)
+            .ok_or_else(|| pos.error("JSON.parse requires a plain struct target"))?;
+        let mut fields = Vec::new();
+        let mut words = 0;
+        for (i, name) in def.field_names().iter().enumerate() {
+            let field = field_kind(def, i, pos)?;
+            words += 1 + usize::from(field.wide());
+            fields.push((name.clone(), field));
+            queue.push(field);
+        }
+        if words > super::MAX_SLOTS {
+            return Err(pos.error("JX backend record exceeds layout limits"));
+        }
+        displays.insert(
+            id.0,
+            super::DisplayLayout {
+                name: def.name.clone(),
+                fields,
+            },
+        );
+    }
+    Ok(())
 }
 
 impl<'a> Lower<'a> {
@@ -55,6 +105,14 @@ impl<'a> Lower<'a> {
         for f in fields {
             let i = def.slot(&f.name).unwrap();
             let expected = field_kind(def, i, f.pos)?;
+            if self
+                .module
+                .is_some_and(|(p, _)| p.inferred_field(def.id, i))
+            {
+                // Preserve the VM's unannotated value, including raw arrays.
+                ordered[i] = Some(self.expr(&f.value)?.expect(expected, f.pos)?);
+                continue;
+            }
             let value =
                 if expected.array() || expected == Kind::Long || expected.record_choice(&f.value) {
                     self.typed_expr(&f.value, expected)?
@@ -91,6 +149,9 @@ impl<'a> Lower<'a> {
             return self.dynamic_property(base, name, pos);
         }
         if name == "length" && !matches!(base.1, Kind::Record(_)) {
+            if base.1 == Kind::LeaseChoice {
+                return self.lease_projection(base, None, pos);
+            }
             return self.length(base, pos);
         }
         let (i, ty) = self.field(base, name, pos)?;
@@ -118,6 +179,15 @@ impl<'a> Lower<'a> {
         }
         let (i, ty) = self.field(base, name, access)?;
         let value = if let Some((op, at)) = update {
+            if matches!(op, "??" | "&&" | "||") {
+                let old = self.slot(ty, access)?;
+                self.emit(access, Op::Field(old, base, i));
+                return self.conditional_store(old, op, at, |s| {
+                    let value = s.store_expr(rhs, ty)?;
+                    s.emit(access, Op::SetField(base, i, value));
+                    Ok(())
+                });
+            }
             if !(ty == Kind::Text && op == "+"
                 || matches!(ty, Kind::Int | Kind::Long)
                     && super::binary_kind(op) == Some(Kind::Int))
@@ -130,6 +200,10 @@ impl<'a> Lower<'a> {
             let dst = self.slot(ty, at)?;
             self.emit(at, Op::Binary(dst, op, old, value));
             dst
+        } else if let (Kind::Record(id), Some((prepared, _))) = (base.1, self.module)
+            && prepared.inferred_field(id, i)
+        {
+            self.expr(rhs)?.expect(ty, rhs.pos)?
         } else {
             let value = if ty.array() || ty.record_choice(rhs) {
                 self.store_expr(rhs, ty)?
@@ -166,8 +240,8 @@ pub(super) fn project(
     Ok(base)
 }
 
-// A route has the same ABI as every implementation and never enters an
-// extra logical frame. The front end enumerates every admissible layout.
+// A route tail-transfers to the implementation or to a small adapter for
+// component projection, argument permutation or result boxing.
 pub(super) fn route(
     abi: super::Convention,
     r: crate::native::Route<'_>,
@@ -189,7 +263,7 @@ pub(super) fn route(
         .map(|(i, t)| {
             if i >= r.required && *t == Type::Dynamic {
                 signatures
-                    .get(&r.arms[0].1)
+                    .get(&r.arms[0].target)
                     .and_then(|sig| sig.args.get(i))
                     .copied()
                     .ok_or_else(|| p.error("missing JX backend virtual default"))
@@ -211,26 +285,32 @@ pub(super) fn route(
     let mut slots = args.clone();
     slots.extend(std::iter::repeat_n(Kind::Int, layout.masks));
     let mut arms = Vec::new();
-    for (id, target, projected) in r.arms {
-        let Some(sig) = signatures.get(&target) else {
+    for arm in r.arms {
+        let id = arm.layout;
+        let Some(sig) = signatures.get(&arm.target) else {
             return Err(p.error("missing JX backend method"));
         };
-        if sig.layout != Some(layout)
-            || sig.args.is_empty()
-            || sig.args[1..] != args[1..]
-            || sig.result != result
+        let reorder = !arm.order.is_empty();
+        let boxed = arm.box_result && result == Kind::Variant;
+        if boxed && !sig.result.can_box(prepared) {
+            return Err(p.error("strict AOT incompatible lambda return types for 'call'"));
+        }
+        if sig.args.len() != args.len()
+            || sig.layout.is_none()
+            || !reorder && (sig.layout != Some(layout) || sig.args[1..] != args[1..])
+            || reorder && (arm.order.len() != args.len() || layout.masks != 0)
+            || !boxed && sig.result != result
             || sig.required != r.required
         {
             return Err(p.error("unsupported JX backend virtual method layout"));
         }
-        let target = if projected.is_empty() {
+        let target = if arm.fields.is_empty() && !reorder && !boxed {
             if sig.args[0] != Kind::Record(id) {
                 return Err(p.error("unsupported JX backend receiver layout"));
             }
             sig.index
         } else {
-            // Forward through a component while the parent is alive. The
-            // ordinary tail transfer retains the child before releasing it.
+            // All arguments have already been evaluated in source order.
             let mut f = super::Function {
                 slots: slots.clone(),
                 params: slots.len(),
@@ -244,15 +324,32 @@ pub(super) fn route(
                 .enumerate()
                 .map(|(i, &k)| Slot(i, k))
                 .collect();
-            call[0] = project(prepared, &mut f, call[0], projected, p)?;
+            if reorder {
+                call = arm.order.iter().map(|&i| call[i]).collect();
+                for (arg, &ty) in call.iter().zip(&sig.args).skip(1) {
+                    arg.expect(ty, p)?;
+                }
+            }
+            call[0] = project(prepared, &mut f, call[0], arm.fields, p)?;
             call[0].expect(sig.args[0], p)?;
-            f.ops.push((p, Op::Call(None, sig.index, call)));
+            if boxed {
+                let value = Slot(f.slots.len(), sig.result);
+                f.slots.push(sig.result);
+                let dst = Slot(f.slots.len(), result);
+                f.slots.push(result);
+                f.ops.push((p, Op::Call(Some(value), sig.index, call)));
+                f.ops.push((p, Op::BoxValue(dst, value)));
+                f.ops.push((p, Op::Return(dst)));
+            } else {
+                f.ops.push((p, Op::Call(None, sig.index, call)));
+            }
             adapters.push(f);
             index + adapters.len()
         };
         arms.push((id, target));
     }
     let sig = super::Signature {
+        rest: false,
         layout: Some(layout),
         index,
         instance: None,
@@ -286,6 +383,13 @@ pub(super) fn verify(
         _ => Err(pos.error("invalid IR record handle")),
     };
     match op {
+        Op::Drop(s) | Op::Temporary(s)
+            if s.1
+                .record_leaf()
+                .is_some_and(|id| !prepared.scoped_record(id)) =>
+        {
+            return Err(pos.error("invalid resource cleanup for record"));
+        }
         Op::TailView(Kind::Record(from), Kind::Record(to), ..)
         | Op::View(Slot(_, Kind::Record(to)), Slot(_, Kind::Record(from)))
             if prepared.accepts_record(*from, *to) => {}
@@ -323,7 +427,11 @@ pub(super) fn verify(
                     .iter()
                     .map(|t| {
                         let start = word;
-                        word += if *t == Type::I64 { 2 } else { 1 };
+                        word += if matches!(t, Type::I64 | Type::Number) {
+                            2
+                        } else {
+                            1
+                        };
                         start
                     })
                     .collect()

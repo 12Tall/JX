@@ -8,6 +8,25 @@ import sys
 import tempfile
 
 
+def borrow_diagnostic(jx, caller, original, edited):
+    """Check both snapshots outside the language server's workspace."""
+    with tempfile.TemporaryDirectory() as folder:
+        root = Path(folder)
+        (root / "main.jx").write_text(caller)
+        for source, status in [(original, 0), (edited, 1)]:
+            (root / "lib.jx").write_text(source)
+            result = subprocess.run([jx, "--diagnostic=json", "check", "main.jx"],
+                                    cwd=root, capture_output=True, timeout=5)
+            assert result.returncode == status, result
+    error = json.loads(result.stderr)
+    assert error["source"] == "main.jx" and error["message"].startswith("borrow conflict:"), error
+    # The caller is ASCII, so CLI columns map directly to UTF-16 after rebasing.
+    start = dict(line=error["line"] - 1, character=error["column"] - 1)
+    end = dict(line=start["line"], character=start["character"] + 1)
+    return dict(source="jx", severity=1, code=error["code"], message=error["message"],
+                range=dict(start=start, end=end))
+
+
 def session(command, root):
     main = root / "未保存 1.jx"
     main.write_text("print(123)")
@@ -89,7 +108,7 @@ def session(command, root):
         sym, = request("textDocument/documentSymbol", dict(textDocument=doc))["result"]
         assert sym["name"] == "名" and sym["location"]["range"]["start"]["character"] == 4
         labels = labels_at(0, 0)
-        assert {"null", "名", "fn"} <= labels and "undefined" not in labels
+        assert {"null", "名", "fn", "try", "catch", "throw"} <= labels and "undefined" not in labels
         change(uri, 3, "import {n} from './lib'\nprint(n)")
         assert "cannot resolve" in diagnostics(uri, 3)[0]["message"]
         valid = "import {writeTextNew} from 'std.fs'\nexport const n=42\nconst bytes,e=writeTextNew('ran','oops')"
@@ -105,17 +124,28 @@ def session(command, root):
         assert diagnostics(uri, 3) == []
         assert query("definition", 1, 6)["result"]["uri"] == dep_uri
         sample = """import {sqrt as root} from 'std.math'
-fn 加(x:i32) {
+fn 加(x:i32, ...values) {
     const local = 42
-    print("🙂//", local) /* 中文
+    print("🙂//", local, values) /* 中文
 comment */ return x
 }
-print(JSON.has({}, "key"))"""
+print(JSON.has({}, "key"))
+try { throw "x" } catch (reason) {
+    print(reason)
+}
+print(1)"""
         change(uri, 4, sample)
         diagnostics(uri, 4)
         assert {"sqrt", "sin", "cos"} <= labels_at(0, 8)
-        assert {"x", "local", "root", "加"} <= labels_at(3, 20)
-        assert not {"x", "local", "sqrt"} & labels_at(6, 0)
+        assert {"x", "local", "root", "加", "values"} <= labels_at(3, 20)
+        assert not {"x", "local", "sqrt", "values"} & labels_at(6, 0)
+        decl = query("definition", 3, 28)["result"]
+        assert decl["range"]["start"] == dict(line=1, character=15), decl
+        edits = query("rename", 3, 28, newName="items")["result"]["changes"][uri]
+        assert sorted(e["range"]["start"]["line"] for e in edits) == [1, 3], edits
+        assert "reason" in labels_at(8, 4) and "reason" not in labels_at(10, 0)
+        decl = query("definition", 8, 12)["result"]
+        assert decl["range"]["start"] == dict(line=7, character=25), decl
         assert labels_at(6, 11) == {"has", "parse", "stringify"}
         assert not labels_at(3, 14) and not labels_at(4, 3)
         provider = init["capabilities"]["semanticTokensProvider"]
@@ -131,8 +161,8 @@ print(JSON.has({}, "key"))"""
             raw = sample.splitlines()[line].encode("utf-16-le")
             assert length and (col + length) * 2 <= len(raw) and not flags
             spans[raw[col*2:(col+length)*2].decode("utf-16-le")] = types[kind]
-        for fragment, kind in [("fn", "keyword"), ("加", "function"), ("i32", "type"),
-                               ("local", "variable"), ("42", "number"), ('"🙂//"', "string"),
+        for fragment, kind in [("fn", "keyword"), ("try", "keyword"), ("catch", "keyword"), ("throw", "keyword"), ("加", "function"), ("i32", "type"),
+                               ("local", "variable"), ("values", "variable"), ("...", "operator"), ("42", "number"), ('"🙂//"', "string"),
                                ("/* 中文", "comment"), ("comment */", "comment")]:
             assert spans.get(fragment) == kind, spans
         change(uri, 5, "JSON.")
@@ -150,10 +180,14 @@ fn f(n:i32) {
     { let n = 4; print(n) }
     return n
 }
-print(f(n), a.name)"""
+print(f(n), a.name)
+print(a?.name ?? "none")"""
         change(uri, 6, program)
         assert not diagnostics(uri, 6)
         assert {"size", "name"} <= labels_at(9, 14)
+        assert {"size", "name"} <= labels_at(10, 9)
+        assert query("definition", 10, 10)["result"] == query("definition", 9, 15)["result"]
+        assert query("definition", 10, 10)["result"]["uri"] == dep_uri
         assert labels_at(5, 24) == {"n", "flag"}
         double = program.splitlines()[5].index("double") + 1
         hover = query("hover", 5, double)["result"]["contents"]["value"]
@@ -181,9 +215,205 @@ print(f(n), a.name)"""
         send("textDocument/didClose", dict(textDocument=dict(uri=dep_uri)))
         assert not diagnostics(dep_uri)
         assert diagnostics(uri, 6)
+
+        # The export name and parameters stay fixed. Only the implementation
+        # changes which array element is borrowed or whether the helper writes.
+        for version, original, edited, binding, use in [
+            (7, "export fn at(a:i32[])=>&a[1]", "export fn at(a:i32[])=>&a[0]",
+             "at(a)", "raw p[0]++"),
+            (11, "export fn at(p)=>raw p[0]", "export fn at(p){raw p[0]++}",
+             "&a[0]", "at(p)"),
+        ]:
+            caller = f"""import {{at}} from './lib'
+{{
+    const a:i32[]=[3,7]
+    const p={binding}
+    print(a[0])
+    {use}
+}}"""
+            expected = [borrow_diagnostic(Path(command[0]).resolve(), caller, original, edited)]
+            dep.write_text(original)
+            change(uri, version, caller)
+            assert diagnostics(uri, version) == []
+            send("textDocument/didOpen", dict(textDocument=dict(
+                uri=dep_uri, languageId="jx", version=version, text=original)))
+            assert diagnostics(dep_uri, version) == []
+            assert diagnostics(uri, version) == []
+            for step, (body, errors) in enumerate([(edited, expected), (original, []),
+                                                   (edited, expected)], 1):
+                change(dep_uri, version + step, body)
+                assert diagnostics(dep_uri, version + step) == []
+                actual = diagnostics(uri, version)
+                assert actual == errors, (version, step, actual, errors)
+            # A stale undo must neither publish diagnostics nor replace the
+            # edited buffer. Recheck the same caller to observe the stored body.
+            change(dep_uri, version + 2, original)
+            change(uri, version + 1, caller)
+            assert diagnostics(uri, version + 1) == expected
+            assert dep.read_text() == original
+            send("textDocument/didClose", dict(textDocument=dict(uri=dep_uri)))
+            assert diagnostics(dep_uri) == []
+            assert diagnostics(uri, version + 1) == []
+        change(uri, version + 2, "fn next(x:?i32):i32 => x+1")
+        errors = diagnostics(uri, version + 2)
+        assert len(errors) == 1 and "null check" in errors[0]["message"], errors
+        change(uri, version + 3, "fn next(x:?i32):i32 {if x==null {return 0};return x+1}")
+        assert diagnostics(uri, version + 3) == []
+        # Recheck an unchanged caller against an unsaved return annotation.
+        v = version + 4
+        dep.write_text("export fn lookup():i32=>1")
+        caller = 'import {lookup as read} from "./lib"\nprint(read()+1)'
+        change(uri, v, caller)
+        assert diagnostics(uri, v) == []
+        send("textDocument/didOpen", dict(textDocument=dict(
+            uri=dep_uri, languageId="jx", version=v, text="export fn lookup():?i32=>null")))
+        assert diagnostics(dep_uri, v) == []
+        errors = diagnostics(uri, v)
+        assert len(errors) == 1 and "null check" in errors[0]["message"], errors
+        assert errors[0]["range"]["start"] == dict(line=1, character=6), errors
+        assert "lookup():?i32" in query("hover", 1, 7)["result"]["contents"]["value"]
+        change(dep_uri, v + 1, "export fn lookup():i32=>2")
+        assert diagnostics(dep_uri, v + 1) == []
+        assert diagnostics(uri, v) == []
+        change(dep_uri, v + 2, "export fn lookup():?i32=>null")
+        assert diagnostics(dep_uri, v + 2) == []
+        assert diagnostics(uri, v) == errors
+        # Keep the caller unchanged while only the inferred result changes.
+        for offset, fallback in enumerate(("", " ?? 1", ""), start=3):
+            change(dep_uri, v + offset, f"export fn lookup()=>inner(){fallback}\nfn inner()=>null")
+            assert diagnostics(dep_uri, v + offset) == []
+            assert diagnostics(uri, v) == ([] if fallback else errors)
+        send("textDocument/didClose", dict(textDocument=dict(uri=dep_uri)))
+        assert diagnostics(dep_uri) == []
+        assert diagnostics(uri, v) == []
+        # An unsaved change to an imported body can affect the caller even
+        # with an unchanged signature. Closing restores the on-disk body.
+        store = "export fn store(a,n:?i32){a[0]=n"
+        dep.write_text(store + " ?? 0}")
+        change(uri, v + 1, 'import {store as write} from "./lib"\n'
+               'const a=[1,"x"]\nwrite(a,0)\nprint(a[0]+1)')
+        assert diagnostics(uri, v + 1) == []
+        send("textDocument/didOpen", dict(textDocument=dict(
+            uri=dep_uri, languageId="jx", version=v + 6, text=store + "}")))
+        assert diagnostics(dep_uri, v + 6) == []
+        errors = diagnostics(uri, v + 1)
+        assert len(errors) == 1 and "null check" in errors[0]["message"], errors
+        assert errors[0]["range"]["start"]["line"] == 3, errors
+        change(dep_uri, v + 7, store + " ?? 0}")
+        assert diagnostics(dep_uri, v + 7) == []
+        assert diagnostics(uri, v + 1) == []
+        change(dep_uri, v + 8, store + "}")
+        assert diagnostics(dep_uri, v + 8) == []
+        assert diagnostics(uri, v + 1) == errors
+        send("textDocument/didClose", dict(textDocument=dict(uri=dep_uri)))
+        assert diagnostics(dep_uri) == []
+        assert diagnostics(uri, v + 1) == []
         send("textDocument/didClose", dict(textDocument=doc))
         assert diagnostics(uri) == []
         assert request("textDocument/formatting", fmt)["error"]["code"] == -32602
+        scratch = "untitled:inferred.jx"
+        send("textDocument/didOpen", dict(textDocument=dict(
+            uri=scratch, languageId="jx", version=1, text="fn read()=>null\nprint(read()+1)")))
+        errors = diagnostics(scratch, 1)
+        assert len(errors) == 1 and "null check" in errors[0]["message"], errors
+        change(scratch, 2, "fn read(b:bool){if b{return 1}}\nprint(read(false)+1)")
+        errors = diagnostics(scratch, 2)
+        assert len(errors) == 1 and "null check" in errors[0]["message"], errors
+        change(scratch, 3, "fn read()=>null\nprint((read() ?? 0)+1)")
+        assert diagnostics(scratch, 3) == []
+        base = ("interface Read {call(n:i32):?i32}\n"
+                "const read=fn Read(n)=>n<0?null:n\n"
+                "const xs=[read(0),read(-1)]\n")
+        for version, expr in enumerate(("read(0)", "read.call(0)", "xs[0]"), start=4):
+            change(scratch, version, base + f"print({expr}+1)")
+            errors = diagnostics(scratch, version)
+            assert len(errors) == 1 and "null check" in errors[0]["message"], errors
+            assert errors[0]["range"]["start"]["line"] == 3, errors
+        change(scratch, 7, base + "print((xs[0] ?? 0)+1)")
+        assert diagnostics(scratch, 7) == []
+        # Change just the write through an inner alias. The use site
+        # must gain and then lose a diagnostic without editing the read.
+        rows = 'fn read():?i32=>null\nconst xs=[[1,"label"]]\nconst row=xs[0]\n'
+        use = '\nprint(xs[0][0]+1)'
+        change(scratch, 8, rows + 'row[0]=read()' + use)
+        errors = diagnostics(scratch, 8)
+        assert len(errors) == 1 and "null check" in errors[0]["message"], errors
+        assert errors[0]["range"]["start"]["line"] == 4, errors
+        change(scratch, 9, rows + 'row[0]=read() ?? 0' + use)
+        assert diagnostics(scratch, 9) == []
+        history = 'fn save(n:?i32) {const xs:i32[]=[];const alias=xs;'
+        change(scratch, 10, history + 'alias.push(n)}')
+        errors = diagnostics(scratch, 10)
+        assert len(errors) == 1 and "null check" in errors[0]["message"], errors
+        change(scratch, 11, history + 'alias.push(n ?? 0)}')
+        assert diagnostics(scratch, 11) == []
+        # Editing only the callee must invalidate the caller's read.
+        caller = '\nconst a=[1,"x"]\nstore(a,0)\nprint(a[0]+1)'
+        change(scratch, 12, 'fn store(dst,n:?i32){dst[0]=n}' + caller)
+        errors = diagnostics(scratch, 12)
+        assert len(errors) == 1 and "null check" in errors[0]["message"], errors
+        assert errors[0]["range"]["start"]["line"] == 3, errors
+        change(scratch, 13, 'fn store(dst,n:?i32){dst[0]=n ?? 0}' + caller)
+        assert diagnostics(scratch, 13) == []
+        # Changing only the value argument can toggle a dynamic write.
+        helper = 'fn copy(dst,x){dst[0]=x}\nfn read():?i32=>null\nconst a=[1,"x"]\n'
+        for version, value in enumerate(("41", "read()", "read() ?? 0", "null"), start=14):
+            change(scratch, version, helper + f'copy(x:{value},dst:a)\nprint(a[0]+1)')
+            errors = diagnostics(scratch, version)
+            if value in ("41", "read() ?? 0"):
+                assert errors == [], errors
+            else:
+                assert len(errors) == 1 and "null check" in errors[0]["message"], errors
+                assert errors[0]["range"]["start"]["line"] == 4, errors
+        # Supplying a named override bypasses the default. Editing the
+        # default alone must also invalidate the caller's array read.
+        for version, (default, args, unsafe) in enumerate((
+                ("null", "a", True), ("null", "x:0,dst:a", False),
+                ("41", "a", False), ("null", "a", True)), start=18):
+            change(scratch, version, f'fn copy(dst,x={default}){{dst[0]=x}}\n'
+                   f'const a=[1,"x"]\ncopy({args})\nprint(a[0]+1)')
+            errors = diagnostics(scratch, version)
+            if unsafe:
+                assert len(errors) == 1 and "null check" in errors[0]["message"], errors
+                assert errors[0]["range"]["start"]["line"] == 3, errors
+            else:
+                assert errors == [], errors
+        prefix = 'fn store(dst,x=null){dst[0]=x}\nconst a=[1,"x"]\n'
+        for version, (args, unsafe) in enumerate((
+                ("...[]", True), ("...[41]", False), ("...[],null", True),
+                ("...[...[41]]", False)), start=22):
+            change(scratch, version, prefix + f'store(...[a],{args})\nprint(a[0]+1)')
+            errors = diagnostics(scratch, version)
+            if unsafe:
+                assert len(errors) == 1 and "null check" in errors[0]["message"], errors
+                assert errors[0]["range"]["start"]["line"] == 3, errors
+            else:
+                assert errors == [], errors
+        prefix = 'fn store(x,...rows){rows[1][0]=x}\nconst a=[1,"a"]\nconst b=[2,"b"]\n'
+        for version, (args, row, unsafe) in enumerate((
+                ("null,a,b", "b", True), ("null,a,b", "a", False),
+                ("...[null,b,a]", "a", True), ("41,b,a", "a", False)), start=26):
+            change(scratch, version, prefix + f'store({args})\nprint({row}[0]+1)')
+            errors = diagnostics(scratch, version)
+            if unsafe:
+                assert len(errors) == 1 and "null check" in errors[0]["message"], errors
+                assert errors[0]["range"]["start"]["line"] == 4, errors
+            else:
+                assert errors == [], errors
+        for version, (body, unsafe) in enumerate((
+                ("xs[0][0]=xs[1]", True), ("xs[0][0]=xs[2]", False),
+                ("xs[2]=xs[1];xs[0][0]=xs[2]", True),
+                ("xs[3]=xs[1];xs[0][0]=xs[2]", False)), start=30):
+            change(scratch, version, f'fn put(...xs){{{body}}}\nconst a=[0,"a"]\n'
+                   'put(a,null,41,1)\nprint(a[0]+1)')
+            errors = diagnostics(scratch, version)
+            if unsafe:
+                assert len(errors) == 1 and "null check" in errors[0]["message"], errors
+                assert errors[0]["range"]["start"]["line"] == 3, errors
+            else:
+                assert errors == [], errors
+        send("textDocument/didClose", dict(textDocument=dict(uri=scratch)))
+        assert diagnostics(scratch) == []
         assert request("shutdown", key=0)["result"] is None
         assert request("initialize")["error"]["code"] == -32600
         send("exit")

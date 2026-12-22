@@ -110,6 +110,22 @@ impl State {
         self.lengths.retain(|k, v| other.lengths.get(k) == Some(v));
         self.cost() != old
     }
+    pub fn pattern_values(
+        &self,
+        base: Fact,
+        pattern: &crate::syntax::Pattern,
+    ) -> crate::lexer::Result<Vec<Option<Known>>> {
+        crate::syntax::PatternRead::select(&pattern.reads, base.map(Known::Ref), |parent, step| {
+            if step.rest.is_some() || step.default.is_some() {
+                return Ok(None);
+            }
+            let key = step
+                .field
+                .as_ref()
+                .map_or(Part::Index(step.index), |n| Part::Field(n.as_str().into()));
+            Ok(self.get(parent.and_then(Known::reference), key))
+        })
+    }
     pub fn get(&self, parent: Fact, key: Part) -> Option<Known> {
         self.fields.get(&(parent?.id, key)).copied()
     }

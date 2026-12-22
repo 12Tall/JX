@@ -180,6 +180,22 @@ fn refuses_stale_source_after_confirmation() {
 }
 
 #[test]
+fn nested_pattern_hints_keep_aliases_and_empty_children() {
+    let p = Project::new("fmt-nested-hints");
+    let source = r#"struct Row {cells:[i32;2], tag:string}
+fn total({cells:[x,y],tag:t}:Row, [[],[z]]:[[i32;1];2])=>x+y+z
+print(total(Row{cells:[1,2],tag:"hi"},[[3],[4]]))
+"#;
+    p.write("main.jx", source);
+    let out = success(p.jx(&["fmt", "main.jx", "--types"]));
+    assert!(
+        out.contains("fn total({cells: [x, y], tag: t}: Row, [[], [z]]: [[i32; 1]; 2]): i32"),
+        "{out}"
+    );
+    assert_eq!(text(&p), source);
+}
+
+#[test]
 fn type_hints_use_call_sites_without_running_or_narrowing_the_program() {
     let p = Project::new("fmt-hints");
     p.write("lib.jx", "export fn twice(x)=>x+x\n");

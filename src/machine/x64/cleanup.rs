@@ -7,6 +7,7 @@ use super::{Code, Pos, Slot};
 #[derive(Clone, Copy)]
 pub(super) enum Action {
     Call(usize),
+    Catch(usize),
     Print,
     Group,
     Drop(Slot),
@@ -126,6 +127,7 @@ impl Code {
     fn invoke(&mut self, handler: &Handler, failing: bool) -> Result<(), String> {
         let target = match handler.action {
             Action::Call(target) => target,
+            Action::Catch(_) => unreachable!("handler is a control transfer"),
             Action::Group => return self.leave_group(handler.pos, failing),
             Action::ReleaseBatch(batch) => return self.release_batch(batch),
             Action::Print => return self.print_values(handler.pos, &handler.args, failing),
@@ -171,15 +173,23 @@ impl Code {
         self.calls.push((at, target));
         self.leave_call();
         self.emit(&[0x41, 0x58]); // pop r8
+        if self.exceptions && !failing {
+            self.propagate();
+        }
         if self.text.returns.contains(&target) {
-            // A discarded success owns a handle; a fault has a zero low word.
+            // Discard a returned handle or a suppressed error message.
             self.emit(&[0x50]);
             self.release_text();
             self.emit(&[0x58]);
+        } else if self.exceptions && self.text.managed && failing {
+            self.emit(&[0x48, 0x89, 0xc2, 0x48, 0xc1, 0xea, 32]);
+            let success = self.offset(&[0x0f, 0x84]);
+            self.release_text();
+            self.here(success)?;
         }
         if let Some(skip) = skip {
             self.here(skip)?;
-        } else {
+        } else if !self.exceptions {
             self.propagate();
         }
         Ok(())
@@ -189,11 +199,17 @@ impl Code {
         let mut removed = Vec::new();
         for _ in 0..count {
             let handler = self.handlers.pop().ok_or("invalid IR cleanup suffix")?;
+            if matches!(handler.action, Action::Catch(_)) {
+                self.group_boundary(false);
+            }
             if !handler.on_error {
                 self.invoke(&handler, false)?;
             }
             if !end {
                 removed.push(handler);
+            } else if let Action::Catch(target) = handler.action {
+                self.catch_jumps
+                    .extend(handler.faults.into_iter().map(|at| (at, target)));
             } else if !handler.faults.is_empty() {
                 // An action is consumed before it starts. A secondary failure
                 // cannot re-enter it, replace the original error, or suppress
@@ -212,5 +228,92 @@ impl Code {
         }
         self.handlers.extend(removed.into_iter().rev());
         Ok(())
+    }
+}
+
+impl Code {
+    // Snapshot the reader or task registry's reusable [length, UTF-8]
+    // buffer before cleanup can overwrite it. Count non-continuation bytes
+    // because a worker dependency diagnostic may contain a source path.
+    pub(super) fn buffer_guard(
+        &mut self,
+        success: u8,
+        pos: Pos,
+        message: &'static str,
+        error: u32,
+    ) -> Result<(), String> {
+        let ok = self.offset(&[0x0f, success + 0x10]);
+        self.emit(&[0xbe]);
+        self.emit(&error.to_le_bytes());
+        self.emit(&[0x8b, 0x0e]); // ecx = byte count
+        self.alloc_text();
+        self.emit(&[0x85, 0xc0]);
+        let oom = self.offset(&[0x0f, 0x84]);
+        self.emit(&[0x8d, 0x78, 12, 0x83, 0xc6, 4, 0x31, 0xd2]); // edi=payload, esi=source, edx=0
+        let count = self.bytes.len();
+        self.emit(&[0x85, 0xc9]);
+        let done = self.offset(&[0x0f, 0x84]);
+        self.emit(&[0x80, 0x3e, 0xc0, 0x7c, 2, 0xff, 0xc2, 0xa4, 0xff, 0xc9]); // signed byte < -64 skips inc edx; movsb
+        let again = self.offset(&[0xe9]);
+        self.patch(again, count)?;
+        self.here(done)?;
+        self.emit(&[0x89, 0x50, 8, 0xf7, 0xd8]); // scalar count; tag
+        let have = self.offset(&[0xe9]);
+        self.here(oom)?;
+        let fallback = self.pool.intern(message)?;
+        self.emit(&[0xb8]);
+        self.emit(&fallback.to_le_bytes());
+        self.here(have)?;
+        self.raise(pos);
+        self.here(ok)
+    }
+
+    // EAX holds an owned text handle. RAX transports it through the same
+    // landing pads and frame exits as static faults.
+    pub(super) fn raise(&mut self, pos: Pos) {
+        self.throws.insert(self.errors.len());
+        self.errors.push((pos, "#exception".into()));
+        self.emit(&[0x48, 0xba]); // movabs rdx, error ID << 32
+        self.emit(&((self.errors.len() as u64) << 32).to_le_bytes());
+        self.emit(&[0x48, 0x09, 0xd0]); // or rax,rdx
+        self.failure();
+    }
+
+    // Each entry contains a length and up to seven output bytes. Zero
+    // means copy the original UTF-8 bytes. No allocation during failure.
+    pub(super) fn exception_writer(&mut self, json: bool, helper: &[u8]) -> usize {
+        let entry = self.bytes.len();
+        self.emit(&[0x44, 0x89, 0xef]); // edi = message
+        self.text_address();
+        self.emit(helper);
+        for ch in ('\0'..='\u{9f}').chain(['\u{2028}', '\u{2029}']) {
+            let raw = ch.to_string();
+            let mut escaped = crate::module::diagnostic_text(&raw);
+            if json {
+                let quoted = crate::diagnostic::quote(&escaped);
+                escaped = quoted[1..quoted.len() - 1].into();
+            }
+            let mut row = [0; 8];
+            if escaped != raw {
+                row[0] = escaped.len() as u8;
+                row[1..=escaped.len()].copy_from_slice(escaped.as_bytes());
+            }
+            self.emit(&row);
+        }
+        entry
+    }
+
+    pub(super) fn write_exception(&mut self, before: &str, entry: usize) -> Result<(), String> {
+        let text = self.offset(&[0x48, 0x8d, 0x35]);
+        self.emit(&[0xba]);
+        self.emit(&(before.len() as u32).to_le_bytes());
+        let failed = self.write_all()?;
+        self.here(failed)?;
+        let skip = self.offset(&[0xe9]);
+        self.here(text)?;
+        self.emit(before.as_bytes());
+        self.here(skip)?;
+        let call = self.offset(&[0xe8]);
+        self.patch(call, entry)
     }
 }

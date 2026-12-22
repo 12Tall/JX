@@ -1,0 +1,24 @@
+fn copy(dst, x) {
+    dst[0] = x
+}
+
+fn read(online: bool): ?i32 => online ? 0 : null
+
+const fixed = [0, "fixed"]
+copy(fixed, 41)
+print("next", fixed[0] + 1)
+
+fn record(online: bool) {
+    const rows = [[0, "sensor"]]
+    const row = rows[0]
+    copy(x: read(online), dst: row)
+    const value = rows[0][0]
+    if value == null {
+        print("missing")
+    } else {
+        print("next", value + 1)
+    }
+}
+
+record(false)
+record(true)

@@ -176,13 +176,22 @@ impl Contracts {
         crate::syntax::visit_returns(body, &mut |expr| {
             empty |= matches!(expr.kind, Expression::Literal(Value::Null))
         });
+        // A nullable callback may return null explicitly. Its non-null
+        // literals still have to match the scalar in the contract.
+        let literal_type = match &sig.result.ty {
+            Type::Nullable(inner) if crate::value::closure_interface(class).is_some() => {
+                empty = false;
+                inner.as_ref()
+            }
+            ty => ty,
+        };
         if params.len() != sig.params.len()
             || Param::required_count(params) != sig.required
             || params
                 .iter_mut()
                 .zip(&sig.params)
                 .any(|(p, (n, t))| p.name != *n || !names.inherit(class, &mut p.ty, t))
-            || conflict(&simple_result(result, body), &sig.result.ty)
+            || conflict(&simple_result(result, body), literal_type)
             || !names.inherit(class, result, &sig.result)
             || empty
             || !crate::syntax::returns_on_all_paths(body)
@@ -256,6 +265,7 @@ fn bridge(
     component: Option<String>,
 ) -> Stmt {
     let param = |name: String, ty| Param {
+        rest: false,
         name,
         ty,
         pos,
@@ -272,6 +282,7 @@ fn bridge(
     let mut result = Type::Dynamic;
     names.inherit(class, &mut result, &sig.result);
     let mut args = CallArgs {
+        spreads: Vec::new(),
         values: params.iter().map(Param::pattern_source).collect(),
         named: Vec::new(),
     };

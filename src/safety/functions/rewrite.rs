@@ -77,6 +77,11 @@ pub(super) fn calls(
             // them fall through to a late lookup of the original name.
             pass.restricted = true;
             for p in params {
+                if let Some(pattern) = &mut p.pattern {
+                    for default in pattern.defaults_mut() {
+                        pass.expr(default)?;
+                    }
+                }
                 if let Some(default) = &mut p.default {
                     pass.expr(default)?;
                 }
@@ -309,6 +314,7 @@ impl<'a> Pass<'a> {
                     );
                     init.pos = pos;
                     let param = Param {
+                        rest: false,
                         name,
                         ty: Type::Dynamic,
                         pos,
@@ -355,7 +361,13 @@ impl<'a> Pass<'a> {
             S::Assign(n, _) if self.helper(n, s.pos)?.is_some() => {
                 return Err(s.pos.error(format!("cannot assign to borrow helper '{n}'")));
             }
-            S::Assign(_, v) | S::DefinePattern(_, _, v) | S::Return(v) => self.expr(v)?,
+            S::DefinePattern(pattern, _, v) => {
+                self.expr(v)?;
+                for default in pattern.defaults_mut() {
+                    self.expr(default)?;
+                }
+            }
+            S::Assign(_, v) | S::Return(v) | S::Throw(v) => self.expr(v)?,
             S::AssignIndex {
                 target, index, rhs, ..
             } => {
@@ -379,6 +391,10 @@ impl<'a> Pass<'a> {
                 for e in args {
                     self.expr(e)?;
                 }
+            }
+            S::Try(a, b) => {
+                self.list(a)?;
+                self.list(b)?;
             }
             S::If(t, a, b) => {
                 self.expr(t)?;
@@ -455,7 +471,7 @@ impl<'a> Pass<'a> {
             }
             E::Name(_) | E::Literal(_) => (),
             E::Unary(_, v) | E::Property(v, _) => self.expr(v)?,
-            E::Binary(_, a, b) | E::Index(a, b) => {
+            E::ShortCircuit(_, a, b) | E::Binary(_, a, b) | E::Index(a, b) => {
                 self.expr(a)?;
                 self.expr(b)?;
             }
@@ -469,7 +485,7 @@ impl<'a> Pass<'a> {
                     self.expr(a)?;
                 }
             }
-            E::Template(args) | E::Array(args) => {
+            E::Template(args) | E::Spread(_, args) | E::Array(args) => {
                 for a in args {
                     self.expr(a)?;
                 }

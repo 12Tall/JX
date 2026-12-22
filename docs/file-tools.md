@@ -94,7 +94,9 @@ Linux x86-64 VM 提供 `std.fs.replaceTextIfUnchanged(path, original, text)`。�
 
 在同目录写入临时文件，提交前重新比对原文件内容、标识和元数据，再原子重命名。最后一次检查与重命名之间仍有竞争窗口，调用方应避免并发写同一文件。失败时清理本次创建的临时文件。
 
-[JX 格式化工具](jx-formatter.md)会跳过无变化的写回。替换成功后若状态消息写入标准输出失败，文件已更新。两个原生后端均不支持该替换函数。
+[JX 格式化工具](jx-formatter.md)会跳过无变化的写回。替换成功后若状态消息写入标准输出失败，文件已更新。
+
+实验性[自举编译器](selfhost.md)生成的 Linux x86-64 ELF 也支持该替换函数，写回需要 `/proc/self/fd`。生产版 `jx build` 的原生后端仍不支持该函数。
 
 ## 程序参数与退出
 
@@ -245,6 +247,7 @@ cargo test --locked --offline --test cli -- bootstrap:: source_stats::
 | Linux x86-64 VM | 支持 | 支持 | 支持 | 支持 |
 | Linux x86-64 独立 ELF | 支持 | 支持 | 支持 | 支持 |
 | Linux x86-64 Rust 参考产物 | 支持 | 支持 | 支持 | 支持 |
+| Linux x86-64 [自举 ELF 和 JXB1](selfhost.md#linux-路径目录与进程) | 支持 | 支持 | 支持 | 支持 |
 | Windows x64 交叉构建 | 拒绝 | 拒绝 | 支持 | 拒绝 |
 | Linux AArch64 交叉构建 | 拒绝 | 拒绝 | 支持 | 拒绝 |
 | AArch64 virt 裸机 | 拒绝 | 拒绝 | 拒绝 | 拒绝 |

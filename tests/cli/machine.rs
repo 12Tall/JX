@@ -180,8 +180,8 @@ fn virt_integer_math_links_without_host_services_or_a_heap() {
     assert_eq!(&elf[56..58], &[2, 0]);
     assert_eq!(word(120 + 40), 16 + 4112);
     let text = &elf[word(64 + 8)..][..word(64 + 32)];
-    for instruction in text.chunks_exact(4) {
-        let opcode = u32::from_le_bytes(instruction.try_into().unwrap());
+    for instruction in text.as_chunks::<4>().0 {
+        let opcode = u32::from_le_bytes(*instruction);
         assert_ne!(opcode & 0xffe0001f, 0xd4000001, "unexpected SVC");
     }
 }
@@ -429,10 +429,16 @@ print(f(2,false))
         "242\n231\n",
         2,
     );
+    let p = Project::new("scalar-reassigned");
+    let vm = success(p.run("fn f() {let a=1;const before=a;a=true;print(a,before)}\nf()"));
+    assert_eq!(vm, "true 1\n");
+    success(compile(&p));
+    assert_eq!(success(p.app()), vm);
+
     let p = Project::new("scalar-readonly");
     for code in [
         "const a=1; a=2",
-        "let a=1; a=true",
+        "let a:i32=1; a=true",
         "a=1; let a=2",
         "let a=a",
     ] {

@@ -78,6 +78,20 @@ fn boolean(expr: &Expr) -> Option<bool> {
     match &expr.kind {
         Expression::Literal(Value::Bool(v)) => Some(*v),
         Expression::Unary("!", x) => boolean(x).map(|v| !v),
+        Expression::ShortCircuit("&&", a, b) => {
+            if boolean(a)? {
+                boolean(b)
+            } else {
+                Some(false)
+            }
+        }
+        Expression::ShortCircuit("||", a, b) => {
+            if boolean(a)? {
+                Some(true)
+            } else {
+                boolean(b)
+            }
+        }
         _ => None,
     }
 }
@@ -257,7 +271,15 @@ impl<'a, 's> Body<'a, 's> {
                 self.diagnose = mask.is_empty() || mask[graph.entry] & (1u64 << pc) != 0;
             }
             let result = self.step(&mut state)?;
-            if node.next.is_empty() {
+            if node.next.is_empty()
+                || matches!(
+                    node.op,
+                    Op::Simple(Stmt {
+                        kind: Statement::Return(..),
+                        ..
+                    })
+                )
+            {
                 let ret = result.and_then(Known::reference).and_then(|r| match r.id {
                     Id::Arg(i) => Some(i),
                     _ => None,
@@ -323,7 +345,7 @@ impl<'a, 's> Body<'a, 's> {
             self.step(&mut out)?;
             let test = self.test;
             for (i, &next) in node.next.iter().enumerate() {
-                if test.is_some_and(|b| b != (i == 0)) {
+                if i < 2 && test.is_some_and(|b| b != (i == 0)) {
                     continue;
                 }
                 if matches!(node.op, Op::Next) && i == 1 {

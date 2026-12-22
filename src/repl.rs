@@ -46,7 +46,7 @@ const HELP: &str = concat!(
     "  import { exp, exp2, expm1, log, ln, log2, log10, log1p } from \"std.math\"\n",
     "  import { isNaN, isFinite, isInfinite, isNormal, isSubnormal, isNegativeZero } from \"std.math\"\n",
     "  import { sum, dot, mean, variance, stddev, matmul, solve } from \"std.numeric\"  // VM\n",
-    "  import { panel, beside, menu, gauge, chart, wireframe } from \"std.tui\"  // VM\n",
+    "  import { panel, beside, menu, gauge, chart, wireframe } from \"std.tui\"\n",
     "  import { terminalInfo, openScreen, drawFrame, drawStyled, readEvent, closeScreen } from \"std.tui\"\n",
     "  import { fft, ifft, trapezoid, interpolate } from \"std.numeric\"\n",
     "  import { isAscii, toUpper, toLower, codeAt, fromCode } from \"std.ascii\"\n",

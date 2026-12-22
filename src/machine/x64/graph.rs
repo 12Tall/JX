@@ -98,6 +98,9 @@ impl Code {
             self.here(empty)?;
         }
         self.here(other)?;
+        if release {
+            self.drop_pattern()?;
+        }
         if release && (self.text.resources || self.text.mailboxes) {
             self.drop_resource()?;
         }
@@ -162,8 +165,25 @@ impl Code {
         self.emit(&[0x45, 0x85, 0xed, 0x75, 1, 0xc3]);
         self.emit(&[0x44, 0x89, 0xeb, 0x44, 0x8b, 0x2b]); // pop ebx
         self.children(true)?;
+        // Only embedded library services pack small graph nodes. Return
+        // their page to the ordinary free list when its last slot dies.
+        let shared = if self.library.used() {
+            self.emit(&[0xf7, 0xc3, 0xff, 15, 0, 0]); // test ebx,4095
+            let ordinary = self.offset(&[0x0f, 0x84]);
+            self.emit(&[0x81, 0xe3, 0, 0xf0, 0xff, 0xff, 0xff, 0x0b]); // page base; dec [rbx]
+            let live = self.offset(&[0x0f, 0x85]);
+            self.patch(live, next)?;
+            let recycle = self.offset(&[0xe9]);
+            self.here(ordinary)?;
+            Some(recycle)
+        } else {
+            None
+        };
         self.emit(&[0x8b, 0x73, 4, 0x83, 0xc6, 12, 0x81, 0xfe, 0, 16, 0, 0]);
         let large = self.offset(&[0x0f, 0x87]);
+        if let Some(at) = shared {
+            self.here(at)?;
+        }
         self.emit(&[0x44, 0x89, 0x23, 0x41, 0x89, 0xdc]); // [rbx]=r12d; r12d=ebx
         let more = self.offset(&[0xe9]);
         self.patch(more, next)?;

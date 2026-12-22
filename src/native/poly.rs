@@ -36,7 +36,7 @@ pub(super) fn rebound_params(params: &[Param], body: &[Stmt]) -> HashSet<usize> 
     while let Some(stmt) = pending.pop() {
         match &stmt.kind {
             Statement::Assign(name, _) => rebound.extend(candidates.get(name.as_str()).copied()),
-            Statement::If(_, yes, no) => {
+            Statement::If(_, yes, no) | Statement::Try(yes, no) => {
                 pending.extend(yes);
                 pending.extend(no);
             }
@@ -71,6 +71,9 @@ pub(super) struct DispatchArm {
     pub layout: StructId,
     pub target: usize,
     pub fields: Vec<usize>,
+    // Nonempty only when a named lambda call needs a slot permutation.
+    pub order: Vec<usize>,
+    pub box_result: bool,
 }
 
 pub(super) struct Contract {
@@ -117,10 +120,12 @@ impl Definitions {
                         pos: m.pos,
                         name: m.name.clone(),
                         sig: Signature {
+                            rest: false,
                             module: index,
                             decl: usize::MAX, // A contract has no callable body.
                             method_of: Some(id),
                             template: false,
+                            array_branch: None,
                             supplied: HashSet::new(),
                             rebound: HashSet::new(),
                             inferred_result: false,
@@ -181,7 +186,12 @@ impl Definitions {
                     (name, ty)
                 })
                 .collect();
-            self.structs[i] = StructDef::new(def.id, def.name.clone(), fields);
+            let mut layout = StructDef::new(def.id, def.name.clone(), fields);
+            // Nominal JSON binding must distinguish plain structs from
+            // classes, including leaf classes without any methods.
+            layout.is_class = self.class_methods.contains_key(&def.id.0);
+            layout.is_interface = self.interfaces.contains(&def.id);
+            self.structs[i] = layout;
         }
         for i in 0..self.functions.len() {
             let f = &self.functions[i];
@@ -437,10 +447,11 @@ impl Definitions {
                         )),
                     )
                 };
-                if !sig.unit && !self.accepts(&callee.result, &sig.result) {
+                if !sig.unit && !arm.box_result && !self.accepts(&callee.result, &sig.result) {
                     return Err(error("return type"));
                 }
-                for (actual, expected) in sig.params.iter().zip(&callee.params).skip(1) {
+                for (i, expected) in callee.params.iter().enumerate().skip(1) {
+                    let actual = &sig.params[arm.order.get(i).copied().unwrap_or(i)];
                     if *actual != Type::Dynamic && !self.accepts(actual, expected) {
                         return Err(error("parameter type"));
                     }

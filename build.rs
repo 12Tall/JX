@@ -1,8 +1,62 @@
-// The optional interoperability fixture is never linked into normal builds.
+#[path = "tools/linux_json.rs"]
+mod linux_json;
+
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux")
+        && std::env::var("CARGO_CFG_TARGET_ARCH").as_deref() == Ok("x86_64")
+    {
+        linux_services();
+    }
     #[cfg(feature = "c-abi-probe")]
     fixture::build();
+}
+
+// Build once with the JX compiler. No toolchain is invoked by jx build.
+// Avoid pulling in a target CRT, including for musl.
+fn linux_services() {
+    use std::{env, path::PathBuf, process::Command};
+    for file in [
+        "src/machine/x64/reader.rs",
+        "src/machine/x64/service_numeric.rs",
+        "src/machine/x64/service_regex.rs",
+        "src/machine/x64/service_tui.rs",
+        "src/machine/x64/service_screen.rs",
+        "src/stdlib/tui",
+        "src/stdlib/elementary.rs",
+        "src/stdlib/elementary.S",
+        "src/stdlib/elementary_call.rs",
+        "src/machine/x64/service_common.rs",
+        "src/machine/x64/service_heap.rs",
+        "src/machine/x64/service_alloc.rs",
+        "src/machine/x64/service_message.rs",
+        "compiler/host/numeric.rs",
+        "compiler/host/pattern.rs",
+        "src/stdlib/regex",
+        "src/stdlib/numeric",
+        "tools/linux_json.rs",
+        "src/machine/x64/reader_common.rs",
+        "src/machine/x64/freestanding.rs",
+        "src/machine/x64/reader.ld",
+        "src/value/json_syntax.rs",
+    ] {
+        println!("cargo:rerun-if-changed={file}");
+    }
+    for (name, source) in [
+        ("json_reader", "src/machine/x64/reader.rs"),
+        ("regex", "src/machine/x64/service_regex.rs"),
+        ("tui", "src/machine/x64/service_tui.rs"),
+        ("screen", "src/machine/x64/service_screen.rs"),
+        ("numeric", "src/machine/x64/service_numeric.rs"),
+    ] {
+        let mut rustc = Command::new(env::var_os("RUSTC").unwrap());
+        rustc.arg("--target").arg(env::var_os("TARGET").unwrap());
+        if env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("musl") {
+            rustc.args(["-Clink-self-contained=no", "-Ctarget-feature=-crt-static"]);
+        }
+        let out = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join(format!("{name}.bin"));
+        linux_json::compile(rustc, source, &out);
+    }
 }
 
 #[cfg(feature = "c-abi-probe")]

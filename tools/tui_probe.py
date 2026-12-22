@@ -1,5 +1,6 @@
 """Exercise the JX terminal UI with a real Linux pseudo-terminal, no device path."""
 import contextlib
+from functools import partial
 import json
 import math
 import os
@@ -10,17 +11,19 @@ import re
 import select
 import subprocess
 import sys
+from tempfile import TemporaryDirectory
 import termios
 import time
 
 ROOT = Path(__file__).resolve().parents[1]
-IMPORT = 'import {openScreen,closeScreen,drawFrame,drawStyled,readEvent} from "std.tui"\n'
+IMPORT = 'import {terminalInfo,openScreen,closeScreen,drawFrame,drawStyled,readEvent} from "std.tui"\n'
 ENTER, EXIT = b"\x1b[?1049h", b"\x1b[?1049l"
 
 
 class Console:
-    def __init__(self, master, slave):
+    def __init__(self, master, slave, initial):
         self.master, self.slave = master, slave
+        self.initial = initial
         self.data = b""
 
     def send(self, data):
@@ -38,8 +41,27 @@ class Console:
         return output
 
 
+def build(jx, source, directory, name):
+    path = Path(directory) / f"{name}.jx"
+    path.write_text(source, encoding="utf-8")
+    subprocess.run([jx, "build", path.name, "-o", "app"], cwd=directory,
+                   env={"PATH": ""}, check=True, timeout=10)
+    path.unlink()
+    return ["./app"]
+
+
 @contextlib.contextmanager
-def session(jx, source=None, *, env=None, error=False):
+def session(jx, standalone, name, source=None, *, env=None, error=False, exit_code=0):
+    if source is None:
+        source = (ROOT / "examples/tui.jx").read_text(encoding="utf-8")
+    with TemporaryDirectory() as directory:
+        args = build(jx, source, directory, name) if standalone else [jx, "-e", source]
+        with terminal(args, directory, env, error, exit_code) as console:
+            yield console
+
+
+@contextlib.contextmanager
+def terminal(args, directory, env, error, exit_code):
     master, slave = pty.openpty()
     try:
         termios.tcsetwinsize(slave, (24, 80))
@@ -47,14 +69,13 @@ def session(jx, source=None, *, env=None, error=False):
         initial[4:6] = [termios.B9600] * 2
         termios.tcsetattr(slave, termios.TCSANOW, initial)
         initial = termios.tcgetattr(slave)
-        args = ["run", "examples/tui.jx"] if source is None else ["-e", source]
-        proc = subprocess.Popen([jx, *args], cwd=ROOT, stdin=slave, stdout=slave,
+        proc = subprocess.Popen(args, cwd=directory, stdin=slave, stdout=slave,
                                 stderr=subprocess.PIPE, env={"TERM": "xterm", **(env or {})})
         try:
-            yield Console(master, slave)
+            yield Console(master, slave, initial)
             status = proc.wait(timeout=5)
             message = proc.stderr.read()
-            assert status == int(error), (status, message)
+            assert status == (1 if error else exit_code), (status, message)
             assert (b"screen already open" in message) if error else not message, message
             assert termios.tcgetattr(slave) == initial, "TTY state changed after exit"
         finally:
@@ -67,9 +88,10 @@ def session(jx, source=None, *, env=None, error=False):
         os.close(slave)
 
 
-def events(jx):
+def events(launch):
     program = '''
-openScreen(true)
+const info = terminalInfo()
+const opened = openScreen(true)
 const a = drawStyled("Ready 1", [15])
 const b = drawStyled("Ready 1", [15])
 const c = drawStyled("Ready 2", [15])
@@ -77,11 +99,12 @@ const idle = readEvent(15)
 drawFrame("GO")
 const events: string[] = []
 for i in 0..10 { events.push(JSON.stringify(readEvent(3000))) }
-closeScreen()
+const closed = closeScreen()
+print(info.interactive,info.cols,info.rows,info.color,opened,closed,closeScreen())
 print(a, b, c, idle.kind)
 print(JSON.stringify(events))
 '''
-    with session(jx, IMPORT + program, env={"NO_COLOR": "1"}) as con:
+    with launch("tui-events", IMPORT + program, env={"NO_COLOR": "1"}) as con:
         raw = con.until(b"GO")
         assert ENTER in raw and b"\x1b[?1006h" in raw and b"\x1b[?1002h" in raw
         assert b"Ready 1\x1b[1;7H2" in raw and b"\x1b[1;36m" not in raw
@@ -95,6 +118,7 @@ print(JSON.stringify(events))
             time.sleep(0.01)
         end = con.until(EXIT)
         assert b"\x1b[?1002l" in end and b"\x1b[?1006l" in end and b"\x1b[?25h" in end
+        assert con.until(b"\n").strip() == b"true 80 24 false true true false"
         counts = con.until(b"\n").split()
         assert counts == [b"13", b"0", b"7", b"timeout"], counts
         rows = [json.loads(item) for item in json.loads(con.until(b"\n"))]
@@ -106,8 +130,8 @@ print(JSON.stringify(events))
     print("Frame bytes (initial / same / one ASCII cell changed): 13 / 0 / 7")
 
 
-def dashboard(jx):
-    with session(jx) as con:
+def dashboard(launch):
+    with launch("tui-dashboard") as con:
         first = con.until(b"wheel")
         assert ENTER in first and b"RPM 3300 / line" in first and b"3D / housing" in first
         assert b"\x1b[1;36m" in first
@@ -125,15 +149,50 @@ def dashboard(jx):
         con.until(b"resize")
         con.send(b"q")
         con.until(EXIT)
-    with session(jx, IMPORT + "openScreen(false)\nopenScreen(true)", error=True) as con:
+    # No defer or explicit close. Both exit paths must leave raw mode, restore
+    # the cursor and alternate screen, and disable any enabled mouse tracking.
+    with launch("tui-implicit", IMPORT + 'openScreen(true)\ndrawFrame("implicit")') as con:
         data = con.until(EXIT)
-        assert ENTER in data and b"1006" not in data
-    with session(jx, env={"TERM": "dumb"}) as con:
+        assert ENTER in data and b"implicit" in data and b"\x1b[?25h" in data
+        assert b"\x1b[?1002l" in data and b"\x1b[?1006l" in data
+    with launch("tui-error", IMPORT + "openScreen(false)\nopenScreen(true)", error=True) as con:
+        data = con.until(EXIT)
+        assert ENTER in data and b"1006" not in data and b"\x1b[?25h" in data
+    with launch("tui-dashboard", env={"TERM": "dumb"}) as con:
         assert b"\x1b" not in con.until(b"wheel")
     print("Example focus, resize, dumb terminal, normal and error recovery OK")
 
 
-def updates(jx):
+def reopen(launch):
+    program = '''
+import {setExitCode} from "std.process"
+import {readStdin} from "std.io"
+for i in 0..3 {
+    openScreen(true)
+    try { openScreen(false) } catch(e) { drawFrame(e) }
+    drawFrame("resumed")
+    if i < 2 {
+        print(closeScreen())
+        const text, err = readStdin(1)
+        if err != null { throw err }
+    }
+}
+setExitCode(23)
+'''
+    with launch("tui-reopen", IMPORT + program, exit_code=23) as con:
+        for i in range(3):
+            data = con.until(EXIT)
+            assert data.count(ENTER) == 1 and b"openScreen: screen already open" in data, data
+            assert b"resumed" in data and b"\x1b[?25h" in data, data
+            assert b"\x1b[?1002l" in data and b"\x1b[?1006l" in data, data
+            if i < 2:
+                # Block the next open until the restored line discipline is checked.
+                assert con.until(b"\n").strip() == b"true"
+                assert termios.tcgetattr(con.slave) == con.initial
+                con.send(con.initial[6][termios.VEOF])
+
+
+def updates(launch):
     """Replay changed ASCII cells and compare each screen to the full frame."""
     rng = random.Random(717)
     frames = ["Hello\nWorld", "Hello\nWorld", "Hello\nWorl!", "Hello\nWorl", "", ""]
@@ -146,7 +205,7 @@ def updates(jx):
     commands.extend(f"counts.push(drawFrame({json.dumps(frame)}))" for frame in frames)
     commands.extend(["closeScreen()", "print(JSON.stringify(counts))"])
     marker = b"\x1b[0m\x1b[?25h" + EXIT
-    with session(jx, "\n".join(commands)) as con:
+    with launch("tui-updates", "\n".join(commands)) as con:
         assert ENTER in con.until(b"\x1b[H")
         blocks = con.until(marker)
         counts = json.loads(con.until(b"\n"))
@@ -199,19 +258,31 @@ def projections(jx):
             k = min(w - 1, 2 * (h - 1)) * 0.7 / depth
             expected.add((int(w / 2 + 2 * horizontal * k), int(h / 2 - vertical * k)))
         cases.append((expected, w, h))
-    out = subprocess.check_output([jx, "-e", "\n".join(commands)], text=True, timeout=10)
+    source = "\n".join(commands)
+    out = subprocess.check_output([jx, "-e", source], timeout=10)
     for (expected, w, h), text in zip(cases, out.splitlines(), strict=True):
         grid = json.loads(text).splitlines()
         assert len(grid) == h and all(len(line) == w for line in grid)
         got = {(x, y) for y, line in enumerate(grid) for x, c in enumerate(line) if c == "o"}
         assert got == expected, (got, expected)
+    with TemporaryDirectory() as directory:
+        elf = subprocess.run(build(jx, source, directory, "projections"), cwd=directory, env={},
+                             capture_output=True, check=True, timeout=10)
+        assert not elf.stderr, elf.stderr
+        assert elf.stdout == out, "standalone wireframes differ from VM output"
     print(f"{len(cases)} independent 3D vertex projections match")
 
 
 if __name__ == "__main__":
     binary = str(Path(sys.argv[1]).resolve())
-    events(binary)
-    dashboard(binary)
-    if "--extended" in sys.argv[2:]:
-        updates(binary)
+    extended = "--extended" in sys.argv[2:]
+    for standalone, name in [(False, "VM"), (True, "Standalone ELF")]:
+        launch = partial(session, binary, standalone)
+        events(launch)
+        dashboard(launch)
+        if extended:
+            reopen(launch)
+            updates(launch)
+        print(f"{name} terminal checks passed")
+    if extended:
         projections(binary)

@@ -17,6 +17,35 @@ export fn join(parts: string[]): string {
     while size > 1 {
         let dst = 0
         let src = 0
+        // On large images use three wide passes instead of retaining
+        // another full copy of the hexadecimal payload in the arena.
+        if parts.length >= 32768 {
+            if size + 95 <= parts.length {
+                while size % 96 != 0 { parts[size] = ""; size++ }
+            }
+            while src + 96 <= size {
+                parts[dst] = `${parts[src]}${parts[src + 1]}${parts[src + 2]}${parts[src + 3]}${parts[src + 4]}${parts[src + 5]}${parts[src + 6]}${parts[src + 7]}${parts[src + 8]}${parts[src + 9]}${parts[src + 10]}${parts[src + 11]}${parts[src + 12]}${parts[src + 13]}${parts[src + 14]}${parts[src + 15]}${parts[src + 16]}${parts[src + 17]}${parts[src + 18]}${parts[src + 19]}${parts[src + 20]}${parts[src + 21]}${parts[src + 22]}${parts[src + 23]}${parts[src + 24]}${parts[src + 25]}${parts[src + 26]}${parts[src + 27]}${parts[src + 28]}${parts[src + 29]}${parts[src + 30]}${parts[src + 31]}${parts[src + 32]}${parts[src + 33]}${parts[src + 34]}${parts[src + 35]}${parts[src + 36]}${parts[src + 37]}${parts[src + 38]}${parts[src + 39]}${parts[src + 40]}${parts[src + 41]}${parts[src + 42]}${parts[src + 43]}${parts[src + 44]}${parts[src + 45]}${parts[src + 46]}${parts[src + 47]}${parts[src + 48]}${parts[src + 49]}${parts[src + 50]}${parts[src + 51]}${parts[src + 52]}${parts[src + 53]}${parts[src + 54]}${parts[src + 55]}${parts[src + 56]}${parts[src + 57]}${parts[src + 58]}${parts[src + 59]}${parts[src + 60]}${parts[src + 61]}${parts[src + 62]}${parts[src + 63]}${parts[src + 64]}${parts[src + 65]}${parts[src + 66]}${parts[src + 67]}${parts[src + 68]}${parts[src + 69]}${parts[src + 70]}${parts[src + 71]}${parts[src + 72]}${parts[src + 73]}${parts[src + 74]}${parts[src + 75]}${parts[src + 76]}${parts[src + 77]}${parts[src + 78]}${parts[src + 79]}${parts[src + 80]}${parts[src + 81]}${parts[src + 82]}${parts[src + 83]}${parts[src + 84]}${parts[src + 85]}${parts[src + 86]}${parts[src + 87]}${parts[src + 88]}${parts[src + 89]}${parts[src + 90]}${parts[src + 91]}${parts[src + 92]}${parts[src + 93]}${parts[src + 94]}${parts[src + 95]}`
+                src += 96
+                dst++
+            }
+        } else if size + 31 <= parts.length {
+            while (size & 31) != 0 { parts[size] = ""; size++ }
+        }
+        while src + 32 <= size {
+            parts[dst] = `${parts[src]}${parts[src + 1]}${parts[src + 2]}${parts[src + 3]}${parts[src + 4]}${parts[src + 5]}${parts[src + 6]}${parts[src + 7]}${parts[src + 8]}${parts[src + 9]}${parts[src + 10]}${parts[src + 11]}${parts[src + 12]}${parts[src + 13]}${parts[src + 14]}${parts[src + 15]}${parts[src + 16]}${parts[src + 17]}${parts[src + 18]}${parts[src + 19]}${parts[src + 20]}${parts[src + 21]}${parts[src + 22]}${parts[src + 23]}${parts[src + 24]}${parts[src + 25]}${parts[src + 26]}${parts[src + 27]}${parts[src + 28]}${parts[src + 29]}${parts[src + 30]}${parts[src + 31]}`
+            src += 32
+            dst++
+        }
+        while src + 16 <= size {
+            parts[dst] = `${parts[src]}${parts[src + 1]}${parts[src + 2]}${parts[src + 3]}${parts[src + 4]}${parts[src + 5]}${parts[src + 6]}${parts[src + 7]}${parts[src + 8]}${parts[src + 9]}${parts[src + 10]}${parts[src + 11]}${parts[src + 12]}${parts[src + 13]}${parts[src + 14]}${parts[src + 15]}`
+            src += 16
+            dst++
+        }
+        while src + 8 <= size {
+            parts[dst] = `${parts[src]}${parts[src + 1]}${parts[src + 2]}${parts[src + 3]}${parts[src + 4]}${parts[src + 5]}${parts[src + 6]}${parts[src + 7]}`
+            src += 8
+            dst++
+        }
         while src < size {
             const left = parts[src]
             parts[dst] = src + 1 == size ? left : left + parts[src + 1]
@@ -36,7 +65,7 @@ fn digit(ch: string): i32 {
     return n < 0 ? 16 : n + 10
 }
 
-class Cursor(chars: string[], tokens: Token[], migrate: bool, i: i32 = 0, start: i32 = 0, line: i32 = 1, col: i32 = 1,
+class Cursor(source: string, chars: string[], tokens: Token[], migrate: bool, i: i32 = 0, start: i32 = 0, line: i32 = 1, col: i32 = 1,
     row: i32 = 1, column: i32 = 1, message: string = "", incomplete: bool = false) {
     peek(offset: i32 = 0): string => i + offset < chars.length ? chars[i + offset] : ""
 
@@ -147,25 +176,38 @@ class Cursor(chars: string[], tokens: Token[], migrate: bool, i: i32 = 0, start:
         emit("Number", join(parts))
     }
 
+    // Slicing advances from the start of the source. Use the existing
+    // character index for short runs and avoid building a second array
+    // of individual characters for large literals such as Unicode tables.
+    raw(parts: string[], begin: i32, end: i32) {
+        if end - begin > 128 { parts.push(source.slice(begin, end)); return }
+        for j in begin..end { parts.push(chars[j]) }
+    }
+
     quoted(quote: string): bool {
         const template = quote == "`"
+        let begin = i
         const parts: string[] = []
         while peek() != "" {
             const ch = bump()
             if ch == quote {
+                raw(parts, begin, i - 1)
                 emit(template ? "Template" : "Text", join(parts), template)
                 return false
             }
             if template {
                 if ch == "$" {
                     if take("{") {
+                        raw(parts, begin, i - 2)
                         emit("Template", join(parts))
                         return true
                     }
                 }
             } else if member(ch, "\r\n") { break }
             if ch == "\\" {
+                raw(parts, begin, i - 1)
                 const esc = bump()
+                begin = i
                 if esc == "n" { parts.push("\n") }
                 else if esc == "r" { parts.push("\r") }
                 else if esc == "t" { parts.push("\t") }
@@ -175,7 +217,7 @@ class Cursor(chars: string[], tokens: Token[], migrate: bool, i: i32 = 0, start:
                     message = template ? "invalid template escape" : "invalid string escape"
                     return false
                 }
-            } else { parts.push(ch) }
+            }
         }
         incomplete = template
         message = template ? "unterminated template literal" : "unterminated string"
@@ -184,10 +226,14 @@ class Cursor(chars: string[], tokens: Token[], migrate: bool, i: i32 = 0, start:
 
     symbol(ch: string) {
         let op = ch
-        if ch == "." {
+        if ch == "?" {
+            if take("?") { op = take("=") ? "??=" : "??" }
+            else if take(".") { op = "?." }
+        } else if ch == "." {
             if take(".") { op = take(".") ? "..." : ".." }
-        } else if member(ch, "+-") ? take(ch) : false {
+        } else if member(ch, "+-&|") ? take(ch) : false {
             op += ch
+            if member(ch, "&|") ? take("=") : false { op += "=" }
         } else if ch == "=" ? take(">") : false {
             op = "=>"
         } else if member(ch, "+-*/%&|^<>=!") {
@@ -212,6 +258,9 @@ class Cursor(chars: string[], tokens: Token[], migrate: bool, i: i32 = 0, start:
     scan() {
         // Each pending interpolation owns its brace depth and opening position.
         const pending: Token[] = []
+        // join consumes scratch entries. Reuse their backing store across
+        // identifiers instead of retaining one array per word in the arena.
+        const word: string[] = []
         const depth: i32[] = []
         while message == "" {
             mark()
@@ -246,7 +295,8 @@ class Cursor(chars: string[], tokens: Token[], migrate: bool, i: i32 = 0, start:
                 }
             }
             if isAlphabetic(ch) ? true : member(ch, "_$") {
-                const word: string[] = [ch]
+                while word.length > 0 { word.pop() }
+                word.push(ch)
                 while isAlphanumeric(peek()) ? true : member(peek(), "_$") { word.push(bump()) }
                 emit("Word", join(word))
             } else if digit(ch) < 10 {
@@ -281,7 +331,7 @@ class Cursor(chars: string[], tokens: Token[], migrate: bool, i: i32 = 0, start:
 // Migration is explicit. The normalized token still spans the original
 // three scalars, so diagnostics always refer to the unedited input.
 export fn lex(source: string, migrate: bool = false): Scan {
-    const c = Cursor(split(source, ""), [], migrate)
+    const c = Cursor(source, split(source, ""), [], migrate)
     c.scan()
     if c.message != "" { return Scan([], c.message, c.row, c.column, c.incomplete) }
     return Scan(c.tokens, "", 0, 0, false)

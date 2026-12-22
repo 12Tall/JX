@@ -18,7 +18,7 @@ enum Color {
     Operator,
 }
 
-fn color(token: &Token, prev: &str, next: &str) -> Option<Color> {
+fn color(token: &Token, prev: &str, next: &str, adjacent: bool) -> Option<Color> {
     use Color::*;
     Some(match &token.kind {
         Kind::End => return None,
@@ -27,8 +27,27 @@ fn color(token: &Token, prev: &str, next: &str) -> Option<Color> {
         Kind::Symbol("//" | "/*") => Comment,
         Kind::Symbol("(" | ")" | "{" | "}" | "[" | "]" | "," | ";" | ".") => return None,
         Kind::Symbol(_) => Operator,
-        Kind::Word(_) if prev == "." && next != "(" => Property,
+        Kind::Word(_) if matches!(prev, "." | "?.") && next != "(" => Property,
         Kind::Word(_) if matches!(prev, "class" | "struct" | "interface") => Type,
+        Kind::Word(name)
+            if matches!(
+                name.as_str(),
+                "try" | "catch" | "throw" | "defer" | "errdefer"
+            ) =>
+        {
+            if matches!(prev, "fn" | "function" | "." | "?.")
+                || next == "(" && (name != "catch" || prev != "}") && (name != "throw" || adjacent)
+            {
+                Function
+            } else if matches!(prev, "const" | "let")
+                || name == "try" && next != "{"
+                || name == "catch" && prev != "}"
+            {
+                Variable
+            } else {
+                Keyword
+            }
+        }
         Kind::Word(name)
             if KEYWORDS.split_whitespace().any(|w| w == name) || name == "function" =>
         {
@@ -74,7 +93,8 @@ pub(crate) fn highlight(source: &str) -> String {
     let mut prev = "";
     for (i, token) in tokens.iter().enumerate() {
         let next = tokens.get(i + 1).map_or("", spelling);
-        let color = color(token, prev, next);
+        let adjacent = tokens.get(i + 1).is_some_and(|t| end(token) == t.pos);
+        let color = color(token, prev, next, adjacent);
         if !is_comment(token) {
             prev = spelling(token);
         }

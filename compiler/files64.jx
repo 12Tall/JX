@@ -1,17 +1,36 @@
-// The selector is part of the read_text.S ABI. The adapter converts byte
-// and scalar counts without writing into the read-only literal pool.
+// Selectors 0..12 use the shared Linux ABI. Selector 13 has its own
+// three-string entry point and shares the write-result convention.
 import { Image } from "./elf"
-import { fileServices } from "./tables"
+import { fileServices, replaceService } from "./tables"
 import { failure } from "./print64"
 
 export fn selector(key: string): i32 {
     if key == "@readText 2" { return 0 }
     if key == "@readStdin 1" { return 1 }
     if key == "@arg 1" { return 2 }
+    if key == "@joinPath 2" { return 3 }
     if key == "@writeTextNew 2" { return 4 }
     if key == "@writeStdout 1" { return 5 }
     if key == "@writeStderr 1" { return 6 }
+    if key == "@makeDir 1" { return 7 }
+    if key == "@removeDir 1" { return 8 }
+    if key == "@readDir 2" { return 9 }
+    if key == "@currentDir 0" { return 10 }
+    if key == "@getEnv 1" { return 11 }
+    if key == "@runProcess 2" { return 12 }
+    if key == "@replaceTextIfUnchanged 3" { return 13 }
     return -1
+}
+
+// RSI takes the path, key or stream payload. RDX carries the index,
+// byte limit, second string or child arguments when present.
+export fn rdxKind(service: i32): string {
+    if service <= 2 { return "i32" }
+    if service <= 4 { return "string" }
+    if service == 9 { return "i32" }
+    if service == 12 { return "array" }
+    if service == 13 { return "string" }
+    return ""
 }
 
 // The initial stack pointer and exit code live just above the global slots.
@@ -31,7 +50,11 @@ export fn processCall(a: Image, key: string, offset: i32) {
     }
 }
 
-export fn services(a: Image) {
+export fn services(a: Image, save: bool) {
+    if save {
+        a.label("!replaceFile")
+        replaceService(a)
+    }
     a.label("!fileService")
     fileServices(a)
 
@@ -40,8 +63,11 @@ export fn services(a: Image) {
     a.label("!fileResult")
     a.bytes("4531d285d2") // restore display depth; test edx,edx
     a.rel("0f85", "!fileError")
-    a.bytes("83ff04")
+    // Writes and runProcess return an i32. All other services return text.
+    a.bytes("83ff0c")
     a.rel("0f83", "!writeCount")
+    a.bytes("8d4ffc83f902") // unsigned(selector - 4) <= 2
+    a.rel("0f86", "!writeCount")
     a.bytes("85c0")
     a.rel("0f85", "!readValue")
     a.rel("8d05", a.stringLabel(""))
@@ -51,10 +77,18 @@ export fn services(a: Image) {
     a.bytes("48ba0000000002000000c3")
 
     a.label("!fileError")
-    const errors = ["InvalidLimit", "InvalidPath", "NotFound", "PermissionDenied", "IoError",
-        "TooLarge", "InvalidUtf8", "AlreadyExists", "ArgOutOfRange", "WouldBlock", "BrokenPipe"]
+    const errors: string[] = ["InvalidLimit", "InvalidPath", "NotFound", "PermissionDenied", "IoError",
+        "TooLarge", "InvalidUtf8", "AlreadyExists", "ArgOutOfRange", "WouldBlock", "BrokenPipe",
+        "InvalidName", "NotEmpty", "InvalidArgument", "Signaled"]
+    if save {
+        errors.push("source changed; refusing to overwrite it")
+        errors.push("expected a regular file with one link and no special mode bits")
+        errors.push("source is read-only")
+        errors.push("cannot preserve ACLs or extended attributes")
+        errors.push("cannot preserve file owner or group")
+    }
     for status, i in errors {
-        a.bytes("83fa"); a.data.push(i + 1)
+        a.bytes("83fa"); a.byte(i + 1)
         const next = "!status" + String(i)
         a.rel("0f85", next)
         a.rel("8d15", a.stringLabel(status))
@@ -68,4 +102,49 @@ export fn services(a: Image) {
 
 export fn exitError(a: Image) {
     failure(a, "!badExit", "exit code must be in 0..255")
+}
+
+// The clock and entropy calls are evaluated at run time. Each failure
+// restores the JX stack before control can transfer to cleanup or catch.
+export fn systemHelper(a: Image, key: string) {
+    a.label("!" + key)
+    if key == "@secureI32 0" {
+        // Fill the low four bytes of a zeroed stack word. The upper half
+        // stays zero (i32 tag), including when the result is negative.
+        a.bytes("6a004889e7be0400000031d2")
+        a.label("!randomMore")
+        a.bytes("b83e0100000f054883f8fc") // getrandom, retry EINTR
+        a.rel("0f84", "!randomMore")
+        a.bytes("4885c0")
+        a.rel("0f8e", "!randomEnd")
+        a.bytes("4801c74829c6") // advance pointer, subtract bytes read
+        a.rel("0f8f", "!randomMore")
+        a.label("!randomEnd")
+        a.bytes("5885f6")
+        a.rel("0f85", "!randomError")
+        a.bytes("c3")
+        failure(a, "!randomError", "system random source unavailable")
+        return
+    }
+    const wall = key == "@unixMillis 0"
+    const clock = wall ? "wall clock" : "monotonic clock"
+    const invalid = "!unavailable" + key
+    const overflow = "!overflow" + key
+    a.bytes("4883ec104889e6bf"); a.word(wall ? 0 : 1)
+    a.bytes("b8e40000000f055f5985c0") // clock_gettime, pop seconds and nanoseconds
+    a.rel("0f85", invalid)
+    a.bytes("4881f9"); a.word(1000000000)
+    a.rel("0f83", invalid)
+    if wall {
+        a.bytes("89c831d2be"); a.word(1000000)
+        a.bytes("f7f689c1") // nanoseconds to whole milliseconds
+    } else {
+        a.bytes("4885ff"); a.rel("0f88", invalid)
+    }
+    a.bytes("4869c7"); a.word(wall ? 1000 : 1000000000)
+    a.rel("0f80", overflow)
+    a.bytes("4801c8"); a.rel("0f80", overflow)
+    a.rel("e9", "!boxLong")
+    failure(a, invalid, clock + " unavailable")
+    failure(a, overflow, clock + " out of range")
 }

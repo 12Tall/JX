@@ -64,6 +64,7 @@ type TypeNames<'a> = HashMap<StructId, &'a str>;
 
 fn jx_type(ty: &Type, names: &TypeNames<'_>) -> Option<String> {
     Some(match ty {
+        Type::Nullable(inner) => format!("?{}", jx_type(inner, names)?),
         Type::I32 => "i32".into(),
         Type::I64 => "i64".into(),
         Type::Number => "f64".into(),
@@ -133,6 +134,9 @@ fn signature_hint(
         if let Some(pattern) = &param.pattern {
             write_pattern(&mut text, pattern);
         } else {
+            if param.rest {
+                text.push_str("...");
+            }
             text.push_str(&param.name);
         }
         let implicit = param.ty == Type::Dynamic;
@@ -170,23 +174,45 @@ fn signature_hint(
 }
 
 fn write_pattern(text: &mut String, pattern: &Pattern) {
-    let (open, close) = match pattern.kind {
+    let delimiters = |kind| match kind {
         PatternKind::Array => ('[', ']'),
         PatternKind::Object => ('{', '}'),
     };
+    let (open, close) = delimiters(pattern.kind);
     text.push(open);
-    for (i, binding) in pattern.bindings.iter().enumerate() {
-        if i > 0 {
+    let mut ends = vec![close];
+    let mut names = pattern.bindings.iter();
+    for step in pattern.reads.iter() {
+        while ends.len() > step.depth + 1 {
+            text.push(ends.pop().unwrap());
+        }
+        if step.index > 0 {
             text.push_str(", ");
         }
-        if let Some(field) = &binding.field
-            && *field != binding.name
-        {
-            write!(text, "{field}: ").unwrap();
+        if let Some((kind, _)) = step.nested {
+            if let Some(field) = &step.field {
+                write!(text, "{field}: ").unwrap();
+            }
+            let (open, close) = delimiters(kind);
+            text.push(open);
+            ends.push(close);
+        } else {
+            let name = &names.next().unwrap().name;
+            if let Some(field) = &step.field
+                && field != name
+            {
+                write!(text, "{field}: ").unwrap();
+            }
+            if step.rest.is_some() {
+                text.push_str("...");
+            }
+            text.push_str(name);
+            if step.default.is_some() {
+                text.push_str(" = …");
+            }
         }
-        text.push_str(&binding.name);
     }
-    text.push(close);
+    text.extend(ends.into_iter().rev());
 }
 
 #[cfg(test)]
@@ -246,6 +272,22 @@ mod tests {
         assert!(
             texts(&hints).contains(&"A.me(): B [for this: B]"),
             "{hints:?}"
+        );
+    }
+
+    #[test]
+    fn nested_pattern_hints_keep_aliases_and_empty_children() {
+        let hints = source_hints(
+            r#"
+            struct Row {cells:[i32;2], tag:string}
+            fn total({cells:[x,y],tag:t}:Row, [[],[z]]:[[i32;1];2])=>x+y+z
+            print(total(Row{cells:[1,2],tag:"hi"},[[3],[4]]))
+        "#,
+        )
+        .unwrap();
+        assert_eq!(
+            texts(&hints),
+            ["fn total({cells: [x, y], tag: t}: Row, [[], [z]]: [[i32; 1]; 2]): i32"]
         );
     }
 

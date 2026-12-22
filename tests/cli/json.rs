@@ -16,11 +16,10 @@ fn route_binds_nested_structs_and_preserves_integer_ids() {
     assert_eq!(success(p.jx(&["run", "main.jx", "--jit"])), expected);
     p.rejects_build("dynamic JSON operations require the VM");
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-    failure(
-        machine::compile(&p),
-        "dynamic JSON operations require the VM",
-    );
-    assert!(!p.0.join("app").exists());
+    {
+        success(machine::compile(&p));
+        assert_eq!(success(p.app()), expected);
+    }
 }
 
 #[test]
@@ -39,12 +38,19 @@ print(escaped.length, deepEqual(read(write(escaped)), escaped))
 print(deepEqual(doc, JSON.parse(JSON.stringify(doc))))
 print(write([{}, [], true, false, null, ""]))
 "#;
+    let vm = success(p.run(source));
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    {
+        success(machine::compile(&p));
+        assert_eq!(success(p.app()), vm);
+    }
     assert_eq!(
-        success(p.run(source)),
+        vm,
         concat!(
             "true false true false\n",
             "false 🎯 {\"a b\":2,\"\":false,\"中文\":\"🎯\",\"n\":null,\"items\":[1,2,3],\"new-key\":[null,3]}\n",
-            "9 true\ntrue\n[{},[],true,false,null,\"\"]\n",
+            "9 true\ntrue\n",
+            "[{},[],true,false,null,\"\"]\n",
         )
     );
 }
@@ -98,6 +104,15 @@ fn rejects_malformed_json_at_a_byte_offset_without_echoing_input() {
         ("1e-4000", "outside f64 range"),
     ] {
         let out = p.run(&format!("print(JSON.parse({text:?}))"));
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        {
+            success(machine::compile(&p));
+            let app = p.app();
+            assert_eq!(app.status, out.status, "{text:?}");
+            assert_eq!(app.stderr, out.stderr, "{text:?}");
+            assert!(app.stdout.is_empty());
+            fs::remove_file(p.0.join("app")).unwrap();
+        }
         let err = String::from_utf8_lossy(&out.stderr);
         assert!(err.contains("JSON.parse at byte "), "{text:?} {err}");
         assert!(out.stdout.is_empty());
@@ -123,6 +138,15 @@ print(JSON.stringify(list))
         success(p.run(source)),
         "[{\"n\":5,\"enabled\":true},{\"n\":9,\"enabled\":false}]\n"
     );
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    {
+        success(machine::compile(&p));
+        assert_eq!(
+            success(p.app()),
+            "[{\"n\":5,\"enabled\":true},{\"n\":9,\"enabled\":false}]\n"
+        );
+        fs::remove_file(p.0.join("app")).unwrap();
+    }
     for (body, reason) in [
         (
             r#"const x: Row = JSON.parse('{"n":2}')"#,
@@ -149,10 +173,21 @@ print(JSON.stringify(list))
             "plain struct",
         ),
     ] {
-        failure(
-            p.run(&format!("import {{Row}} from './model'\n{body}")),
-            reason,
-        );
+        let out = p.run(&format!("import {{Row}} from './model'\n{body}"));
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        if body.contains("JSON.parse") && body.starts_with("const") {
+            success(machine::compile(&p));
+            let app = p.app();
+            assert_eq!(app.status, out.status, "{body:?}");
+            assert_eq!(app.stderr, out.stderr, "{body:?}");
+            fs::remove_file(p.0.join("app")).unwrap();
+        }
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        if body.starts_with("class") {
+            failure(machine::compile(&p), reason);
+            assert!(!p.0.join("app").exists());
+        }
+        failure(out, reason);
     }
 }
 

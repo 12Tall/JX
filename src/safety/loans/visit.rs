@@ -298,12 +298,16 @@ impl Visit<'_, '_, '_> {
                 self.expr(a)?;
                 self.expr(b)?;
             }
+            E::ShortCircuit(_, left, right) => {
+                self.expr(left)?;
+                self.expr(right)?;
+            }
             E::Choose(test, a, b) => {
                 self.expr(test)?;
                 self.expr(a)?;
                 self.expr(b)?;
             }
-            E::Template(args) | E::Array(args) => {
+            E::Template(args) | E::Spread(_, args) | E::Array(args) => {
                 for arg in args {
                     self.expr(arg)?;
                 }
@@ -426,9 +430,13 @@ impl Visit<'_, '_, '_> {
                 // field; later uses of the alias still undergo loan checks.
                 self.binding_access(n, *pos, false)?;
             }
-            S::Define(_, _, v) | S::DefinePattern(_, _, v) | S::Evaluate(v) | S::Return(v) => {
-                self.expr(v)?
+            S::DefinePattern(pattern, _, v) => {
+                self.expr(v)?;
+                for default in pattern.defaults() {
+                    self.expr(default)?;
+                }
             }
+            S::Define(_, _, v) | S::Evaluate(v) | S::Return(v) => self.expr(v)?,
             S::Assign(n, rhs) => {
                 self.expr(rhs)?;
                 self.finish_reads();

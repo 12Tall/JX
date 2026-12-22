@@ -1,0 +1,12 @@
+fn apply(f, x) => f(x)
+
+const next = x => x + 1
+const add = (a, b) => a + b
+const answer = () => 42
+const magnitude = (n: i32) => {
+    if n < 0 { return -n }
+    return n
+}
+
+print(next(2), add(3, 4), answer())
+print(magnitude(-5), apply(x => x * 3, 4), (x => x + 1)(6))

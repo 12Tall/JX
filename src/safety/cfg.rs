@@ -88,7 +88,9 @@ impl Graph<'_> {
             .zip(observations)
             .map(|(node, (uses, chosen))| {
                 let next = match chosen {
-                    Some(t) => vec![node.next[usize::from(!t)]],
+                    Some(t) => std::iter::once(node.next[usize::from(!t)])
+                        .chain(node.next.iter().skip(2).copied())
+                        .collect(),
                     None => node.next.clone(),
                 };
                 Node {
@@ -297,6 +299,19 @@ impl<'a> Builder<'a> {
         match &stmt.kind {
             Function(..) | StructDecl(..) => Ok(next),
             Block(body) => self.block(scope, body, next, targets, depth),
+            Throw(e) => self.emit(scope, Op::Eval(e), pos, []),
+            Try(body, handler) => {
+                let catch = self.block(scope, handler, next, targets, depth)?;
+                let recovery = self.emit(scope, Op::Cleanup, pos, [catch])?;
+                let first = self.graph.nodes.len();
+                let entry = self.block(scope, body, next, targets, depth)?;
+                // Any protected expression or cleanup can transfer to catch.
+                self.charge(self.graph.nodes.len() - first, pos)?;
+                for node in &mut self.graph.nodes[first..] {
+                    node.next.push(recovery);
+                }
+                self.emit(scope, Op::Nop, pos, [entry, recovery])
+            }
             If(test, yes, no) => {
                 let yes = self.block(scope, yes, next, targets, depth)?;
                 let no = self.block(scope, no, next, targets, depth)?;
@@ -526,7 +541,13 @@ impl<'a> Builder<'a> {
             Literal(_) => {}
             Name(name) => uses.extend(lookup(&self.graph.scopes, scope, name)),
             Unary(_, a) | Property(a, _) => read(a)?,
-            Binary(_, a, b) | Index(a, b) => {
+            ShortCircuit(op @ ("&&" | "||"), a, b) => {
+                read(a)?;
+                if super::boolean(a) != Some(*op == "||") {
+                    read(b)?;
+                }
+            }
+            ShortCircuit(_, a, b) | Binary(_, a, b) | Index(a, b) => {
                 read(a)?;
                 read(b)?;
             }
@@ -539,7 +560,7 @@ impl<'a> Builder<'a> {
                     read(no)?;
                 }
             }
-            Array(items) | Template(items) => {
+            Array(items) | Template(items) | Spread(_, items) => {
                 for e in items {
                     read(e)?;
                 }

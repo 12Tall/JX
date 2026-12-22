@@ -5,11 +5,78 @@ use crate::lexer::{Pos, Result};
 use crate::syntax::{Expr, FieldInit};
 
 impl Lower<'_> {
+    pub(super) fn json_has(&mut self, object: &Expr, key: &Expr, pos: Pos) -> Result<Slot> {
+        let base = self.expr(object)?;
+        let key = self.expr(key)?;
+        self.has_key(base, key, pos)
+    }
+
+    pub(super) fn has_key(&mut self, base: Slot, key: Slot, pos: Pos) -> Result<Slot> {
+        const ERROR: &str = "JSON.has expects an object and a string key";
+        let key = match key.1 {
+            Kind::Text => key,
+            Kind::Variant => {
+                let valid = self.is_kind(key, Kind::Text, pos)?;
+                self.emit(pos, Op::Require(valid, ERROR.into()));
+                self.unbox(key, Kind::Text, pos)?
+            }
+            _ => return Err(pos.error(ERROR)),
+        };
+        let dst = self.slot(Kind::Bool, pos)?;
+        let check = |s: &mut Self, receiver: Slot| -> Result<()> {
+            match receiver.1 {
+                Kind::Object => {
+                    s.emit(pos, Op::Has(dst, receiver, key));
+                }
+                Kind::Record(id) => {
+                    // Nominal fields are fixed. Never expose private storage.
+                    let def = s
+                        .module
+                        .and_then(|(p, _)| p.record_fields(id))
+                        .ok_or_else(|| pos.error(ERROR))?;
+                    let mut done = Vec::new();
+                    s.emit(pos, Op::Imm(dst, 0));
+                    if crate::value::closure_interface(&def.name).is_none() {
+                        for name in def.field_names() {
+                            if crate::value::private_field(name) {
+                                continue;
+                            }
+                            let literal = s.slot(Kind::Text, pos)?;
+                            s.emit(pos, Op::Text(literal, name.as_str().into()));
+                            s.emit(pos, Op::Binary(dst, "==", key, literal));
+                            let next = s.emit(pos, Op::Unless(dst, 0));
+                            done.push(s.emit(pos, Op::Jump(0)));
+                            s.bind(next);
+                        }
+                    }
+                    for exit in done {
+                        s.bind(exit);
+                    }
+                }
+                _ => return Err(pos.error(ERROR)),
+            }
+            Ok(())
+        };
+        if base.1 == Kind::Variant {
+            let layouts = self
+                .dynamic_layouts(pos)?
+                .into_iter()
+                .filter(|k| matches!(k, Kind::Object | Kind::Record(_)));
+            self.dynamic_branches(base, layouts, pos, ERROR, check)?;
+        } else {
+            check(self, base)?;
+        }
+        Ok(dst)
+    }
+
     pub(super) fn box_value(&mut self, src: Slot, pos: Pos) -> Result<Slot> {
         if src.1 == Kind::Variant {
             return Ok(src);
         }
-        if !src.1.reusable() || self.module.is_none() {
+        if !self
+            .module
+            .is_some_and(|(prepared, _)| src.1.can_box(prepared))
+        {
             return Err(pos.error("unsupported JX backend dynamic property type"));
         }
         let dst = self.slot(Kind::Variant, pos)?;
@@ -18,8 +85,11 @@ impl Lower<'_> {
     }
 
     pub(super) fn unbox(&mut self, src: Slot, ty: Kind, pos: Pos) -> Result<Slot> {
-        src.expect(Kind::Variant, pos)?;
-        if !ty.reusable() || ty == Kind::Variant {
+        if src.1 == Kind::LeaseChoice {
+            if ty.fixed_leaf() != Kind::Lease {
+                return Err(pos.error("expected lease or fixed lease array"));
+            }
+        } else if src.1 != Kind::Variant || !ty.reusable() || ty == Kind::Variant {
             return Err(pos.error("unsupported JX backend dynamic property type"));
         }
         let dst = self.slot(ty, pos)?;
@@ -74,8 +144,11 @@ impl Lower<'_> {
         let mut choices = layouts.into_iter().peekable();
         let reason = missing.into();
         if choices.peek().is_none() {
-            let never = self.imm(pos, Kind::Bool, 0)?;
-            self.emit(pos, Op::Require(never, reason));
+            // No branch can produce a value. A failing guard alone would
+            // still give the IR verifier an uninitialized fallthrough path.
+            let message = self.slot(Kind::Text, pos)?;
+            self.emit(pos, Op::Text(message, reason));
+            self.emit(pos, Op::Throw(message));
             return Ok(());
         }
         while let Some(ty) = choices.next() {
@@ -124,6 +197,11 @@ impl Lower<'_> {
     ) -> Result<()> {
         let value = if let Some((op, at)) = update {
             let old = self.get(object, name, access)?;
+            if matches!(op, "??" | "&&" | "||") {
+                return self.conditional_store(old, op, at, |s| {
+                    s.set_object(object, name, access, rhs, None)
+                });
+            }
             let right = self.expr(rhs)?;
             self.dynamic_binary(at, op, old, right)?
         } else {

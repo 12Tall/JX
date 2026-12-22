@@ -24,6 +24,7 @@ pub(super) type Structs = HashMap<String, Layout>;
 #[derive(Default, Clone)]
 pub(crate) struct Scope {
     pub(crate) results: crate::recover::Bindings,
+    nullable: crate::syntax::nullable::Bindings,
     helpers: HashMap<String, Rc<Helper>>,
     structs: Structs,
     kernels: HashMap<String, Kernel>,
@@ -36,6 +37,7 @@ pub(crate) struct Scope {
 impl Scope {
     pub(crate) fn extend(&mut self, other: Scope) {
         self.results.extend(other.results);
+        self.nullable.extend(other.nullable);
         self.helpers.extend(other.helpers);
         self.structs.extend(other.structs);
         self.kernels.extend(other.kernels);
@@ -48,6 +50,7 @@ impl Scope {
         for import in &mut module.imports {
             let source = dependency(&import.target);
             import.names.retain_mut(|item| {
+                scope.nullable.import(&source.nullable, item);
                 if let Some(&builtin) = source.maps.get(&item.exported) {
                     scope.maps.insert(item.name.clone(), builtin);
                 }
@@ -103,6 +106,7 @@ enum Part {
 
 pub(crate) fn prepare<'a>(
     program: &mut Module,
+    nullable_syntax: bool,
     mut module: bool,
     mut marked: HashSet<Pos>,
     session: Option<&Scope>,
@@ -124,6 +128,13 @@ pub(crate) fn prepare<'a>(
     }
     let mut visible = session.cloned().unwrap_or_default();
     visible.extend(imports);
+    visible.nullable.check(
+        &mut program.body,
+        nullable_syntax,
+        &program.interfaces,
+        program.path.as_ref().map(|_| &program.exports),
+        &mut program.loans.nullable,
+    )?;
     let Scope {
         mut helpers,
         mut structs,
@@ -314,7 +325,7 @@ fn formula(
             // A closed borrow formula cannot perform an implicit method call.
             e.kind.restrict_arithmetic();
         }
-        E::Binary(_, a, b) => {
+        E::ShortCircuit(_, a, b) | E::Binary(_, a, b) => {
             formula(a, params, borrowed, plain)?;
             formula(b, params, borrowed, plain)?;
         }
@@ -399,7 +410,7 @@ fn summarize(params: &[Param], result: &Type, body: &mut [Stmt]) -> Result<Optio
         };
         value = Expr {
             pos: op.op_pos,
-            kind: E::Binary(op.op, Box::new(old), Box::new(value)),
+            kind: E::update_value(op.op, old, value),
         };
     }
     stmt.kind = S::Return(value);

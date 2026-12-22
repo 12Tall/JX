@@ -41,7 +41,7 @@ impl Parser<'_> {
                     }
                     self.check_block_bindings(body)?;
                 }
-                If(_, yes, no) => {
+                If(_, yes, no) | Try(yes, no) => {
                     self.check_block_bindings(yes)?;
                     self.check_block_bindings(no)?;
                 }

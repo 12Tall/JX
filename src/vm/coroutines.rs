@@ -207,6 +207,7 @@ fn entry_calls(graph: &ModuleGraph, names: &[String]) -> ModuleResult<Vec<Code>>
             return Err(error(&format!("expected a zero-argument coroutine function '{name}'")));
         };
         let call = CallSite {
+            spread: false,
             name: name.clone(),
             argc: 0,
             named: None,

@@ -109,7 +109,7 @@ pub(crate) fn complete(
         before -= 1;
     }
     let mut items = Items::default();
-    if before > 0 && spelling(&tokens[before - 1]) == "." {
+    if before > 0 && matches!(spelling(&tokens[before - 1]), "." | "?.") {
         if before > 1 && spelling(&tokens[before - 2]) == "JSON" {
             items.standard("std.json");
         } else if before > 1 {
@@ -139,6 +139,12 @@ pub(crate) fn complete(
         }
         let word = spelling(token);
         match word {
+            "(" if i >= 2
+                && spelling(&tokens[i - 1]) == "catch"
+                && spelling(&tokens[i - 2]) == "}" =>
+            {
+                in_params = true
+            }
             "(" if i >= 2 && matches!(spelling(&tokens[i - 2]), "fn" | "function") => {
                 in_params = true
             }
@@ -154,7 +160,7 @@ pub(crate) fn complete(
             && i > 0
         {
             let prev = spelling(&tokens[i - 1]);
-            if in_params && matches!(prev, "(" | ",") {
+            if in_params && matches!(prev, "(" | "," | "...") {
                 params.add(name, 6);
             } else if let Some((_, kind)) = declaration(prev) {
                 scopes.last_mut().unwrap().add(name, kind);

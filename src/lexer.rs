@@ -266,6 +266,28 @@ impl Lexer<'_> {
                     ';' => ";",
                     ',' => ",",
                     ':' => ":",
+                    '?' if self.take('?') => {
+                        if self.take('=') {
+                            "??="
+                        } else {
+                            "??"
+                        }
+                    }
+                    '&' if self.take('&') => {
+                        if self.take('=') {
+                            "&&="
+                        } else {
+                            "&&"
+                        }
+                    }
+                    '|' if self.take('|') => {
+                        if self.take('=') {
+                            "||="
+                        } else {
+                            "||"
+                        }
+                    }
+                    '?' if self.take('.') => "?.",
                     '?' => "?",
                     '.' if self.take('.') => {
                         if self.take('.') {

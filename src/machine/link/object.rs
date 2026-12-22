@@ -91,8 +91,8 @@ fn inspect<'a>(
     let segments = if shared {
         let headers = region(file, wide(file, 32), 56 * half(file, 56))?;
         if half(file, 54) != 56
-            || !headers.chunks_exact(56).any(|h| word(h, 0) == 2)
-            || headers.chunks_exact(56).any(|h| word(h, 0) == 3)
+            || !headers.as_chunks::<56>().0.iter().any(|h| word(h, 0) == 2)
+            || headers.as_chunks::<56>().0.iter().any(|h| word(h, 0) == 3)
         {
             return Err("expected a shared library with PT_DYNAMIC and no PT_INTERP".into());
         }
@@ -108,8 +108,10 @@ fn inspect<'a>(
     let section = |index: usize| region(headers, index * 64, 64);
     let contents = |h: &[u8]| region(file, wide(h, 24), wide(h, 32));
     let mut tables = headers
-        .chunks_exact(64)
-        .filter(|h| word(h, 4) == if shared { 11 } else { 2 });
+        .as_chunks::<64>()
+        .0
+        .iter()
+        .filter(|h| word(*h, 4) == if shared { 11 } else { 2 });
     let table = tables.next().ok_or("missing ELF symbol table")?;
     if tables.next().is_some() || wide(table, 56) != 24 || !wide(table, 32).is_multiple_of(24) {
         return Err("invalid ELF symbol table".into());
@@ -123,11 +125,13 @@ fn inspect<'a>(
         verify_dynamic_tables(file, segments, table, names)?;
     }
     let versions = headers
-        .chunks_exact(64)
-        .find(|h| word(h, 4) == 0x6fff_ffff) // SHT_GNU_versym
-        .map(contents)
+        .as_chunks::<64>()
+        .0
+        .iter()
+        .find(|h| word(*h, 4) == 0x6fff_ffff) // SHT_GNU_versym
+        .map(|h| contents(h))
         .transpose()?;
-    for (number, entry) in contents(table)?.chunks_exact(24).enumerate() {
+    for (number, entry) in contents(table)?.as_chunks::<24>().0.iter().enumerate() {
         // STB_GLOBAL, STT_FUNC, default or protected visibility, defined here.
         let index = half(entry, 6);
         if entry[4] != 0x12 || !matches!(entry[5] & 3, 0 | 3) || index == 0 {
@@ -178,7 +182,7 @@ fn inspect<'a>(
             return Err("unsupported ELF code alignment".into());
         }
         if !shared
-            && headers.chunks_exact(64).any(|rel| {
+            && headers.as_chunks::<64>().0.iter().any(|rel| {
                 matches!(word(rel, 4), 4 | 9) && word(rel, 44) == index && wide(rel, 32) != 0
             })
         {
@@ -207,7 +211,7 @@ fn inspect<'a>(
 // Section addresses used for discovery must agree with the file-backed
 // PT_LOAD ranges that the runtime loader will actually map.
 fn mapped(segments: &[u8], section: &[u8], flags: usize) -> bool {
-    segments.chunks_exact(56).any(|p| {
+    segments.as_chunks::<56>().0.iter().any(|p| {
         if word(p, 0) != 1 || word(p, 4) & flags != flags {
             return false;
         }
@@ -223,18 +227,24 @@ fn mapped(segments: &[u8], section: &[u8], flags: usize) -> bool {
 
 fn verify_dynamic_tables(file: &[u8], segments: &[u8], symbols: &[u8], names: &[u8]) -> Result<()> {
     let dynamic = segments
-        .chunks_exact(56)
-        .find(|p| word(p, 0) == 2)
+        .as_chunks::<56>()
+        .0
+        .iter()
+        .find(|p| word(*p, 0) == 2)
         .ok_or("missing PT_DYNAMIC")?;
     let entries = region(file, wide(dynamic, 8), wide(dynamic, 32))?;
-    if !entries.len().is_multiple_of(16) || !entries.chunks_exact(16).any(|e| wide(e, 0) == 0) {
+    if !entries.len().is_multiple_of(16)
+        || !entries.as_chunks::<16>().0.iter().any(|e| wide(e, 0) == 0)
+    {
         return Err("invalid or unterminated ELF dynamic table".into());
     }
     let value = |tag| {
         entries
-            .chunks_exact(16)
-            .take_while(|e| wide(e, 0) != 0)
-            .find(|e| wide(e, 0) == tag)
+            .as_chunks::<16>()
+            .0
+            .iter()
+            .take_while(|e| wide(*e, 0) != 0)
+            .find(|e| wide(*e, 0) == tag)
             .map(|e| wide(e, 8))
     };
     // A PIE linked with --no-dynamic-linker is also ET_DYN and has no

@@ -5,7 +5,13 @@ import { Image } from "./elf"
 import { failure } from "./print64"
 import { arrayLiteral } from "./array64"
 
-class Shape(name: string, fields: string[]) {
+class Shape(name: string, fields: string[], kinds: string[], lineage: string[]) {
+    hasPrivate(): bool {
+        if name.indexOf("#fn") == 0 { return true }
+        for label in fields { if label[0] == "#" { return true } }
+        return false
+    }
+
     field(key: string): i32 {
         for label, i in fields { if key == label { return i } }
         return -1
@@ -23,30 +29,125 @@ fn display(a: Image, shape: Shape, id: i32) {
     const next = "!showNext" + String(id)
     a.bytes("81fa"); a.word(id)
     a.rel("0f85", next)
+    const dot = shape.name.indexOf(".")
+    const name = shape.name.slice(dot + 1, shape.name.length)
+    if shape.name[0] == "s" {
+        const label = name == "Buffer" ? "<buffer>" : name == "Lease" ? "<lease>" :
+            name == "Slot" ? "<task slot>" : name == "Ticket" ? "<ticket>" : name == "Work" ? "<work>" : ""
+        if label != "" {
+            a.rel("8d05", a.stringLabel(label))
+            // String(handle) needs a tagged string even though print only
+            // uses the low word as a pointer.
+            a.rel("e9", "!tagText")
+            a.label(next)
+            return
+        }
+    }
     a.bytes("41ffc24183fa40") // inc r10d; cmp r10d,64
     a.rel("0f87", "!nesting")
     a.bytes("4189c0") // r8d = fields base
-    const dot = shape.name.indexOf(".")
-    literal(a, shape.name.slice(dot + 1, shape.name.length) + " {")
+    const prefix = shape.name.indexOf("#fn") == 0 ? "fn " : ""
+    literal(a, prefix + name + " {")
+    let count = 0
     for key, i in shape.fields {
-        literal(a, (i == 0 ? "" : ", ") + key + ": ")
+        if key[0] == "#" { continue }
+        literal(a, (count == 0 ? "" : ", ") + key + ": ")
+        count++
         a.bytes("498b80"); a.word(i * 8)
         a.bytes("4883f8ff")
         a.rel("0f84", "!fieldError")
         a.bytes("50")
     }
     literal(a, "}")
-    arrayLiteral(a, shape.fields.length * 2 + 2)
+    arrayLiteral(a, count * 2 + 2)
     a.bytes("58")
-    a.rel("e8", "!stringifyItems")
-    a.rel("8d0d", a.stringLabel(""))
-    a.rel("e8", "!combine")
+    a.rel("e8", "!template")
     a.bytes("41ffcac3") // dec r10d; ret
     a.label(next)
 }
 
-export class Layout(shapes: Shape[], keys: string[]) {
-    active(): bool => shapes.length > 0
+// A dynamic object is a stable array descriptor of alternating text keys
+// and values. Only a checked object tag may reach these helpers.
+fn dynamicFields(a: Image) {
+    // rax = object, ecx = key. Return the value address in r11 or zero.
+    // Keep eax = key, r9d = descriptor and r8 = pending value for insertion.
+    a.label("!lookup")
+    a.bytes("4189c189c8418b114d8b5908498d14d3") // end = data + 8 * length
+    a.label("!lookupNext")
+    a.bytes("4939d3") // cmp r11,rdx
+    a.rel("0f84", "!lookupMiss")
+    a.bytes("418b0b")
+    a.rel("e8", "!compareText")
+    a.rel("0f84", "!lookupHit")
+    a.bytes("4983c310")
+    a.rel("e9", "!lookupNext")
+    a.label("!lookupMiss")
+    a.bytes("4531dbc3")
+    a.label("!lookupHit")
+    a.bytes("4983c308c3")
+
+    a.label("!dynamicRead")
+    a.rel("e8", "!lookup")
+    a.bytes("4d85db")
+    a.rel("0f84", "!missingKey")
+    a.bytes("498b03c3")
+    a.label("!missingKey")
+    a.bytes("48b80000000002000000c3") // null
+
+    a.label("!dynamicWrite")
+    a.rel("e8", "!edge")
+    a.rel("0f82", "!cyclicField")
+    a.rel("e8", "!lookup")
+    a.bytes("4d85db")
+    a.rel("0f84", "!insertKey")
+    a.bytes("4d8903c3") // mov [r11],r8
+    a.label("!insertKey")
+    a.bytes("4150415149b800000000030000004909c04489c8")
+    a.rel("e8", "!push") // append the tagged key, possibly moving storage
+    a.bytes("584158")
+    a.rel("e9", "!push") // append the value using the same descriptor
+}
+
+// Build a private template with four pieces per pair and two braces.
+// Never stringify into the original descriptor, even for nested objects.
+fn dynamicDisplay(a: Image) {
+    a.label("!showDynamic")
+    a.bytes("41ffc24183fa40")
+    a.rel("0f87", "!nesting")
+    a.bytes("89c08b08488b70088d4c0902") // rsi = data, ecx = 2 * length + 2
+    a.rel("e8", "!allocate")
+    a.bytes("504889d7") // save template descriptor, rdi = output
+    literal(a, "{")
+    a.bytes("5848ab") // pop rax; stosq
+    a.bytes("83e902")
+    a.rel("0f84", "!closeDynamic")
+    literal(a, "")
+    a.bytes("4158") // r8 = first separator
+    literal(a, ": ")
+    a.bytes("4159")
+    literal(a, ", ")
+    a.bytes("415b")
+    a.label("!dynamicPair")
+    a.bytes("4c89c048ab48a54c89c848ab48a5") // separator, key, colon, value
+    a.bytes("4d89d883e904") // mov r8,r11; sub ecx,4
+    a.rel("0f85", "!dynamicPair")
+    a.label("!closeDynamic")
+    literal(a, "}")
+    a.bytes("5848ab58")
+    a.rel("e8", "!template")
+    a.bytes("41ffcac3") // dec r10d; ret
+}
+
+export class Layout(shapes: Shape[], keys: string[], dynamic: bool = false, presence: bool = false,
+    reading: bool = false, wide: bool = false, floating: bool = false, pattern: bool = false, net: bool = false, rest: bool = false) {
+    // Literal (65536) and parsed (65537) objects share dot access,
+    // display and presence tests. Only parsed objects allow string indices.
+    dynamicTag(a: Image) {
+        if reading { a.bytes("81fa010001007502ffca") } // if edx == 65537, dec edx
+        a.bytes("81fa00000100")
+    }
+
+    active(): bool => wide ? true : dynamic ? true : presence ? true : net ? true : shapes.length > 0
 
     hasField(key: string): bool {
         for item in keys { if key == item { return true } }
@@ -60,9 +161,11 @@ export class Layout(shapes: Shape[], keys: string[]) {
 
     // Constructor code consists of new, field initialization, and self.
     // Only put operations in that function declare storage.
-    declare(a: Image, name: string, fields: string[]) {
+    declare(a: Image, name: string, fields: string[], kinds: string[], lineage: string[]) {
+        // Tags 0..4 and 65536 upward belong to built-in values.
+        if shapes.length >= 65536 - 5 { a.fail("native class tag limit"); return }
         if tag(name) >= 0 { a.fail("duplicate class " + name); return }
-        const shape = Shape(name, [])
+        const shape = Shape(name, [], kinds, lineage)
         for key in fields {
             if shape.field(key) >= 0 { a.fail("duplicate field " + key); return }
             shape.fields.push(key)
@@ -79,28 +182,132 @@ export class Layout(shapes: Shape[], keys: string[]) {
         const count = shapes[id - 5].fields.length
         a.bytes("4c89ef4981c5") // mov rdi,r13; add r13,size
         a.word(count == 0 ? 8 : 8 * count)
-        a.bytes("4939dd")
-        a.rel("0f87", "!memory")
+        a.rel("e8", "!ensure")
         a.bytes("ba"); a.word(id)
         a.bytes("48c1e2204809fa488995"); a.word(local) // save tagged self in frame
         a.bytes("b9"); a.word(count)
         a.bytes("48c7c0fffffffff348ab") // mov rax,-1; rep stosq
     }
 
-    access(a: Image, key: string, write: bool) {
+    access(a: Image, key: string, write: bool, initializing: bool = false) {
         if write { a.bytes("4158") } // value in r8
         a.bytes("58")
-        if !hasField(key) { a.fail("unknown native field " + key); return }
-        a.rel("e8", "!field." + key)
-        if write { a.bytes("4c8900") }
-        else {
-            a.bytes("488b004883f8ff")
-            a.rel("0f84", "!fieldError")
-            a.bytes("50")
+        const done = "!accessDone" + String(a.offset())
+        if dynamic {
+            const fixed = "!fixedField" + String(a.offset())
+            a.bytes("4889c248c1ea20")
+            dynamicTag(a)
+            a.rel("0f85", fixed)
+            a.rel("8d0d", a.stringLabel(key))
+            a.rel("e8", write ? "!dynamicWrite" : "!dynamicRead")
+            if !write { a.bytes("50") }
+            a.rel("e9", done)
+            a.label(fixed)
+        }
+        if !hasField(key) {
+            if !dynamic { a.fail("unknown native field " + key); return }
+            a.rel("e9", "!fieldError")
+        } else {
+            // A fresh constructor receiver cannot be reachable yet.
+            if write ? !initializing : false {
+                a.rel("e8", "!edge")
+                a.rel("0f82", "!cyclicField")
+            }
+            a.rel("e8", "!field." + key)
+            if write {
+                a.rel("e8", "!checkStore")
+                a.bytes("4c8900")
+            }
+            else {
+                a.bytes("488b004883f8ff")
+                a.rel("0f84", "!fieldError")
+                a.bytes("50")
+            }
+        }
+        if dynamic { a.label(done) }
+    }
+
+    // Both levels use displacements relative to the end of each word,
+    // so the table and the string pool may move during final assembly.
+    jsonTable(a: Image) {
+        a.label("!jsonTable")
+        for i in 0..shapes.length { a.rel("", "!jsonFields" + String(i)) }
+        for shape, i in shapes {
+            a.label("!jsonFields" + String(i))
+            if shape.hasPrivate() { a.word(-1); continue }
+            a.word(shape.fields.length)
+            for key in shape.fields { a.rel("", a.stringLabel(key)) }
         }
     }
 
+    contains(a: Image) {
+        failure(a, "!hasError", "JSON.has expects an object and a string key")
+        a.label("!contains")
+        a.bytes("4889ca48c1ea2083fa03") // check key tag before reading its bytes
+        a.rel("0f85", "!hasError")
+        a.bytes("4889c248c1ea20")
+        if dynamic {
+            dynamicTag(a)
+            a.rel("0f85", "!hasClass")
+            a.rel("e8", "!lookup")
+            a.bytes("4d85db") // test slot presence even if its value is null
+            a.rel("0f85", "!present")
+            a.rel("e9", "!absent")
+            a.label("!hasClass")
+        }
+        a.bytes("89c8") // eax = key address, edx = class tag
+        for shape, i in shapes {
+            const next = "!hasNext" + String(i)
+            a.bytes("81fa"); a.word(i + 5)
+            a.rel("0f85", next)
+            for name in shape.fields {
+                if name[0] == "#" { continue }
+                a.rel("8d0d", a.stringLabel(name))
+                a.rel("e8", "!compareText")
+                a.rel("0f84", "!present")
+            }
+            a.rel("e9", "!absent")
+            a.label(next)
+        }
+        a.rel("e9", "!hasError")
+        a.label("!absent")
+        a.bytes("4c89e0c3") // false
+        a.label("!present")
+        a.bytes("498d442401c3") // true
+    }
+
+    // RAX holds the source, RCX the exclusion object. Compact a snapshot
+    // in insertion order so the source remains untouched on every path.
+    objectRest(a: Image) {
+        failure(a, "!restType", "object rest requires a dynamic object")
+        a.label("!objectRest")
+        a.bytes("4889c248c1ea20")
+        dynamicTag(a)
+        a.rel("0f85", "!restType")
+        a.bytes("51")
+        a.rel("e8", "!snapshot")
+        a.bytes("50c7442404000001005389c04c8b40088b08c70000000000")
+        a.bytes("498d1cc8") // r8 = read cursor, rbx = end
+        a.label("!restNext")
+        a.bytes("4939d8")
+        a.rel("0f84", "!restDone")
+        a.bytes("8b442410418b08")
+        a.rel("e8", "!lookup")
+        a.bytes("4d85db")
+        a.rel("0f85", "!restSkip")
+        a.bytes("8b7c24088b0f488b5708830702") // append two words
+        a.bytes("498b00488904ca498b4008488944ca08")
+        a.label("!restSkip")
+        a.bytes("4983c010")
+        a.rel("e9", "!restNext")
+        a.label("!restDone")
+        a.bytes("5b584883c408c3")
+    }
+
     helpers(a: Image) {
+        if rest { objectRest(a) }
+        if dynamic { dynamicFields(a); dynamicDisplay(a) }
+        if presence { contains(a) }
         failure(a, "!fieldError", "missing or uninitialized field")
         failure(a, "!methodError", "unknown method or wrong argument count")
         a.label("!printObject")
@@ -108,10 +315,40 @@ export class Layout(shapes: Shape[], keys: string[]) {
         a.bytes("bf01000000")
         a.rel("e9", "!text")
         a.label("!showObject")
+        if pattern {
+            a.bytes("81fa04000100")
+            a.rel("0f85", "!notPattern")
+            a.rel("8d05", a.stringLabel("<regex>"))
+            a.bytes("c3")
+            a.label("!notPattern")
+        }
+        if net {
+            a.bytes("81fa05000100")
+            a.rel("0f85", "!notNet")
+            a.rel("8d05", a.stringLabel("<socket>"))
+            a.bytes("c3")
+            a.label("!notNet")
+        }
+        if wide {
+            a.bytes("81fa02000100")
+            a.rel("0f85", "!notLong")
+            a.bytes("89c0488b00")
+            a.rel("e9", "!stringWide")
+            a.label("!notLong")
+        }
+        if floating {
+            a.bytes("81fa03000100")
+            a.rel("0f84", "!displayFloat")
+        }
+        if dynamic {
+            dynamicTag(a)
+            a.rel("0f84", "!showDynamic")
+        }
         for shape, i in shapes { display(a, shape, i + 5) }
         a.rel("e9", "!type")
 
-        // Share a single checked address resolver per field spelling.
+        // Return the field address in eax and its optional check in ecx.
+        // Resolve by receiver tag even for same-named fields.
         for key in keys {
             a.label("!field." + key)
             a.bytes("4889c248c1ea2089c0") // edx = tag; zero-extend eax
@@ -119,7 +356,10 @@ export class Layout(shapes: Shape[], keys: string[]) {
                 const field = shape.field(key)
                 if field < 0 { continue }
                 a.bytes("81fa"); a.word(i + 5)
-                a.bytes("750605"); a.word(field * 8) // jne +6; add eax,disp32
+                const kind = shape.kinds[field]
+                if kind == "" { a.bytes("750831c9") }
+                else { a.bytes("750c"); a.rel("8d0d", "!guard." + kind) }
+                a.bytes("05"); a.word(field * 8) // add eax,disp32
                 a.bytes("c3")
             }
             a.rel("e9", "!fieldError")

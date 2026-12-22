@@ -1,0 +1,278 @@
+// Expand each local scalar specialization once before collecting symbols.
+// Synthetic tokens carry concrete names. Diagnostics still use Node.pos.
+import { Node, Tree, tooLarge } from "./parser"
+import { Token } from "./lexer"
+import { Collection, familyName } from "./collections"
+import { arrange } from "./arguments"
+
+class Template(id: i32, name: string, param: string, fields: string[], types: string[], required: i32 = 0, family: string = "")
+
+fn scalar(name: string): string {
+    if name == "int32" { return "i32" }
+    if name == "int64" { return "i64" }
+    if name == "float64" { return "f64" }
+    for t in ["i32", "i64", "f64", "string", "bool"] { if t == name { return t } }
+    return ""
+}
+
+class Expansion(tree: Tree, templates: Template[], instances: string[], items: i32[], collections: Collection[]) {
+    kind(id: i32): string => tree.nodes[id].kind
+    word(id: i32): string => tree.tokens[tree.nodes[id].at].value
+    kids(id: i32): i32[] => tree.nodes[id].children
+    fail(id: i32, message: string) {
+        if tree.message != "" { return }
+        const token = tree.tokens[tree.nodes[id].pos]
+        tree.message = message
+        tree.line = token.line
+        tree.col = token.col
+    }
+
+    token(id: i32, label: string): i32 {
+        const t = tree.tokens[tree.nodes[id].at]
+        return tree.tokens.push(Token("Word", label, t.line, t.col, t.endLine, t.endCol)) - 1
+    }
+
+    lookup(name: string): i32 {
+        for t, i in templates { if t.name == name { return i } }
+        return -1
+    }
+
+    declare(id: i32) {
+        const parts = kids(id)
+        const name = word(parts[0])
+        const args = kids(parts[1])
+        if args.length != 1 { fail(parts[1], "'" + name + "' expects exactly one type parameter"); return }
+        const arg = args[0]
+        const param = word(arg)
+        if kind(arg) != "Type" ? true : kids(arg).length != 1 ? true : param == name ? true : scalar(param) != "" {
+            fail(arg, "invalid type parameter '" + param + "'")
+            return
+        }
+        const t = Template(id, name, param, [], [])
+        const unsupported = "generic classes do not support inheritance or composition"
+        for part in parts {
+            if kind(part) == "Base" { fail(part, unsupported); return }
+            if kind(part) != "Params" { continue }
+            for p in kids(part) {
+                if kind(p) == "Component" { fail(p, unsupported); return }
+                const field = kids(p)
+                t.fields.push(word(field[0]))
+                let constraint = ""
+                let required = 1
+                if field.length > 1 {
+                    const typ = field[1]
+                    if kind(typ) == "Type" {
+                        if word(typ) == param { constraint = "scalar" }
+                        required++
+                    } else if kind(typ) == "ArrayType" {
+                        const elem = kids(typ)[0]
+                        if kind(elem) == "Type" ? word(elem) == param : false { constraint = "array" }
+                        required++
+                    } else if kind(typ) == "FixedArray" { required++ }
+                }
+                if field.length == required { t.required++ }
+                t.types.push(constraint)
+            }
+        }
+        templates.push(t)
+    }
+
+    literal(id: i32): string {
+        const k = kind(id)
+        if k == "Literal" { return word(id) == "null" ? "" : "bool" }
+        if k == "Text" ? true : k == "Template" { return "string" }
+        if k == "RadixInt" { return "i32" }
+        if k != "Number" { return "" }
+        const negative = word(id) == "-"
+        const digits = negative ? tree.tokens[tree.nodes[id].at + 1].value : word(id)
+        if digits.indexOf(".") >= 0 ? true : digits.indexOf("e") >= 0 { return "f64" }
+        return tooLarge(digits, negative ? "2147483648" : "2147483647") ? "i64" : "i32"
+    }
+
+    infer(id: i32, t: Template, args: i32[], explicit: string): string {
+        const labels: string[] = []
+        for arg in args { if kind(arg) == "Named" { labels.push(word(arg)) } }
+        const plan = arrange(t.name, t.fields, t.required, args.length, labels)
+        if plan.error != "" { fail(plan.at < 0 ? id : args[plan.at], plan.error); return "" }
+        let result = explicit
+        // Walk in source order. Never evaluate a call merely to infer a type.
+        for arg, i in args {
+            let field = 0
+            for source, j in plan.slots { if source == i { field = j; break } }
+            const value = kind(arg) == "Named" ? kids(arg)[0] : arg
+            const mode = t.types[field]
+            if mode == "" { continue }
+            if mode == "array" ? kind(value) != "Array" : false { continue }
+            const values = mode == "array" ? kids(value) : [value]
+            for item in values {
+                const found = literal(item)
+                if found == "" { continue }
+                if result == "" { result = found; continue }
+                if found == result { continue }
+                if found == "i32" ? (explicit == "i64" ? true : explicit == "f64") : false { continue }
+                fail(item, "conflicting types for '" + t.param + "' in '" + t.name + "': expected " + result + ", got " + found)
+                return ""
+            }
+        }
+        if result == "" { fail(id, "cannot infer type parameter '" + t.param + "' for '" + t.name + "'") }
+        return result
+    }
+
+    // Only a type position substitutes the parameter. A method can still
+    // use that same word as a local identifier or a property name.
+    cloneNode(id: i32, t: Template, concrete: string, label: string): i32 {
+        const n = tree.nodes[id]
+        const parts: i32[] = []
+        let at = n.at
+        if id == kids(t.id)[0] { at = token(id, label) }
+        if n.kind == "Type" ? word(id) == t.param : false { at = token(id, concrete) }
+        for child, i in n.children {
+            if id == t.id ? i == 1 : false { continue }
+            parts.push(cloneNode(child, t, concrete, label))
+        }
+        return tree.nodes.push(Node(n.kind, at, parts, n.start, n.end, n.height, n.pos)) - 1
+    }
+
+    register(id: i32) {
+        const parts = kids(id)
+        if word(parts[parts.length - 1]) != "std.collections" { return }
+        for i in 0..(parts.length - 1) {
+            const pair = kids(parts[i])
+            const name = word(pair[0])
+            const family = familyName(name)
+            if family == "" { fail(parts[i], "module 'std.collections' does not export '" + name + "'"); return }
+            const local = word(pair[pair.length - 1])
+            templates.push(Template(id, local, "", [], [], 0, family))
+        }
+    }
+
+    collection(id: i32, t: Template) {
+        const args: i32[] = []
+        const types: string[] = []
+        const map = t.family == "Map"
+        for part in kids(id) {
+            if kind(part) != "TypeArgs" { args.push(part); continue }
+            for arg in kids(part) {
+                const ty = kind(arg) == "Type" ? (kids(arg).length == 1 ? scalar(word(arg)) : "") : ""
+                if ty == "" { fail(arg, "unsupported collection type argument '" + word(arg) + "'"); return }
+                if types.length == 0 ? ty == "f64" : false {
+                    if map ? true : t.family == "Set" { fail(arg, "collection keys must be i32, i64, bool or string"); return }
+                }
+                types.push(ty)
+            }
+        }
+        if types.length != (map ? 2 : 1) {
+            fail(id, "'" + t.name + "' expects " + (map ? "two type arguments" : "one type argument"))
+            return
+        }
+        if kind(id) == "Call" ? args.length != 0 : false {
+            fail(id, "'" + t.name + "' expects no constructor arguments")
+            return
+        }
+        const local = t.name + "<" + types[0] + (map ? "," + types[1] : "") + ">"
+        tree.nodes[id].at = token(id, local)
+        tree.nodes[id].children = args
+        for seen in collections { if seen.local == local { return } }
+        collections.push(Collection(t.family, local, types[0], map ? types[1] : "bool"))
+    }
+
+    canonical(label: string): string {
+        for spec in collections { if spec.local == label { return spec.name() } }
+        return label
+    }
+
+    use(id: i32, t: Template) {
+        if t.family != "" { collection(id, t); return }
+        const typ = kind(id) == "Type"
+        const args: i32[] = []
+        let concrete = ""
+        for part in kids(id) {
+            if kind(part) != "TypeArgs" { args.push(part); continue }
+            const types = kids(part)
+            if types.length != 1 { fail(part, "'" + t.name + "' expects exactly one type argument"); return }
+            const arg = types[0]
+            if kind(arg) != "Type" ? true : kids(arg).length != 1 {
+                fail(arg, "generic type arguments must be scalar types")
+                return
+            }
+            concrete = scalar(word(arg))
+            if concrete == "" { fail(arg, "unsupported type argument '" + word(arg) + "' for '" + t.name + "'"); return }
+        }
+        if typ ? concrete == "" : false { fail(id, "'" + t.name + "' expects exactly one type argument"); return }
+        if !typ { concrete = infer(id, t, args, concrete) }
+        if tree.message != "" { return }
+        const label = t.name + "<" + concrete + ">"
+        tree.nodes[id].at = token(id, label)
+        tree.nodes[id].children = args
+        for seen in instances { if seen == label { return } }
+        instances.push(label)
+        items.push(cloneNode(t.id, t, concrete, label))
+    }
+
+    binding(id: i32) {
+        if kind(id) == "Pattern" {
+            for child in kids(id) { binding(kind(child) == "Alias" ? kids(child)[0] : child) }
+            return
+        }
+        if lookup(word(id)) >= 0 { fail(id, "binding shadows generic class '" + word(id) + "'") }
+    }
+
+    visit(id: i32, inside: bool) {
+        if tree.message != "" { return }
+        const k = kind(id)
+        const parts = kids(id)
+        if k == "Param" ? true : k == "Define" { binding(parts[0]) }
+        if k == "Method" { binding(kind(parts[0]) == "Override" ? parts[1] : parts[0]) }
+        if k == "Component" { binding(kind(parts[parts.length - 1]) == "Alias" ? kids(parts[parts.length - 1])[0] : parts[0]) }
+        if k == "Closure" ? inside : false { fail(id, "closures cannot be nested in closures or class bodies"); return }
+        if k == "Type" ? true : k == "Call" {
+            const index = lookup(word(id))
+            if index >= 0 {
+                if inside { fail(id, "nested generic classes are not supported"); return }
+                use(id, templates[index])
+            }
+        }
+        for child in kids(id) { visit(child, inside) }
+        if k == "Define" ? parts.length == 3 : false {
+            if kind(parts[1]) != "Type" ? true : kind(parts[2]) != "Call" { return }
+            const expected = canonical(word(parts[1]))
+            const actual = canonical(word(parts[2]))
+            if expected.indexOf("<") > 0 ? (actual.indexOf("<") > 0 ? expected != actual : false) : false {
+                fail(parts[2], "expected matching struct type '" + expected + "', got '" + actual + "'")
+            }
+        }
+    }
+
+    run() {
+        const original = kids(tree.root)
+        for wrapper in original {
+            const id = kind(wrapper) == "Export" ? kids(wrapper)[0] : wrapper
+            if kind(id) == "Import" { register(id) }
+            if kind(id) == "Class" ? kids(id).length > 1 : false {
+                if kind(kids(id)[1]) == "TypeArgs" {
+                    if wrapper != id { fail(wrapper, "generic classes cannot be exported"); return }
+                    declare(id)
+                    if tree.message != "" { return }
+                    continue
+                }
+            }
+            items.push(wrapper)
+        }
+        if templates.length == 0 { return }
+        for t in templates { if t.family == "" { visit(t.id, true) } }
+        const count = items.length
+        for i in 0..count { visit(items[i], false) }
+        tree.nodes[tree.root].children = items
+    }
+}
+
+export fn specialize(tree: Tree, collections: Collection[]) {
+    for i in 0..tree.nodes.length {
+        const node = tree.nodes[i]
+        if node.kind == "Import" {
+            if tree.tokens[tree.nodes[node.children[node.children.length - 1]].at].value != "std.collections" { continue }
+        } else if node.kind != "TypeArgs" { continue }
+        Expansion(tree, [], [], [], collections).run()
+        return
+    }
+}

@@ -115,6 +115,10 @@ jx_compare:
     jne .Lcmp_no
     jmp .Lcmp_next
 .Lcmp_text:
+    call .Lcmp_same_text
+    jne .Lcmp_no
+    jmp .Lcmp_next
+.Lcmp_same_text:
     // Pool offsets and heap handles both resolve to [length, scalars, bytes].
     test edi, edi
     js .Lcmp_left_heap
@@ -134,12 +138,12 @@ jx_compare:
 .Lcmp_bytes:
     mov ecx, [rdi]
     cmp ecx, [rsi]
-    jne .Lcmp_no
+    jne .Lcmp_text_done
     lea rdi, [rdi+8]
     lea rsi, [rsi+8]
     repe cmpsb
-    jne .Lcmp_no
-    jmp .Lcmp_next
+.Lcmp_text_done:
+    ret
 .Lcmp_array:
     cmp ecx, 256
     jb .Lcmp_no
@@ -284,7 +288,7 @@ jx_compare:
     jmp .Lcmp_visit
 .Lcmp_property:
     // Visit in left insertion order. The right head stays fixed, since
-    // matching uses interned property names independently of that order.
+    // matching uses decoded key bytes independently of that order.
     neg edi
     mov eax, [rdi+24]
     mov [rbx-32], eax
@@ -292,7 +296,10 @@ jx_compare:
     mov eax, [rbx-12]
     neg eax
     jz .Lcmp_find
-    cmp ecx, [rax+20]
+    push rsi
+    mov esi, eax
+    call .Lcmp_key
+    pop rsi
     jne .Lcmp_find
     mov esi, eax
     jmp .Lcmp_found
@@ -300,10 +307,24 @@ jx_compare:
     // A missing key differs from a present null value.
     neg esi
     jz .Lcmp_no
-    cmp ecx, [rsi+20]
+    call .Lcmp_key
     je .Lcmp_found
     mov esi, [rsi+24]
     jmp .Lcmp_find
+.Lcmp_key:
+    cmp ecx, [rsi+20]
+    je .Lcmp_key_done
+    push rcx
+    push rdi
+    push rsi
+    mov edi, ecx
+    mov esi, [rsi+20]
+    call .Lcmp_same_text
+    pop rsi
+    pop rdi
+    pop rcx
+.Lcmp_key_done:
+    ret
 .Lcmp_found:
     mov eax, [rsi+24]
     mov [rbx-12], eax

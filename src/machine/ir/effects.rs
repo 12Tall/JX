@@ -188,8 +188,10 @@ impl Op {
                 e.may_fail = true;
                 (Inputs::None, None)
             }
-            Self::Builtin(d, _, args) => {
-                e.needs_heap = d.1.managed();
+            Self::Builtin(d, b, args) => {
+                use crate::stdlib::Builtin;
+                e.needs_heap = d.1.managed()
+                    || matches!(b, Builtin::Regex(_) | Builtin::Numeric(_) | Builtin::Tui(_));
                 e.calls_runtime = true;
                 e.may_fail = true;
                 (List(args, Read), Some(Value(*d)))
@@ -229,11 +231,28 @@ impl Op {
                 (One(*src, Read), Some(Borrowed(*dst)))
             }
             Self::Is(dst, src, _) => (One(*src, Read), Some(Value(*dst))),
-            Self::Set(base, _, value) => {
+            Self::JsonGet(d, base, key) => {
+                e.calls_runtime = true;
+                e.may_fail = true;
+                (Pair(*base, *key), Some(Borrowed(*d)))
+            }
+            Self::JsonSet(base, key, value) => {
+                e.needs_heap = true;
+                e.calls_runtime = true;
+                e.may_fail = true;
+                (Inputs::Store(*base, Some(*key), *value), None)
+            }
+            Self::ObjectSpread(base, value)
+            | Self::ObjectRest(base, value, _)
+            | Self::Set(base, _, value) => {
                 e.needs_heap = true;
                 e.calls_runtime = true;
                 e.may_fail = true;
                 (Inputs::Store(*base, None, *value), None)
+            }
+            Self::FixedSpread(d, s) => {
+                e.may_fail = true;
+                (One(*s, Read), Some(Borrowed(*d)))
             }
             Self::Copy(d, s) | Self::View(d, s) | Self::Field(d, s, _) => {
                 (One(*s, Read), Some(Borrowed(*d)))
@@ -252,8 +271,14 @@ impl Op {
             Self::Narrow(d, s)
             | Self::Unsigned(d, s, _)
             | Self::Pop(d, s)
-            | Self::Stringify(d, s) => {
-                e.needs_heap = matches!(self, Self::Stringify(..));
+            | Self::Stringify(d, s)
+            | Self::JsonParse(d, s, ..)
+            | Self::JsonStringify(d, s) => {
+                e.needs_heap = matches!(
+                    self,
+                    Self::Stringify(..) | Self::JsonStringify(..) | Self::JsonParse(..)
+                );
+                e.calls_runtime = matches!(self, Self::JsonStringify(..) | Self::JsonParse(..));
                 e.may_fail = true;
                 (One(*s, Read), Some(Value(*d)))
             }
@@ -278,7 +303,7 @@ impl Op {
                 };
                 (inputs, Some(Value(*d)))
             }
-            Self::Find(d, a, b) => (Pair(*a, *b), Some(Value(*d))),
+            Self::Find(d, a, b) | Self::Has(d, a, b) => (Pair(*a, *b), Some(Value(*d))),
             Self::Record(d, values) => {
                 e.needs_heap = true;
                 e.may_fail = true;
@@ -356,6 +381,23 @@ impl Op {
                 e.calls_runtime = true;
                 e.may_fail = true;
                 (List(args, Read), None)
+            }
+            Self::Protect(to) => {
+                e.flow = Flow::Branch(*to);
+                e.cleanup = Cleanup::Register {
+                    on_error: true,
+                    can_fail: false,
+                };
+                (Inputs::None, None)
+            }
+            Self::Caught(dst) => {
+                e.calls_runtime = true;
+                (Inputs::None, Some(Value(*dst)))
+            }
+            Self::Throw(src) => {
+                e.flow = Flow::Exit;
+                e.may_fail = true;
+                (One(*src, Retain), None)
             }
             Self::Jump(to) => {
                 e.flow = Flow::Jump(*to);

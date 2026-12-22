@@ -1,0 +1,7 @@
+fn show({ items: [first = 7, ...tail] = [], old: label = "new", ...other }) {
+    print(label, first, JSON.stringify(tail), JSON.stringify(other))
+}
+
+show({ items: [null, 2, 3], old: "Ada", priority: true })
+show({ items: [], old: null })
+show({ id: 42 })

@@ -112,7 +112,7 @@ impl Index {
         if unit.roles.contains_key(&i) {
             return Some(self.origin((f, i), rename));
         }
-        if unit.prev(i) == "." {
+        if matches!(unit.prev(i), "." | "?.") {
             let (file, owner) = self.shape((f, i.checked_sub(2)?), depth + 1)?;
             let &member = self.files[file].members.get(&owner)?.get(name)?;
             return Some((file, member));
@@ -166,7 +166,7 @@ impl Index {
         if def.members.contains_key(&value) {
             return Some((file, value));
         }
-        if def.at(value + 1) == "." && def.word(value + 2) {
+        if matches!(def.at(value + 1), "." | "?.") && def.word(value + 2) {
             return self.shape((file, value + 2), depth + 1);
         }
         self.shape((file, value), depth + 1)

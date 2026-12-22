@@ -1,0 +1,103 @@
+// The three words below r15 hold the registration head, current cleanup
+// depth and first error. Only programs with cleanup or exceptions need them.
+import { Image } from "./elf"
+import { failure } from "./print64"
+
+export fn registerAction(a: Image, target: string, count: i32, onError: bool) {
+    // Arguments are already on the stack. Link the record only once all
+    // expressions have completed. The low bits encode error-only and print.
+    const flags = (onError ? 1 : 0) + (target.indexOf("#print") == 0 ? 2 : 0)
+    a.bytes("68"); a.word(target.indexOf("#group") == 0 ? -8 : 8 * count + flags)
+    a.rel("488d05", target)
+    a.bytes("5041ff77f041ff77f8498967f8") // target, depth, prev; head = rsp
+}
+
+// rax is the handler address. Reuse the action header with bit 2 set.
+// A try inside an unwinding cleanup gets a fresh first-error slot.
+export fn registerHandler(a: Image) {
+    a.bytes("41ff77e8554156") // save enclosing error, frame, stack limit
+    a.bytes("6a045041ff77f041ff77f8498967f8") // flags, target, depth, prev
+    a.bytes("49c747e800000000")
+}
+
+fn exceptions(a: Image) {
+    failure(a, "!throwType", "throw expects a string")
+    // eax points to immutable text. Defer diagnostics until all handlers
+    // have declined the error, so caught failures never reach stderr.
+    a.label("!raise")
+    a.bytes("49837fe800")
+    a.rel("0f85", "!unwind")
+    a.bytes("48ba00000000030000004809d0498947e8")
+    a.rel("e9", "!unwind")
+
+    a.label("!uncaught")
+    a.bytes("418b77e88b56044883c608bf02000000")
+    a.rel("e8", "!write")
+    a.rel("488d35", a.stringLabel("\n"))
+    a.bytes("4883c608ba01000000bf02000000")
+    a.rel("e8", "!write")
+    a.rel("e9", "!terminate")
+
+    // Restore the lexical frame on either exit. On failure dispatch to
+    // the unlinked handler with exactly the message on the operand stack.
+    a.label("!handler")
+    a.bytes("49894ff0415e5d498b77e8418f47e8")
+    a.bytes("85d2")
+    a.rel("0f84", "!resume")
+    a.bytes("56ffe0") // push rsi; jmp rax
+    a.label("!resume")
+    a.bytes("41ffe3") // jmp r11
+}
+
+export fn cleanupHelpers(a: Image, tasks: bool, registry: i32) {
+    if a.handlers { exceptions(a) }
+    // A normal exit consumes exactly one record, then resumes at the
+    // instruction following the call. The compiler emits one call per pop.
+    a.label("!leave")
+    a.bytes("415b31d2") // pop r11; xor edx,edx
+    a.rel("e9", "!takeAction")
+
+    // On failure the interrupted frames are dead. Re-enter at the newest
+    // remaining record, even if the failing code was itself a cleanup.
+    a.label("!unwind")
+    a.bytes("49837ff800")
+    a.rel("0f84", a.handlers ? "!uncaught" : "!terminate")
+    a.bytes("498b67f84531d2") // rsp = head; reset display depth
+    if tasks {
+        a.bytes("6a0c6a006a006a00498dbf"); a.word(registry)
+        a.rel("e8", "!scan")
+        a.bytes("4883c4204531d2")
+    }
+    a.rel("4c8d1d", "!unwind")
+    a.bytes("ba01000000")
+    a.label("!takeAction")
+    a.bytes("418f47f859585f") // unlink; pop depth, target, size with flags
+    if tasks {
+        // Undo the private marker before normal cleanup dispatch.
+        a.bytes("83fff8750231ff")
+    }
+    if a.handlers {
+        a.bytes("40f6c704")
+        a.rel("0f85", "!handler")
+    }
+    a.bytes("85d2")
+    a.rel("0f85", "!doAction")
+    a.bytes("40f6c701")
+    a.rel("0f85", "!skipAction")
+    a.label("!doAction")
+    a.bytes("40f6c702")
+    a.rel("0f85", "!invokeAction") // printing makes no nested JX call
+    a.bytes("83f910")
+    a.rel("0f83", "!cleanupDepth")
+    a.label("!invokeAction")
+    a.bytes("ffc149894ff083e7f8") // depth = saved depth + 1; clear flags
+    // Save continuation and old stack limit below the captured words.
+    // A normal JX callee consumes its arguments, so pass a working copy.
+    a.bytes("4889e64153574156")
+    a.bytes("4c8db424"); a.word(-2097152)
+    a.bytes("89f94829cc4889e7f3a4ffd0") // copy ecx bytes; call rax
+    a.bytes("415e5f415b49ff4ff0") // restore r14, size, continuation; depth--
+    a.label("!skipAction")
+    a.bytes("83e7f84801fc41ffe3") // discard captures; jump r11
+    failure(a, "!cleanupDepth", "cleanup depth exceeded")
+}

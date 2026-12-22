@@ -25,22 +25,26 @@ fn main(): i32 {
     if invalid != null { return problem(invalid) }
     const modules = Graph([], [])
     if modules.root(entry) < 0 { return problem(modules.error) }
-    const lines: string[] = ["JXB1\n"]
+    const lines: string[] = []
+    generate(modules, lines)
+    if modules.error != "" { return problem(modules.error) }
+    lines.push("fn entry 0 0")
     for index in modules.order {
-        const unit = modules.units[index]
-        generate(unit, lines)
-        if unit.error != "" { return problem(unit.error) }
+        lines.push("call " + modules.units[index].tag + " 0")
+        lines.push("drop")
     }
-    lines.push("fn entry 0 0\n")
-    for index in modules.order {
-        lines.push("call " + modules.units[index].tag + " 0\ndrop\n")
-    }
-    lines.push("null\nret\n")
-    let output = join(lines)
+    lines.push("null")
+    lines.push("ret")
+    // Keep one instruction per element. Only JXB1 needs serialization.
+    let output = ""
     if argCount() == 3 {
-        const product = nativeImage(output)
+        const product = nativeImage(lines, modules.contractCalls())
         if product.error != "" { return problem(product.error) }
         output = product.text
+    } else {
+        lines[0] = "JXB1\n" + lines[0]
+        for i in 0..lines.length { lines[i] += "\n" }
+        output = join(lines)
     }
     const _, err = writeTextNew(dest, output)
     if err != null { return problem(dest + ": " + err) }

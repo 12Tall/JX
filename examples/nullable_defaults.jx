@@ -1,0 +1,13 @@
+fn store(dst, reading = null, value = reading) {
+    dst[0] = value
+}
+
+const sensor = [0, "sensor"]
+store(sensor, value: 41)
+print("next", sensor[0] + 1)
+
+store(sensor, 0)
+print("zero", sensor[0] + 1)
+
+store(sensor)
+print("missing", sensor[0] ?? -1)

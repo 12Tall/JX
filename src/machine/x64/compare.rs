@@ -8,7 +8,7 @@ const _: () = assert!(LIMIT.is_power_of_two());
 
 // The high byte counts remaining array levels, independent of fixed vs
 // dynamic layout. Keep distinct scalar tags even for equal-sized words.
-fn descriptor(mut kind: Kind) -> Result<u32, String> {
+pub(super) fn descriptor(mut kind: Kind) -> Result<u32, String> {
     let mut depth = 0;
     while let Some(element) = kind.element() {
         kind = element;
@@ -28,6 +28,7 @@ fn descriptor(mut kind: Kind) -> Result<u32, String> {
         Kind::Float => 10,
         Kind::Object => 11,
         Kind::Variant => 12,
+        Kind::Pattern => 13,
         _ => return Err("unsupported JX backend comparison layout".into()),
     };
     Ok(depth * 256 + leaf)
@@ -111,14 +112,7 @@ impl Code {
         self.pool.references.push(pool);
         let table = self.offset(&[0x4c, 0x8d, 0x0d]); // lea r9,[rip+table]
         self.emit(super::Runtime::helper(runtime.compare, "comparison")?);
-        // The word immediately before the record table is the exclusive
-        // upper bound of the box tags. Subtract it from a tag to index the
-        // preceding array of u16 descriptors with a negative displacement.
-        for i in 0..self.box_kinds.len() {
-            let kind = descriptor(self.box_kinds[i])?;
-            self.emit(&(kind as u16).to_le_bytes());
-        }
-        self.emit(&(object::BOX_BASE + self.box_kinds.len() as u32).to_le_bytes());
+        self.emit_box_descriptors()?;
         self.here(table)?;
         // Only constructed records have a runtime tag. Each table entry
         // points at [field count, paired field descriptors...] by byte offset.
@@ -135,6 +129,18 @@ impl Code {
                 self.emit(&(field | field << 16).to_le_bytes());
             }
         }
+        Ok(())
+    }
+
+    pub(super) fn emit_box_descriptors(&mut self) -> Result<(), String> {
+        // The word immediately before the record table is the exclusive
+        // upper bound of the box tags. Subtract it from a tag to index the
+        // preceding array of u16 descriptors with a negative displacement.
+        for i in 0..self.box_kinds.len() {
+            let kind = descriptor(self.box_kinds[i])?;
+            self.emit(&(kind as u16).to_le_bytes());
+        }
+        self.emit(&(object::BOX_BASE + self.box_kinds.len() as u32).to_le_bytes());
         Ok(())
     }
 }

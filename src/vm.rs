@@ -10,8 +10,8 @@ use crate::module::{Module, ModuleError, ModuleGraph, ModuleResult};
 use crate::scope::Scope;
 use crate::stdlib::Builtin;
 use crate::syntax::{
-    CallArgs, CollectionFamily, Expr, Expression, Param, Pattern, PatternKind, Program, RecordKind,
-    Statement, Stmt, SwitchArm, TypeRef,
+    CallArgs, CollectionFamily, Expr, Expression, Param, Pattern, PatternKind, PatternRead,
+    Program, RecordKind, Statement, Stmt, SwitchArm, TypeRef,
 };
 use crate::value::{ArrayConstraintUndo, BinaryOp, Cursor, StructDef, StructId, Type, Value};
 use dispatch::MethodSite;
@@ -168,7 +168,9 @@ impl Resolver<'_> {
             Expression::Unary(_, operand) | Expression::Property(operand, _) => {
                 self.expr(operand)?
             }
-            Expression::Binary(_, lhs, rhs) | Expression::Index(lhs, rhs) => {
+            Expression::ShortCircuit(_, lhs, rhs)
+            | Expression::Binary(_, lhs, rhs)
+            | Expression::Index(lhs, rhs) => {
                 self.expr(lhs)?;
                 self.expr(rhs)?;
             }
@@ -178,7 +180,9 @@ impl Resolver<'_> {
                 self.expr(no)?;
             }
             Expression::Call(_, args) => self.exprs(&mut args.values)?,
-            Expression::Array(args) | Expression::Template(args) => self.exprs(args)?,
+            Expression::Spread(_, args) | Expression::Array(args) | Expression::Template(args) => {
+                self.exprs(args)?
+            }
             Expression::MethodCall { args, .. } | Expression::Arithmetic(_, args) => {
                 self.exprs(&mut args.values)?
             }
@@ -224,9 +228,15 @@ impl Resolver<'_> {
                 self.ty(&mut param.ty, stmt.pos)?;
                 self.expr(expr)?;
             }
-            Statement::DefinePattern(_, _, expr)
-            | Statement::Assign(_, expr)
+            Statement::DefinePattern(pattern, _, expr) => {
+                self.expr(expr)?;
+                for default in pattern.defaults_mut() {
+                    self.expr(default)?;
+                }
+            }
+            Statement::Assign(_, expr)
             | Statement::Return(expr)
+            | Statement::Throw(expr)
             | Statement::Defer { call: expr, .. }
             | Statement::Evaluate(expr) => self.expr(expr)?,
             Statement::Print(args) => self.exprs(args)?,
@@ -244,6 +254,11 @@ impl Resolver<'_> {
             Statement::Function(_, params, result, body) => {
                 for param in params {
                     self.ty(&mut param.ty, param.pos)?;
+                    if let Some(pattern) = &mut param.pattern {
+                        for default in pattern.defaults_mut() {
+                            self.expr(default)?;
+                        }
+                    }
                     if let Some(default) = &mut param.default {
                         self.expr(default)?;
                     }
@@ -252,6 +267,10 @@ impl Resolver<'_> {
                 self.statements(body)?;
             }
             Statement::Block(body) => self.statements(body)?,
+            Statement::Try(a, b) => {
+                self.statements(a)?;
+                self.statements(b)?;
+            }
             Statement::If(test, yes, no) => {
                 self.expr(test)?;
                 self.statements(yes)?;
@@ -356,7 +375,21 @@ enum Op {
     JumpUnlessLocalInt(usize, BinaryOp, i32, usize),
     JumpUnlessLocalLocal(usize, BinaryOp, usize, usize),
     JumpCase(usize),
+    // Discard the saved assignment address only on the skipped path.
+    SkipStore {
+        op: &'static str,
+        saved: usize,
+        target: usize,
+    },
+    // On a short circuit keep the original operand as the result. The
+    // optional suffix consumes it as its first operand on the other path.
+    JumpNullish {
+        optional: bool,
+        target: usize,
+    },
     Jump(usize),
+    Protect(usize),
+    Throw,
     IterStart {
         range: bool,
     },
@@ -379,9 +412,18 @@ enum Op {
     ToText,
     JoinText(usize),
     MakeArray(usize),
+    ArrayPart(bool),
+    ObjectPart(Option<String>),
     MakeStruct(Rc<StructDef>, Vec<(usize, Pos)>),
     MakeObject(Vec<String>),
-    Destructure(PatternKind, Vec<(Option<String>, Pos)>),
+    PatternCheck(PatternKind),
+    PatternRead {
+        offset: usize,
+        reads: Rc<[PatternRead]>,
+        step: usize,
+        missing: usize,
+    },
+    PatternFinish(usize, Vec<usize>),
     Index,
     LoanScalar,
     LoanIndex,
@@ -411,6 +453,7 @@ enum Op {
 // Keep the alias for diagnostics even when the defining function is known.
 // Calls occupy just one pointer in the instruction stream.
 struct CallSite {
+    spread: bool,
     name: String,
     argc: usize,
     named: Option<Box<NamedArgs>>,
@@ -467,13 +510,21 @@ impl Compiler<'_> {
         let mut expr = expr.clone();
         match expected {
             Type::I64 => Self::promote_i64_literals(&mut expr),
-            Type::Array(elem, _) | Type::DynArray(elem) => {
-                if let Expression::Array(values) = &mut expr.kind {
+            Type::Array(elem, _) | Type::DynArray(elem) => match &mut expr.kind {
+                Expression::Array(values) => {
                     for value in values {
                         *value = Self::contextual_expr(value, elem);
                     }
                 }
-            }
+                Expression::Spread(crate::syntax::SpreadKind::Array(flags), values) => {
+                    for (&spread, value) in flags.iter().zip(values) {
+                        if !spread {
+                            *value = Self::contextual_expr(value, elem);
+                        }
+                    }
+                }
+                _ => {}
+            },
             _ => {}
         }
         expr
@@ -522,14 +573,50 @@ impl Compiler<'_> {
         let end = self.code.len();
         match &mut self.code[at].1 {
             Op::JumpUnless(target)
+            | Op::PatternRead {
+                missing: target, ..
+            }
             | Op::IterNext { exit: target, .. }
             | Op::Default(_, target)
             | Op::JumpUnlessLocalInt(.., target)
             | Op::JumpUnlessLocalLocal(.., target)
+            | Op::SkipStore { target, .. }
+            | Op::JumpNullish { target, .. }
             | Op::JumpCase(target)
+            | Op::Protect(target)
             | Op::Jump(target) => *target = end,
             _ => unreachable!("not a jump"),
         }
+    }
+
+    fn update_store(
+        &mut self,
+        scope: &Scope,
+        rhs: &Expr,
+        update: Option<(&'static str, Pos)>,
+        saved: usize,
+        pos: Pos,
+        store: Op,
+    ) {
+        if let Some((op @ ("??" | "&&" | "||"), at)) = update {
+            let end = self.emit(
+                at,
+                Op::SkipStore {
+                    op,
+                    saved,
+                    target: 0,
+                },
+            );
+            self.expr(scope, rhs, false);
+            self.emit(pos, store);
+            self.patch(end);
+            return;
+        }
+        self.expr(scope, rhs, false);
+        if let Some((op, at)) = update {
+            self.emit(at, Op::Binary(BinaryOp::decode(op), None));
+        }
+        self.emit(pos, store);
     }
 
     fn branch_unless(&mut self, scope: &Scope, test: &Expr, pos: Pos) -> usize {
@@ -576,11 +663,20 @@ impl Compiler<'_> {
         let pos = expr.pos;
         let op = match &expr.kind {
             Expression::Literal(v) => Op::Push(v.clone()),
+            Expression::Name(name) if name == "#receiver" => return,
             Expression::Name(name) => match scope.lookup(name, pos) {
                 Ok(Some(local)) => Op::Local(local.index),
                 Ok(None) => Op::Global(ReadSite::new(name)),
                 Err(e) => Op::Fail(e.message),
             },
+            // The VM already enforces annotations on stores, arguments and returns.
+            Expression::Unary(op, e) if crate::syntax::nullable::cast(op).is_some() => {
+                return self.expr(scope, e, tail);
+            }
+            Expression::Unary("#bool", e) => {
+                self.expr(scope, e, false);
+                Op::Cast(Type::Bool)
+            }
             Expression::Unary("#loan_i32", e) => {
                 self.expr(scope, e, false);
                 Op::Cast(Type::I32)
@@ -610,6 +706,7 @@ impl Compiler<'_> {
                 let site = |name: &str, tail| {
                     Box::new(MethodSite::new(
                         CallSite {
+                            spread: false,
                             name: name.into(),
                             argc: 2,
                             named: None,
@@ -662,6 +759,39 @@ impl Compiler<'_> {
                 self.code.truncate(start);
                 fused
             }
+            Expression::ShortCircuit(op @ ("&&" | "||"), left, right) => {
+                let no = self.branch_unless(scope, left, left.pos);
+                let and = *op == "&&";
+                if and {
+                    self.expr(scope, right, false);
+                    self.emit(right.pos, Op::Cast(Type::Bool));
+                } else {
+                    self.emit(pos, Op::Push(Value::Bool(true)));
+                }
+                let end = self.emit(pos, Op::Jump(0));
+                self.patch(no);
+                if and {
+                    self.emit(pos, Op::Push(Value::Bool(false)));
+                } else {
+                    self.expr(scope, right, false);
+                    self.emit(right.pos, Op::Cast(Type::Bool));
+                }
+                self.patch(end);
+                return;
+            }
+            Expression::ShortCircuit(op, left, right) => {
+                self.expr(scope, left, false);
+                let end = self.emit(
+                    pos,
+                    Op::JumpNullish {
+                        optional: *op == "?.",
+                        target: 0,
+                    },
+                );
+                self.expr(scope, right, tail);
+                self.patch(end);
+                return;
+            }
             Expression::Choose(test, yes, no) => {
                 let branch = self.branch_unless(scope, test, pos);
                 self.expr(scope, yes, tail);
@@ -680,6 +810,27 @@ impl Compiler<'_> {
                     }
                 }
                 Op::JoinText(parts.len())
+            }
+            Expression::Spread(kind, values) => {
+                use crate::syntax::SpreadKind;
+                self.emit(
+                    pos,
+                    match kind {
+                        SpreadKind::Array(_) => Op::MakeArray(0),
+                        SpreadKind::Object(_) => Op::MakeObject(Vec::new()),
+                    },
+                );
+                for (i, value) in values.iter().enumerate() {
+                    self.expr(scope, value, false);
+                    self.emit(
+                        value.pos,
+                        match kind {
+                            SpreadKind::Array(flags) => Op::ArrayPart(flags[i]),
+                            SpreadKind::Object(keys) => Op::ObjectPart(keys[i].clone()),
+                        },
+                    );
+                }
+                return;
             }
             Expression::Array(elements) => {
                 for elem in elements {
@@ -743,29 +894,39 @@ impl Compiler<'_> {
                 // For methods values[0] evaluates the receiver exactly once,
                 // before any argument can mutate or rebind it.
                 let signature = (!method).then(|| self.functions.get(name)).flatten();
-                let positional = args.values.len() - args.named.len();
-                for (index, arg) in args.values.iter().enumerate() {
-                    let expected = signature.and_then(|params| {
-                        if index < positional {
-                            params.get(index).map(|(_, ty)| ty)
-                        } else {
-                            let label = &args.named[index - positional].0;
-                            params
-                                .iter()
-                                .find(|(name, _)| name == label)
-                                .map(|(_, ty)| ty)
-                        }
-                    });
-                    if let Some(expected) = expected {
-                        self.expr_contextual(scope, arg, expected, false);
-                    } else {
+                let spread = !args.spreads.is_empty();
+                if spread {
+                    self.emit(pos, Op::MakeArray(0));
+                    for (&expand, arg) in args.spreads.iter().zip(&args.values) {
                         self.expr(scope, arg, false);
+                        self.emit(arg.pos, Op::ArrayPart(expand));
+                    }
+                } else {
+                    let positional = args.values.len() - args.named.len();
+                    for (index, arg) in args.values.iter().enumerate() {
+                        let expected = signature.and_then(|params| {
+                            if index < positional {
+                                params.get(index).map(|(_, ty)| ty)
+                            } else {
+                                let label = &args.named[index - positional].0;
+                                params
+                                    .iter()
+                                    .find(|(name, _)| name == label)
+                                    .map(|(_, ty)| ty)
+                            }
+                        });
+                        if let Some(expected) = expected {
+                            self.expr_contextual(scope, arg, expected, false);
+                        } else {
+                            self.expr(scope, arg, false);
+                        }
                     }
                 }
                 let parent = name.strip_prefix("#super.");
                 let site = CallSite {
+                    spread,
                     name: parent.unwrap_or(name).to_owned(),
-                    argc: args.values.len(),
+                    argc: if spread { 1 } else { args.values.len() },
                     named: NamedArgs::new(&args.named),
                     tail,
                     target: None,
@@ -809,12 +970,43 @@ impl Compiler<'_> {
 
     fn destructure(&mut self, scope: &Scope, pattern: &Pattern, rhs: &Expr) {
         self.expr(scope, rhs, false);
-        let reads = pattern
-            .bindings
-            .iter()
-            .map(|b| (b.field.clone(), b.pos))
-            .collect();
-        self.emit(pattern.pos, Op::Destructure(pattern.kind, reads));
+        self.emit(pattern.pos, Op::PatternCheck(pattern.kind));
+        // Keep the RHS and each intermediate read on the stack until all
+        // defaults have run. Earlier leaves are visible by their slot.
+        let mut temps = Scope::new(Some(scope), &[]);
+        temps.slots += 1;
+        let mut parents = vec![0];
+        let mut leaves = Vec::new();
+        for (i, step) in pattern.reads.iter().enumerate() {
+            parents.truncate(step.depth + 1);
+            let read = self.emit(
+                step.pos,
+                Op::PatternRead {
+                    offset: i + 1 - parents[step.depth],
+                    reads: pattern.reads.clone(),
+                    step: i,
+                    missing: 0,
+                },
+            );
+            if let Some(default) = &step.default {
+                let end = self.emit(step.pos, Op::Jump(0));
+                self.patch(read);
+                self.expr(&temps, default, false);
+                self.patch(end);
+            }
+            if let Some((kind, at)) = step.nested {
+                self.emit(at, Op::PatternCheck(kind));
+                parents.push(i + 1);
+                temps.slots += 1;
+            } else {
+                temps.define(&pattern.bindings[leaves.len()].name, Type::Dynamic, false);
+                leaves.push(i + 1);
+            }
+        }
+        self.emit(
+            pattern.pos,
+            Op::PatternFinish(pattern.reads.len() + 1, leaves),
+        );
     }
 
     fn leave(&mut self, pos: Pos, saved: usize) {
@@ -1018,11 +1210,14 @@ impl Compiler<'_> {
                 if let Some(update) = update {
                     self.emit(update.index_pos, Op::ReadIndexForUpdate);
                 }
-                self.expr(scope, rhs, false);
-                if let Some(update) = update {
-                    self.emit(update.op_pos, Op::Binary(BinaryOp::decode(update.op), None));
-                }
-                self.emit(pos, Op::AssignIndex);
+                self.update_store(
+                    scope,
+                    rhs,
+                    update.as_ref().map(|u| (u.op, u.op_pos)),
+                    2,
+                    pos,
+                    Op::AssignIndex,
+                );
             }
             Statement::AssignProperty {
                 target,
@@ -1046,13 +1241,28 @@ impl Compiler<'_> {
                     }
                     Op::AssignProperty(name.clone())
                 };
-                self.expr(scope, rhs, false);
-                if let Some((op, op_pos)) = update {
-                    self.emit(*op_pos, Op::Binary(BinaryOp::decode(op), None));
-                }
-                self.emit(*access_pos, store);
+                let saved = usize::from(matches!(store, Op::AssignProperty(_)));
+                self.update_store(scope, rhs, *update, saved, *access_pos, store);
             }
             Statement::Block(body) => self.block(pos, scope, body)?,
+            Statement::Try(body, handler) => {
+                let saved = self.pending;
+                let enter = self.emit(pos, Op::Protect(0));
+                self.pending += 1;
+                self.block(pos, scope, body)?;
+                self.leave(pos, saved);
+                let end = self.emit(pos, Op::Jump(0));
+                self.patch(enter);
+                let mut header = Scope::new(Some(scope), &[]);
+                header.define("#caught", Type::String, false);
+                self.block(pos, &header, handler)?;
+                self.emit(pos, Op::Truncate(scope.slots));
+                self.patch(end);
+            }
+            Statement::Throw(expr) => {
+                self.expr(scope, expr, false);
+                self.emit(pos, Op::Throw);
+            }
             Statement::If(test, yes, no) => {
                 let branch = self.branch_unless(scope, test, pos);
                 self.block(pos, scope, yes)?;
@@ -1189,6 +1399,7 @@ fn read_only_import(name: &str, pos: Pos) -> crate::lexer::Error {
 }
 
 struct Function {
+    rest: bool,
     jit: Option<Box<crate::machine::Entry>>,
     names: Vec<String>,
     params: Vec<Type>,
@@ -1488,7 +1699,7 @@ impl<'vm> Runtime<'vm> {
 
     fn resume<'a>(
         &mut self,
-        frames: coroutines::Frames<'a>,
+        mut frames: coroutines::Frames<'a>,
         active: &mut usize,
         out: &mut impl Write,
         undo: &mut ArrayConstraintUndo,
@@ -1497,11 +1708,45 @@ impl<'vm> Runtime<'vm> {
     where
         'vm: 'a,
     {
-        let coroutines::Frames {
-            mut frame,
-            mut callers,
-            cooperative,
-        } = frames;
+        loop {
+            match self.dispatch(&mut frames, active, out, undo, execution) {
+                Ok(pause) => {
+                    return Ok(pause.map(|(request, pos)| coroutines::Pause {
+                        frames,
+                        request,
+                        pos,
+                    }));
+                }
+                Err(error) => {
+                    let Some((depth, pc, source)) = execution.recover(self, out, undo) else {
+                        return Err(error);
+                    };
+                    while frames.callers.len() > depth {
+                        frames.frame = frames.callers.pop().unwrap();
+                    }
+                    frames.frame.pc = pc;
+                    frames.frame.source = source;
+                    *active = source;
+                    execution.stack.push(Value::Text(error.message.into()));
+                }
+            }
+        }
+    }
+
+    fn dispatch<'a>(
+        &mut self,
+        frames: &mut coroutines::Frames<'a>,
+        active: &mut usize,
+        out: &mut impl Write,
+        undo: &mut ArrayConstraintUndo,
+        execution: &mut cleanup::Execution,
+    ) -> Result<Option<(coroutines::Request, Pos)>>
+    where
+        'vm: 'a,
+    {
+        let cooperative = frames.cooperative;
+        let frame = &mut frames.frame;
+        let callers = &mut frames.callers;
         // Preserve live locals and iterators across error unwinding. A lease
         // held by either can still be observed by a pending cleanup.
         while let Some((pos, op)) = frame.code.get(frame.pc) {
@@ -1595,6 +1840,23 @@ impl<'vm> Runtime<'vm> {
                     }
                     stack.push(result.binary(*cmp, &Value::Int(0), *pos)?);
                 }
+                Op::Protect(pc) => execution.register(
+                    frame.module,
+                    true,
+                    cleanup::Action::Handler {
+                        _groups: crate::stdlib::worker::protect_groups(),
+                        depth: callers.len(),
+                        pc: *pc,
+                        source: frame.source,
+                    },
+                    0,
+                ),
+                Op::Throw => {
+                    let Some(Value::Text(message)) = stack.pop() else {
+                        return Err(pos.error("throw expects a string"));
+                    };
+                    return Err(pos.error(message.to_string()));
+                }
                 Op::Jump(ip) => frame.pc = *ip,
                 Op::JumpUnless(ip) => {
                     if !stack.pop().unwrap().boolean(*pos)? {
@@ -1612,6 +1874,26 @@ impl<'vm> Runtime<'vm> {
                     let rhs = &stack[frame.base + j];
                     if !lhs.binary(*op, rhs, *pos)?.boolean(*pos)? {
                         frame.pc = *ip;
+                    }
+                }
+                Op::SkipStore { op, saved, target } => {
+                    let old = stack.pop().unwrap();
+                    let take = match *op {
+                        "??" => matches!(old, Value::Null),
+                        "&&" => old.boolean(*pos)?,
+                        "||" => !old.boolean(*pos)?,
+                        _ => unreachable!(),
+                    };
+                    if !take {
+                        stack.truncate(stack.len() - saved);
+                        frame.pc = *target;
+                    }
+                }
+                Op::JumpNullish { optional, target } => {
+                    if matches!(stack.last(), Some(Value::Null)) == *optional {
+                        frame.pc = *target;
+                    } else if !optional {
+                        stack.pop();
                     }
                 }
                 Op::JumpCase(ip) => {
@@ -1663,6 +1945,17 @@ impl<'vm> Runtime<'vm> {
                     }
                     stack.push(Value::Text(text.into()));
                 }
+                Op::ArrayPart(spread) => {
+                    let value = stack.pop().unwrap();
+                    stack.last().unwrap().array_part(value, *spread, *pos)?;
+                }
+                Op::ObjectPart(key) => {
+                    let value = stack.pop().unwrap();
+                    stack
+                        .last()
+                        .unwrap()
+                        .object_part(key.as_deref(), value, *pos)?;
+                }
                 Op::MakeArray(count) => {
                     let elements = stack.drain(stack.len() - count..).collect();
                     stack.push(undo.array(elements));
@@ -1680,23 +1973,54 @@ impl<'vm> Runtime<'vm> {
                     let values = stack.split_off(stack.len() - names.len());
                     stack.push(Value::object(names.clone(), values));
                 }
-                Op::Destructure(kind, reads) => {
-                    let rhs = stack.pop().unwrap();
+                Op::PatternCheck(kind) => {
                     if !matches!(
-                        (kind, &rhs),
+                        (kind, stack.last().unwrap()),
                         (PatternKind::Array, Value::Array(_))
                             | (PatternKind::Object, Value::Object(_))
                     ) {
                         return Err(pos.error(kind.expected()));
                     }
-                    for (i, (field, at)) in reads.iter().enumerate() {
-                        let value = if let Some(field) = field {
-                            rhs.property(field, *at)?
-                        } else {
-                            rhs.index(&Value::Number(i as f64), *at)?
+                }
+                Op::PatternRead {
+                    offset,
+                    reads,
+                    step,
+                    missing,
+                } => {
+                    use crate::syntax::PatternRest;
+                    let parent = &stack[stack.len() - offset];
+                    let step = &reads[*step];
+                    if *missing != 0 && !parent.pattern_has(step.field.as_deref(), step.index) {
+                        frame.pc = *missing;
+                    } else {
+                        let value = match &step.rest {
+                            Some(PatternRest::Array) => undo.array(
+                                parent
+                                    .array_elements()
+                                    .unwrap()
+                                    .get(step.index..)
+                                    .unwrap_or_default()
+                                    .to_vec(),
+                            ),
+                            Some(PatternRest::Object(keys)) => parent.object_rest(keys, *pos)?,
+                            None => {
+                                if let Some(field) = &step.field {
+                                    parent.property(field, *pos)?
+                                } else {
+                                    parent.index(&Value::Int(step.index as i32), *pos)?
+                                }
+                            }
                         };
                         stack.push(value);
                     }
+                }
+                Op::PatternFinish(count, leaves) => {
+                    let start = stack.len() - count;
+                    for (i, j) in leaves.iter().enumerate() {
+                        stack.swap(start + i, start + j);
+                    }
+                    stack.truncate(start + leaves.len());
                 }
                 Op::Index => {
                     let idx = stack.pop().unwrap();
@@ -1856,15 +2180,7 @@ impl<'vm> Runtime<'vm> {
                         self.network_request(*f, &stack[base..], *named, *pos, cooperative)?
                     {
                         stack.truncate(base);
-                        return Ok(Some(coroutines::Pause {
-                            frames: coroutines::Frames {
-                                frame,
-                                callers,
-                                cooperative,
-                            },
-                            request,
-                            pos: *pos,
-                        }));
+                        return Ok(Some((request, *pos)));
                     }
                     let result = f.call(
                         &stack[base..],
@@ -1976,19 +2292,17 @@ impl<'vm> Runtime<'vm> {
                         // in a later REPL submission. Never cache a transient binding.
                         let namespace = &self.modules[frame.module];
                         let name = &site.name;
+                        if site.spread {
+                            let (module, original) = namespace.definition(frame.module, name);
+                            if !self.modules[module].functions.contains_key(original) {
+                                return Err(pos.error("argument spread requires a user function"));
+                            }
+                        }
                         if cooperative
                             && !namespace.contains(name)
                             && let Some(request) = coroutines::request(site, stack, *pos)?
                         {
-                            return Ok(Some(coroutines::Pause {
-                                frames: coroutines::Frames {
-                                    frame,
-                                    callers,
-                                    cooperative,
-                                },
-                                request,
-                                pos: *pos,
-                            }));
+                            return Ok(Some((request, *pos)));
                         }
                         if name == "#String" || (name == "String" && !namespace.contains(name)) {
                             if site.named.is_some() {
@@ -2047,15 +2361,7 @@ impl<'vm> Runtime<'vm> {
                                 cooperative,
                             )? {
                                 stack.truncate(base);
-                                return Ok(Some(coroutines::Pause {
-                                    frames: coroutines::Frames {
-                                        frame,
-                                        callers,
-                                        cooperative,
-                                    },
-                                    request,
-                                    pos: *pos,
-                                }));
+                                return Ok(Some((request, *pos)));
                             }
                             let result = f.call(
                                 &stack[base..],
@@ -2108,6 +2414,18 @@ impl<'vm> Runtime<'vm> {
                     };
                     let depth = callers.len() + usize::from(!reuse_frame);
                     let mut base = stack.len() - site.argc;
+                    if site.spread {
+                        let packed = stack.pop().unwrap();
+                        stack.extend_from_slice(&packed.array_elements().unwrap());
+                    }
+                    if f.rest && site.named.is_none() {
+                        let first = base + f.params.len() - 1;
+                        if first <= stack.len() {
+                            let tail = stack.split_off(first);
+                            stack.push(undo.array(tail));
+                        }
+                    }
+                    let argc = stack.len() - base;
                     let pc = if let Some(labels) = &site.named {
                         let slots = labels.bind(site, f, *pos)?;
                         if depth > crate::machine::MAX_DEPTH {
@@ -2115,14 +2433,20 @@ impl<'vm> Runtime<'vm> {
                         }
                         named.arrange(stack, &slots, f, depth, *pos, undo)?
                     } else {
-                        let pc = f.entry(&site.name, site.argc, *pos)?;
+                        let pc = f.entry(&site.name, argc, *pos).map_err(|err| {
+                            if site.spread || f.rest {
+                                pos.error(format!("wrong argument count for '{}'", site.name))
+                            } else {
+                                err
+                            }
+                        })?;
                         if depth > crate::machine::MAX_DEPTH {
                             return Err(pos.error("call depth exceeded"));
                         }
-                        if site.argc > f.first_typed {
+                        if argc > f.first_typed {
                             Value::cast_many(
                                 &mut stack[base + f.first_typed..],
-                                f.params[f.first_typed..site.argc].iter(),
+                                f.params[f.first_typed..argc].iter(),
                                 *pos,
                                 undo,
                             )
@@ -2159,13 +2483,10 @@ impl<'vm> Runtime<'vm> {
                         stack.drain(frame.base..base);
                         base = frame.base;
                     }
-                    if !reuse_frame {
-                        callers.push(frame);
-                    }
                     // Attribute errors to the callee only after all argument
                     // checks have succeeded. Keep its module through return casts.
                     *active = module;
-                    frame = Frame {
+                    let next = Frame {
                         code: &f.code,
                         module,
                         source: module,
@@ -2175,6 +2496,10 @@ impl<'vm> Runtime<'vm> {
                         result,
                         deferred_return,
                     };
+                    let old = std::mem::replace(frame, next);
+                    if !reuse_frame {
+                        callers.push(old);
+                    }
                 }
                 Op::Return(count) => {
                     let mut value = stack.pop().unwrap();
@@ -2189,7 +2514,7 @@ impl<'vm> Runtime<'vm> {
                     execution.cursors.truncate(frame.cursor_base);
                     execution.stack.truncate(frame.base);
                     execution.stack.push(value);
-                    frame = callers.pop().unwrap();
+                    *frame = callers.pop().unwrap();
                     *active = frame.source;
                 }
             }
@@ -2459,13 +2784,17 @@ impl Vm {
                         params[..required]
                             .iter()
                             .map(|p| (p.name.as_str(), p.ty.clone())),
-                        required,
+                        0,
                     );
                     let patterned = params.iter().any(|p| p.pattern.is_some());
+                    if patterned {
+                        param_scope.reserve_pattern_names(&params);
+                    }
                     if patterned && required < params.len() {
                         compiler.emit(pos, Op::DeferOptional(required));
                     }
                     for p in &params[..required] {
+                        param_scope.initialize_param(&p.name);
                         if let Some(pattern) = &p.pattern {
                             compiler.destructure(&param_scope, pattern, &p.pattern_source());
                             for binding in &pattern.bindings {
@@ -2522,8 +2851,13 @@ impl Vm {
                         namespace.functions.insert(name, slot);
                     }
                     let first_typed = params.iter().take_while(|p| p.ty == Type::Dynamic).count();
-                    let (names, params) = params.into_iter().map(|p| (p.name, p.ty)).unzip();
+                    let rest = params.last().is_some_and(|p| p.rest);
+                    let (names, params) = params
+                        .into_iter()
+                        .map(|p| (if p.rest { p.label().to_owned() } else { p.name }, p.ty))
+                        .unzip();
                     namespace.bodies.push(Function {
+                        rest,
                         jit,
                         names,
                         first_typed,
@@ -2630,6 +2964,11 @@ impl Vm {
                     }
                     site.target = if let Some((id, original)) = visible_imports.get(&site.name) {
                         if let Some(f) = self.modules[*id].builtin(original) {
+                            if site.spread {
+                                return Err(located(
+                                    pos.error("argument spread requires a user function"),
+                                ));
+                            }
                             *op = Op::Builtin(f, site.argc, site.named.is_some());
                             continue;
                         }

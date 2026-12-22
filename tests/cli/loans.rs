@@ -288,6 +288,182 @@ print(change(a,a,0,false))
     );
 }
 
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn check_dynamic_loans(name: &str, source: &str, expected: &str) {
+    let p = Project::new(name);
+    let vm = success(p.run(source));
+    let error = "slot borrow requires a scalar value; use &array[index] for elements";
+    assert_eq!(vm, expected.replace("<scalar>", error));
+    success(p.jx(&["build", "main.jx", "-o", "app"]));
+    fs::remove_file(p.0.join("main.jx")).unwrap();
+    assert_eq!(success(p.app()), vm);
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn dynamic_borrow_checks_precede_admission_and_commit() {
+    check_dynamic_loans(
+        "loan-dynamic-store",
+        r#"fn store(x,value) {
+    try {
+        const p=&x
+        print("before",raw p[0])
+        raw p[0]=value
+    } catch(e) {print(e)}
+    print("after",x)
+}
+store(1.25,4294967296)
+store("text",true)
+store([4],1)
+store(null,2)
+store(3,{n:9})
+store(8,null)
+fn unused(x) {try {const p=&x;print("unexpected")} catch(e) {print(e)}}
+unused([1])
+let global=2
+fn readGlobal()=>global
+print(readGlobal())
+{const p=&global;raw p[0]="ok"}
+print(global,readGlobal())
+"#,
+        "before 1.25\nafter 4294967296\nbefore text\nafter true\n\
+         <scalar>\nafter [4]\n<scalar>\nafter null\n\
+         before 3\n<scalar>\nafter 3\nbefore 8\n<scalar>\nafter 8\n<scalar>\n2\nok ok\n",
+    );
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn dynamic_borrow_guards_check_only_evaluated_operands() {
+    check_dynamic_loans(
+        "loan-dynamic-guards",
+        r#"struct Cell {x:i32}
+fn choose(a:i32[],value,show:bool) {
+    const p=&a[0]
+    print(show ? value : "skip")
+    raw p[0]++
+}
+fn field(a:Cell,b) {
+    const p=&a.x
+    print(b.v)
+    raw p[0]++
+}
+fn read(a:i32[],b:i32[],i) {const p=&a[0];print(b[i]);raw p[0]++}
+fn offset(a:i32[],i) {const p=&a[0..1];raw p[i]++}
+fn sum([x],{value:y}) {let n=x;const p=&n;raw p[0]+=y;print(raw p[0])}
+const a:i32[]=[1,7]
+const cell=Cell{x:10}
+choose(a,42,true)
+choose(a,{v:[a]},false)
+try {choose(a,{v:[a]},true)} catch(e) {print(e)}
+field(cell,{v:"hello"})
+try {field(cell,{v:[cell]})} catch(e) {print(e)}
+read(a,a,1)
+try {read(a,a,[1])} catch(e) {print(e)}
+try {offset(a,[1])} catch(e) {print(e)}
+print(a,cell.x)
+sum([3],{value:4})
+"#,
+        "42\nskip\n<scalar>\nhello\n<scalar>\n7\n\
+         loan index must be i32\nloan index must be i32\n[4, 7] 11\n7\n",
+    );
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn conditional_borrow_stores_preserve_shadowed_slots_and_check_property_offsets() {
+    check_dynamic_loans(
+        "loan-conditional-store",
+        r#"fn write(x,flag:bool) {
+    try {
+        const p=&x
+        {const x=9;const p=7;print("shadow",x,p)}
+        raw p[0]=flag ? "text" : [1]
+    } catch(e) {print(e)}
+    return x
+}
+print("result",write(42,true))
+print("result",write(42,false))
+fn read(a:i32[],pos) {
+    const p=&a[1..3]
+    print(raw p[pos.i])
+}
+const a:i32[]=[4,8,16]
+read(a,{i:1})
+try {read(a,{i:false})} catch(e) {print(e)}
+try {read(a,{i:[0]})} catch(e) {print(e)}
+"#,
+        "shadow 9 7\nresult text\nshadow 9 7\n<scalar>\nresult 42\n\
+         16\nloan index must be i32\nloan index must be i32\n",
+    );
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn exclusive_element_borrows_preserve_typed_assignment_checks() {
+    check_dynamic_loans(
+        "loan-typed-assignment",
+        r#"fn update(a:i32[],v) {
+    let x:i32=4
+    try {
+        const p=&a[0]
+        x=v
+        raw p[0]++
+    } catch(e) {print(e)}
+    print(x,a)
+}
+const a:i32[]=[7]
+update(a,1.5)
+update(a,9.0)
+"#,
+        "expected an in-range i32 integer\n4 [7]\n9 [8]\n",
+    );
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn conditional_initializers_preserve_slot_values_across_borrow_checks() {
+    check_dynamic_loans(
+        "loan-choice-kinds",
+        r#"fn change(flag:bool) {
+    let x=flag ? 7 : "hello"
+    const p=&x
+    print("read",raw p[0])
+    raw p[0]=flag ? true : 4294967296
+    print("after",x)
+}
+fn increment(flag:bool) {
+    let x=flag ? 8 : [1,2]
+    try {const p=&x;raw p[0]++} catch(e) {print(e)}
+    print("kept",x)
+}
+change(true)
+change(false)
+increment(true)
+increment(false)
+"#,
+        "read 7\nafter true\nread hello\nafter 4294967296\nkept 9\n<scalar>\nkept [1, 2]\n",
+    );
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn conditional_numeric_returns_retain_integer_overflow_and_float_arithmetic() {
+    check_dynamic_loans(
+        "loan-choice-width",
+        r#"fn choose(flag:bool)=>flag ? 2147483647 : 0.25
+fn increment(flag:bool) {
+    let x=choose(flag)
+    try {const p=&x;raw p[0]++} catch(e) {print(e)}
+    print(x)
+}
+increment(true)
+increment(false)
+"#,
+        "i32 overflow\n2147483647\n1.25\n",
+    );
+}
+
 #[test]
 fn inferred_slot_values_cannot_smuggle_aggregates_or_disable_overflow() {
     let p = Project::new("borrow-dynamic");

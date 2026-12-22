@@ -172,6 +172,230 @@ print(f({return_value}))
 }
 
 #[test]
+fn catch_restores_the_calling_scope_and_preserves_the_first_failure() {
+    let p = Project::new("catch-first");
+    p.write(
+        "ops.jx",
+        r#"
+fn cleanup():i32 {
+    try {throw "inside"} catch (e) {print("cleanup",e)}
+    throw "secondary"
+}
+export fn fail(n:i32):i32 {
+    if n>0 {return fail(n-1)}
+    defer print("last")
+    defer cleanup()
+    errdefer print("first")
+    throw "数量"+"错误"
+}
+"#,
+    );
+    p.write(
+        "main.jx",
+        r#"
+import {fail} from "./ops"
+fn recover():string {
+    let count:i32=2
+    defer print("done")
+    errdefer print("not on success")
+    try {
+        count+=3
+        print(8,1+fail(20000))
+        return "unreachable"
+    } catch (e) {
+        defer print("handler",count)
+        return e
+    }
+}
+const e="outside"
+print(recover(),e)
+"#,
+    );
+    let expected = "first\ncleanup inside\nlast\nhandler 5\ndone\n数量错误 outside\n";
+    success(p.jx(&["check", "main.jx"]));
+    assert_eq!(success(p.backends()), expected);
+    assert_eq!(
+        success(p.jx(&["run", "main.jx", "--check-safety"])),
+        expected
+    );
+}
+
+#[test]
+fn handlers_cover_cleanup_failures_and_retire_on_loop_and_return_exits() {
+    let p = Project::new("catch-exits");
+    p.write(
+        "main.jx",
+        r#"
+fn bad():i32 {throw "cancelled"}
+fn leave(ok:bool):string {
+    try {
+        if ok {return "ok"}
+        errdefer print("rollback")
+        defer bad()
+        errdefer print("already skipped")
+        return "unreachable"
+    } catch (e) {return e}
+}
+try {
+    print(leave(true),leave(false))
+    for i in 0..4 {
+        try {
+            defer print("step",i)
+            if i==0 {continue}
+            if i==2 {break}
+            print(1%(i-1))
+        } catch (err) {print(err)}
+    }
+    throw "outer"
+} catch (err) {print("caught",err)}
+print("after")
+"#,
+    );
+    success(p.jx(&["check", "main.jx"]));
+    assert_eq!(
+        success(p.backends()),
+        "rollback\nok cancelled\nstep 0\nstep 1\nremainder by zero\nstep 2\ncaught outer\nafter\n"
+    );
+}
+
+#[test]
+fn rethrow_reports_its_own_location_once_after_cleanup() {
+    let p = Project::new("catch-rethrow");
+    p.write(
+        "main.jx",
+        r#"fn bad():i32 {throw "secondary"}
+defer bad()
+errdefer print("outer")
+try {throw "root"} catch (err) {
+    defer print("handler")
+    throw err+"!"
+}
+"#,
+    );
+    success(p.jx(&["check", "main.jx"]));
+    let out = p.backends();
+    assert_eq!(out.stdout, b"handler\nouter\n");
+    assert_eq!(out.stderr, b"main.jx:6:5: root!\n");
+    failure(out, "root!");
+}
+
+#[test]
+fn catch_binding_is_lexical_and_throw_calls_survive_formatting() {
+    let p = Project::new("catch-binding");
+    p.write(
+        "main.jx",
+        r#"
+interface Note {call():string}
+fn later():Note {
+    try {throw ("keep")} catch(e) {return fn Note()=>e}
+}
+fn throw(s:string):string => s+"!"
+const e="outside"
+const saved=later()
+throw("call")
+print(throw("call"),saved(),e)
+"#,
+    );
+    success(p.jx(&["fmt", "main.jx", "--write"]));
+    success(p.jx(&["check", "main.jx"]));
+    assert_eq!(success(p.backends()), "call! keep outside\n");
+    for (source, reason) in [
+        ("try {throw 'x'} catch(e) {e='new'}", "cannot assign"),
+        ("try {} catch(e) {}\nprint(e)", "unknown"),
+        ("try {const x=1;throw 'x'} catch(e) {print(x)}", "unknown"),
+    ] {
+        failure(p.run(source), reason);
+        p.rejects_build(reason);
+    }
+}
+
+#[test]
+fn catch_keeps_raw_text_but_uncaught_diagnostics_escape_controls() {
+    let p = Project::new("catch-controls");
+    p.write("main.jx","const x = \"🙂甲\\n\\\"x\\\\\\t\u{85}\u{2028}\"\ntry {throw x} catch(e) {print(e);throw e+\"!\"}");
+    let out = p.backends();
+    assert_eq!(out.stdout, "🙂甲\n\"x\\\t\u{85}\u{2028}\n".as_bytes());
+    assert!(
+        String::from_utf8(out.stderr)
+            .unwrap()
+            .ends_with("🙂甲\\n\"x\\\\t\\u{85}\u{2028}!\n")
+    );
+    let check = |out: Output| {
+        let line = String::from_utf8(out.stderr.clone()).unwrap();
+        failure(out, "JX0000");
+        assert_eq!(line.lines().count(), 1);
+        assert!(
+            line.contains(r#""message":"🙂甲\\n\"x\\\\t\\u{85}\u2028!""#),
+            "{line}"
+        );
+    };
+    check(p.jx(&["--diagnostic=json", "run", "main.jx"]));
+    for backend in ["--backend=rust", "--backend=jx"] {
+        if backend == "--backend=jx" && !cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+            continue;
+        }
+        success(p.jx(&[
+            "--diagnostic=json",
+            "build",
+            "main.jx",
+            backend,
+            "-o",
+            "app",
+        ]));
+        check(p.app());
+        fs::remove_file(p.0.join("app")).unwrap();
+    }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn catch_preserves_json_reader_detail_across_cleanup_and_jit() {
+    let p = Project::new("catch-json");
+    p.write(
+        "main.jx",
+        r#"
+fn parse(s:string) {print(JSON.parse(s))}
+try {defer parse("[");parse("{")} catch(e) {print(e)}
+try {throw JSON.parse('"hello"')} catch(e) {print(e)}
+try {throw JSON.parse("null")} catch(e) {print(e)}
+try {throw 1} catch(e) {print(e)}
+try {throw ""} catch(e) {print(e.length)}
+"#,
+    );
+    let expected = "JSON.parse at byte 1: expected a quoted object key\nhello\nthrow expects a string\nthrow expects a string\n0\n";
+    assert_eq!(
+        success(p.jx(&["run", "main.jx", "--check-safety"])),
+        expected
+    );
+    assert_eq!(success(p.jx(&["run", "main.jx", "--jit"])), expected);
+    success(machine::compile(&p));
+    assert_eq!(success(p.app()), expected);
+}
+
+#[test]
+fn malformed_handlers_and_incomplete_return_paths_fail_before_execution() {
+    let p = Project::new("catch-parse");
+    for (source, reason) in [
+        ("try {}", "expected 'catch'"),
+        ("try {} catch () {}", "expected identifier"),
+        ("try {} catch (e) {const e=1}", "already defined"),
+        ("throw\n'late'", "same line"),
+        (
+            "fn f():i32 {try {return 1} catch(e) {print(e)}}",
+            "must return on all paths",
+        ),
+    ] {
+        p.write("main.jx", &format!("print(42)\n{source}"));
+        for action in ["run", "check"] {
+            let out = p.jx(&[action, "main.jx"]);
+            assert!(out.stdout.is_empty(), "{source}");
+            failure(out, reason);
+        }
+        p.rejects_build(reason);
+    }
+}
+
+#[test]
 fn deferred_borrows_cannot_escape_or_invalidate_a_live_outer_loan() {
     let p = Project::new("cleanup-loan");
     let out = checked(

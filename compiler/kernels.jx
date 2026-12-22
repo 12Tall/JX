@@ -1,0 +1,170 @@
+// Compile closed scalar functions into the bounded stack program used by
+// both worker runtimes. Helpers are expanded in their defining modules.
+import { Unit, Symbol, find } from "./link"
+
+class Binding(name: string, index: i32, kind: string = "")
+class Frame(u: Unit, names: Binding[], exits: i32[]) {
+    local(name: string): i32 {
+        let i = names.length
+        while i > 0 {
+            i--
+            if names[i].name == name { return i }
+        }
+        return -1
+    }
+}
+
+class Program(units: Unit[], code: string[], slots: i32 = 0, cost: i32 = 0, depth: i32 = 0) {
+    op(n: i32) { code.push("number " + String(n)) }
+
+    branch(n: i32): i32 {
+        op(n)
+        return code.push("") - 1
+    }
+
+    patch(pos: i32) { code[pos] = "number " + String(code.length) }
+
+    // Each expansion gets private slots and its own return targets. The
+    // input is already on the stack, even if the callee never reads it.
+    expand(target: string): bool {
+        if depth >= 8 { return false }
+        for unit in units {
+            if target.indexOf(unit.tag + ".") != 0 { continue }
+            for s in unit.names {
+                if s.target != target { continue }
+                if s.kind != "Function" { return false }
+                if s.node < 0 ? true : s.required != 1 ? true : s.total != 1 { return false }
+                if s.annotation != "i32" ? true : s.types[0] != "i32" { return false }
+                if s.labels[0] == "" { return false }
+                const frame = Frame(unit, [Binding(s.labels[0], slots, "i32")], [])
+                op(3); op(slots); slots++
+                const parts = unit.routineParts(s.node)
+                depth++
+                const flow = statement(frame, parts[parts.length - 1])
+                depth--
+                for exit in frame.exits { patch(exit) }
+                return flow == 1
+            }
+        }
+        return false
+    }
+
+    expression(f: Frame, id: i32): string {
+        cost++
+        if cost > 64 { return "" }
+        const u = f.u
+        const k = u.kind(id)
+        const parts = u.kids(id)
+        const word = u.word(id)
+        if k == "Name" {
+            const i = f.local(word)
+            if i < 0 { return "" }
+            op(2); op(f.names[i].index)
+            return f.names[i].kind
+        }
+        if k == "Number" {
+            op(1)
+            const at = u.tree.nodes[id].at
+            code.push("number " + (word == "-" ? "-" + u.tree.tokens[at + 1].value : word))
+            return "i32"
+        }
+        if k == "RadixInt" { op(1); code.push("bits " + word); return "i32" }
+        if k == "Literal" ? word != "null" : false { op(1); op(word == "true" ? 1 : 0); return "bool" }
+        if k == "Unary" ? word == "-" : false {
+            if expression(f, parts[0]) != "i32" { return "" }
+            op(4)
+            return "i32"
+        }
+        if k == "Binary" {
+            if expression(f, parts[0]) != "i32" { return "" }
+            if expression(f, parts[1]) != "i32" { return "" }
+            const ops = ["+", "-", "*", "%", "&", "|", "^", "==", "!=", "<", "<=", ">", ">="]
+            for name, i in ops {
+                if word == name { op(7 + i); return i < 7 ? "i32" : "bool" }
+            }
+        }
+        if k == "Choose" {
+            if expression(f, parts[0]) != "bool" { return "" }
+            const no = branch(6)
+            const yes = expression(f, parts[1])
+            const done = branch(5)
+            patch(no)
+            const other = expression(f, parts[2])
+            patch(done)
+            return yes == other ? yes : ""
+        }
+        if k == "Call" {
+            if parts.length != 1 ? true : f.local(word) >= 0 { return "" }
+            const i = find(u.names, word)
+            if i < 0 ? true : expression(f, parts[0]) != "i32" { return "" }
+            if expand(u.names[i].target) { return "i32" }
+        }
+        return ""
+    }
+
+    // -1 rejected, 0 falls through, 1 returns on every path.
+    statement(f: Frame, id: i32): i32 {
+        const u = f.u
+        const k = u.kind(id)
+        const parts = u.kids(id)
+        if k == "Block" {
+            const mark = f.names.length
+            for child in parts {
+                if u.kind(child) != "Define" { continue }
+                const name = u.kids(child)[0]
+                if u.kind(name) != "Name" ? true : u.word(child) != "const" { return -1 }
+                if f.local(u.word(name)) >= mark { return -1 }
+                f.names.push(Binding(u.word(name), slots))
+                slots++
+            }
+            let result = 0
+            for child in parts {
+                if result != 0 { return -1 }
+                if u.kind(child) == "Block" { cost++ }
+                result = statement(f, child)
+            }
+            while f.names.length > mark { f.names.pop() }
+            return result
+        }
+        if k == "Return" {
+            if parts.length != 1 ? true : expression(f, parts[0]) != "i32" { return -1 }
+            f.exits.push(branch(5))
+            return 1
+        }
+        cost++
+        if cost > 64 { return -1 }
+        if k == "Define" {
+            const index = f.local(u.word(parts[0]))
+            if index < 0 { return -1 }
+            const kind = expression(f, parts[parts.length - 1])
+            if kind == "" { return -1 }
+            if parts.length != 2 ? u.annotation(parts) != kind : false { return -1 }
+            f.names[index].kind = kind
+            op(3); op(f.names[index].index)
+            return 0
+        }
+        if k == "If" {
+            if expression(f, parts[0]) != "bool" { return -1 }
+            const no = branch(6)
+            const a = statement(f, parts[1])
+            if a < 0 { return -1 }
+            const end = branch(5)
+            patch(no)
+            const b = parts.length == 3 ? statement(f, parts[2]) : 0
+            patch(end)
+            return b < 0 ? -1 : a * b
+        }
+        return -1
+    }
+}
+
+export fn mapProgram(units: Unit[], s: Symbol, out: string[]): bool {
+    if s.kind != "Function" { return false }
+    const program = Program(units, [])
+    if !program.expand(s.target) { return false }
+    program.op(0)
+    if program.code.length > 256 { return false }
+    for line in program.code { out.push(line) }
+    out.push("array " + String(program.code.length))
+    return true
+}

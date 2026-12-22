@@ -397,7 +397,7 @@ fn link_class(
         crate::syntax::visit_returns(method_body, &mut |e| {
             let empty = matches!(e.kind, Expression::Literal(Value::Null));
             unit &= empty;
-            empty_return |= empty;
+            empty_return |= empty && !matches!(result, Type::Nullable(_));
         });
         if let Some((p, _)) = parent {
             if fields.iter().any(|f| f.name == name) {
@@ -527,7 +527,7 @@ fn visit_expressions(mut work: Vec<&mut Expr>, visit: &mut impl FnMut(&mut Strin
             }
             MethodCall { args, .. } | Arithmetic(_, args) => work.extend(&mut args.values),
             Unary(_, e) | Property(e, _) => work.push(e),
-            Binary(_, a, b) | Index(a, b) => {
+            ShortCircuit(_, a, b) | Binary(_, a, b) | Index(a, b) => {
                 work.push(a);
                 work.push(b);
             }
@@ -536,7 +536,7 @@ fn visit_expressions(mut work: Vec<&mut Expr>, visit: &mut impl FnMut(&mut Strin
                 work.push(b);
                 work.push(c);
             }
-            Template(items) | Array(items) => work.extend(items),
+            Template(items) | Array(items) | Spread(_, items) => work.extend(items),
             Record(kind, fields) => {
                 if let RecordKind::Named(n) = kind {
                     visit(n, false);
@@ -616,6 +616,7 @@ fn expand_constructor(
         inherited_params.extend(own_defaults);
         *params = inherited_params;
         CallArgs {
+            spreads: Vec::new(),
             values,
             named: Vec::new(),
         }
@@ -684,6 +685,7 @@ fn expand_constructor(
             pos,
             kind: Statement::Define(
                 Param {
+                    rest: false,
                     name: "#parent".into(),
                     ty: Type::Dynamic,
                     pos,

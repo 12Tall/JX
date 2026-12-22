@@ -590,7 +590,20 @@ fn failed_update_preserves_the_existing_installation() {
     failure(update(&dir, &[]), "SHA256 mismatch");
     manifest(&dir, "99.0.0", &payload_digest(&dir));
     failure(update(&dir, &[]), "ELF");
-    fs::copy(JX, dir.join("payload")).unwrap();
+    // A small valid ELF that reports another version. The jx under test can
+    // exceed the 64 MiB download limit in debug builds.
+    fs::write(
+        dir.join("fixture.rs"),
+        r#"fn main() { println!("jx 1.0.0") }"#,
+    )
+    .unwrap();
+    success(
+        Command::new("rustc")
+            .current_dir(&dir)
+            .args(["fixture.rs", "-o", "payload"])
+            .output()
+            .unwrap(),
+    );
     manifest(&dir, "99.0.0", &payload_digest(&dir));
     failure(update(&dir, &[]), "version check");
     assert!(!dir.join("jx-lsp").is_symlink());

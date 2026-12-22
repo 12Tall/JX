@@ -88,6 +88,24 @@ fn strict_aot_matches_vm_for_typed_fields_arrays_and_side_effects() {
 }
 
 #[test]
+fn nested_typed_patterns_preserve_order_in_parameters_loops_and_assignments() {
+    let p = Project::new("nested-typed");
+    let source = r#"struct Row { pair: [i32;2], tag: string }
+fn show({pair:[x,y],tag:t}:Row, n:i32=x+y):i32 {print(t,x,y,n);return n}
+const row=Row{pair:[4,5],tag:"hi"}
+show(row)
+let [[first], [second]]=[[1,2],[3,4]]
+print(first,second)
+for {pair:[a,b]} in [row] {print(a,b)}
+({pair:[second,first]}=row)
+print(first,second)
+"#;
+    success(p.run(source), "hi 4 5 9\n1 3\n4 5\n5 4\n");
+    success(p.build(), "");
+    success(p.app(), "hi 4 5 9\n1 3\n4 5\n5 4\n");
+}
+
+#[test]
 fn patterns_respect_imports_and_block_shadowing() {
     let project = Project::new("imports");
     project.write(
@@ -173,9 +191,10 @@ fn invalid_patterns_values_and_writes() {
             "cannot assign to const 'a'",
         ),
         ("[a] = [1];", "unknown variable 'a'"),
-        ("let [[a]] = [[1]];", "expected identifier"),
-        ("let [...a] = [1];", "expected identifier"),
-        ("let [a = 1] = [2];", "expected ','"),
+        ("let [[a],a] = [[1],2];", "'a' is already defined"),
+        ("let [...a,b] = [1];", "rest binding must be last"),
+        ("let [a,...b = 1] = [2];", "rest binding must be last"),
+        ("let {...a,b} = {};", "rest binding must be last"),
         ("let a = [0]; [a[0]] = [1];", "invalid assignment target"),
         ("let a = 0; [a] += [1];", "invalid assignment target"),
         ("let a = 0; [a] = [1] print(a);", "expected ';' or newline"),

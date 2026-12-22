@@ -91,6 +91,9 @@ impl<'a> Body<'a, '_> {
             _ => return self.unknown_call(s, e.pos),
         };
         let f = &self.program.functions[id];
+        if !args.spreads.is_empty() || f.params.last().is_some_and(|p| p.rest) {
+            return self.unknown_call(s, e.pos);
+        }
         self.analysis.charge(f.params.len() + 1, e.pos)?;
         let Ok(order) = bind_named(
             name,
@@ -172,12 +175,9 @@ impl<'a> Body<'a, '_> {
                 None => self.value(&mut state, param.default.as_ref().expect("arity checked"))?,
             };
             if let Some(pattern) = &param.pattern {
-                for (i, b) in pattern.bindings.iter().enumerate() {
-                    let key = b
-                        .field
-                        .as_ref()
-                        .map_or(Part::Index(i), |n| Part::Field(n.as_str().into()));
-                    if let Some(v) = state.get(value.and_then(Known::reference), key) {
+                self.pattern_effects(&mut state, pattern)?;
+                for v in state.pattern_values(value.and_then(Known::reference), pattern)? {
+                    if let Some(v) = v {
                         state.vars.insert(slot, v);
                     }
                     slot += 1;

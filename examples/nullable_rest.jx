@@ -1,0 +1,17 @@
+fn store(value, ...rows) {
+    rows[1][0] = value
+}
+
+fn replace(...rows) {
+    rows[0] = [0, "local"]
+}
+
+const left = [41, "left"]
+const right = [7, "right"]
+replace(left)
+print("left", left[0] + 1)
+{
+    defer store(null, ...[left, right])
+    print("before", right[0] + 1)
+}
+print("after", left[0] + 1, right[0] ?? -1)

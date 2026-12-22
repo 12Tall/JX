@@ -196,7 +196,11 @@
     cmp al, 47
     jne .Los_slash
     mov edx, 6
+.if {jxc}
+    cmp dword ptr [r14], {max_args}
+.else
     cmp dword ptr [r14+32], {max_args}
+.endif
     ja .Lfs_error
     mov ebp, 4096+{max_arg_bytes}
     push r9
@@ -213,13 +217,22 @@
     jae .Lfs_io_error
     mov r13, rax
     mov [r13+64], rsp               // argv[0] = executable path
+.if {jxc}
+    mov r8d, [r14]                  // native JX array length and tagged words
+    mov r14, [r14+8]
+.else
     mov r8d, [r14+32]
     mov r14, [r14+24]
+.endif
     lea rdi, [r13+4096]
     xor r15d, r15d
 .Los_arg:
     cmp r15d, r8d
     je .Los_pipe                    // trailing NULL from zeroed mapping
+.if {jxc}
+    mov esi, [r14+r15*8]            // tag checked by services64.S
+    mov ecx, [rsi+4]                // byte count after scalar count
+.else
     mov esi, [r14+r15*4]
     test esi, esi
     js .Los_managed_arg
@@ -230,6 +243,7 @@
     add rsi, 4                      // skip reference count
 .Los_arg_text:
     mov ecx, [rsi]
+.endif
     add rsi, 8
     lea rax, [rdi+rcx+1]
     sub rax, r13
@@ -321,11 +335,17 @@
     jnz .Lfs_unmap
     shr eax, 8
     movzx r15d, al
+.if {jxc}
+    mov eax, r15d                   // direct i32 in the self-hosted ABI
+    xor edx, edx
+    jmp .Lfs_release
+.else
     mov ecx, r15d
     mov rdi, r13
     xor eax, eax
     rep stosb                       // project the status as a byte count
     jmp .Lfs_decode
+.endif
 .Los_child:
     mov eax, 59                     // execve, no PATH lookup or shell
     mov rdi, rsp
@@ -346,5 +366,9 @@
     syscall
     ud2
 .Lfs_end:
+.if {jxc}
+.org jxc_services + 4096
+.else
 .org jx_read_text + 4096
+.endif
 .popsection

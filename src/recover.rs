@@ -245,6 +245,7 @@ impl Pass {
             | S::Assign(_, e)
             | S::Evaluate(e)
             | S::Return(e)
+            | S::Throw(e)
             | S::Defer { call: e, .. } => {
                 self.expr(e)?;
             }
@@ -270,6 +271,10 @@ impl Pass {
                 self.block(body, None)?;
                 self.scopes.pop();
                 self.proven = saved;
+            }
+            S::Try(a, b) => {
+                self.block(a, None)?;
+                self.block(b, None)?;
             }
             S::If(test, yes, no) => {
                 let guard = self.expr(test)?;
@@ -396,7 +401,7 @@ impl Pass {
                 self.expr(a)?;
                 self.expr(b)?;
             }
-            E::Binary(_, a, b) | E::Index(a, b) => {
+            E::ShortCircuit(_, a, b) | E::Binary(_, a, b) | E::Index(a, b) => {
                 self.expr(a)?;
                 self.expr(b)?;
             }
@@ -427,7 +432,7 @@ impl Pass {
                     self.expr(&mut field.value)?;
                 }
             }
-            E::Array(args) | E::Template(args) => self.arguments(args)?,
+            E::Array(args) | E::Template(args) | E::Spread(_, args) => self.arguments(args)?,
             E::Literal(_) => {}
         }
         Ok(None)

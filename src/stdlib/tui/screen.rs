@@ -51,7 +51,7 @@ pub(crate) use linux::{close, draw, open, read};
 mod linux {
     use super::super::{
         event::{Event, decode},
-        layout::fit,
+        frame,
     };
     use super::*;
     use crate::host::{file, stream};
@@ -59,6 +59,26 @@ mod linux {
     use std::cell::RefCell;
     use std::io::Write;
     use std::time::{Duration, Instant};
+
+    impl Event {
+        pub fn value(self, size: Size) -> Value {
+            use Value::{Int, Text};
+            Value::object(
+                ["kind", "key", "x", "y", "button", "cols", "rows"]
+                    .map(str::to_owned)
+                    .into(),
+                vec![
+                    Text(self.kind.into()),
+                    Text(self.key.into()),
+                    Int(self.x),
+                    Int(self.y),
+                    Int(self.button),
+                    Int(size.cols as i32),
+                    Int(size.rows as i32),
+                ],
+            )
+        }
+    }
 
     thread_local! {static SCREEN: RefCell<Option<Screen>>=const {RefCell::new(None)};}
     struct Screen {
@@ -119,60 +139,8 @@ mod linux {
     pub(crate) fn draw(text: &str, colors: &[u8]) -> Result<i32> {
         SCREEN.with_borrow_mut(|slot| {
             let s = slot.as_mut().ok_or("screen is not open")?;
-            let mut out = String::new();
-            let rows: Vec<_> = text
-                .split('\n')
-                .take(s.size.rows)
-                .enumerate()
-                .map(|(i, line)| {
-                    let color = if s.color {
-                        colors.get(i).copied().unwrap_or(0)
-                    } else {
-                        0
-                    };
-                    (fit(line, s.size.cols, ' ').trim_end().to_owned(), color)
-                })
-                .collect();
-            let empty = (String::new(), 0);
-            for i in 0..rows.len().max(s.previous.len()) {
-                let (row, color) = rows.get(i).unwrap_or(&empty);
-                let (old, prev) = s.previous.get(i).unwrap_or(&empty);
-                if row == old && color == prev {
-                    continue;
-                }
-                // For unchanged ASCII styles move directly to the changed cells.
-                // Repaint wide text as a whole to avoid splitting a double cell.
-                let mut first = 0;
-                let mut end = row.len();
-                if color == prev && old.is_ascii() && row.is_ascii() {
-                    first = old
-                        .bytes()
-                        .zip(row.bytes())
-                        .take_while(|(x, y)| x == y)
-                        .count();
-                    if old.len() == row.len() {
-                        end -= old
-                            .bytes()
-                            .rev()
-                            .zip(row.bytes().rev())
-                            .take_while(|(x, y)| x == y)
-                            .count();
-                    }
-                }
-                out.push_str(&format!("\x1b[{};{}H", i + 1, first + 1));
-                if old.len() > row.len() || !old.is_ascii() || !row.is_ascii() {
-                    out.push_str("\x1b[K")
-                }
-                if *color > 0 {
-                    let code = 30 + (color - 1) % 8;
-                    let bold = if *color > 8 { "1;" } else { "" };
-                    out.push_str(&format!("\x1b[{bold}{code}m"));
-                }
-                out.push_str(&row[first..end]);
-                if *color > 0 {
-                    out.push_str("\x1b[0m")
-                }
-            }
+            let (out, rows) =
+                frame::diff(text, colors, s.size.cols, s.size.rows, s.color, &s.previous);
             if !out.is_empty() {
                 emit(&out)?
             }

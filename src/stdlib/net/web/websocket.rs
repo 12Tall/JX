@@ -26,7 +26,7 @@ fn random() -> io::Result<[u8; 4]> {
 }
 pub(super) fn key() -> io::Result<String> {
     let mut bytes = [0; 16];
-    for part in bytes.chunks_exact_mut(4) {
+    for part in bytes.as_chunks_mut::<4>().0 {
         part.copy_from_slice(&random()?);
     }
     Ok(base64(&bytes))
@@ -46,10 +46,10 @@ fn accept(key: &str) -> String {
         0x10325476,
         0xc3d2e1f0,
     ];
-    for block in blocks.chunks_exact(64) {
+    for block in blocks.as_chunks::<64>().0 {
         let mut w = [0u32; 80];
-        for (dst, chunk) in w.iter_mut().zip(block.chunks_exact(4)) {
-            *dst = u32::from_be_bytes(chunk.try_into().unwrap());
+        for (dst, chunk) in w.iter_mut().zip(block.as_chunks::<4>().0) {
+            *dst = u32::from_be_bytes(*chunk);
         }
         for i in 16..80 {
             w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);

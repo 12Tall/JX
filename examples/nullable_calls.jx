@@ -1,0 +1,25 @@
+fn store(row, reading: ?i32) {
+    row[0] = reading
+}
+
+fn update(rows, reading: ?i32) {
+    store(reading: reading, row: rows[0])
+}
+
+fn report(reading: ?i32) {
+    const rows = [[10, "outdoor"]]
+    const row = rows[0]
+    const before = row[0]
+    update(rows, reading)
+
+    const after = row[0]
+    if after == null {
+        print("missing", before)
+    } else {
+        print("change", after - before)
+    }
+}
+
+report(null)
+report(0)
+report(12)

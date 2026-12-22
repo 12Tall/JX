@@ -1,0 +1,181 @@
+// Linux x86-64 signed integers. A boxed i64 is one immutable eight-byte
+// word in the low arena. Its handle uses the same tag as JSON.parse.
+import { Image } from "./elf"
+import { tooLarge } from "./parser"
+import { failure } from "./print64"
+import { inSet } from "./link"
+
+export fn longLiteral(s: string): bool {
+    if s.length < 10 { return false }
+    if s[0] == "-" { return tooLarge(s.slice(1, s.length), "2147483648") }
+    return tooLarge(s, "2147483647")
+}
+
+// The parser already checked signed range. Four unsigned 16-bit limbs
+// keep the compiler itself within the old i32-only bootstrap subset.
+export fn emitLong(a: Image, s: string) {
+    const parts = [0,0,0,0]
+    const negative = s[0] == "-"
+    for ch, i in s {
+        if negative ? i == 0 : false { continue }
+        let carry = "0123456789".indexOf(ch)
+        if carry < 0 { a.fail("invalid integer operand " + s); return }
+        for j in 0..4 {
+            const n = parts[j] * 10 + carry
+            parts[j] = n & 65535
+            carry = n >>> 16
+        }
+    }
+    a.bytes("48b8") // movabs rax,magnitude
+    for part in parts { a.byte(part & 255); a.byte(part >>> 8) }
+    if negative { a.bytes("48f7d8") } // unsigned magnitude includes 2^63
+    a.rel("e8", "!boxLong")
+    a.bytes("50")
+}
+
+// u8 and u16 keep an i32 carrier. u32 always returns a boxed i64.
+// One unsigned comparison rejects both negative and too-large values.
+export fn unsignedHelpers(a: Image, kinds: string[]) {
+    for kind in kinds {
+        const fail = "!range." + kind
+        a.label("!" + kind)
+        a.rel("e8", "!unsignedValue")
+        a.bytes("ba"); a.word(kind == "u8" ? 255 : kind == "u16" ? 65535 : -1) // zero-extend edx
+        a.bytes("4839d0"); a.rel("0f87", fail)
+        if kind == "u32" { a.rel("e9", "!boxLong") }
+        else { a.bytes("c3") }
+        failure(a, fail, "expected an in-range " + kind + " integer")
+    }
+
+    a.label("!unsignedValue")
+    a.bytes("4889c248c1ea20")
+    a.rel("0f85", "!unsignedBox")
+    a.bytes("4863c0c3") // sign-extend i32 before comparing against UINT32_MAX
+    a.label("!unsignedBox")
+    a.bytes("81fa02000100")
+    a.rel("0f85", "!unsignedFloat")
+    a.bytes("89c0488b00c3")
+    a.label("!unsignedFloat")
+    a.bytes("81fa03000100")
+    a.rel("0f85", "!unsignedInvalid")
+    // Require an exact f64 -> i64 -> f64 round trip, including for -0.
+    a.bytes("89c0f20f1000f2480f2cc0f2480f2ac8660f2ec1")
+    a.rel("0f8a", "!unsignedInvalid")
+    a.rel("0f85", "!unsignedInvalid")
+    a.bytes("c3")
+    a.label("!unsignedInvalid")
+    a.bytes("48c7c0ffffffffc3") // -1 falls outside every unsigned range
+}
+
+export fn longHelpers(a: Image) {
+    failure(a, "!longOverflow", "i64 overflow")
+    failure(a, "!longShift", "shift count must be in 0..63")
+    failure(a, "!mixedNumbers", "i64 and f64 require an explicit conversion")
+    failure(a, "!narrowError", "expected an in-range i32 integer")
+    failure(a, "!widenError", "expected an in-range i64 integer")
+
+    a.label("!boxLong")
+    a.bytes("4c89ea4983c508") // mov rdx,r13; add r13,8
+    a.rel("e8", "!ensure")
+    a.bytes("48890289d0") // store rax, return old cursor
+    a.bytes("480fbae821480fbae830c3") // tag 65538
+
+    // Implicit widening accepts integers only. Explicit conversions also
+    // accept an exactly integral, in-range f64. Unordered comparisons reject NaN.
+    a.label("!widen")
+    a.bytes("4889c248c1ea20")
+    a.rel("0f84", "!fromInt")
+    a.bytes("81fa02000100")
+    a.rel("0f85", "!widenError")
+    a.bytes("c3")
+    a.label("!fromInt")
+    a.bytes("4863c0")
+    a.rel("e9", "!boxLong")
+
+    a.label("!toLong")
+    a.bytes("4889c248c1ea2081fa03000100")
+    a.rel("0f85", "!widen")
+    a.bytes("89c0f20f1000f2480f2cc0f2480f2ac8660f2ec1")
+    a.rel("0f8a", "!widenError")
+    a.rel("0f85", "!widenError")
+    a.rel("e9", "!boxLong")
+
+    a.label("!toInt")
+    a.bytes("4889c248c1ea20")
+    a.rel("0f84", "!intReady")
+    a.bytes("81fa03000100")
+    a.rel("0f85", "!narrowLong")
+    a.bytes("89c0f20f1000f20f2cc0f20f2ac8660f2ec1")
+    a.rel("0f8a", "!narrowError")
+    a.rel("0f85", "!narrowError")
+    a.bytes("c3")
+    a.label("!narrowLong")
+    a.bytes("81fa02000100")
+    a.rel("0f85", "!narrowError")
+    a.bytes("89c0488b004863d04839c2") // sign-extending eax must restore rax
+    a.rel("0f85", "!narrowError")
+    a.label("!intReady")
+    a.bytes("89c0c3")
+
+    // Unbox both operands before a wide operation. Check each tag
+    // independently before treating a payload as an address.
+    a.label("!longPair")
+    a.bytes("4889c248c1ea204889ce48c1ee20")
+    a.bytes("81fa03000100")
+    a.rel("0f85", "!checkRight")
+    a.bytes("81fe02000100")
+    a.rel("0f84", "!mixedNumbers")
+    a.rel("e9", "!type")
+    a.label("!checkRight")
+    a.bytes("81fe03000100")
+    a.rel("0f85", "!unboxPair")
+    a.bytes("81fa02000100")
+    a.rel("0f84", "!mixedNumbers")
+    a.rel("e9", "!type")
+    a.label("!unboxPair")
+    a.rel("e8", "!unbox")
+    a.bytes("4891") // xchg rax,rcx
+    a.rel("e8", "!unbox")
+    a.bytes("4891c3")
+    a.label("!unbox")
+    a.bytes("4889c248c1ea20")
+    a.rel("0f85", "!loadLong")
+    a.bytes("4863c0c3")
+    a.label("!loadLong")
+    a.bytes("81fa02000100")
+    a.rel("0f85", "!type")
+    a.bytes("89c0488b00c3")
+}
+
+export fn longUnary(a: Image, op: string) {
+    a.rel("e8", "!unbox")
+    if op == "-" {
+        a.bytes("48f7d8")
+        a.rel("0f80", "!longOverflow")
+    } else { a.bytes("48f7d0") }
+    a.rel("e8", "!boxLong")
+}
+
+// Return true when the caller must materialize comparison flags.
+export fn longBinary(a: Image, op: string): bool {
+    a.rel("e8", "!longPair")
+    if inSet(op, " < <= > >= ") { a.bytes("4839c8"); return true }
+    if inSet(op, " + - * ") {
+        a.bytes(op == "+" ? "4801c8" : op == "-" ? "4829c8" : "480fafc1")
+        a.rel("0f80", "!longOverflow")
+    } else if inSet(op, " & | ^ ") {
+        a.bytes(op == "&" ? "4821c8" : op == "|" ? "4809c8" : "4831c8")
+    } else if inSet(op, " << >> >>> ") {
+        a.bytes("4883f93f")
+        a.rel("0f87", "!longShift")
+        a.bytes(op == "<<" ? "48d3e0" : op == ">>" ? "48d3f8" : "48d3e8")
+    } else if op == "%" {
+        a.bytes("4885c9")
+        a.rel("0f84", "!zero")
+        // Avoid the hardware trap on MIN % -1. All x % -1 are zero.
+        a.bytes("31d24883f9ff7405489948f7f94889d0")
+    } else { a.fail("unsupported native operator " + op); return false }
+    a.rel("e8", "!boxLong")
+    a.bytes("50")
+    return false
+}

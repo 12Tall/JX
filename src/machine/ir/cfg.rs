@@ -1,6 +1,6 @@
 //! Backward may-liveness for verified IR. Normal edges connect basic blocks.
-//! Unwinding never rejoins the function, so project each exceptional edge
-//! onto the slots its handlers read, at the point where the fault can occur.
+//! Protect branches to the handler to keep outer bindings live across
+//! the protected region. Model deferred reads at each possible fault.
 use super::{
     Function,
     effects::{Access, Cleanup, Effects, Flow, Write},

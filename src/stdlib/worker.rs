@@ -706,6 +706,7 @@ impl Work {
 }
 
 struct Children {
+    handlers: usize,
     launched: usize,
     active: Vec<(usize, Work)>,
     control: Control,
@@ -804,12 +805,35 @@ thread_local! {
     static GROUPS: RefCell<Vec<Children>> = const { RefCell::new(Vec::new()) };
 }
 
-// No JX catch boundary exists: a parent error will leave every active
-// group. Seal them before a deferred join can implicitly release a draft.
-// A fresh group created inside a cleanup has its own normal lifetime.
+// An exception caught inside a group must not cancel that group. Keep
+// the boundary active through cleanup, including calls in other modules.
+pub struct CatchBoundary(bool);
+
+pub fn protect_groups() -> CatchBoundary {
+    GROUPS.with_borrow_mut(|groups| {
+        if let Some(group) = groups.last_mut() {
+            group.handlers += 1;
+            return CatchBoundary(true);
+        }
+        CatchBoundary(false)
+    })
+}
+
+impl Drop for CatchBoundary {
+    fn drop(&mut self) {
+        if self.0 {
+            GROUPS.with_borrow_mut(|groups| groups.last_mut().unwrap().handlers -= 1);
+        }
+    }
+}
+
+// Seal exiting groups before a deferred join can release a draft.
 pub fn stop_unwinding() {
     GROUPS.with_borrow(|groups| {
         for group in groups.iter().rev() {
+            if group.handlers != 0 {
+                break;
+            }
             let mut latch = group.control.lock().unwrap();
             if latch.unwinding {
                 break;
@@ -1057,6 +1081,7 @@ impl Group {
                 .map(|parent| parent.scratch.clone())
                 .unwrap_or_default();
             groups.push(Children {
+                handlers: 0,
                 scratch,
                 control: Arc::new(Mutex::new(latch)),
                 active: Vec::new(),

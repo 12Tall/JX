@@ -18,6 +18,30 @@ fn nested_vm_frames_resume_and_waiters_observe_cleanup() {
 }
 
 #[test]
+fn catch_restores_the_suspended_caller_and_loop_cursor() {
+    let p = Project::new("co-catch");
+    p.write(
+        "main.jx",
+        r#"
+fn action(i:i32):i32 {defer print("release",i);yieldNow();throw "bad"}
+fn a() {
+    for i in 0..2 {
+        try {print(i,action(i))} catch (e) {print(e,i);yieldNow()}
+    }
+    return 0
+}
+fn b() {print("start");awaitTask(0);print("done");return 0}
+"#,
+    );
+    for mode in ["--coroutines", "--isolated=1"] {
+        assert_eq!(
+            success(p.jx(&["run", "main.jx", mode, "a", "b"])),
+            "start\nrelease 0\nbad 0\nrelease 1\nbad 1\ndone\n"
+        );
+    }
+}
+
+#[test]
 fn fifo_preserves_loops_and_wakes_each_waiter_once() {
     let source = r#"
 fn a() {for n in 0..3 { print(n); yieldNow() }; return 0}

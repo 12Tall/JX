@@ -74,6 +74,12 @@ impl Walk {
             c.emit(&[0x3d]);
             c.emit(&(object::BOX_BASE + i as u32).to_le_bytes());
             let other = c.offset(&[0x0f, 0x85]);
+            if kind == Kind::Pattern {
+                self.literal(c, "<regex>", 0)?;
+                self.leaves.push(c.offset(&[0xe9]));
+                c.here(other)?;
+                continue;
+            }
             if kind.wide() {
                 c.emit(&[0x48]);
             }
@@ -161,8 +167,38 @@ impl Code {
         let mut objects = false;
         for (_, op) in program.functions.iter().flat_map(|f| &f.ops) {
             match op {
-                Op::BoxValue(_, value) => {
+                // Scoped lease choices share the tag table but never flow
+                // into the ordinary dynamic-property printer.
+                Op::BoxValue(dst, value) if dst.1 == Kind::Variant => {
                     boxed.insert(value.1);
+                }
+                Op::JsonParse(_, _, array, _) => {
+                    objects = true;
+                    boxed.extend([
+                        Kind::Text,
+                        Kind::Int,
+                        Kind::Long,
+                        Kind::Bool,
+                        Kind::Float,
+                        Kind::Object,
+                        *array,
+                    ]);
+                }
+                Op::Builtin(_, b, _) | Op::DeferBuiltin(_, b, _, _)
+                    if matches!(
+                        b,
+                        crate::stdlib::Builtin::Regex(_) | crate::stdlib::Builtin::Numeric(_)
+                    ) || matches!(b, crate::stdlib::Builtin::Tui(op) if op.interactive()) =>
+                {
+                    objects = true;
+                    boxed.extend([
+                        Kind::Text,
+                        Kind::Int,
+                        Kind::Bool,
+                        Kind::Object,
+                        Kind::Pattern,
+                    ]);
+                    boxed.extend(self.library.arrays.into_iter().flatten());
                 }
                 Op::Object(_) => objects = true,
                 _ => {}

@@ -6,6 +6,36 @@ use crate::syntax::CallArgs;
 use crate::vm::loan::{self, Kind as Loan};
 
 impl Lower<'_> {
+    fn check_scalar(&mut self, pos: Pos, value: Slot) -> Result<()> {
+        use Kind::{Bool, Float, Int, Long, Text, Variant};
+        match value.1 {
+            Int | Long | Float | Bool | Text => (),
+            Variant => {
+                // Keep the original box. Only a matching tag may skip
+                // the final test, including when the value is null.
+                let mut accepted = Vec::new();
+                for ty in [Int, Long, Float, Bool] {
+                    let test = self.is_kind(value, ty, pos)?;
+                    let next = self.emit(pos, Op::Unless(test, 0));
+                    accepted.push(self.emit(pos, Op::Jump(0)));
+                    self.bind(next);
+                }
+                let text = self.is_kind(value, Text, pos)?;
+                self.emit(pos, Op::Require(text, loan::SCALAR_ERROR.into()));
+                for jump in accepted {
+                    self.bind(jump);
+                }
+            }
+            _ if self.current.is_some() || self.protected != 0 => {
+                // A specialized callee may be protected by its caller.
+                let never = self.imm(pos, Kind::Bool, 0)?;
+                self.emit(pos, Op::Require(never, loan::SCALAR_ERROR.into()));
+            }
+            _ => return Err(pos.error(loan::SCALAR_ERROR)),
+        }
+        Ok(())
+    }
+
     fn compare_indices(&mut self, pos: Pos, a: Slot, op: &'static str, b: Slot) -> Result<Slot> {
         let test = self.slot(Kind::Bool, pos)?;
         self.emit(pos, Op::Binary(test, op, a, b));
@@ -25,24 +55,39 @@ impl Lower<'_> {
     }
     pub(super) fn loan(&mut self, pos: Pos, kind: Loan, args: &CallArgs) -> Result<Slot> {
         let (operands, message) = kind.operands(args, pos)?;
-        let mut values = Vec::new();
-        for (i, e) in operands.iter().enumerate() {
-            let s = self.expr(e)?;
+        // As in the VM, evaluate all arguments before checking index tags.
+        let mut values = operands
+            .iter()
+            .enumerate()
+            .map(|(i, e)| {
+                if (matches!(kind, Loan::Scalar) || kind.is_index(i))
+                    && matches!(e.kind, super::E::Choose(..))
+                    && self.module.is_some()
+                {
+                    self.typed_expr(e, Kind::Variant)
+                } else {
+                    self.expr(e)
+                }
+            })
+            .collect::<Result<Vec<_>>>()?;
+        for (i, s) in values.iter_mut().enumerate() {
             if kind.is_index(i) && s.1 != Kind::Int {
-                return Err(pos.error(loan::INDEX_ERROR));
+                if s.1 == Kind::Variant {
+                    let valid = self.is_kind(*s, Kind::Int, pos)?;
+                    self.emit(pos, Op::Require(valid, loan::INDEX_ERROR.into()));
+                    *s = self.unbox(*s, Kind::Int, pos)?;
+                } else {
+                    let never = self.imm(pos, Kind::Bool, 0)?;
+                    self.emit(pos, Op::Require(never, loan::INDEX_ERROR.into()));
+                    // The unreachable continuation still needs a typed index.
+                    *s = self.imm(pos, Kind::Int, 0)?;
+                }
             }
-            values.push(s);
         }
         let first = values[0];
         let last = *values.last().unwrap();
         match kind {
-            Loan::Scalar => {
-                if first.1.array()
-                    || matches!(first.1, Kind::Record(_) | Kind::Object | Kind::Variant)
-                {
-                    return Err(pos.error(loan::SCALAR_ERROR));
-                }
-            }
+            Loan::Scalar => self.check_scalar(pos, first)?,
             Loan::Index | Loan::Range => {
                 if first.1.element() != Some(Kind::Int) {
                     return Err(pos.error(loan::ARRAY_ERROR));
