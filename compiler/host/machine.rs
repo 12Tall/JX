@@ -581,6 +581,10 @@ impl Program<'_> {
                         {
                             base.get(key)?
                         } else {
+                            // Like the seed VM, reject the receiver before the index.
+                            if !matches!(base, Array(_) | Text(_)) {
+                                return Err("cannot index non-array".into());
+                            }
                             let invalid = if matches!(base, Text(_)) {
                                 "string index must be an integer"
                             } else {
@@ -600,10 +604,15 @@ impl Program<'_> {
                             obj.put(key, value);
                             continue;
                         }
-                        let i = index.index("array index must be an integer")?;
                         let Array(a) = &base else {
-                            return Err("expected array".into());
+                            return Err(if matches!(base, Text(_)) {
+                                "cannot assign to string index"
+                            } else {
+                                "cannot index non-array"
+                            }
+                            .into());
                         };
+                        let i = index.index("array index must be an integer")?;
                         if i as usize >= a.items.borrow().len() {
                             return Err("index out of bounds".into());
                         }

@@ -686,8 +686,11 @@ class Backend(a: Image, lines: string[], functions: Routine[], globals: string[]
             a.bytes("50")
             a.rel("e9", done)
             a.label(array)
+        } else {
+            a.bytes("4889c248c1ea2083fa03") // a string receiver?
+            a.rel("0f84", "!stringAssign")
         }
-        guard(a, "array")
+        guard(a, "array", "!nonArray")
         a.bytes("89c7")
         a.rel("e8", "!address")
         if write {
@@ -729,7 +732,7 @@ class Backend(a: Image, lines: string[], functions: Routine[], globals: string[]
             a.rel("e8", "!characters")
             a.rel("e9", done)
             a.label(live)
-            guard(a, "array")
+            guard(a, "array", "!forIn")
             a.label(done)
             a.bytes("50")
             return

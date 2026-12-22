@@ -15,6 +15,13 @@ export fn failure(a: Image, name: string, reason: string) {
     a.rel("e9", "!exit1")
 }
 
+// Display recursion runs on the process stack, about 40 bytes per level.
+// Fail cleanly past 65536 nested containers, as the bytecode runtime does.
+export fn enterDisplay(a: Image) {
+    a.bytes("41ffc24181fa"); a.word(65536) // inc r10d; cmp r10d,65536
+    a.rel("0f87", "!nesting")
+}
+
 export fn helpers(a: Image, arrays: bool, objects: bool, cleanups: bool, screen: bool, net: bool) {
     a.label("!write")
     if cleanups ? !a.handlers : false {

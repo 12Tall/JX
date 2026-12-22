@@ -3833,6 +3833,30 @@ class Code(u: Unit, out: string[], locals: Symbol[], members: Symbol[],
         begin(s.target, s.required, borrowed ? s.total + 1 : s.total, suffix)
     }
 
+    // A standard library function written in JX reports a mistyped
+    // argument with the seed VM's message instead of the bare type guard.
+    libraryArguments(s: Symbol, params: i32[]) {
+        if u.tag[0] != "s" ? true : s.kind != "Function" { return }
+        const shape = libraryShape(u.path, s.name)
+        if shape == "" { return }
+        const handler = emit("protect")
+        pending++
+        for p, index in params {
+            const t = paramType(s, p, index)
+            if t == "" ? true : u.optional(p) { continue }
+            emit("arg " + String(index))
+            guardType(t)
+            emit("drop")
+        }
+        pending--
+        emit("leave 1")
+        const end = emit("jump")
+        patch(handler)
+        emit("drop")
+        emit("raise " + s.name + " expects " + shape)
+        patch(end)
+    }
+
     // Preserve omitted arguments so defaults and patterns run on the
     // component. An inherited interface bridge keeps the current receiver.
     bridge(s: Symbol) {
@@ -4011,6 +4035,7 @@ class Code(u: Unit, out: string[], locals: Symbol[], members: Symbol[],
         if ctor { emit("new " + s.classes[0].lineage) }
         if parts.length > 1 ? u.kind(parts[1]) == "Params" : false {
             const params = u.kids(parts[1])
+            libraryArguments(s, params)
             const slots = prepare(params, s)
             for p in params { reserve(u.kids(p)[0]) }
             for p, index in params {
@@ -5195,4 +5220,29 @@ export fn generate(graph: Graph, output: string[]) {
         helpers.decoder(needed[i])
         i++
     }
+}
+
+// Argument shapes in the seed VM's messages, for the standard library
+// functions that the self-hosted compiler implements in JX.
+fn libraryShape(path: string, name: string): string {
+    if path == "std.resource" {
+        if name == "buffer" { return "an i32 size" }
+        if inSet(name, " state borrowRead borrowWrite close tryClose transfer tryTransfer ") { return "a buffer" }
+        if name == "release" { return "a buffer lease" }
+        if name == "read" { return "a buffer lease and an i32 index" }
+        if name == "write" { return "a buffer lease, an i32 index and an i32 value" }
+    } else if path == "std.task" {
+        if name == "submit" { return "a task slot and a buffer" }
+        if inSet(name, " receive pending shutdown startScan planScan ") { return "a task slot" }
+        if inSet(name, " startMap planMap ") { return "a task slot and a scalar function" }
+        if inSet(name, " cancel status ") { return "a task ticket" }
+        if name == "setDeadline" { return "an i32 timeout" }
+        if name == "after" { return "two worker handles" }
+        if inSet(name, " afterBoth afterEither ") { return "three worker handles" }
+        if name == "joinFor" { return "a worker handle and an i32 timeout" }
+        if inSet(name, " requestStop joined join resultBuffer ") { return "a worker handle" }
+        if name == "planRangeScan" { return "a buffer and two i32 bounds" }
+        if name == "planWriteMap" { return "a buffer, two i32 bounds and a scalar function" }
+    }
+    return ""
 }
