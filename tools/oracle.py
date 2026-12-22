@@ -22,7 +22,8 @@ ROOT = Path(__file__).resolve().parents[1]
 JX = ROOT / "target/x86_64-unknown-linux-musl/release/jx"
 TIMEOUT = 10
 # Build failures that mean "this backend does not support the program".
-REJECTIONS = ("unsupported", "strict AOT", "cannot infer", "requires", "not supported", "exceeds")
+REJECTIONS = ("unsupported", "strict AOT", "cannot infer", "requires", "not supported", "exceeds",
+              "print individual fields or elements")
 RESOURCE = ("Cannot allocate memory", "mapping failed", "Resource temporarily unavailable", "scratch capacity")
 EDGES = [0, 1, -1, 2, 3, 7, 31, 32, 100, -100, 2147483647, -2147483647, 65535, 46341]
 
@@ -89,6 +90,8 @@ class Scope:
 
 class Generator:
     """Typed i32/bool programs that every backend should accept."""
+
+    effects = True  # try/throw, defer and whole-array print, which bring in strings
 
     def __init__(self, seed, budget=24):
         self.rng = random.Random(seed)
@@ -211,13 +214,13 @@ class Generator:
                     return [Node(f"{arr}.push({self.int_expr(scope)})")]
                 if choice < 0.7:
                     return [Node(f"{arr}[{self.rng.randint(0, 3)}] = {self.int_expr(scope)}")]
-                return [Node(f"print({arr})")]
-        if r < 0.9 and nested:
+                return [Node(f"print({arr})" if self.effects else f"print({arr}.length)")]
+        if r < 0.9 and nested and self.effects:
             body = self.block(Scope(scope), depth + 1, self.rng.randint(1, 3), in_function)
             if self.rng.random() < 0.3:
                 body.append(Node(f'throw "t{self.count}"'))
             return [Node("try {", body, [Node('print("caught", e)')], "} catch(e) {")]
-        if r < 0.94 and in_function:
+        if r < 0.94 and in_function and self.effects:
             return [Node(f"defer print(\"d{self.count}\", {self.int_expr(scope, 1)})")]
         return [Node(f"print({self.int_expr(scope)})")]
 
@@ -432,7 +435,19 @@ class EffectGenerator:
         return Program([Node(EFFECT_PRELUDE.rstrip("\n"))] + functions, main)
 
 
-PROFILES = {"general": Generator, "leases": LeaseGenerator, "effects": EffectGenerator}
+class ScalarGenerator(Generator):
+    """The general profile without strings, exceptions, defer or whole-array print.
+
+    This is the subset the AArch64 Linux target accepts: i32, bool, integer
+    arithmetic, control flow, calls and i32 arrays. Checked arithmetic still
+    stops the program with a located error.
+    """
+
+    effects = False
+
+
+PROFILES = {"general": Generator, "leases": LeaseGenerator, "effects": EffectGenerator,
+            "scalar": ScalarGenerator}
 
 
 def generate(seed, budget=24, profile="general"):

@@ -1,6 +1,7 @@
 """Tests for the differential oracle. Only the integration smoke test needs a built jx."""
 import os
 from pathlib import Path
+import shutil
 import tempfile
 import unittest
 
@@ -102,6 +103,29 @@ class EffectProfile(unittest.TestCase):
                             self.assertFalse(seen_default, line)
 
 
+class ScalarProfile(unittest.TestCase):
+    def test_deterministic_and_balanced(self):
+        for seed in (1, 9, 77):
+            text = oracle.generate(seed, 24, "scalar").render()
+            self.assertEqual(text, oracle.generate(seed, 24, "scalar").render())
+            self.assertEqual(text.count("{"), text.count("}"), text)
+
+    def test_stays_inside_the_aarch64_subset(self):
+        for seed in range(300):
+            text = oracle.generate(seed, 24, "scalar").render()
+            for banned in ('"', "try", "throw", "defer"):
+                self.assertNotIn(banned, text, (seed, text))
+            for line in text.splitlines():
+                head = line.strip()
+                if head.startswith("print(") and head.endswith(")"):
+                    self.assertNotRegex(head, r"^print\(a\d+\)$", (seed, line))
+
+    def test_general_still_has_exceptions_and_cleanup(self):
+        texts = [oracle.generate(seed).render() for seed in range(100)]
+        self.assertTrue(any("catch(e)" in t for t in texts))
+        self.assertTrue(any("defer " in t for t in texts))
+
+
 class Normalization(unittest.TestCase):
     def test_located_error(self):
         self.assertEqual(oracle.normalize(b"case.jx:3:9: i32 overflow\n"), (3, 9, "i32 overflow"))
@@ -130,6 +154,8 @@ class Classification(unittest.TestCase):
     def test_build_kinds(self):
         self.assertIsNone(oracle.build_outcome(self.P(0)))
         self.assertEqual(oracle.build_outcome(self.P(1, err=b"unsupported JX backend statement")).kind, "rejected")
+        refusal = b"a.jx:3:1: JX backend: aarch64-linux: print individual fields or elements"
+        self.assertEqual(oracle.build_outcome(self.P(1, err=refusal)).kind, "rejected")
         self.assertEqual(oracle.build_outcome(self.P(101, err=b"thread panicked")).kind, "build-error")
         self.assertEqual(oracle.build_outcome(None).kind, "timeout")
 
@@ -200,10 +226,21 @@ class Smoke(unittest.TestCase):
         chosen = oracle.backends(jx)
         with tempfile.TemporaryDirectory() as tmp:
             out = Path(tmp)
-            for profile, budget in (("general", 24), ("leases", 14), ("effects", 12)):
+            for profile, budget in (("general", 24), ("leases", 14), ("effects", 12), ("scalar", 24)):
                 for seed in range(1, 13):
                     row = oracle.run_seed(seed, vm, chosen, out, out, budget, False, profile)
                     self.assertEqual(row["result"], "match", (profile, row))
+
+    @unittest.skipUnless(shutil.which("qemu-aarch64"), "no qemu-aarch64")
+    def test_scalar_runs_on_aarch64(self):
+        jx = built_jx()
+        vm = oracle.VM(jx)
+        chosen = [b for b in oracle.backends(jx, qemu=shutil.which("qemu-aarch64")) if b.name == "aarch64"]
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            for seed in range(1, 13):
+                row = oracle.run_seed(seed, vm, chosen, out, out, 24, False, "scalar")
+                self.assertEqual(row["kinds"], {"aarch64": "ok"}, row)
 
 
 if __name__ == "__main__":
