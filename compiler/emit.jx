@@ -1548,13 +1548,20 @@ class Code(u: Unit, out: string[], locals: Symbol[], members: Symbol[],
         } else {
             // Check the right operand only after any call on the left
             // has invalidated facts about live imports.
+            // A template converts its parts in order. Before a later call
+            // can change an array or object, convert the earlier part.
+            let lastCall = -1
+            if k == "Template" { for item, i in parts { if calls(item) { lastCall = i } } }
             for item, i in parts {
                 if nullable ? i == 1 : false {
                     if k == "Binary" ? !inSet(op, " == != ") : k == "Index" { requirePresent(item) }
                 }
                 if u.handles ? k == "Template" ? fresh(item) : false : false {
                     consume([item], "call @String 1")
-                } else { expression(item) }
+                } else {
+                    expression(item)
+                    if i < lastCall ? u.kind(item) != "Text" : false { emit("call @String 1") }
+                }
             }
             if k == "Array" { emit("array " + String(parts.length)) }
             else if k == "Template" { emit("join " + String(parts.length)) }
