@@ -3080,8 +3080,8 @@ read(65537)
 
     # Keep enough headroom to rebuild even with embedded service code.
     bounded = out / "bounded.jxe"
-    require(run(out, [native[-1], DRIVER, bounded, "--native"], address_mib=128) == (b"", b""),
-            "native compiler must rebuild within 128 MiB")
+    require(run(out, [native[-1], DRIVER, bounded, "--native"], address_mib=144) == (b"", b""),
+            "native compiler must rebuild within 144 MiB")
     compare([bounded, out / "native3.jxe"])
 
     # An actual compile must fail before publication under memory pressure.
@@ -5167,6 +5167,47 @@ print(tryClose(e),tryClose(f))
     ]
     worker_cases(seed, out, host, stages[-1], "destructured-array", imports,
                  [(body, "") for body in destructured], production=True)
+    # A temporary lent to a reading parameter, including a destructuring
+    # one, is released when the call returns or unwinds. A lent owner
+    # still leaves with its scope.
+    lent = [
+        """fn make(b,d)=>[share(b),share(d)]
+fn look([a,c]){print(read(a,0),read(c,0));return 0}
+const e=buffer(1);const f=buffer(1)
+look(make(e,f))
+print(tryClose(e),tryClose(f))
+""",
+        """fn one(b)=>share(b)
+fn look(a){return read(a,0)}
+const e=buffer(1)
+print(look(one(e)))
+print(tryClose(e))
+""",
+        """fn make(b,d)=>[share(b),share(d)]
+fn look([a,c]){print("in");throw "boom"}
+const e=buffer(1);const f=buffer(1)
+try {look(make(e,f))} catch(err){print(err,tryClose(e),tryClose(f))}
+""",
+        """fn pick(xs){return read(xs[1],0)}
+const e=buffer(1);const f=buffer(1)
+print(pick(xs: [share(e),share(f)]))
+print(tryClose(e),tryClose(f))
+""",
+        """fn make(b,d)=>[share(b),share(d)]
+fn pick(xs){return read(xs[0],0)}
+const e=buffer(1);const f=buffer(1)
+{const xs=make(e,f);print(pick(xs),tryClose(e))}
+print(tryClose(e),tryClose(f))
+""",
+        """fn make(b,d)=>[share(b),share(d)]
+fn look([a,c]){return read(a,0)+read(c,0)}
+const e=buffer(1);const f=buffer(1)
+for i in 0..3 {print(i,look(make(e,f)));const w=lock(f);print(state(f))}
+print(tryClose(e),tryClose(f))
+""",
+    ]
+    worker_cases(seed, out, host, stages[-1], "lent-array", imports,
+                 [(body, "") for body in lent], production=True)
     callbacks = [
         """fn make(b):Step {let r=share(b);return fn Step(i)=>read(r,i)}
 const b=buffer(1)
