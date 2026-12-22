@@ -137,7 +137,12 @@ pub(super) fn wireframe(
     for (i, x) in xyz.iter_mut().enumerate() {
         *x -= (low[i % 3] + high[i % 3]) * 0.5;
     }
-    let radius = xyz.chunks_exact(3).map(radius).fold(0., f64::max);
+    let radius = xyz
+        .as_chunks::<3>()
+        .0
+        .iter()
+        .map(|p| radius(p))
+        .fold(0., f64::max);
     if radius == 0. {
         return Err("model has no extent");
     }
@@ -147,7 +152,9 @@ pub(super) fn wireframe(
     let span = ((w - 1) as f64 * 0.5).min((h - 1) as f64);
     let project = |v: f64, n: usize| rounded(((n - 1) as f64 * 0.5 + v).clamp(0., (n - 1) as f64));
     let points: Vec<_> = xyz
-        .chunks_exact(3)
+        .as_chunks::<3>()
+        .0
+        .iter()
         .map(|p| {
             let (x, y, z) = (p[0] / radius, p[1] / radius, p[2] / radius);
             let (x, z) = (cy * x + sy * z, cy * z - sy * x);
@@ -164,7 +171,7 @@ pub(super) fn wireframe(
         _ => Err("expected i32 edge indices"),
     };
     let mut segments = Vec::with_capacity(pairs.len() / 2);
-    for edge in pairs.chunks_exact(2) {
+    for edge in pairs.as_chunks::<2>().0 {
         let (a, z) = get(&edge[0])?;
         let (b, t) = get(&edge[1])?;
         segments.push((z + t, a, b));

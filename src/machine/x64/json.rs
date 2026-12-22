@@ -280,7 +280,7 @@ impl Code {
         let start = (base as usize + self.bytes.len()).next_multiple_of(16) - base as usize;
         self.bytes.resize(start, 0);
         self.emit(&blob[..len]);
-        for record in blob[len..].chunks_exact(24) {
+        for record in blob[len..].as_chunks::<24>().0 {
             let read = |i| u64::from_le_bytes(record[i..i + 8].try_into().unwrap());
             let addr = read(0) as usize;
             let value = read(16);

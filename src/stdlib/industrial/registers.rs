@@ -45,7 +45,12 @@ impl Bank {
         Self::new(
             data[0],
             word(&data[1..]),
-            data[3..].chunks_exact(2).map(word).collect(),
+            data[3..]
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|w| word(w))
+                .collect(),
         )
     }
 
@@ -147,5 +152,10 @@ pub(super) fn response(request: &[u8], reply: &[u8]) -> Result<Vec<u16>> {
     if reply[7] != 3 || usize::from(reply[8]) != expected || reply.len() != 9 + expected {
         return Err("unexpected Modbus function or byte count");
     }
-    Ok(reply[9..].chunks_exact(2).map(word).collect())
+    Ok(reply[9..]
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|w| word(w))
+        .collect())
 }
