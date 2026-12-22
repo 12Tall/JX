@@ -2202,6 +2202,15 @@ const n = -2147483648
 print(String(n), String(true), String(false), String(null), String(0), String("汉"))
 const list = [[12], [34, 56]]
 print(`x=${n} 💡${s} ${list} ${false}`, String(list), list[1][0])
+// Each part is converted in order, before a later call changes it.
+let row: i32[] = [1]
+fn grow(): i32 { row.push(row.length + 1); return row.length }
+class Cell(v: i32)
+const cell = Cell(1)
+fn bumpCell(): i32 { cell.v = cell.v + 10; return cell.v }
+const mk = (k: i32) => `${row} ${grow()} ${k}`
+print(`${row} ${grow()} ${row}`, `${grow()} ${row}`, `${[row]} ${grow()}`)
+print(`${cell} ${bumpCell()} ${cell}`, mk.call(9))
 print(utf8Length(s), isAscii(s), isAscii("abc"), codeAt("abc",1))
 for i in 0..utf8Length(s) {print(utf8ByteAt(s,i))}
 '''
