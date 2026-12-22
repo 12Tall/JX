@@ -551,6 +551,7 @@ print(wall,start,last)
 '''
 
 DEEP = '''import {deepEqual as same} from "std.compare"
+import {buffer,borrowRead} from "std.resource"
 class Rank(n:i32) {equals(other:Rank):bool {print("unexpected");return false}}
 class Other(n:i32)
 struct Link {n:i32,kids:Link[]}
@@ -584,6 +585,13 @@ const r=grow(right)
 print(same(l,r),l.kids[0]==l.kids[1])
 right.n=2
 print(same(l,r),same(r,l),r.kids[0]==r.kids[1])
+// Resource handles compare by identity, without walking a large buffer.
+const p1=buffer(1)
+const p2=buffer(1)
+const big=buffer(70000)
+const r1=borrowRead(big)
+const r2=borrowRead(big)
+print(same(p1,p2),same(p1,p1),same([r1],[r1]),same(r1,r2),same(big,big))
 '''
 DEEP_OUTPUT = b'''arg 1
 arg 2
@@ -597,6 +605,7 @@ true true false
 false false true
 true true
 false false true
+false true true false true
 '''
 
 DEEP_LIMIT = '''import {deepEqual as same} from "std.compare"
