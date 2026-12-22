@@ -930,6 +930,10 @@ print(alias, xs.length)
 
 索引非数组、给字符串下标赋值和 `for in` 遍历非数组的错误文本与种子 VM 相同。`std.resource` 和 `std.task` 由 JX 实现，参数类型不符时同样报告 `read expects a buffer lease and an i32 index` 这类信息，而非形参守卫的 `expected s1.Lease`。
 
+未知名称在编译时报错，与生产编译器一致；调用写作 `unknown function 'f'`，其他读写写作 `unknown variable 'x'`，与种子 VM 用词相同。可空检查对普通变量报告 `nullable 'n' requires a null check or ?? fallback`。字节码运行时的运算错误与种子 VM 相同：位运算报告 `bitwise operators require integer operands`，字符串与非字符串相加报告 `string concatenation requires two strings; use String(value)`，其他非数值操作数报告 `expected a number`，定长数组长度不符报告 `expected array of length 2, got 1`。`JSON.parse` 的目标是类或接口时，与生产编译器一样在编译时报告 `JSON.parse requires a plain struct target`。
+
+类型守卫保留自举版用词：字节码报告 `expected i32` 或 `expected m0.P`，写明期望的类型；原生程序的守卫和运算错误统一报告 `native scalar type mismatch`。种子 VM 对应的是 `expected an in-range i32 integer` 和 `expected matching struct type`。
+
 ### 作用域借用与区间
 
 两种自举后端都能运行[交换元素](../examples/borrows.jx)、[跨函数借用](../examples/borrow_calls.jx)和[交换区间](../examples/ranges.jx)。下面的例子展示如何检查区间自己的边界。
