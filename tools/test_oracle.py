@@ -63,6 +63,45 @@ class LeaseProfile(unittest.TestCase):
                     self.assertIn(f"print(tryClose(b{group}),tryClose(d{group}))", text.splitlines()[-1] + "\n" + text)
 
 
+class EffectProfile(unittest.TestCase):
+    def test_deterministic_and_balanced(self):
+        for seed in range(100):
+            text = oracle.generate(seed, 12, "effects").render()
+            self.assertEqual(text, oracle.generate(seed, 12, "effects").render())
+            self.assertEqual(text.count("{"), text.count("}"), text)
+
+    def test_cleanup_actions_are_direct_calls(self):
+        for seed in range(200):
+            for line in oracle.generate(seed, 12, "effects").render().splitlines():
+                head = line.strip()
+                if head.startswith(("defer ", "errdefer ")):
+                    action = head.split(" ", 1)[1]
+                    self.assertRegex(action, r"^(print|note|boom)\(.*\)$", line)
+
+    def test_optional_parameters_follow_required_ones(self):
+        for seed in range(200):
+            for line in oracle.generate(seed, 12, "effects").render().splitlines():
+                if line.startswith("fn f"):
+                    params, depth, start = [], 0, line.index("(") + 1
+                    inner = line[start:line.rindex("):")]
+                    current = ""
+                    for ch in inner:
+                        depth += ch == "("
+                        depth -= ch == ")"
+                        if ch == "," and depth == 0:
+                            params.append(current)
+                            current = ""
+                        else:
+                            current += ch
+                    params.append(current)
+                    seen_default = False
+                    for p in params:
+                        if "=" in p:
+                            seen_default = True
+                        else:
+                            self.assertFalse(seen_default, line)
+
+
 class Normalization(unittest.TestCase):
     def test_located_error(self):
         self.assertEqual(oracle.normalize(b"case.jx:3:9: i32 overflow\n"), (3, 9, "i32 overflow"))
@@ -161,7 +200,7 @@ class Smoke(unittest.TestCase):
         chosen = oracle.backends(jx)
         with tempfile.TemporaryDirectory() as tmp:
             out = Path(tmp)
-            for profile, budget in (("general", 24), ("leases", 14)):
+            for profile, budget in (("general", 24), ("leases", 14), ("effects", 12)):
                 for seed in range(1, 13):
                     row = oracle.run_seed(seed, vm, chosen, out, out, budget, False, profile)
                     self.assertEqual(row["result"], "match", (profile, row))

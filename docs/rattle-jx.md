@@ -337,12 +337,14 @@ index out of bounds
 python3 -B tools/oracle.py --seed 1 --count 300 --out target/oracle/general
 python3 -B tools/oracle.py --profile leases --budget 14 --seed 1 --count 2000 \
     --jxc "$work/boot/native3" --jxb "$work/boot/jxb" --out target/oracle/leases
+python3 -B tools/oracle.py --profile effects --budget 12 --seed 1 --count 1000 --out target/oracle/effects
 python3 -B tools/oracle.py --show 8 --out /dev/null   # 只打印种子 8 的程序
 ```
 
 | 档案 | 生成内容 |
 | --- | --- |
 | `general` | 带类型的 `i32`/`bool`、受检算术、位运算与移位、比较和逻辑、`if`/`while`/`for`、函数、动态数组、`try`/`catch`/`throw`/`defer`。约一半程序以越界、溢出、移位次数或零余数结束 |
+| `effects` | 带默认值的参数（默认值可引用前面的参数，调用可能打印或抛错）、按名称乱序传参、打印、抛错或溢出的 `defer` 与 `errdefer`、条件抛错，调用包在 `try` 中 |
 | `leases` | 只用自举版承诺支持的回调数组写法：工厂数组、已保存回调、元素传给只读函数、`for f in fs`、只读方法和闭包、剩余参数与展开、循环外改写、`try`。每组使用独立缓冲区，用 `tryClose` 观察租约是否已经释放 |
 
 默认对照即时 JIT、热点 JIT 和默认 ELF。`--rust` 加入严格 Rust AOT，`--jxc`/`--jxb` 加入自举字节码和自举 ELF，`--qemu` 加入 AArch64 交叉目标。缺少的后端写进报告的 `unavailable`，不会静默跳过。
@@ -360,9 +362,13 @@ python3 -B tools/oracle.py --show 8 --out /dev/null   # 只打印种子 8 的程
 
 出现差异时，逐条删除语句，直到再删任一条都会改变差异签名（哪些后端、哪一方面不同）为止。原程序和缩减结果分别写入 `seed-N/original.jx`、`seed-N/shrunk.jx`。`--control` 加入一个故意改写 VM 最后一行输出的后端，用来确认检测与缩减都有效。
 
-[单元测试](../tools/test_oracle.py)覆盖生成确定性、错误规范化、分类、比较和缩减。若存在不早于 Rust 源码的 `target/debug/jx`，每次 CI 另跑两个档案各 12 个种子。
+[单元测试](../tools/test_oracle.py)覆盖生成确定性、错误规范化、分类、比较和缩减。若存在不早于 Rust 源码的 `target/debug/jx`，每次 CI 另跑三个档案各 12 个种子。
 
 **本轮结果。** 对当前 VM、两种 JIT、默认 ELF、自举字节码和自举 ELF，`general` 1,300 个程序（其中 300 个另加 Rust AOT）和 `leases` 2,150 个程序全部一致。生成器自身的一个错误（声明引用自身）被默认 ELF 的静态检查发现后已修正。
+
+**`effects` 档案。** 1,000 个程序在 VM、两种 JIT、默认 ELF、自举字节码和自举 ELF 上一致，另 200 个加 Rust AOT 也一致。300 个样本中 229 个经由默认值或实参调用 `note`，87 个捕获来自默认值、实参或清理动作的 `boom`，89 个捕获溢出，46 个执行了 `errdefer`。
+
+生成器曾输出 `defer (表达式)`。它被解析为调用名为 `defer` 的函数：VM 只在执行到时报未知函数，静态后端在编译时拒绝。修正生成器后不再出现。
 
 **灵敏度。** 用本轮修复前的自举编译器跑 `leases` 前 200 个种子，147 个报告差异。第 1 个种子缩减后只剩把元素传给类方法这一处泄漏，正是后来修复的问题。
 
