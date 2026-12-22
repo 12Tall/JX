@@ -7679,6 +7679,59 @@ print(tryClose(b),tryClose(d))
 print(tryClose(b),tryClose(d))
 """,
     ]
+    # Rest parameters take the same route: the production backend cannot
+    # infer these untyped callbacks through a rest array.
+    spread += [
+        independent + """fn all(...gs){print(gs[0].call(1),gs.length)}
+{
+    const fs=make(b,d)
+    all(...fs)
+    print(tryClose(b),tryClose(d))
+}
+print(tryClose(b),tryClose(d))
+""",
+        independent + """fn all(...gs){let t=0;for g in gs {t+=g.call(1)};return t}
+{
+    const fs=make(b,d)
+    print(all(fs[0],fs[1]))
+    print(tryClose(b),tryClose(d))
+}
+print(tryClose(b),tryClose(d))
+""",
+        independent + """fn all(n,...gs){return gs[0].call(n)+gs.length}
+{
+    const fs=make(b,d)
+    print(all(2,fs[1]))
+    print(tryClose(b),tryClose(d))
+}
+print(tryClose(b),tryClose(d))
+""",
+        independent + """fn all(n,...gs){return gs[0].call(n)}
+{
+    const fs=make(b,d)
+    const g=fs[0]
+    print(all(3,g,fs[1]))
+    print(tryClose(b),tryClose(d))
+}
+print(tryClose(b),tryClose(d))
+""",
+        independent + """fn all(...gs){return gs.length}
+{
+    const fs=make(b,d)
+    print(all())
+    print(tryClose(b),tryClose(d))
+}
+print(tryClose(b),tryClose(d))
+""",
+        independent + """let keep=[(x:i32)=>x]
+fn all(...gs){keep=gs;return 0}
+{
+    const fs=make(b,d)
+    all(fs[0],fs[1])
+}
+print(keep[1].call(1),tryClose(b),tryClose(d))
+""",
+    ]
     worker_cases(seed, out, host, stages[-1], "lambda-spread", "", [(body, "") for body in spread])
     print("Lambda syntax, captures, higher-order calls and cleanup verified")
 

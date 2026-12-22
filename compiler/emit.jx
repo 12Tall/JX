@@ -2277,7 +2277,14 @@ class Code(u: Unit, out: string[], locals: Symbol[], members: Symbol[],
         const args = u.kids(id)
         for arg in args { if u.kind(arg) == "Spread" { return "" } }
         for site in factoryCalls {
-            if site.node == id { return parameterUse(site.callee, args[position], position) }
+            if site.node != id { continue }
+            const last = site.callee.labels.length - 1
+            if last >= 0 ? site.callee.labels[last] == "#rest" ? position >= last : false : false {
+                // Extra positional arguments all land in the rest array.
+                if u.kind(args[position]) == "Named" { return "" }
+                return parameterUse(site.callee, args[position], last)
+            }
+            return parameterUse(site.callee, args[position], position)
         }
         return ""
     }
@@ -2381,7 +2388,38 @@ class Code(u: Unit, out: string[], locals: Symbol[], members: Symbol[],
                 }
             }
         }
-        if prefix != "" { assumeReadCycles(prefix); proveMethodReads(prefix) }
+        if prefix != "" { assumeReadCycles(prefix); proveMethodReads(prefix); proveRestReads(prefix) }
+    }
+
+    // A trailing rest parameter receives a fresh array of the extra
+    // arguments. Prove functions whose fixed parameters are all required.
+    proveRestReads(prefix: string) {
+        let changed = true
+        while changed {
+            changed = false
+            for s in u.names {
+                if s.kind != "Function" ? true : s.node < 0 ? true : s.labels.length == 0 { continue }
+                const last = s.labels.length - 1
+                if s.labels[last] != "#rest" ? true : s.required != last { continue }
+                let plain = true
+                for i in 0..last { if s.labels[i] == "" ? true : s.labels[i] == "#rest" { plain = false } }
+                const parts = u.kids(s.node)
+                if !plain ? true : u.kind(parts[1]) != "Params" { continue }
+                const params = u.kids(parts[1])
+                for label, pos in s.labels {
+                    if readParam(s.target, pos) { continue }
+                    const name = pos == last ? u.word(u.kids(params[params.length - 1])[0]) : label
+                    const plan = CallbackWatch(-1, prefix)
+                    watches.push(plan)
+                    const result = parameterResult(parts[parts.length - 1], name, watches.length - 1)
+                    watches.pop()
+                    if result != "read" ? true : plan.roots.length > 0 ? true : plan.writes.length > 0 { continue }
+                    if plan.calls.length > 0 { continue }
+                    callbackParams.push(CallbackParameter(s.target, pos, "read"))
+                    changed = true
+                }
+            }
+        }
     }
 
     // Methods dispatch by name at run time. Prove the plain methods of
