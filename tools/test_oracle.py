@@ -156,6 +156,10 @@ class Classification(unittest.TestCase):
         self.assertEqual(oracle.build_outcome(self.P(1, err=b"unsupported JX backend statement")).kind, "rejected")
         refusal = b"a.jx:3:1: JX backend: aarch64-linux: print individual fields or elements"
         self.assertEqual(oracle.build_outcome(self.P(1, err=refusal)).kind, "rejected")
+        for text in (b"a.jx:1:9: nullable scalars require the VM or JX machine backend",
+                     b"a.jx:9:24: JX backend: aarch64-linux: runtime service unavailable: directory"):
+            self.assertEqual(oracle.build_outcome(self.P(1, err=text)).kind, "rejected", text)
+        self.assertEqual(oracle.build_outcome(self.P(1, err=b"a.jx:3:5: unknown name 'f'")).kind, "build-error")
         self.assertEqual(oracle.build_outcome(self.P(101, err=b"thread panicked")).kind, "build-error")
         self.assertEqual(oracle.build_outcome(None).kind, "timeout")
 
@@ -183,11 +187,42 @@ class Comparison(unittest.TestCase):
         self.assertEqual(oracle.compare(self.ref, outcomes, self.levels), {})
         self.assertEqual(outcomes["elf"].kind, "early-error")
 
+    def test_self_hosted_build_failure_counts_only_where_production_builds(self):
+        unknown = "a.jx:6:5: unknown name 'yieldNow'"
+        outcomes = {"elf": Outcome("rejected", 1, detail="a.jx:6:5: unknown function 'yieldNow' in strict AOT"),
+                    "jxb": Outcome("build-error", 1, detail=unknown)}
+        self.assertEqual(oracle.compare(self.ref, outcomes, self.levels), {})
+        self.assertEqual(outcomes["jxb"].kind, "rejected")
+        outcomes = {"elf": Outcome("ok", 1, b"1\n2\n", (4, 2, "i32 overflow")),
+                    "jxb": Outcome("build-error", 1, detail=unknown)}
+        self.assertEqual(oracle.compare(self.ref, outcomes, self.levels)["jxb"][0], "build-error")
+
     def test_control_backend_is_caught(self):
         vm = FakeVM(Outcome("ok", 0, b"1\n2\n"))
         control = oracle.Control(vm)
         found = oracle.compare(vm.outcome, {"control": control.run("case.jx", ".")}, {"control": "full"})
         self.assertEqual(found["control"][0], "stdout")
+
+
+class Corpus(unittest.TestCase):
+    def test_directories_expand_to_their_programs_and_files_stay(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for name in ("b.jx", "a.jx", "notes.txt"):
+                (root / name).write_text("")
+            (root / "sub").mkdir()
+            (root / "sub" / "c.jx").write_text("")
+            found = oracle.corpus_files([root, root / "sub" / "c.jx"])
+            self.assertEqual([(r, f.name) for r, f in found],
+                             [(root.resolve(), "a.jx"), (root.resolve(), "b.jx"), ((root / "sub").resolve(), "c.jx")])
+
+    def test_build_products_stay_out_of_the_program_directory(self):
+        command = oracle.Command("t", [["/bin/sh", "-c", "echo built > {out}"]], ["/bin/cat", "{out}"])
+        with tempfile.TemporaryDirectory() as cwd, tempfile.TemporaryDirectory() as products:
+            outcome = command.run("case.jx", cwd, products)
+            self.assertEqual((outcome.kind, outcome.stdout), ("ok", b"built\n"))
+            self.assertEqual(os.listdir(cwd), [])
+            self.assertEqual(os.listdir(products), ["t.0"])
 
 
 class Shrinking(unittest.TestCase):
@@ -230,6 +265,16 @@ class Smoke(unittest.TestCase):
                 for seed in range(1, 13):
                     row = oracle.run_seed(seed, vm, chosen, out, out, budget, False, profile)
                     self.assertEqual(row["result"], "match", (profile, row))
+
+    def test_examples_that_list_their_directory_or_print_usage(self):
+        jx = built_jx()
+        vm = oracle.VM(jx)
+        chosen = oracle.backends(jx)
+        root = oracle.ROOT / "examples"
+        with tempfile.TemporaryDirectory() as tmp:
+            for name in ("directory_count.jx", "json_mean.jx"):
+                row = oracle.run_file(root, root / name, vm, chosen, Path(tmp), Path(tmp))
+                self.assertEqual(row["result"], "match", row)
 
     @unittest.skipUnless(shutil.which("qemu-aarch64"), "no qemu-aarch64")
     def test_scalar_runs_on_aarch64(self):
