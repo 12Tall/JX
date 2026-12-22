@@ -7605,6 +7605,35 @@ print(tryClose(b),tryClose(d))
 print(tryClose(b),tryClose(d))
 """,
     ]
+    cases += [
+        independent + """class Runner(n:i32) {run(f)=>f.call(n)}
+{
+    const fs=make(b,d)
+    const r=Runner(3)
+    print(r.run(fs[0]))
+    print(tryClose(b),tryClose(d))
+}
+print(tryClose(b),tryClose(d))
+""",
+        independent + """class R(n:i32) {run(f)=>f.call(n)}
+{
+    const fs=make(b,d)
+    const r=R(2)
+    for f in fs {print(r.run(f))}
+    const g=fs[1]
+    print(r.run(g),tryClose(b),tryClose(d))
+}
+print(tryClose(b),tryClose(d))
+""",
+        independent + """class R(n:i32) {run(xs)=>xs[0].call(n)}
+{
+    const fs=make(b,d)
+    const r=R(2)
+    print(r.run(fs),tryClose(b),tryClose(d))
+}
+print(tryClose(b),tryClose(d))
+""",
+    ]
     worker_cases(seed, out, host, stages[-1], "lambda", "", [(body, "") for body in cases],
                  production=True)
     # The production backend rejects spread callback arrays, so these

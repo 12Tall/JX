@@ -2381,7 +2381,63 @@ class Code(u: Unit, out: string[], locals: Symbol[], members: Symbol[],
                 }
             }
         }
-        if prefix != "" { assumeReadCycles(prefix) }
+        if prefix != "" { assumeReadCycles(prefix); proveMethodReads(prefix) }
+    }
+
+    // Methods dispatch by name at run time. Prove the plain methods of
+    // this unit's classes; methodRead decides whether a call may rely on it.
+    proveMethodReads(prefix: string) {
+        let changed = true
+        while changed {
+            changed = false
+            for c in u.names {
+                if c.kind != "Class" ? true : c.classes.length == 0 { continue }
+                for m in c.classes[0].methods {
+                    if m.kind != "Method" ? true : m.node < 0 ? true : m.total != m.required { continue }
+                    if m.target.indexOf(u.tag + ".") != 0 { continue }
+                    let plain = true
+                    for label in m.labels { if label == "" ? true : label == "#rest" { plain = false } }
+                    if !plain { continue }
+                    for label, pos in m.labels {
+                        if readParam(m.target, pos) { continue }
+                        const parts = u.kids(m.node)
+                        const plan = CallbackWatch(-1, prefix)
+                        watches.push(plan)
+                        const result = parameterResult(parts[parts.length - 1], label, watches.length - 1)
+                        watches.pop()
+                        if result != "read" ? true : plan.roots.length > 0 ? true : plan.writes.length > 0 { continue }
+                        if plan.calls.length > 0 { continue }
+                        callbackParams.push(CallbackParameter(m.target, pos, "read"))
+                        changed = true
+                    }
+                }
+            }
+        }
+    }
+
+    readParam(target: string, pos: i32): bool {
+        for param in callbackParams {
+            if param.target == target ? param.parameter == pos : false { return param.result == "read" }
+        }
+        return false
+    }
+
+    // Any class in any unit may receive the call. Every method of that name
+    // must belong to this unit and read the parameter; builtins never do.
+    methodRead(name: string, pos: i32): bool {
+        if inSet(name, " push pop slice indexOf call ") { return false }
+        let found = false
+        for unit in units {
+            for c in unit.names {
+                if c.kind != "Class" ? true : c.classes.length == 0 { continue }
+                for m in c.classes[0].methods {
+                    if m.name != name { continue }
+                    if m.target.indexOf(u.tag + ".") != 0 ? true : !readParam(m.target, pos) { return false }
+                    found = true
+                }
+            }
+        }
+        return found
     }
 
     // A recursive helper cannot prove itself leaf-first. Assume every
@@ -2609,6 +2665,17 @@ class Code(u: Unit, out: string[], locals: Symbol[], members: Symbol[],
         const mark = names.length
         const pins = watch < 0 ? 0 : watches[watch].saved.length
         for child, i in parts {
+            if k == "MethodCall" ? i > 0 ? !inner ? watch >= 0 : false : false : false {
+                const element = callbackIndex(child, names)
+                const whole = u.kind(child) == "Name" ? aliasPath(child, names) : false
+                const lent = u.kind(child) == "Name" ? aliasPath(child, watches[watch].saved) ? true : held(child, names) : false
+                if element ? true : whole ? true : lent {
+                    if methodRead(u.word(id), i - 1) {
+                        if element ? !localUse(u.kids(child)[1], names, watch: watch) : false { return false }
+                        continue
+                    }
+                }
+            }
             if k == "Call" ? !inner ? watch >= 0 : false : false {
                 if u.kind(child) == "Spread" ? aliasPath(u.kids(child)[0], names) ? readOnlyCall(id) : false : false { continue }
                 const arg = u.kind(child) == "Named" ? u.kids(child)[0] : child
