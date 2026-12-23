@@ -3879,6 +3879,24 @@ try { print(run(7, s())) } catch(e) { print(e) }
 print(run(inc, 9))
 print(run("x", s()))
 """
+    # A function or type name is no value; reading one fails at run time.
+    names = """import {sqrt} from "std.math"
+interface I { f(): i32 }
+struct P { x: i32 }
+class C(x)
+fn inc(n) => n + 1
+fn f(h) => 1
+fn k() => inc
+print(0)
+try { print(f(inc)) } catch(e) { print(e) }
+try { print(k()) } catch(e) { print(e) }
+try { print(sqrt) } catch(e) { print(e) }
+try { print(I) } catch(e) { print(e) }
+try { print(P) } catch(e) { print(e) }
+try { const g = String; print(g) } catch(e) { print(e) }
+print(C)
+"""
+    worker_cases(seed, out, host, stages[-1], "type-values", "", [(names, "unknown variable 'C'")])
     worker_cases(seed, out, host, stages[-1], "param-calls", "",
                  [(plain, "value is not callable"), (mixed, "value is not callable")])
     print("Runtime messages and display depth match the seed")
