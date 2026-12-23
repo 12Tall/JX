@@ -791,6 +791,9 @@ class Code(u: Unit, out: string[], locals: Symbol[], members: Symbol[],
         else if inSet(s.kind, " const let ") { emit("global " + s.target) }
         else if s.kind == "Pending" { emit("uninitialized " + s.name) }
         else if s.kind == "Unbound" { emit("raise unknown variable '" + s.name + "'") }
+        // Like the seed VM, a function or type is no value. Reading one
+        // fails when it runs.
+        else if inSet(s.kind, " Function Class Struct Interface ") { emit("raise unknown variable '" + u.word(id) + "'") }
         else { u.fail(id, "expected a value") }
         if u.handles {
             const prefix = cellPrefix(s)
