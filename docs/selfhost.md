@@ -1198,6 +1198,8 @@ cmp "$work/a" "$work/b"
 
 每个模块上限 1 MiB，全图最多 64 个模块、4 MiB 源码。字节码产物最多 16 MiB，字节码调用栈最多 1,024 层嵌套调用，与种子 VM 相同。相对路径按词法归一，建议使用无符号链接的源码树。
 
+单线程协程（`jx run 文件.jx --coroutines 入口名...`）是种子 VM 的实验功能，自举版不移植。生产编译器同样不支持：严格 AOT 拒绝 `yieldNow`，`jx build` 没有 `--coroutines` 选项。自举版在编译时拒绝 `yieldNow`、`awaitTask`、`cancelTasks`、`sleepMs`、`awaitStdinByte` 和 `awaitStdoutByte`，报告 `unknown function 'yieldNow'` 这类信息，与生产编译器一致。[`std.net`](network.md) 在协程之外的阻塞调用照常可用；隔离 VM 工作线程（`--isolated=N`）也只属于种子 VM。
+
 字节码支持函数、类、默认参数、数组、模板、条件、`while`、`do…while`、三段式 `for`、范围与集合迭代、`switch` 和分支贯穿。结构体和嵌套数组使用与原生路径相同的类型标注。
 
 此路径没有生产版完整的类型、借用和资源检查。并发支持后台扫描、映射、任务组、依赖调度和分区借用，标准库仍在移植。只处理可信代码和镜像，字节码检查不提供沙箱隔离。
