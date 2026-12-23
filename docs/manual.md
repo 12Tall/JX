@@ -50,6 +50,7 @@
 | `jx build 文件.jx --backend=jx --target=x86_64-windows -o 输出.exe` | 在 Linux x86-64 上交叉生成实验性 Windows x64 控制台程序。 |
 | `jx build 文件.jx --backend=jx --target=aarch64-linux -o 输出路径` | 在 Linux x86-64 上交叉生成实验性 Linux AArch64 静态 ELF，支持下述整数、数组和具名对象。 |
 | `jx build 文件.jx --backend=jx --target=aarch64-none-virt -o 固件.elf` | 从 Linux x86-64 生成带符号的 QEMU virt 裸机 ELF。使用下述工具提取复位镜像。 |
+| `jx build 文件.jx -o 输出路径 --trust-report=记录.json` | 自研后端另写[构建记录](#构建记录开发版)：实际调用的系统服务、链接输入和从产物读回的动态依赖。记录文件不能已存在。 |
 | `jx run 文件.jx --jit [--jit-stats]` | 在准备模块时为可处理的函数生成本机代码，可将编译和实际调用次数写入标准错误。 |
 | `jx run 文件.jx --jit-hot=N [--jit-stats]` | 按函数定义计数，第 N 次合格调用时尝试生成并执行机器码。N 为正整数。 |
 | `jx run 文件.jx --isolated=N [--task-stats] 入口...` | 在 N 个隔离的 VM 工作线程上运行零参数入口，允许取走未启动任务。 |
@@ -410,7 +411,44 @@ pure.jx: trust boundary: pure JX
 
 - `raw` 访问仍受借用、边界、类型和溢出检查约束，不表示任意外部内存。
 - `print` 和运行错误输出由运行时完成，不计入。`joinPath`、`RandomV1`、`formatUtc` 和模拟寄存器等纯计算也不计入。
-- 记录只来自源码，不说明构建时链接了哪个库，也不说明运行时实际装入的内容。
+- 记录只来自源码，不说明构建时链接了哪个库，也不说明运行时实际装入的内容。构建结果见下文的构建记录。
+
+#### 构建记录（开发版）
+
+默认 JX 后端的 `jx build` 可加 `--trust-report=REPORT`，另写一份 JSON 记录。Rust 和 LLVM 后端不支持此选项。
+
+```sh
+jx build main.jx -o app --trust-report=app.trust.json
+```
+
+```json
+{
+  "version": 1,
+  "source": "main.jx",
+  "platform": "x86_64-linux",
+  "backend": "jx",
+  "services": [
+    {"name": "readText", "boundary": "file system"}
+  ],
+  "link": null,
+  "dynamic": {
+    "interpreter": null,
+    "needed": [],
+    "imports": []
+  }
+}
+```
+
+| 字段 | 内容 |
+| --- | --- |
+| `platform` | 构建目标，如 `x86_64-linux`、`x86_64-windows`、`aarch64-linux` |
+| `services` | 产物实际调用、会离开运行时的标准函数，类别与上表相同。加载了模块但未调用的函数不列 |
+| `link` | 验证构建中 C ABI 调用使用的输入：内置 `probe.o`、目标文件、归档或共享库，以及每个符号来自的归档成员。无此类调用时为 `null` |
+| `dynamic` | 从生成的 ELF 或 PE 读回的程序解释器、`DT_NEEDED` 和 Windows 导入表 |
+
+- 写入前核对：`dynamic` 必须与链接步骤的记录一致，静态链接的代码节必须出现在产物中。不一致时构建失败，两个文件都不发布。
+- 记录文件已存在时保留原文件，也不发布程序。程序路径已存在时保留原程序，并删除刚写的记录。
+- 记录只描述构建结果。共享库由系统加载器在启动时装入，替换同一路径的库后，运行时装入的内容可能不同。
 
 检查器可以跟踪跨模块的实时绑定、部分函数对参数及全局变量的修改、返回的嵌套引用和默认值。具体接收者已知时，还能跟踪重写、接口调用、`super` 和组合转发。比如：
 

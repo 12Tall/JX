@@ -41,7 +41,7 @@ done
 readelf -lW -d -rD "$out/app-so"
 ```
 
-三次 `cmp` 都应无输出。动态产物每个被调用的符号各有一项 `R_X86_64_GLOB_DAT`。加载器在入口运行前填充 GOT，随后通过 `GNU_RELRO` 将该页设为只读。JX 可写数据另占独立段。
+三次 `cmp` 都应无输出。构建时加 `--trust-report=FILE` 可另存所用输入、归档成员和 `DT_NEEDED`，见[构建记录](manual.md#构建记录开发版)。动态产物每个被调用的符号各有一项 `R_X86_64_GLOB_DAT`。加载器在入口运行前填充 GOT，随后通过 `GNU_RELRO` 将该页设为只读。JX 可写数据另占独立段。
 
 ### 输入限制和诊断
 

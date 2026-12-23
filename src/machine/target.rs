@@ -47,6 +47,51 @@ impl Target {
         target.image(graph, header)
     }
 
+    /// The image plus what --trust-report needs: the target name, the
+    /// builtins that leave the runtime and any C ABI link record.
+    pub(super) fn recorded_image(
+        self,
+        graph: &ModuleGraph,
+        header: Option<&str>,
+        #[cfg_attr(not(feature = "c-abi-probe"), allow(unused_variables))] link: Option<&str>,
+    ) -> Result<super::Recorded, CliError> {
+        let (image, record) = match self {
+            Self::LinuxX86_64 => {
+                #[cfg_attr(not(feature = "c-abi-probe"), allow(unused_mut))]
+                let mut target = LinuxX64::new();
+                #[cfg(feature = "c-abi-probe")]
+                {
+                    target.link = link.map(str::to_owned);
+                }
+                let image = target.image(graph, header)?;
+                (image, target.record.take())
+            }
+            _ => (self.image(graph, header)?, None),
+        };
+        // Lower again with this target's convention: a loaded standard module
+        // does not mean every export is called.
+        let program = match self {
+            Self::LinuxX86_64 | Self::WindowsX86_64 => ir::program(graph, x64::INTERNAL)?,
+            Self::LinuxAarch64 => ir::program(graph, super::aarch64::ABI)?,
+            Self::VirtAarch64 => ir::program_with_entry(graph, super::aarch64::ABI, Some("main"))?,
+        };
+        Ok(super::Recorded {
+            image,
+            platform: self.name(),
+            services: super::report::services(&program),
+            link: record,
+        })
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::LinuxX86_64 => "x86_64-linux",
+            Self::WindowsX86_64 => "x86_64-windows",
+            Self::LinuxAarch64 => "aarch64-linux",
+            Self::VirtAarch64 => "aarch64-none-virt",
+        }
+    }
+
     pub(super) fn image(
         self,
         graph: &ModuleGraph,
@@ -103,6 +148,8 @@ pub(super) fn check_platform(program: &ir::Program<'_>, target: &str) -> Result<
 struct LinuxX64 {
     #[cfg(feature = "c-abi-probe")]
     link: Option<String>,
+    // What the C ABI link step used, for --trust-report.
+    record: std::cell::RefCell<Option<super::report::LinkRecord>>,
     map: MemoryMap,
     runtime: x64::Runtime,
 }
@@ -120,6 +167,7 @@ impl LinuxX64 {
         Self {
             #[cfg(feature = "c-abi-probe")]
             link: None,
+            record: Default::default(),
             map: MemoryMap::LINUX,
             runtime: x64::Runtime::linux(),
         }
@@ -271,13 +319,17 @@ impl X64<'_> {
             .ok_or_else(overflow)?;
         Ok(match self {
             #[cfg(feature = "c-abi-probe")]
-            Self::Linux(target) if !code.probe_calls.is_empty() => super::link::image(
-                target.map,
-                code,
-                data_bytes,
-                target.link.as_deref(),
-                &program,
-            )?,
+            Self::Linux(target) if !code.probe_calls.is_empty() => {
+                let (image, record) = super::link::image(
+                    target.map,
+                    code,
+                    data_bytes,
+                    target.link.as_deref(),
+                    &program,
+                )?;
+                *target.record.borrow_mut() = Some(record);
+                image
+            }
             Self::Linux(target) => {
                 code.finish_services(target.map.text + MemoryMap::code_offset(data_bytes) as u64)?;
                 target.map.image(&code.bytes, data_bytes)?

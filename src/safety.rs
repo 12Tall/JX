@@ -40,7 +40,9 @@ pub(crate) fn check(args: &[String]) -> std::result::Result<(), crate::CliError>
     if let Some(boundary) = boundary {
         println!("Direct reads are per binding and control-flow path, not storage release points.");
         print!("{}", pass.details);
-        println!("Trust boundary lists source sites only, not the libraries a build links.");
+        println!(
+            "Trust boundary lists source sites only; jx build --trust-report records what is linked."
+        );
         print!("{boundary}");
     }
     let count = pass.modules;

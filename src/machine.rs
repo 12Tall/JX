@@ -10,6 +10,7 @@ mod ir;
 mod link;
 pub(crate) mod llvm;
 mod pe;
+mod report;
 mod target;
 pub use target::Target;
 mod x64;
@@ -39,16 +40,50 @@ pub fn build(
     header: Option<&str>,
     target: Target,
     link: Option<&str>,
+    report: Option<(&str, &Path)>,
 ) -> Result<(), crate::CliError> {
-    let image = match link {
-        None => target.image(graph, header)?,
-        #[cfg(feature = "c-abi-probe")]
-        Some(option) => target.linked_image(graph, header, option)?,
-        #[cfg(not(feature = "c-abi-probe"))]
-        Some(_) => return Err("external linking requires the c-abi-probe feature".into()),
+    #[cfg(not(feature = "c-abi-probe"))]
+    if link.is_some() {
+        return Err("external linking requires the c-abi-probe feature".into());
+    }
+    let Some((source, path)) = report else {
+        let image = match link {
+            None => target.image(graph, header)?,
+            #[cfg(feature = "c-abi-probe")]
+            Some(option) => target.linked_image(graph, header, option)?,
+            #[cfg(not(feature = "c-abi-probe"))]
+            Some(_) => unreachable!(),
+        };
+        host::publish(output, &image).map_err(|e| format!("{}: {e}", output.display()))?;
+        return Ok(());
     };
-    host::publish(output, &image).map_err(|e| format!("{}: {e}", output.display()))?;
+    let built = target.recorded_image(graph, header, link)?;
+    let text = report::render(
+        source,
+        built.platform,
+        &built.services,
+        built.link.as_ref(),
+        &built.image,
+    )?;
+    // Keep an existing report and publish nothing when it cannot be written.
+    let shown = path.display().to_string();
+    let [_, error] = crate::stdlib::fs::write_text_new(&shown, &text.into());
+    if !error.is_empty() {
+        return Err(format!("{shown}: {error}").into());
+    }
+    if let Err(e) = host::publish(output, &built.image) {
+        let _ = std::fs::remove_file(path);
+        return Err(format!("{}: {e}", output.display()).into());
+    }
     Ok(())
+}
+
+/// A finished image with what the build record states about it.
+pub(crate) struct Recorded {
+    image: Vec<u8>,
+    platform: &'static str,
+    services: std::collections::BTreeMap<&'static str, &'static str>,
+    link: Option<report::LinkRecord>,
 }
 
 const PAGE_SIZE: usize = 4096;

@@ -3,6 +3,7 @@
 mod dynamic;
 mod object;
 
+use super::report::{LinkRecord, LinkedSymbol};
 use super::{elf::MemoryMap, ir, x64::Code};
 use crate::{CliError, module::ModuleError, stdlib::Builtin};
 use std::collections::{BTreeMap, BTreeSet};
@@ -83,21 +84,28 @@ pub(super) fn image(
     data_bytes: usize,
     option: Option<&str>,
     program: &ir::Program<'_>,
-) -> Result<Vec<u8>, CliError> {
+) -> Result<(Vec<u8>, LinkRecord), CliError> {
     let needed: BTreeSet<_> = code.probe_calls.iter().map(|&(_, s)| s).collect();
     // Resolve the built-in object through exactly the same ELF reader as
     // --link-static. An explicit input must supply every referenced symbol.
     let input;
-    let (name, bytes, library): (_, &[u8], _) = if let Some(option) = option {
+    let (name, bytes, library, shown): (_, &[u8], _, _) = if let Some(option) = option {
         let (mode, name) = option.split_once('=').ok_or("invalid link option")?;
         let path = std::fs::canonicalize(name).map_err(|e| format!("link input '{name}': {e}"))?;
         input = read(&path).map_err(|e| format!("link input '{name}': {e}"))?;
-        (name, &input, (mode == "--link-shared").then_some(path))
+        let shown = path.display().to_string();
+        (
+            name,
+            &input,
+            (mode == "--link-shared").then_some(path),
+            shown,
+        )
     } else {
         (
             "bundled probe.o",
             include_bytes!(concat!(env!("OUT_DIR"), "/probe.o")),
             None,
+            "bundled probe.o".to_string(),
         )
     };
     let definitions = object::resolve(bytes, library.is_some(), &needed)
@@ -107,8 +115,31 @@ pub(super) fn image(
             return Err(symbol.missing(program, name));
         }
     }
+    let record = LinkRecord {
+        input: shown,
+        kind: if library.is_some() {
+            "shared library"
+        } else if bytes.starts_with(b"!<arch>\n") {
+            "archive"
+        } else {
+            "object"
+        },
+        shared: library.is_some(),
+        symbols: definitions
+            .iter()
+            .map(|(symbol, d)| LinkedSymbol {
+                name: symbol.name(),
+                member: d.member.clone(),
+                code: d.section.to_vec(),
+            })
+            .collect(),
+        needed: library.as_ref().map(|p| p.display().to_string()),
+    };
     if let Some(path) = library {
-        return Ok(dynamic::image(map, code, data_bytes, &path, &needed)?);
+        return Ok((
+            dynamic::image(map, code, data_bytes, &path, &needed)?,
+            record,
+        ));
     }
 
     // Keep local intra-section displacements intact. Align the actual memory
@@ -133,5 +164,5 @@ pub(super) fn image(
         code.bytes[at - 2..at].copy_from_slice(&[0x90, 0xe8]);
         patch(&mut code.bytes, at, targets[&symbol])?;
     }
-    Ok(map.image(&code.bytes, data_bytes)?)
+    Ok((map.image(&code.bytes, data_bytes)?, record))
 }

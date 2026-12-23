@@ -17,7 +17,7 @@ use crate::module::ModuleError;
 // Internal calls pass scalar arguments in w0..w7 and return one word in w0.
 // x19 points to module cells. w20 counts ordinary calls, excluding initializers.
 // Each invocation saves x30, including leaf functions that may call print.
-const ABI: Convention = Convention {
+pub(super) const ABI: Convention = Convention {
     registers: &[0, 1, 2, 3, 4, 5, 6, 7],
     volatile_locals: &[], // A64 keeps all locals in memory.
     frame_limit: 2048,
