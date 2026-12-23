@@ -209,12 +209,21 @@ class Expansion(tree: Tree, templates: Template[], instances: string[], items: i
         items.push(cloneNode(t.id, t, concrete, label))
     }
 
-    binding(id: i32) {
+    binding(id: i32, site: i32 = -1) {
         if kind(id) == "Pattern" {
             for child in kids(id) { binding(kind(child) == "Alias" ? kids(child)[0] : child) }
             return
         }
-        if lookup(word(id)) >= 0 { fail(id, "binding shadows generic class '" + word(id) + "'") }
+        if lookup(word(id)) >= 0 { fail(site >= 0 ? site : id, "binding shadows generic class '" + word(id) + "'") }
+    }
+
+    bareCall(id: i32, label: string): i32 {
+        if kind(id) == "Call" ? word(id) == label : false { return id }
+        for child in kids(id) {
+            const found = bareCall(child, label)
+            if found >= 0 { return found }
+        }
+        return -1
     }
 
     visit(id: i32, inside: bool, typed: bool = false) {
@@ -223,8 +232,19 @@ class Expansion(tree: Tree, templates: Template[], instances: string[], items: i
         const parts = kids(id)
         if k == "Import" { return }
         if k == "Param" ? true : k == "Define" { binding(parts[0]) }
+        if k == "Class" ? !inside : false {
+            // Like the seed VM, a bare call to a method named after a generic
+            // class is reported where it is called, before the declaration.
+            for part in parts {
+                if kind(part) != "Method" { continue }
+                const label = word(kind(kids(part)[0]) == "Override" ? kids(part)[1] : kids(part)[0])
+                if lookup(label) < 0 { continue }
+                const call = bareCall(id, label)
+                if call >= 0 { fail(call, "member shadows generic class '" + label + "'"); return }
+            }
+        }
         if k == "Method" { binding(kind(parts[0]) == "Override" ? parts[1] : parts[0]) }
-        if k == "Component" { binding(kind(parts[parts.length - 1]) == "Alias" ? kids(parts[parts.length - 1])[0] : parts[0]) }
+        if k == "Component" { binding(kind(parts[parts.length - 1]) == "Alias" ? kids(parts[parts.length - 1])[0] : parts[0], id) }
         if k == "Closure" ? inside : false { fail(id, "closures cannot be nested in closures or class bodies"); return }
         // Like the seed VM, a generic class is no value. Reading its name
         // fails when it runs.

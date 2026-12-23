@@ -804,7 +804,11 @@ class Parser(ts: Token[], nodes: Node[], generic: string[], i: i32 = 0, message:
             let symbol = pos
             if key() == "operator" ? key(1) != "(" : false {
                 bump()
-                if !among(key(), " + - * / % ") { return error("expected one of + - * / % after 'operator'") }
+                if !among(key(), " + - * / % ") {
+                    // Like the seed VM, name a rejected symbol; a word is not an operator.
+                    if ts[i].kind == "Symbol" { return error("cannot overload '" + key() + "'; expected + - * / %") }
+                    return error("expected one of + - * / % after 'operator'")
+                }
                 methodName += " " + key()
                 ts[i].layout = "unary"
                 operator = true

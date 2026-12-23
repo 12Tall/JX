@@ -1721,7 +1721,7 @@ class Code(u: Unit, out: string[], locals: Symbol[], members: Symbol[],
         if discovering ? s.node >= 0 ? inSet(s.kind, " Mutable CapturedCell let ") : false : false {
             observeWrite(s, rhs)
         }
-        if s.kind == "Component" { u.fail(id, "cannot assign to component '" + s.name + "'") }
+        if s.kind == "Component" { u.fail(id, "cannot assign to component binding '" + s.name + "'") }
         if s.kind == "Self" { u.fail(id, "cannot rebind 'this'") }
         if s.kind == "Method" { u.fail(id, "cannot assign to method '" + s.name + "'") }
         if s.kind == "Captured" { u.fail(id, "cannot assign to const '" + s.name + "'") }
@@ -1790,7 +1790,7 @@ class Code(u: Unit, out: string[], locals: Symbol[], members: Symbol[],
             if replace == "" ? inSet(s.kind, " Cell CapturedCell ") : false { cell(s) }
             if changed { read(left, s) }
         } else if u.kind(left) == "Property" {
-            if component(left) != "" { u.fail(left, "cannot assign to component '" + u.word(left) + "'"); return }
+            if component(left) != "" { u.fail(left, "cannot assign to component binding '" + u.word(left) + "'"); return }
             expression(target[0])
             if changed { emit("dup"); emit("get " + u.word(left)) }
             store = "put " + u.word(left)
@@ -4121,7 +4121,7 @@ class Code(u: Unit, out: string[], locals: Symbol[], members: Symbol[],
                 if optional ? actual.literal == req.annotation.slice(1, req.annotation.length) : false { actual.literal = "" }
                 const empty = optional ? false : (u.returnKinds(suite) & 1) != 0
                 if !u.matchesContract(actual, req) ? true : empty ? true : !returnsValue(u.tree, suite) {
-                    u.fail(id, "interface signature mismatch for method 'call'")
+                    u.fail(id, "interface signature mismatch for method 'call' in '" + label + "'")
                     return
                 }
             }
