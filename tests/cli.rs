@@ -131,6 +131,8 @@ mod text_bytes;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #[path = "cli/time_random.rs"]
 mod time_random;
+#[path = "cli/trust.rs"]
+mod trust;
 #[path = "cli/tui.rs"]
 mod tui;
 #[path = "cli/unsigned.rs"]

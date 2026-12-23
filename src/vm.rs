@@ -2562,6 +2562,7 @@ impl Vm {
             imports,
             exports,
             loans,
+            trust: _,
             builtins,
             parents,
             components: _,
