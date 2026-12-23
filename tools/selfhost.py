@@ -5322,6 +5322,39 @@ print(tryClose(e),tryClose(f))
     ]
     worker_cases(seed, out, host, stages[-1], "lent-array", imports,
                  [(body, "") for body in lent], production=True)
+    # A lease or slot that a parameter default creates belongs to the callee.
+    # It leaves on return or unwind, before the caller's handlers run. A
+    # caller's argument and a returned default stay with the caller.
+    defaults = [
+        """fn f(b,l=share(b)):i32 => read(l,0)
+const b=buffer(1)
+print(f(b),tryClose(b))
+const d=buffer(1)
+const r=share(d)
+print(f(d,r),tryClose(d),release(r),tryClose(d))
+""",
+        """fn later(){print("unexpected");return slot()}
+fn f(b,l=share(b),n=read(l,2),s=later()):i32 {defer shutdown(s);return n}
+const b=buffer(1)
+try {print(f(b))} catch(e) {print(e,tryClose(b))}
+""",
+        """fn f(b,w=lock(b)):i32 {write(w,0,5);throw "body"}
+const b=buffer(1)
+try {print(f(b))} catch(e) {print(e,read(share(b),0),tryClose(b))}
+""",
+        """fn mk(b)=>share(b)
+fn f(b,n:i32,l=mk(b)):i32 => n==0 ? read(l,0) : f(b,n-1)
+const b=buffer(1)
+print(f(b,4),tryClose(b))
+""",
+        """fn f(b,l=share(b)) => l
+const b=buffer(1)
+const k=f(b)
+print(read(k,0),tryClose(b),release(k),tryClose(b))
+""",
+    ]
+    worker_cases(seed, out, host, stages[-1], "default-param", imports,
+                 [(body, "") for body in defaults], production=True)
     callbacks = [
         """fn make(b):Step {let r=share(b);return fn Step(i)=>read(r,i)}
 const b=buffer(1)
