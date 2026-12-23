@@ -383,6 +383,35 @@ alias[0] = items
 
 `--explain` 列出文件、行列、所在函数或 `<module>`、可追踪的来源和词法绑定的最后直接读取。位置以语句或条件为单位，不保证是该语句里最后一个子表达式的位置。不同分支可以各有最后读取；`before reassignment` 表示重绑定前旧值的最后读取。别名、容器、返回值或其他函数可能仍持有该数据，**不能把最后直接读取当作释放指令**。
 
+#### 信任边界（开发版）
+
+`--explain` 最后按源文件列出信任边界：程序在哪里离开纯 JX 计算。标准模块属于运行时，不单独列出，在调用处记录。
+
+```text
+main.jx:13:23: load: calls readText from std.fs (file system)
+main.jx:21:23: <module>: raw read of 'left' through the borrow of a range of 'a' at 19:18
+main.jx: trust boundary: file system, raw access
+pure.jx: trust boundary: pure JX
+```
+
+| 类别 | 记录的调用或访问 |
+| --- | --- |
+| `raw access` | `raw p[i]` 的读写，注明所借的元素、区间或字段及借用位置；形参借用由调用方提供 |
+| `file system` | `readText`、`writeTextNew`、`replaceTextIfUnchanged`、`makeDir`、`removeDir`、`readDir`、`currentDir` |
+| `environment` | `getEnv` |
+| `process` | `processId`、`argCount`、`arg`、`setExitCode` |
+| `child process` | `runProcess` |
+| `standard streams` | `readStdin`、`writeStdout`、`writeStderr` |
+| `clock` | `unixMillis`、`monotonicNanos` |
+| `OS random` | `secureI32` |
+| `network` | `std.net` 的全部函数 |
+| `terminal` | `std.tui` 中打开屏幕、绘制、读取事件等交互函数；只生成文本的 `panel`、`chart` 等不计 |
+| `C ABI` | 验证构建中的 `std.abiProbe` |
+
+- `raw` 访问仍受借用、边界、类型和溢出检查约束，不表示任意外部内存。
+- `print` 和运行错误输出由运行时完成，不计入。`joinPath`、`RandomV1`、`formatUtc` 和模拟寄存器等纯计算也不计入。
+- 记录只来自源码，不说明构建时链接了哪个库，也不说明运行时实际装入的内容。
+
 检查器可以跟踪跨模块的实时绑定、部分函数对参数及全局变量的修改、返回的嵌套引用和默认值。具体接收者已知时，还能跟踪重写、接口调用、`super` 和组合转发。比如：
 
 ```jx

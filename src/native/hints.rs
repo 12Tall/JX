@@ -338,6 +338,7 @@ mod tests {
             imports: Vec::new(),
             exports: program.exports,
             loans: Default::default(),
+            trust: Default::default(),
             builtins: &[],
             parents: program.parents,
             components: program.components,

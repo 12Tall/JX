@@ -8,6 +8,7 @@ pub(crate) mod loans;
 mod program;
 mod routes;
 mod transfer;
+pub(crate) mod trust;
 
 use crate::lexer::{Pos, Result};
 use crate::module::{Module, ModuleError, ModuleGraph, ModuleResult};
@@ -34,10 +35,13 @@ pub(crate) fn check(args: &[String]) -> std::result::Result<(), crate::CliError>
         _ => return Err(USAGE.into()),
     };
     let graph = ModuleGraph::from_file(Path::new(path))?;
+    let boundary = explain.then(|| trust_lines(&graph));
     let pass = check_graph(graph, explain)?;
-    if explain {
+    if let Some(boundary) = boundary {
         println!("Direct reads are per binding and control-flow path, not storage release points.");
         print!("{}", pass.details);
+        println!("Trust boundary lists source sites only, not the libraries a build links.");
+        print!("{boundary}");
     }
     let count = pass.modules;
     println!(
@@ -49,6 +53,28 @@ pub(crate) fn check(args: &[String]) -> std::result::Result<(), crate::CliError>
         if pass.nodes == 1 { "node" } else { "nodes" }
     );
     Ok(())
+}
+
+// Source files only: standard modules are part of the runtime, and their
+// boundaries are reported where user code calls them.
+fn trust_lines(graph: &ModuleGraph) -> String {
+    let mut out = String::new();
+    for m in &graph.modules {
+        if m.path.as_ref().is_some_and(|p| !p.is_absolute()) {
+            continue;
+        }
+        for (pos, body, text) in &m.trust.sites {
+            writeln!(out, "{}:{pos}: {body}: {text}", m.source).unwrap();
+        }
+        let kinds = &m.trust.kinds;
+        if kinds.is_empty() {
+            writeln!(out, "{}: trust boundary: pure JX", m.source).unwrap();
+        } else {
+            let list: Vec<_> = kinds.iter().copied().collect();
+            writeln!(out, "{}: trust boundary: {}", m.source, list.join(", ")).unwrap();
+        }
+    }
+    out
 }
 
 pub(crate) fn check_graph(graph: ModuleGraph, explain: bool) -> ModuleResult<Analysis> {

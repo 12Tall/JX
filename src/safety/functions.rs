@@ -112,6 +112,8 @@ pub(crate) fn prepare<'a>(
     session: Option<&Scope>,
     dependency: impl Fn(&Path) -> &'a Scope,
 ) -> Result<()> {
+    // Before nullable rewrites and borrow lowering change the source shape.
+    program.trust = super::trust::collect(program);
     let imports = Scope::imports(program, dependency);
     if program.path.is_none() {
         program.loans = imports.clone();

@@ -323,6 +323,31 @@ impl Builtin {
         }
     }
 
+    /// The boundary a call crosses, or `None` for computation that stays
+    /// inside the JX runtime. Simulated devices and pure formatting stay in.
+    pub(crate) fn trust(self) -> Option<&'static str> {
+        Some(match self {
+            #[cfg(feature = "c-abi-probe")]
+            Self::ProbeMix | Self::ProbeSum => "C ABI",
+            Self::Net(_) => "network",
+            Self::Tui(op) if op.interactive() => "terminal",
+            Self::ReadText
+            | Self::WriteTextNew
+            | Self::ReplaceTextIfUnchanged
+            | Self::MakeDir
+            | Self::RemoveDir
+            | Self::ReadDir
+            | Self::CurrentDir => "file system",
+            Self::GetEnv => "environment",
+            Self::ProcessId | Self::ArgCount | Self::Arg | Self::SetExitCode => "process",
+            Self::RunProcess => "child process",
+            Self::ReadStdin | Self::WriteStdout | Self::WriteStderr => "standard streams",
+            Self::UnixMillis | Self::MonotonicNanos => "clock",
+            Self::SecureI32 => "OS random",
+            _ => return None,
+        })
+    }
+
     pub(crate) fn name(self) -> &'static str {
         match self {
             #[cfg(feature = "c-abi-probe")]

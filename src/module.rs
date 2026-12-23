@@ -87,6 +87,8 @@ pub struct Module {
     pub imports: Vec<Import>,
     pub exports: HashSet<String>,
     pub(crate) loans: Scope,
+    // Source trust boundary, recorded before borrows are lowered.
+    pub(crate) trust: crate::safety::trust::Record,
     pub(crate) builtins: &'static [crate::stdlib::Builtin],
     pub parents: HashMap<String, crate::syntax::Parent>,
     pub components: HashMap<String, crate::syntax::Composition>,
@@ -154,6 +156,7 @@ impl Pending {
             loan_functions: program.loan_functions,
             module: Module {
                 loans: Scope::default(),
+                trust: Default::default(),
                 path,
                 source,
                 imports: Vec::new(),
