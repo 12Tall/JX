@@ -335,6 +335,8 @@ impl V {
                 }
             },
             "#loanIndex" if !matches!(self, Int(_)) => return Err("loan index must be i32".into()),
+            "#range" if !matches!(self, Int(_)) => return Err("range endpoints must be i32".into()),
+            "#range" => true,
             "#loanIndex" => true,
             "arrayPattern" if !matches!(self, Array(_)) => {
                 return Err("array destructuring requires an array".into());

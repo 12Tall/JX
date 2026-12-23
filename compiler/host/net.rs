@@ -116,10 +116,10 @@ fn net_bytes(v: &V, max_len: usize) -> io::Result<Vec<u8>> {
     let mut out = Vec::with_capacity(items.len());
     for item in items.iter() {
         let Int(b) = *item else {
-            return Err(Error::other("expected byte in 0..255"));
+            return Err(Error::other("expected i32 bytes in 0..255"));
         };
         if !(0..=255).contains(&b) {
-            return Err(Error::other("expected byte in 0..255"));
+            return Err(Error::other("expected i32 bytes in 0..255"));
         }
         out.push(b as u8);
     }

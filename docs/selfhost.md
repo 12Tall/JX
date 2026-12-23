@@ -944,6 +944,8 @@ print(alias, xs.length)
 
 调用局部变量报告 `'h' is not callable`；形参保存的值不是回调时，求值实参后报告可捕获的 `value is not callable`。把函数、类、泛型类、结构体或接口的名字当作值读取或赋值时，运行到该处才报告可捕获的 `unknown variable 'f'`；普通赋值先求值右侧，复合赋值先读取。不带类型实参的集合名在编译时报告 `'Map' expects two type arguments`。读写不存在的属性报告 `property 'y' not found`。给常量赋值报告 `cannot assign to const 'c'`，给导入的名字赋值报告 `cannot assign to read-only import 'min'`。调用保存非函数值的模块变量时，先求值实参，再报告可捕获的 `unknown function 'h'`。返回借用的函数被内联后，仍按形参类型转换标量实参，`at(a, 1.0)` 的下标转为 `1`。
 
+自增自减只接受数值，字符串报告 `expected a number`；`s += 1` 仍报告字符串拼接错误。范围的两端须是 `i32`，`0..2.0` 和 `0..i64(2)` 报告 `range endpoints must be i32`。按结构体解析 JSON 时，缺少或多出字段的错误写明结构体名，例如 `JSON.parse missing field 'Row.enabled'`。原生程序的 `udpSendTo` 字节越界仍报告 `expected byte in 0..255`，字节码与种子 VM 一样报告 `expected i32 bytes in 0..255`。
+
 复合赋值和自增自减从不调用类的运算符方法。借用公式内、模块变量或元素借用期间的算术与比较也是如此。左操作数是类实例时报告可捕获的 `operator overloads are not allowed in updates or restricted borrow expressions`；数值和字符串照常运算。
 
 类型守卫保留自举版用词：字节码报告 `expected i32` 或 `expected m0.P`，写明期望的类型；原生程序的守卫和运算错误统一报告 `native scalar type mismatch`。种子 VM 对应的是 `expected an in-range i32 integer` 和 `expected matching struct type`。

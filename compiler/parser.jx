@@ -905,7 +905,14 @@ class Parser(ts: Token[], nodes: Node[], generic: string[], i: i32 = 0, message:
         }
         if header == "" ? assignmentPattern() : false {
             const wrapped = take("(")
+            const open = i
             const target = pattern()
+            if message != "" ? ts[open].value == "[" : false {
+                // Like the seed VM, an array element that is not a binding
+                // makes the whole bracket an invalid assignment target.
+                message = ""
+                return fail(open, "invalid assignment target")
+            }
             const pos = bump()
             const value = expr()
             if wrapped { expect(")") }

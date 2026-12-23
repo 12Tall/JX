@@ -114,7 +114,7 @@ class Expansion(tree: Tree, templates: Template[], instances: string[], items: i
                 return ""
             }
         }
-        if result == "" { fail(id, "cannot infer type parameter '" + t.param + "' for '" + t.name + "'") }
+        if result == "" { fail(id, "cannot infer type parameter '" + t.param + "' for '" + t.name + "'; specify a type argument") }
         return result
     }
 
@@ -154,7 +154,7 @@ class Expansion(tree: Tree, templates: Template[], instances: string[], items: i
             if kind(part) != "TypeArgs" { args.push(part); continue }
             for arg in kids(part) {
                 const ty = kind(arg) == "Type" ? (kids(arg).length == 1 ? scalar(word(arg)) : "") : ""
-                if ty == "" { fail(arg, "unsupported collection type argument '" + word(arg) + "'"); return }
+                if ty == "" { fail(arg, "unsupported collection type argument '" + word(arg) + "'; expected i32, i64, f64, bool or string"); return }
                 if types.length == 0 ? ty == "f64" : false {
                     if map ? true : t.family == "Set" { fail(arg, "collection keys must be i32, i64, bool or string"); return }
                 }
@@ -166,7 +166,7 @@ class Expansion(tree: Tree, templates: Template[], instances: string[], items: i
             return
         }
         if kind(id) == "Call" ? args.length != 0 : false {
-            fail(id, "'" + t.name + "' expects no constructor arguments")
+            fail(id, "'" + t.name + "<" + types[0] + (map ? "," + types[1] : "") + ">' expects no constructor arguments")
             return
         }
         const local = t.name + "<" + types[0] + (map ? "," + types[1] : "") + ">"
