@@ -3860,6 +3860,27 @@ try { print(viaConst()) } catch(e) { print(e) }
 print(h(s(3)))
 """
     worker_cases(seed, out, host, stages[-1], "value-calls", "", [(calls, "unknown function 'h'")])
+    # A parameter holding a non-callback value is not callable, with or
+    # without callbacks elsewhere in the program.
+    plain = """fn s() { print("arg"); return 1 }
+fn f(h) => h(s())
+fn g(h, n) => h(n, x: s())
+try { print(f(2)) } catch(e) { print(e) }
+try { print(g("x", 1)) } catch(e) { print(e) }
+try { print(f([1])) } catch(e) { print(e) }
+try { print(f(null)) } catch(e) { print(e) }
+print(f(3))
+"""
+    mixed = STEP + """fn s() { print("arg"); return 1 }
+fn run(h, n) => h(n)
+const inc = fn Step(n) => n + 1
+print(run(inc, 4))
+try { print(run(7, s())) } catch(e) { print(e) }
+print(run(inc, 9))
+print(run("x", s()))
+"""
+    worker_cases(seed, out, host, stages[-1], "param-calls", "",
+                 [(plain, "value is not callable"), (mixed, "value is not callable")])
     print("Runtime messages and display depth match the seed")
 
 

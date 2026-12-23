@@ -559,6 +559,8 @@ impl V {
                         .collect::<String>(),
                 )
             }
+            // Like the seed VM, calling a non-function value is not a missing method.
+            (_, "call", _) => return Err("value is not callable".into()),
             _ => return Err(format!("invalid method {name}")),
         })
     }
