@@ -2897,8 +2897,8 @@ ERRORS = {
     "catch-receiver": ("try {} catch (this) {}", "invalid catch binding"),
     "catch-duplicate": ("try {} catch (e) {let e=1}", "'e' is already defined"),
     "catch-write": ("try {} catch (e) {e=1}", "cannot assign to 'e'"),
-    "catch-leak": ("try {} catch (err) {}\nprint(err)", "unknown name 'err'"),
-    "try-leak": ("try {const data=1} catch (e) {print(data)}", "unknown name 'data'"),
+    "catch-leak": ("try {} catch (err) {}\nprint(err)", "unknown variable 'err'"),
+    "try-leak": ("try {const data=1} catch (e) {print(data)}", "unknown variable 'data'"),
     "throw-empty": ("throw;", "throw needs an expression on the same line"),
     "throw-line": ("throw\n'late'", "throw needs an expression on the same line"),
     "catch-return": ("fn f():i32 {try {return 1} catch(e) {print(e)}}", "typed function must return on all paths"),
@@ -2914,7 +2914,7 @@ ERRORS = {
     "pattern-index": ("for {x:y},y in [] {}", "'y' is already defined"),
     "pattern-loop": ("for [x] in [] {let x=1}", "'x' is already defined"),
     "pattern-const": ("const [x]=[1];[x]=[2]", "cannot assign to 'x'"),
-    "pattern-leak": ("for [x] in [[1]] {} print(x)", "unknown name 'x'"),
+    "pattern-leak": ("for [x] in [[1]] {} print(x)", "unknown variable 'x'"),
     "pattern-header": ("for (let [x]=[1];false;) {}", "expected identifier"),
     "pattern-annotation": ("let [x]:i32[]=[1]", "expected '='"),
     "named-pos": ("fn f([x],y=2)=>x\nf(y:2)", "missing required positional argument 1"),
@@ -2939,11 +2939,14 @@ ERRORS = {
     "syntax": ("fn broken() {", "expected '}'"),
     "unicode": ("const 名 = 1\r\nprint(1__2)", "2:8: numeric separator"),
     "digit": ("const n = 0b102", "invalid digit '2'"),
-    "name": ("print(noSuchName)", "unknown name 'noSuchName'"),
+    "name": ("print(noSuchName)", "unknown variable 'noSuchName'"),
+    "call-name": ("print(missing(1))", "unknown function 'missing'"),
+    "nullable-name": ("fn f(n:?i32):i32 => n+1\nprint(f(1))", "nullable 'n' requires a null check or ?? fallback"),
+    "json-class": ('class C(n:i32)\nconst x:C=JSON.parse("{}")', "JSON.parse requires a plain struct target"),
     "const": ("const a = 1\na++", "cannot assign to 'a'"),
     "type": ("const x: Missing = 1", "unknown type 'Missing'"),
     "arity": ("fn f(x) => x\nf()", "wrong argument count"),
-    "scope": ("if true { const x = 1 }\nprint(x)", "unknown name 'x'"),
+    "scope": ("if true { const x = 1 }\nprint(x)", "unknown variable 'x'"),
     "private": ('import {hidden} from "./fixture"', "does not export hidden"),
     "absent": ('import {bad} from "./missing"', "missing.jx: NotFound"),
     "cycle": ('import {bad} from "./dir/../cycle"', "cyclic import"),
@@ -3711,6 +3714,23 @@ try {{ print(String(a).length) }} catch(e) {{ print(e) }}
         for cmd in [[host, "run", obj], [exe]]:
             stdout, _ = run(out, cmd)
             require(stdout == expected, f"{cmd}: {stdout[:80]!r}")
+    # Bytecode operand errors use the seed's text. Native keeps its common
+    # scalar diagnostic, like its type guards.
+    name = "operand-messages"
+    path = name + ".jx"
+    probes = ['1 - any("a")', '1 < any("a")', '1 & any("a")', '~any("a")', '-any("a")', '!any(1)',
+              'any("a") + any(1)', 'any("a") - any("b")', 'any(1.5) & 1']
+    (out / path).write_text("fn any(x)=>x\nconst xs:[i32;2]=[0,0]\n" +
+                            "".join(f"try {{ print({p}) }} catch(e) {{ print(e) }}\n" for p in probes) +
+                            'try { const ys:[i32;2]=JSON.parse("[1]");print(ys) } catch(e) { print(e) }\n')
+    expected, _ = run(out, [seed, "run", path])
+    obj = out / (name + ".jxb")
+    run(out, [stages[-1], path, obj])
+    stdout, _ = run(out, [host, "run", obj])
+    require(stdout == expected, f"operand messages: {stdout!r} != {expected!r}")
+    exe, = native_build(out, host, [stages[-1]], path, name)
+    stdout, _ = run(out, [exe])
+    require(stdout.count(b"native scalar type mismatch") == len(probes), f"native operands: {stdout!r}")
     print("Runtime messages and display depth match the seed")
 
 

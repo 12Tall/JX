@@ -39,8 +39,9 @@ impl List {
         } else {
             Some(size.parse::<usize>().map_err(|_| "invalid array length")?)
         };
-        if fixed.is_some_and(|n| n != self.items.borrow().len()) {
-            return Err("expected array of length ".to_owned() + size);
+        let len = self.items.borrow().len();
+        if fixed.is_some_and(|n| n != len) {
+            return Err(format!("expected array of length {size}, got {len}"));
         }
         if let Some(bound) = self.constraint.get() {
             if fixed != bound.fixed {
@@ -569,6 +570,10 @@ impl V {
             ("-", Int(n)) => n.checked_neg().map(Int).ok_or("i32 overflow".into()),
             ("-", Long(n)) => n.checked_neg().map(Long).ok_or("i64 overflow".into()),
             ("-", Float(n)) => Ok(Float(-n)),
+            // The seed VM's operand diagnostics.
+            ("!", _) => Err("expected bool".into()),
+            ("-", _) => Err("expected a number".into()),
+            ("~", _) => Err("bitwise operators require integer operands".into()),
             _ => Err(format!("invalid unary {op}")),
         }
     }
@@ -580,11 +585,17 @@ impl V {
         if op == "==" || op == "!=" {
             return Ok(Bool(self.same(b) == (op == "==")));
         }
+        let integer = |v: &V| matches!(v, Int(_) | Long(_));
+        if matches!(op, "&" | "|" | "^" | "<<" | ">>" | ">>>") && !(integer(self) && integer(b)) {
+            return Err("bitwise operators require integer operands".into());
+        }
+        if op == "+" && matches!(self, Text(_)) != matches!(b, Text(_)) {
+            return Err("string concatenation requires two strings; use String(value)".into());
+        }
         if let (Text(x), Text(y)) = (self, b) {
             return Ok(match op {
                 "+" => text(format!("{x}{y}")),
-                "<" | ">" | "<=" | ">=" => return Err("expected a number".into()),
-                _ => return Err(format!("invalid string operator {op}")),
+                _ => return Err("expected a number".into()),
             });
         }
         if op == "/" || matches!(self, Float(_)) || matches!(b, Float(_)) {
@@ -606,7 +617,7 @@ impl V {
             match v {
                 Int(n) => Ok(*n as i64),
                 Long(n) => Ok(*n),
-                _ => Err("expected integer".into()),
+                _ => Err("expected a number".into()),
             }
         };
         let (x, y) = (integral(self)?, integral(b)?);

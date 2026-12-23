@@ -629,9 +629,13 @@ class Code(u: Unit, out: string[], locals: Symbol[], members: Symbol[],
 
     requirePresent(id: i32) {
         if probing { return }
-        if nullable ? state(id) == 0 : false {
-            u.fail(id, "nullable value requires a null check or ?? fallback")
-        }
+        if nullable ? state(id) == 0 : false { u.fail(id, absent(id)) }
+    }
+
+    // Like the seed VM, name a plain variable and call anything else a value.
+    absent(id: i32): string {
+        const label = u.kind(id) == "Name" ? "'" + u.word(id) + "'" : "value"
+        return "nullable " + label + " requires a null check or ?? fallback"
     }
 
     assume(test: i32, yes: bool) {
@@ -710,7 +714,8 @@ class Code(u: Unit, out: string[], locals: Symbol[], members: Symbol[],
         if inSet(label, " String i32 i64 f64 u8 u16 u32 ") { return Symbol(label, "@" + label, "Function", false, 1, 1) }
         // Supplying the argument bypasses its entire default expression.
         if inDefault { return Symbol(label, "", "Unbound", false) }
-        u.fail(id, "unknown name '" + label + "'")
+        // The seed VM names the use: a call or any other read or write.
+        u.fail(id, (u.kind(id) == "Call" ? "unknown function '" : "unknown variable '") + label + "'")
         return Symbol("", "", "Error", false)
     }
 
@@ -993,7 +998,7 @@ class Code(u: Unit, out: string[], locals: Symbol[], members: Symbol[],
                     if w.source == fixed { tailArgument(args, item, fixed, w.sourceItem, start, prefix, variable, aligned) }
                 }
             }
-            if reject { u.fail(item.checkAt, "nullable value requires a null check or ?? fallback"); return fixed }
+            if reject { u.fail(item.checkAt, absent(item.checkAt)); return fixed }
         }
         return known < s.required ? s.required : known
     }
@@ -1305,6 +1310,18 @@ class Code(u: Unit, out: string[], locals: Symbol[], members: Symbol[],
         }
     }
 
+    // Like the production compiler, a parsed object may only become a
+    // struct. A class or interface target is rejected before running.
+    plainTarget(t: string): bool {
+        let leaf = t
+        while leaf.indexOf("?") == 0 ? true : leaf.indexOf("[") == 0 {
+            leaf = leaf.indexOf("?") == 0 ? leaf.slice(1, leaf.length) : leaf.slice(leaf.indexOf("]") + 1, leaf.length)
+        }
+        if leaf.indexOf(".") < 0 { return true }
+        for s in records { if s.target == leaf { return true } }
+        return false
+    }
+
     decoder(t: string) {
         begin("#json" + t, 1, 1)
         if t.indexOf("[") == 0 {
@@ -1529,6 +1546,10 @@ class Code(u: Unit, out: string[], locals: Symbol[], members: Symbol[],
             if parts.length != count + 1 { u.fail(id, "wrong argument count for 'JSON." + op + "'"); return }
             for i in 1..parts.length { expression(parts[i]) }
             emit("call @" + op + " " + String(count))
+            if op == "parse" ? !plainTarget(expected) : false {
+                u.fail(id, "JSON.parse requires a plain struct target")
+                return
+            }
             if op == "parse" { decode(expected) }
         } else if k == "MethodCall" {
             if nullable ? op == "push" ? parts.length == 2 : false : false { writeItem(parts[0], parts[1]) }
