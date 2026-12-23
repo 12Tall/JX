@@ -172,11 +172,12 @@ if false { openScreen(false); closeScreen() }
             .output()
             .unwrap(),
     );
+    // Binutils versions differ in columns; each entry ends with the name.
     let names: Vec<_> = dump
         .lines()
         .skip_while(|l| !l.contains("DLL Name: KERNEL32.dll"))
         .skip(2)
-        .map_while(|l| l.split_whitespace().nth(3))
+        .map_while(|l| l.split_whitespace().last())
         .collect();
     assert_eq!(
         names,
