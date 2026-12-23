@@ -37,7 +37,8 @@ class ArrayBinding(key: string, views: ArrayView[], risk: i32 = 0, initial: i32 
 
 class ResultJob(node: i32 = -1, users: i32[] = [], queued: bool = false, scanned: bool = false)
 
-class Cleanup(name: string, instruction: string, count: i32, packed: Symbol[])
+// An optional cleanup skips a null value, so two paths can register it alike.
+class Cleanup(name: string, instruction: string, count: i32, packed: Symbol[], optional: bool = false)
 class Rebinding(node: i32, cleanup: string, prefix: string = "")
 class CreatedHandle(call: i32, cleanup: string)
 class HeldField(closure: i32, binding: i32, field: string, shared: bool)
@@ -3197,6 +3198,18 @@ class Code(u: Unit, out: string[], locals: Symbol[], members: Symbol[],
             } else {
                 for i in 0..action.count { emit("arg " + String(i)) }
             }
+            if action.optional {
+                emit("null")
+                emit("bin !=")
+                const skip = emit("unless")
+                emit("arg 0")
+                emit(action.instruction)
+                emit("ret")
+                patch(skip)
+                emit("null")
+                emit("ret")
+                continue
+            }
             emit(action.instruction)
             if action.instruction.indexOf("print ") == 0 { emit("null") }
             emit("ret")
@@ -3854,6 +3867,33 @@ class Code(u: Unit, out: string[], locals: Symbol[], members: Symbol[],
         begin(s.target, s.required, borrowed ? s.total + 1 : s.total, suffix)
     }
 
+    // A plain default that creates a lease or slot, when neither the body
+    // nor a later default lets the parameter escape. Returns its cleanup.
+    ownedDefault(parts: i32[], params: i32[], index: i32): string {
+        if !u.handles { return "" }
+        const param = u.kids(params[index])
+        if u.kind(param[0]) != "Name" { return "" }
+        const value = param[param.length - 1]
+        if u.kind(value) != "Call" { return "" }
+        let cleanup = destructor(value)
+        if cleanup == "" {
+            const product = productIndex(value)
+            if product < 0 { return "" }
+            const p = products[product]
+            // A paired or borrowed result needs its own protocol.
+            if p.leases.length > 0 ? true : p.inner != "" { return "" }
+            if inSet(p.routine, " #dropSelected #borrowed ") { return "" }
+            cleanup = p.routine
+        }
+        if cleanup == "" { return "" }
+        const names = [u.word(param[0])]
+        for i in (index + 1)..params.length {
+            const later = u.kids(params[i])
+            if u.optional(params[i]) ? !localUse(later[later.length - 1], names) : false { return "" }
+        }
+        return localUse(parts[parts.length - 1], names) ? cleanup : ""
+    }
+
     // A standard library function written in JX reports a mistyped
     // argument with the seed VM's message instead of the bare type guard.
     libraryArguments(s: Symbol, params: i32[]) {
@@ -4067,9 +4107,11 @@ class Code(u: Unit, out: string[], locals: Symbol[], members: Symbol[],
                 const source = saved == "" ? "arg " + String(index) : "local " + saved
                 if ctor { emit("self") }
                 if u.optional(p) {
+                    const owned = ctor ? "" : ownedDefault(parts, params, index)
                     emit("has " + String(index))
                     const useDefault = emit("unless")
                     emit(source)
+                    if owned != "" { emit("null") }
                     const after = emit("jump")
                     patch(useDefault)
                     inDefault = true
@@ -4077,7 +4119,27 @@ class Code(u: Unit, out: string[], locals: Symbol[], members: Symbol[],
                     else { parameterDefault(index, param[param.length - 1], t) }
                     inDefault = false
                     if !ctor ? saved != "" : false { guardType(t) }
+                    if owned != "" { emit("dup") }
                     patch(after)
+                    if owned != "" {
+                        // Like the seed VM, the callee owns a handle only when
+                        // its own default created it. A caller's value is null here.
+                        // Native actions sit above their arguments, so park the
+                        // parameter value while registering, as registerDrop does.
+                        const mark = locals.length
+                        const handle = bind("", "Local")
+                        const value = bind("", "Local")
+                        emit("store " + handle)
+                        emit("store " + value)
+                        emit("local " + handle)
+                        const drop = "#drop" + u.tag + "_" + String(actions.length)
+                        actions.push(Cleanup(drop, "call " + owned + " 1", 1, [], true))
+                        emit("defer " + drop + " 1")
+                        pending++
+                        automatic++
+                        emit("local " + value)
+                        unwind(mark)
+                    }
                 } else { emit(source) }
                 // Constructor guards also describe field types to both backends.
                 if t != "" ? (ctor ? true : saved == "") : false { guardType(t) }
