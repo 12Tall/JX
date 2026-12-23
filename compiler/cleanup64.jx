@@ -80,13 +80,17 @@ fn writeEscaped(a: Image) {
 
 // rax is the handler address. Reuse the action header with bit 2 set.
 // A try inside an unwinding cleanup gets a fresh first-error slot.
-export fn registerHandler(a: Image) {
+// The flags word also carries the call depth in its upper half, so a
+// caught error resumes at the depth of the frame that registered it.
+export fn registerHandler(a: Image, calls: i32) {
     a.bytes("41ff77e8554156") // save enclosing error, frame, stack limit
-    a.bytes("6a045041ff77f041ff77f8498967f8") // flags, target, depth, prev
+    a.bytes("41ffb7"); a.word(calls) // push qword [r15+calls]
+    a.bytes("48c124242048830c2404") // shl qword [rsp],32; or qword [rsp],4
+    a.bytes("5041ff77f041ff77f8498967f8") // target, depth, prev
     a.bytes("49c747e800000000")
 }
 
-fn exceptions(a: Image) {
+fn exceptions(a: Image, depth: i32) {
     writeEscaped(a)
     failure(a, "!throwType", "throw expects a string")
     // eax points to immutable text. Defer diagnostics until all handlers
@@ -109,6 +113,7 @@ fn exceptions(a: Image) {
     // the unlinked handler with exactly the message on the operand stack.
     a.label("!handler")
     a.bytes("49894ff0415e5d498b77e8418f47e8")
+    a.bytes("48c1ef204189bf"); a.word(depth) // restore the saved call depth
     a.bytes("85d2")
     a.rel("0f84", "!resume")
     a.bytes("56ffe0") // push rsi; jmp rax
@@ -116,8 +121,8 @@ fn exceptions(a: Image) {
     a.bytes("41ffe3") // jmp r11
 }
 
-export fn cleanupHelpers(a: Image, tasks: bool, registry: i32) {
-    if a.handlers { exceptions(a) }
+export fn cleanupHelpers(a: Image, tasks: bool, registry: i32, depth: i32) {
+    if a.handlers { exceptions(a, depth) }
     // A normal exit consumes exactly one record, then resumes at the
     // instruction following the call. The compiler emits one call per pop.
     a.label("!leave")
@@ -161,8 +166,12 @@ export fn cleanupHelpers(a: Image, tasks: bool, registry: i32) {
     // Save continuation and old stack limit below the captured words.
     // A normal JX callee consumes its arguments, so pass a working copy.
     a.bytes("4889e64153574156")
+    // Like the seed VM, a cleanup starts with a fresh call depth.
+    a.bytes("41ffb7"); a.word(depth)
+    a.bytes("41c787"); a.word(depth); a.word(-1)
     a.bytes("4c8db424"); a.word(-2097152)
     a.bytes("89f94829cc4889e7f3a4ffd0") // copy ecx bytes; call rax
+    a.bytes("418f87"); a.word(depth)
     a.bytes("415e5f415b49ff4ff0") // restore r14, size, continuation; depth--
     a.label("!skipAction")
     a.bytes("83e7f84801fc41ffe3") // discard captures; jump r11

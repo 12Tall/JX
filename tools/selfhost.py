@@ -3746,6 +3746,40 @@ try {{ print(String(a).length) }} catch(e) {{ print(e) }}
     for cmd in [[seed, "run", path], [host, "run", obj], [exe], [app]]:
         stdout, stderr = run(out, cmd, 1)
         require(stdout == b"true\n" and escaped in stderr, f"{cmd}: {stdout!r} {stderr!r}")
+    # An arithmetic operator method in tail position reuses its frame, as a
+    # call does, so deep operator recursion matches the seed and production.
+    tails = [
+        """class Count { operator +(n: i32): i32 => n == 0 ? 42 : this + (n - 1) }
+print(Count() + 50000)
+""",
+        """class Down { operator -(n: i32): i32 { if n == 0 { return 7 }; return this - (n - 1) } }
+print(Down() - 100000)
+""",
+        """class M(k: i32) { operator *(n: i32): i32 => n == 0 ? k : M(k + 1) * (n - 1) }
+class Rank(v: i32) { compareTo(o: i32): i32 => v - o }
+fn lt(r: Rank, n: i32): bool => r < n
+class Sum { operator +(n: i32): i32 => n == 0 ? 0 : 1 + (this + (n - 1)) }
+print(M(0) * 30000, lt(Rank(1), 2), lt(Rank(5), 2), Sum() + 900)
+""",
+    ]
+    worker_cases(seed, out, host, stages[-1], "operator-tail", imports, [(body, "") for body in tails], production=True)
+    # Like the seed VM, both backends allow 1024 nested calls. A caught limit
+    # restores the depth of the catching frame; tail calls never count.
+    depths = [
+        """fn r(n:i32):i32 => n == 0 ? 0 : 1 + r(n-1)
+fn probe(n:i32):string { try { return String(r(n)) } catch(e) { return e } }
+print(probe(1000), probe(2000), probe(1021), probe(1022), probe(1023), probe(5))
+""",
+        """fn even(n:i32):bool => n == 0 ? true : odd(n-1)
+fn odd(n:i32):bool => n == 0 ? false : even(n-1)
+fn evenD(n:i32):bool { if n == 0 { return true }; const r = oddD(n-1); return r }
+fn oddD(n:i32):bool { if n == 0 { return false }; const r = evenD(n-1); return r }
+print(even(100000), evenD(1000))
+try { print(evenD(1100)) } catch(e) { print(e) }
+print(evenD(900))
+""",
+    ]
+    worker_cases(seed, out, host, stages[-1], "call-depth", imports, [(body, "") for body in depths], production=True)
     print("Runtime messages and display depth match the seed")
 
 
@@ -8739,7 +8773,7 @@ def native_failures(out, host, stages):
         ("argtype", "fn f(x:i32)=>x\nprint(f('a'))", b"type mismatch"),
         ("rettype", "fn f():bool=>1\nprint(f())", b"type mismatch"),
         ("depth", "fn f(n:i32):i32 => n == 0 ? 0 : 1 + f(n-1)\nprint(f(500000))",
-         b"native stack limit"),
+         b"call depth exceeded"),
         ("early", "fn f() => x\nprint(f())\nconst x = 42", b"cannot access 'x' before initialization"),
         ("below", "print([1][-1])", b"index out of bounds"),
         ("above", "const xs = [1]\nxs[1] = 2", b"index out of bounds"),

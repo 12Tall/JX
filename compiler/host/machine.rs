@@ -434,6 +434,9 @@ impl Program<'_> {
         depth: usize,
         origin: &mut String,
     ) -> Result<()> {
+        // Like the seed VM, allow 1024 nested user calls. The main run keeps
+        // its entry frame below the module body; a cleanup starts fresh.
+        let limit = if depth == 0 { 1025 } else { 1024 };
         let dispatch = |f: &mut Frame<'a>,
                         frames: &mut Vec<Frame<'a>>,
                         pending: &mut Vec<Exit<'a>>,
@@ -634,9 +637,19 @@ impl Program<'_> {
                         {
                             let method = if order { "compareTo" } else { key };
                             let fun = self.lookup(self.method(&o.lineage, method)?.name, 1)?;
+                            // Like a call, an arithmetic operator in tail position
+                            // reuses the frame. A comparison still converts its result.
+                            if !order
+                                && f.stack.is_empty()
+                                && f.function.code.get(f.pc).is_some_and(|op| op.name == "ret")
+                                && (f.function.result.is_empty() || f.function.result == fun.result)
+                            {
+                                *f = Frame::new(fun, lhs, vec![rhs]);
+                                continue;
+                            }
                             f.order = order.then_some(key);
-                            if frames.len() >= 4096 {
-                                return Err("call depth limit".into());
+                            if frames.len() >= limit {
+                                return Err("call depth exceeded".into());
                             }
                             frames.push(std::mem::replace(f, Frame::new(fun, lhs, vec![rhs])));
                             continue;
@@ -745,8 +758,8 @@ impl Program<'_> {
                             *f = Frame::new(target, receiver, args);
                             continue;
                         }
-                        if frames.len() >= 4096 {
-                            return Err("call depth limit".into());
+                        if frames.len() >= limit {
+                            return Err("call depth exceeded".into());
                         }
                         frames.push(std::mem::replace(f, Frame::new(target, receiver, args)));
                         continue;
