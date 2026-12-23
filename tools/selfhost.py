@@ -2871,6 +2871,8 @@ CLASS_ERRORS = {
     "pair-cycle": ("class A(xs:[[B;2];1])\nstruct B {a:A}", "class 'A' has a required field cycle"),
     "struct-cycle": ("struct P { xs:[P;1] }", "struct 'P' has a required field cycle"),
     "step-decl": ("for (let i=0;i<3;let x=1) {}", "reserved name 'let'"),
+    "local-call": ("fn f() { let h = 1; return h(2) }\nf()", "1:28: 'h' is not callable"),
+    "local-const-call": ("fn f() { const h = 1; return h(2) }\nf()", "1:30: 'h' is not callable"),
     "operator-pair": ("class A { operator +(a, b) => 1 }", "1:20: operator requires exactly one required parameter"),
     "operator-none": ("class A { operator +() => 1 }", "1:20: operator requires exactly one required parameter"),
     "operator-default": ("class A { operator +(a = 1) => 1 }", "1:20: operator requires exactly one required parameter"),
@@ -3839,6 +3841,25 @@ x++
 """
     reason = "operator overloads are not allowed in updates or restricted borrow expressions"
     worker_cases(seed, out, host, stages[-1], "restricted", "", [(restricted, reason)])
+    # An inlined projection keeps its i32 parameter conversion. Calling a
+    # module value runs the arguments before the lookup fails.
+    calls = """fn s(n:i32):i32 { print("arg", n); return n }
+fn at(a:i32[], i:i32) => &a[i]
+fn part(a:i32[], i:i32, j:i32) => &a[i..j]
+let h = 1
+const k = 2
+fn viaLet():i32 => h(s(1))
+fn viaConst():i32 => k(x: s(2))
+const a:i32[] = [4, 5, 6]
+{ const p = at(a, 1.0); raw p[0] += 10; print(raw p[0]) }
+{ const q = part(a, 1.0, 3); print(q.length, raw q[1]) }
+try { const r = at(a, 1.5); print(raw r[0]) } catch(e) { print(e) }
+try { const r = part(a, 0.5, s(4)); print(r.length) } catch(e) { print(e) }
+try { print(viaLet()) } catch(e) { print(e) }
+try { print(viaConst()) } catch(e) { print(e) }
+print(h(s(3)))
+"""
+    worker_cases(seed, out, host, stages[-1], "value-calls", "", [(calls, "unknown function 'h'")])
     print("Runtime messages and display depth match the seed")
 
 
