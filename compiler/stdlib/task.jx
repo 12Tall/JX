@@ -10,7 +10,9 @@ export fn pending(q: Slot): bool => q._current._status == "queued"
 export fn status(t: Ticket): string => t._status
 
 export fn submit(q: Slot, b) {
-    const phase = state(b)
+    // Like the seed VM, name this call when b is not a buffer.
+    let phase = ""
+    try { phase = state(b) } catch (e) { throw "submit expects a task slot and a buffer" }
     if q._down { return Ticket("disconnected", null) }
     if pending(q) { return Ticket("full", null) }
     if phase != "open" { return Ticket(phase, null) }

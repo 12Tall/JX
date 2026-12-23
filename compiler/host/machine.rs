@@ -339,7 +339,16 @@ impl<'a> Program<'a> {
             .get(name)
             .ok_or_else(|| format!("unknown function {name}"))?;
         if !(f.required..=f.total).contains(&n) {
-            return Err(format!("wrong argument count for '{name}'"));
+            // Like the seed VM, name the function or method and its arity.
+            let short = name.rsplit('.').next().unwrap_or(name);
+            let expected = if f.required != f.total {
+                format!("{} to {} arguments", f.required, f.total)
+            } else if f.total == 1 {
+                "1 argument".to_owned()
+            } else {
+                format!("{} arguments", f.total)
+            };
+            return Err(format!("'{short}' expects {expected}, got {n}"));
         }
         Ok(f)
     }

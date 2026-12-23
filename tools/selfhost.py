@@ -2984,11 +2984,11 @@ ERRORS = {
     "duplicate-key": ("const x={a:1,a:2}", "duplicate field 'a'"),
     "long-max": ("print(9223372036854775808)", "integer literal outside i64 range"),
     "long-min": ("print(-9223372036854775809)", "integer literal outside i64 range"),
-    "parse-arity": ("print(JSON.parse())", "wrong argument count"),
-    "parse-alias": ('import {parse as read} from "std.json"\nread(1,2)', "wrong argument count"),
-    "json-arity": ("print(JSON.stringify())", "wrong argument count"),
-    "json-alias": ('import {stringify as enc} from "std.json"\nenc(1,2)', "wrong argument count"),
-    "has-arity": ("print(JSON.has({}))", "wrong argument count"),
+    "parse-arity": ("print(JSON.parse())", "1:12: JSON.parse expects one string"),
+    "parse-alias": ('import {parse as read} from "std.json"\nread(1,2)', "2:1: 'read' expects 1 argument, got 2"),
+    "json-arity": ("print(JSON.stringify())", "1:12: JSON.stringify expects one value"),
+    "json-alias": ('import {stringify as enc} from "std.json"\nenc(1,2)', "2:1: 'enc' expects 1 argument, got 2"),
+    "has-arity": ("print(JSON.has({}))", "1:12: JSON.has expects an object and a string key"),
     "frozen": ("const x=1; ({x}={x:2})", "1:14: cannot assign to const 'x'"),
     "removed": ("print(undefined)", "'undefined' was removed, use null"),
     "syntax": ("fn broken() {", "expected '}'"),
@@ -3000,7 +3000,12 @@ ERRORS = {
     "json-class": ('class C(n:i32)\nconst x:C=JSON.parse("{}")', "JSON.parse requires a plain struct target"),
     "const": ("const a = 1\na++", "2:1: cannot assign to const 'a'"),
     "type": ("const x: Missing = 1", "unknown type 'Missing'"),
-    "arity": ("fn f(x) => x\nf()", "wrong argument count"),
+    "arity": ("fn f(x) => x\nf()", "2:1: 'f' expects 1 argument, got 0"),
+    "arity-range": ("fn f(x, y = 1) => x\nf(1,2,3)", "2:1: 'f' expects 1 to 2 arguments, got 3"),
+    "library-arity": ('import {buffer} from "std.resource"\nbuffer()', "2:1: buffer expects one argument"),
+    "task-arity": ('import {slot as make} from "std.task"\nmake(1)', "2:1: slot expects no arguments"),
+    "conversion-arity": ("print(String(1, 2))", "1:7: String expects one argument"),
+    "conversion-named": ("print(i32(x: 1))", "1:7: i32 does not accept named arguments"),
     "scope": ("if true { const x = 1 }\nprint(x)", "unknown variable 'x'"),
     "private": ('import {hidden} from "./fixture"', "does not export hidden"),
     "absent": ('import {bad} from "./missing"', "missing.jx: NotFound"),
@@ -9480,13 +9485,22 @@ try {throw "root"} catch(e) {throw e+"!"}
         ("badret", "fn f():bool=>1\nprint(f())", b"expected bool"),
         ("badpattern", "const {length}=[1]", b"object destructuring requires an object"),
         ("badfield", "class A(x)\nconst obj={}\nA(1).newKey=1", b"property 'newKey' not found"),
+        # Like the seed VM, dynamic calls and host functions name what they expect.
+        ("badmethod", "class C { m(a) => a }\nfn call(o) => o.m(1, 2)\nprint(call(C()))", b"'m' expects 1 argument, got 2"),
+        ("badcode", 'import {codeAt} from "std.ascii"\nprint(codeAt(1,0))', b"codeAt expects a string and an i32 index"),
+        ("badascii", 'import {isAscii} from "std.ascii"\nprint(isAscii(1))', b"isAscii expects a string"),
+        ("badsubmit", 'import {buffer,borrowRead} from "std.resource"\nimport {slot,submit} from "std.task"\n'
+                      "submit(slot(),borrowRead(buffer(1)))", b"submit expects a task slot and a buffer"),
     ]:
         path = f"{name}.jx"
         (out / path).write_text(source)
+        if name.startswith(("badmethod", "badcode", "badascii", "badsubmit")):
+            _, diagnostic = run(out, [seed, "run", path], 1)
+            require(reason in diagnostic, f"{name}: seed {diagnostic!r}")
         errors = [run(out, [host, "run", obj], 1) for obj in build(path, name)]
         require(len(set(errors)) == 1 and reason in errors[0][1], name)
 
-    print("6 matching JXB1 runtime errors checked")
+    print("10 matching JXB1 runtime errors checked")
 
     for body, reason in [
         ("undefined\nret", b"invalid instruction"),
