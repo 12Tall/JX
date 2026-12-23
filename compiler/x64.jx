@@ -1216,6 +1216,13 @@ class Backend(a: Image, lines: string[], functions: Routine[], globals: string[]
             return
         }
         const found = dispatchSlot(f, parts[0], count, tail, done)
+        if parts[0] == "call" {
+            // Like the seed VM, any receiver that is not a callback
+            // fails after its arguments have run.
+            failure(a, "!notCallable" + String(a.offset()), "value is not callable")
+            if found { a.label(done) }
+            return
+        }
         if inSet(key, " push 1 pop 0 slice 2 indexOf 1 ") { collection("method " + key) }
         else if found { a.rel("e9", "!methodError") }
         else {
