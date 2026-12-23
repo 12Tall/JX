@@ -417,6 +417,8 @@ class Backend(a: Image, lines: string[], functions: Routine[], globals: string[]
     }
 
     registryOffset(): i32 => 8 * (globals.length + floats.length)
+    // A hidden global counts nested JX frames, as the seed VM's call depth.
+    depthOffset(): i32 => 8 * slot(globals, "#callDepth")
     processOffset(): i32 => registryOffset() + (scans ? 1168 : 0)
 
     start() {
@@ -455,6 +457,8 @@ class Backend(a: Image, lines: string[], functions: Routine[], globals: string[]
             a.rel("e8", "!literalFloat")
             a.bytes("498987"); a.word((globals.length + i) * 8)
         }
+        // entry and the module body sit at -1 and 0.
+        a.bytes("41c787"); a.word(depthOffset()); a.word(-2)
         a.rel("e8", "entry")
         if screen { a.rel("e8", "!closeScreen") }
         if usesNet { a.rel("e8", "!closeNet") }
@@ -569,7 +573,8 @@ class Backend(a: Image, lines: string[], functions: Routine[], globals: string[]
             netService(a)
         }
         helpers(a, arrays, layout.active(), cleanups, screen, usesNet)
-        if cleanups { cleanupHelpers(a, scans, registryOffset()) }
+        if cleanups { cleanupHelpers(a, scans, registryOffset(), depthOffset()) }
+        failure(a, "!callDepth", "call depth exceeded")
         if arrays ? true : alloc {
             if cleanups {
                 // Allocation can fail while internal helpers borrow the
@@ -1121,6 +1126,7 @@ class Backend(a: Image, lines: string[], functions: Routine[], globals: string[]
                 a.bytes("fdf348a5fc") // std; rep movsq; cld
                 a.bytes("488d670841514c89c5") // rsp = rdi+8; push r9; rbp = r8
             }
+            a.bytes("41ff8f"); a.word(depthOffset()) // the callee counts this frame again
             a.rel("e9", callee.name)
             if !repeat { return }
             a.label(site + "Call")
@@ -1224,11 +1230,12 @@ class Backend(a: Image, lines: string[], functions: Routine[], globals: string[]
         if found { a.label(done) }
     }
 
-    operation(f: Routine, op: string) {
+    // An arithmetic operator method in tail position jumps like a call.
+    operation(f: Routine, op: string, tail: bool) {
         const done = "!operator" + String(a.offset())
         let found = false
         if layout.active() ? inSet(op, " + - * / % ") : false {
-            found = dispatchSlot(f, op, 1, false, done)
+            found = dispatchSlot(f, op, 1, tail, done)
         }
         if layout.active() ? inSet(op, " < <= > >= ") : false {
             const order = "!order" + String(a.offset())
@@ -1339,6 +1346,9 @@ class Backend(a: Image, lines: string[], functions: Routine[], globals: string[]
         a.label(f.name)
         a.bytes("4c39f4")
         a.rel("0f82", "!depth")
+        a.bytes("41ff87"); a.word(depthOffset()) // inc dword [r15+depth]
+        a.bytes("4181bf"); a.word(depthOffset()); a.word(1024)
+        a.rel("0f8f", "!callDepth")
         a.bytes("554889e54881ec") // push rbp; mov rbp,rsp; sub rsp,frame
         const constructor = f.member == "" ? f.owner >= 5 : false
         a.word(8 * (constructor ? f.slots + 1 : f.slots))
@@ -1396,7 +1406,7 @@ class Backend(a: Image, lines: string[], functions: Routine[], globals: string[]
                 a.bytes("488d05") // lea rax,[rip+handler]
                 const slot = a.reserve()
                 branches.push(Branch(slot, a.offset(), integer(a, key)))
-                registerHandler(a)
+                registerHandler(a, depthOffset())
             } else if op == "throw" {
                 a.bytes("58")
                 guard(a, "string", "!throwType")
@@ -1467,7 +1477,7 @@ class Backend(a: Image, lines: string[], functions: Routine[], globals: string[]
                 a.bytes("50")
             }
             else if op == "un" { unary(a, key, layout) }
-            else if op == "bin" { operation(f, key) }
+            else if op == "bin" { operation(f, key, i + 1 < f.end ? lines[i + 1] == "ret" : false) }
             else if op == "jump" ? true : op == "unless" {
                 if op == "unless" {
                     if i >= f.start + 3 {
@@ -1488,6 +1498,7 @@ class Backend(a: Image, lines: string[], functions: Routine[], globals: string[]
                 if f.result != "" { a.rel("e8", "!guard." + f.result) }
                 // Callee cleanup lets a tail jump change the frame width.
                 const size = 8 * f.incoming()
+                a.bytes("41ff8f"); a.word(depthOffset()) // dec dword [r15+depth]
                 if size == 0 { a.bytes("c9c3") }
                 else { a.bytes("c9c2"); a.byte(size & 255); a.byte(size >> 8) }
             }
@@ -1507,6 +1518,8 @@ export fn nativeImage(lines: string[], contracts: string[] = []): Product {
     const backend = Backend(a, lines, [], [], [], [], newLayout(), contracts)
     backend.scan()
     if a.problem != "" { return Product("", a.problem) }
+    // Reserve the hidden call-depth slot before start() sizes the globals.
+    backend.depthOffset()
     backend.start()
     if a.problem != "" { return Product("", a.problem) }
     for f in backend.functions {
