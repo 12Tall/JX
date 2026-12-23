@@ -909,6 +909,15 @@ export class Graph(units: Unit[], order: i32[], error: string = "", bytes: i32 =
         if unit.tag[0] == "m" ? inSet(file, " std.resource std.task ") : false { unit.handles = true }
         if file == "std.collections" { return }
         const standard = file.indexOf("std.") == 0
+        if standard ? !inSet(file, " std.ascii std.bytes std.compare std.fs std.io std.json std.math std.net " +
+            "std.numeric std.os std.path std.process std.random std.regex std.resource std.string std.task " +
+            "std.time std.tui std.unicode ") : false {
+            // Like the production compiler, the industrial modules need the VM.
+            if inSet(file, " std.device std.modbus std.log std.crypto std.compress ") {
+                unit.fail(id, file + " requires the VM")
+            } else { unit.fail(id, "unknown standard module '" + file + "'") }
+            return
+        }
         let dep = -1
         if !standard {
             if file.indexOf("./") != 0 {

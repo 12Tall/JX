@@ -224,7 +224,7 @@ fn slot(names: string[], name: string): i32 {
 }
 
 class Backend(a: Image, lines: string[], functions: Routine[], globals: string[], floats: string[], checks: string[], layout: Layout, contracts: string[],
-    scans: bool = false, usesNumeric: bool = false, leaseTag: i32 = -1,
+    scans: bool = false, usesNumeric: bool = false, leaseTag: i32 = -1, restricted: bool = false,
     usesTui: bool = false, screen: bool = false, usesNet: bool = false,
     mathCalls: string[] = [], unsignedKinds: string[] = [], systemCalls: string[] = [],
     deep: bool = false, cleanups: bool = false, arrays: bool = false, text: bool = false, access: bool = false, alloc: bool = false,
@@ -297,7 +297,8 @@ class Backend(a: Image, lines: string[], functions: Routine[], globals: string[]
                 alloc = true
                 text = true
             }
-            if line == "bin +" { addition = true }
+            if line == "bin +" ? true : line == "bin +!" { addition = true }
+            if line.indexOf("bin ") == 0 ? line[line.length - 1] == "!" : false { restricted = true }
             if line.indexOf("array ") == 0 { arrays = true }
             if line.indexOf("object ") == 0 ? true : line == "guard objectPattern" { layout.dynamic = true }
             if line == "call @arrayRest 2" { arrays = true }
@@ -313,7 +314,7 @@ class Backend(a: Image, lines: string[], functions: Routine[], globals: string[]
                 if mathCode(name) >= mathFloatStart { layout.floating = true }
             }
             if line == "call @f64 1" { layout.floating = true }
-            if line == "bin /" { layout.floating = true }
+            if line == "bin /" ? true : line == "bin /!" { layout.floating = true }
             if line == "call @i64 1" ? true : line == "call @i32 1" { layout.wide = true }
             if line.indexOf("number ") == 0 {
                 const key = line.slice(7, line.length)
@@ -518,6 +519,7 @@ class Backend(a: Image, lines: string[], functions: Routine[], globals: string[]
             jsonWriter(a)
             layout.jsonTable(a)
         }
+        if restricted { failure(a, "!restricted", "operator overloads are not allowed in updates or restricted borrow expressions") }
         for kind in checks {
             a.label("!guard." + kind)
             check(kind)
@@ -1231,9 +1233,27 @@ class Backend(a: Image, lines: string[], functions: Routine[], globals: string[]
     }
 
     // An arithmetic operator method in tail position jumps like a call.
-    operation(f: Routine, op: string, tail: bool) {
+    operation(f: Routine, key: string, tail: bool) {
         const done = "!operator" + String(a.offset())
         let found = false
+        // A trailing ! marks an update or a borrow-restricted expression,
+        // where the VM refuses a class operator before it is called.
+        const op = key[key.length - 1] == "!" ? key.slice(0, key.length - 1) : key
+        if op != key {
+            const member = inSet(op, " < <= > >= ") ? "compareTo" : op
+            let overloaded = false
+            if layout.active() ? inSet(op, " + - * / % < <= > >= ") : false {
+                for callee in functions { if callee.member == member { overloaded = true } }
+            }
+            if overloaded {
+                a.bytes("8b9424"); a.word(12) // edx = high half of the left operand
+                a.bytes("83ea05")
+                a.bytes("81fa"); a.word(layout.shapes.length)
+                a.rel("0f82", "!restricted")
+            }
+            binary(a, op, text, layout)
+            return
+        }
         if layout.active() ? inSet(op, " + - * / % ") : false {
             found = dispatchSlot(f, op, 1, tail, done)
         }

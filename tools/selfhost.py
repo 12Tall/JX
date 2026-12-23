@@ -2871,10 +2871,26 @@ CLASS_ERRORS = {
     "pair-cycle": ("class A(xs:[[B;2];1])\nstruct B {a:A}", "class 'A' has a required field cycle"),
     "struct-cycle": ("struct P { xs:[P;1] }", "struct 'P' has a required field cycle"),
     "step-decl": ("for (let i=0;i<3;let x=1) {}", "reserved name 'let'"),
+    "operator-pair": ("class A { operator +(a, b) => 1 }", "1:20: operator requires exactly one required parameter"),
+    "operator-none": ("class A { operator +() => 1 }", "1:20: operator requires exactly one required parameter"),
+    "operator-default": ("class A { operator +(a = 1) => 1 }", "1:20: operator requires exactly one required parameter"),
+    "operator-rest": ("class A { operator +(...a) => 1 }", "1:20: rest parameters require a free function"),
+    "method-rest": ("class A { m(a, ...b) => 1 }", "1:11: rest parameters require a free function"),
+    "operator-null": ("class A { operator +(a) => null }", "1:20: operator must return a value on every path"),
+    "operator-bare": ("class A { operator +(a) { if a { return } return 1 } }",
+                      "1:20: operator must return a value on every path"),
+    "operator-partial": ("class A { operator +(a) { if a { return 1 } } }",
+                         "1:20: operator must return a value on every path"),
+    "operator-typed": ("class A { operator +(a): i32 { if a { return 1 } } }",
+                       "1:20: typed function must return on all paths"),
+    "std-unknown": ('import {sqrt} from "std.math.jx"\nprint(sqrt(4))', "1:1: unknown standard module 'std.math.jx'"),
+    "default-unbound": ("struct P { x: i32 }\nfn f(b, x = b ? g(P {}) : 7, g = 1) => x\nprint(f(false))",
+                        "2:19: missing field 'x' in struct 'P'"),
 }
 ERRORS = {
     **CLASS_ERRORS,
     **CHECK_ERRORS,
+    "std-vm-only": ('import {info} from "std.log"\ninfo("x")', "1:1: std.log requires the VM"),
     "regex-arity": ('import {test as matches} from "std.regex"\nmatches("x")', "test expects two arguments"),
     "numeric-arity": ('import {matmul as product} from "std.numeric"\nproduct([])', "matmul expects five arguments"),
     "numeric-named": ('import {sum as total} from "std.numeric"\ntotal(x:[1])', "sum does not accept named arguments"),
@@ -3778,8 +3794,51 @@ print(even(100000), evenD(1000))
 try { print(evenD(1100)) } catch(e) { print(e) }
 print(evenD(900))
 """,
+        # A cleanup starts a fresh count but is itself the first level.
+        """fn r(n:i32):i32 => n == 0 ? 0 : 1 + r(n-1)
+fn probe(n:i32):string { try { return String(r(n)) } catch(e) { return e } }
+fn g() { print(probe(1020), probe(1021), probe(1022)) }
+fn run():i32 { defer g(); return 0 }
+run()
+defer g()
+print("body")
+""",
     ]
     worker_cases(seed, out, host, stages[-1], "call-depth", imports, [(body, "") for body in depths], production=True)
+    # A function can assign a module binding before its declaration runs.
+    early = """fn rhs():i32 { print("rhs"); return 3 }
+fn early():i32 { value = rhs(); return value }
+print(early())
+let value: i32 = 7
+"""
+    worker_cases(seed, out, host, stages[-1], "early-write", "", [(early, "cannot access 'value' before initialization")],
+                 production=True)
+    # Updates and borrow-restricted arithmetic keep scalar operators but
+    # never call a class operator.
+    restricted = """class V(n:i32) {
+    operator +(o:i32):i32 { print("called"); return n + o }
+    compareTo(o:i32):i32 { print("called"); return n - o }
+}
+fn rhs():i32 { print("rhs"); return 1 }
+let x = V(1)
+print(x + 1 == 2, x < 2)
+let k = 1
+k += rhs()
+try { x += rhs() } catch(e) { print(e) }
+const vs = [V(2)]
+try { vs[0] += 1 } catch(e) { print(e) }
+let z = 0
+{ const p = &z; try { print(x < 1, raw p[0]) } catch(e) { print(e) } }
+{ const p = &z; print(k < 3, raw p[0] + 1) }
+fn f(a, b) => b + raw a[0]
+{ let q = 3; const r = &q; try { print(f(r, x)) } catch(e) { print(e) }; print(f(r, 4)) }
+let s = "a"
+s += "b"
+print(k, s)
+x++
+"""
+    reason = "operator overloads are not allowed in updates or restricted borrow expressions"
+    worker_cases(seed, out, host, stages[-1], "restricted", "", [(restricted, reason)])
     print("Runtime messages and display depth match the seed")
 
 

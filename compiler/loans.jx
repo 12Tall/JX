@@ -10,6 +10,13 @@ class Loan(local: string, owner: string, kind: string, idxVar: string, endVar: s
     write: bool = false, low: i32 = -1, high: i32 = -1, checkScalar: bool = false)
 
 class LoanBlock(id: i32, locals: Loan[])
+
+// Binary operators a class can overload: arithmetic and ordering.
+export fn overloadable(op: string): bool {
+    for o in ["+", "-", "*", "/", "%", "<", "<=", ">", ">="] { if o == op { return true } }
+    return false
+}
+
 class Alias(label: string, root: i32, module: bool, annotation: string, pattern: bool = false)
 
 // Projection types use the same module-qualified names and array lengths
@@ -214,7 +221,16 @@ class LoanChecker(tree: Tree, flow: LoanFlow, layouts: BorrowLayout[], expected:
             if op != "-" ? (op != "!" ? op != "~" : false) : false { return false }
         } else if k != "Binary" ? (k != "Coalesce" ? k != "Choose" : false) : false { return false }
         for c in kids(id) { if !formula(h, c, plain) { return false } }
+        // A closed borrow formula cannot perform an implicit method call.
+        if k == "Binary" { restrict(id) }
         return true
+    }
+
+    // Like the seed VM, keep scalar arithmetic but refuse class operators.
+    restrict(id: i32) {
+        const t = tree.tokens[tree.nodes[id].at]
+        if t.kind == "Restricted" ? true : !overloadable(t.value) { return }
+        tree.nodes[id].at = makeToken(id, "Restricted", t.value)
     }
 
     summarize(h: BorrowHelper, stmt: i32): bool {
@@ -239,7 +255,7 @@ class LoanChecker(tree: Tree, flow: LoanFlow, layouts: BorrowLayout[], expected:
             let rhs = ch.length == 2 ? ch[1] : makeNode("Number", makeToken(stmt, "Number", "1"), tree.nodes[stmt].pos, [])
             if !formula(h, rhs, plain) { return false }
             if op != "=" {
-                const token = makeToken(stmt, "Symbol", op.slice(0, op.length - 1))
+                const token = makeToken(stmt, op == "??=" ? "Symbol" : "Restricted", op.slice(0, op.length - 1))
                 rhs = makeNode(op == "??=" ? "Coalesce" : "Binary", token, tree.nodes[stmt].pos, [ch[0], rhs])
             }
             tree.nodes[stmt].kind = "Return"
@@ -836,6 +852,9 @@ class LoanChecker(tree: Tree, flow: LoanFlow, layouts: BorrowLayout[], expected:
                     return
                 }
             }
+        }
+        if k == "Binary" {
+            for l in loans { if l.exposed { restrict(id); break } }
         }
         if k == "Call" {
             // Only verified, value-only formulas get this private suffix.

@@ -435,8 +435,9 @@ impl Program<'_> {
         origin: &mut String,
     ) -> Result<()> {
         // Like the seed VM, allow 1024 nested user calls. The main run keeps
-        // its entry frame below the module body; a cleanup starts fresh.
-        let limit = if depth == 0 { 1025 } else { 1024 };
+        // its entry frame below the module body. A cleanup starts fresh but
+        // counts as the first level itself, leaving room for 1023 more.
+        let limit = if depth == 0 { 1025 } else { 1023 };
         let dispatch = |f: &mut Frame<'a>,
                         frames: &mut Vec<Frame<'a>>,
                         pending: &mut Vec<Exit<'a>>,
@@ -631,10 +632,16 @@ impl Program<'_> {
                     "bin" => {
                         let rhs = f.pop()?;
                         let lhs = f.pop()?;
+                        // A trailing ! marks an update or a borrow-restricted expression.
+                        let (key, restricted) =
+                            key.strip_suffix('!').map_or((key, false), |k| (k, true));
                         let order = matches!(key, "<" | "<=" | ">" | ">=");
                         if let Object(o) = &lhs
                             && (order || matches!(key, "+" | "-" | "*" | "/" | "%"))
                         {
+                            if restricted {
+                                return Err("operator overloads are not allowed in updates or restricted borrow expressions".into());
+                            }
                             let method = if order { "compareTo" } else { key };
                             let fun = self.lookup(self.method(&o.lineage, method)?.name, 1)?;
                             // Like a call, an arithmetic operator in tail position

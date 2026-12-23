@@ -166,9 +166,10 @@ export fn cleanupHelpers(a: Image, tasks: bool, registry: i32, depth: i32) {
     // Save continuation and old stack limit below the captured words.
     // A normal JX callee consumes its arguments, so pass a working copy.
     a.bytes("4889e64153574156")
-    // Like the seed VM, a cleanup starts with a fresh call depth.
+    // Like the seed VM, a cleanup starts with a fresh call depth in which
+    // the cleanup function itself is the first level.
     a.bytes("41ffb7"); a.word(depth)
-    a.bytes("41c787"); a.word(depth); a.word(-1)
+    a.bytes("41c787"); a.word(depth); a.word(0)
     a.bytes("4c8db424"); a.word(-2097152)
     a.bytes("89f94829cc4889e7f3a4ffd0") // copy ecx bytes; call rax
     a.bytes("418f87"); a.word(depth)

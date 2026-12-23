@@ -573,7 +573,7 @@ class Parser(ts: Token[], nodes: Node[], generic: string[], i: i32 = 0, message:
                         if among(label, " [ { ") { return error("interface parameters cannot be destructured") }
                         if label == "this" { return fail(pos, "cannot declare 'this' in an interface method") }
                     }
-                    const rest = owner == "Function" ? take("...") : false
+                    const rest = owner == "Function" ? take("...") : owner == "Method" ? take("...") : false
                     const id = rest ? name() : owner == "Class" ? name() : binding()
                     kids.push(id)
                     checkBinding(id, seen, true)
@@ -661,7 +661,7 @@ class Parser(ts: Token[], nodes: Node[], generic: string[], i: i32 = 0, message:
         return suite
     }
 
-    functionTail(kids: i32[], owner: string, anchor: i32 = 0) {
+    functionTail(kids: i32[], owner: string, anchor: i32 = 0, operator: bool = false) {
         const params = parameters(owner)
         kids.push(params)
         let returns = "dynamic"
@@ -675,19 +675,67 @@ class Parser(ts: Token[], nodes: Node[], generic: string[], i: i32 = 0, message:
             finish()
             return
         }
+        let body = -1
         if take("=>") {
-            kids.push(node("Return", i, [expr()]))
+            const at = i
+            body = expr()
+            kids.push(node("Return", at, [body]))
             if owner != "Closure" { finish() }
         } else if key() == "{" {
-            const suite = functionBlock(params, returns)
-            kids.push(suite)
+            body = functionBlock(params, returns)
+            kids.push(body)
             if message == "" {
                 if returns == "typed" ? owner != "Closure" : false {
-                    if completion(suite) != 0 { fail(anchor, "typed function must return on all paths") }
+                    if completion(body) != 0 { fail(anchor, "typed function must return on all paths") }
                 }
             }
         } else if owner == "Closure" { error("expected '{'") }
         else { error("expected '{' or '=>'") }
+        if owner == "Method" ? message == "" : false {
+            // Like the seed VM, a method parses a rest parameter, then refuses it.
+            const list = nodes[params].children
+            const last = list.length > 0 ? nodes[list[list.length - 1]].children : []
+            if last.length > 0 ? nodes[last[0]].kind == "RestParam" : false {
+                fail(anchor, "rest parameters require a free function")
+            } else if operator { operatorShape(params, body, anchor) }
+        }
+    }
+
+    // Like the seed VM, an operator method takes exactly one required
+    // parameter and yields a non-null value on every path.
+    operatorShape(params: i32, body: i32, anchor: i32) {
+        const list = nodes[params].children
+        if list.length != 1 ? true : nodes[list[0]].kind != "Param" {
+            fail(anchor, "operator requires exactly one required parameter")
+            return
+        }
+        const parts = nodes[list[0]].children
+        const last = nodes[parts[parts.length - 1]].kind
+        if parts.length > 1 ? !among(last, " Type Nullable ArrayType FixedArray ") : false {
+            fail(anchor, "operator requires exactly one required parameter")
+            return
+        }
+        const block = nodes[body].kind == "Block"
+        if (block ? completion(body) != 0 : false) ? true : emptyReturn(body, !block) {
+            fail(anchor, "operator must return a value on every path")
+        }
+    }
+
+    // A bare return or a literal null result. Nested functions return
+    // for themselves, so they are not searched.
+    emptyReturn(id: i32, value: bool): bool {
+        const item = nodes[id]
+        const isNull = item.kind == "Literal" ? ts[item.at].value == "null" : false
+        if value { return isNull }
+        if item.kind == "Return" {
+            if item.children.length == 0 { return true }
+            return emptyReturn(item.children[0], true)
+        }
+        if among(item.kind, " Function Closure Lambda Class ") { return false }
+        for child in item.children {
+            if emptyReturn(child, false) { return true }
+        }
+        return false
     }
 
     definition(): i32 {
@@ -752,18 +800,22 @@ class Parser(ts: Token[], nodes: Node[], generic: string[], i: i32 = 0, message:
             }
             const pos = i
             let methodName = key()
+            let operator = false
+            let symbol = pos
             if key() == "operator" ? key(1) != "(" : false {
                 bump()
                 if !among(key(), " + - * / % ") { return error("expected one of + - * / % after 'operator'") }
                 methodName += " " + key()
                 ts[i].layout = "unary"
+                operator = true
+                symbol = i
                 method.push(leaf("Operator"))
             } else { method.push(name()) }
             const role = kind == "Class" ? "Method" : "Signature"
             if contains(fieldNames, methodName) { return fail(pos, "method '" + methodName + "' conflicts with a field") }
             if contains(methods, methodName) { return fail(pos, "duplicate method '" + methodName + "'") }
             methods.push(methodName)
-            functionTail(method, role, pos)
+            functionTail(method, role, operator ? symbol : pos, operator)
             kids.push(node(role, start, method))
         }
         return node(kind, at, kids)
