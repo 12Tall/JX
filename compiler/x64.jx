@@ -231,7 +231,8 @@ class Backend(a: Image, lines: string[], functions: Routine[], globals: string[]
     expand: bool = false, convert: bool = false, replace: bool = false, search: bool = false,
     bytes: bool = false, ascii: bool = false, casing: bool = false, fromCode: bool = false, utf8Char: bool = false,
     unicode: bool = false, quote: bool = false,
-    files: bool = false, process: bool = false, save: bool = false, child: bool = false, json: bool = false, decoding: bool = false) {
+    files: bool = false, process: bool = false, save: bool = false, child: bool = false, json: bool = false, decoding: bool = false,
+    unset: string[] = []) {
     // A unique routine address identifies each canonical element type.
     register(kind: string) {
         slot(checks, kind)
@@ -1412,7 +1413,7 @@ class Backend(a: Image, lines: string[], functions: Routine[], globals: string[]
                 a.bytes("498b87")
                 a.word(8 * slot(globals, key))
                 a.bytes("4883f8ff")
-                a.rel("0f84", "!uninitialized")
+                a.rel("0f84", "!unset" + String(slot(unset, key)))
                 a.bytes("50")
             } else if op == "array" { arrayLiteral(a, integer(a, key)) }
             else if op == "object" {
@@ -1511,6 +1512,17 @@ export fn nativeImage(lines: string[], contracts: string[] = []): Product {
     for f in backend.functions {
         backend.routine(f)
         if a.problem != "" { return Product("", f.name + ": " + a.problem) }
+    }
+    // Name each global read before initialization, as the seed VM does.
+    for key, i in backend.unset {
+        let cut = 0
+        let j = 0
+        while j < key.length {
+            if key[j] == "." { cut = j + 1 }
+            j++
+        }
+        const name = key.slice(cut, key.length)
+        failure(a, "!unset" + String(i), "cannot access '" + name + "' before initialization")
     }
     const output = a.finish()
     return Product(output, a.problem)

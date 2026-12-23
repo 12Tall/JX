@@ -207,7 +207,18 @@ fn main() -> ExitCode {
     match outcome {
         Ok(()) => ExitCode::from(fs::exit_code()),
         Err(e) => {
-            eprintln!("jxb: {e}");
+            // Like the seed VM, escape control characters so thrown text
+            // cannot forge terminal output.
+            let message = e.to_string();
+            let mut text = String::with_capacity(message.len());
+            for ch in message.chars() {
+                if ch.is_control() {
+                    text.extend(ch.escape_default());
+                } else {
+                    text.push(ch);
+                }
+            }
+            eprintln!("jxb: {text}");
             ExitCode::FAILURE
         }
     }

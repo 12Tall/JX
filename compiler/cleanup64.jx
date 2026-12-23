@@ -12,6 +12,72 @@ export fn registerAction(a: Image, target: string, count: i32, onError: bool) {
     a.bytes("5041ff77f041ff77f8498967f8") // target, depth, prev; head = rsp
 }
 
+// Write rdx bytes at rsi to fd 2 like the seed VM's diagnostics: each C0
+// or C1 control character becomes \t, \n, \r or \u{hex}. Runs of other
+// bytes go out unchanged. r8 scans, r9 ends and r10 starts the pending run.
+fn writeEscaped(a: Image) {
+    a.label("!writeEscaped")
+    a.bytes("4989f04989f24c8d0c164883ec10") // r8 = r10 = rsi; r9 = rsi+rdx; sub rsp,16
+    a.label("!escapeLoop")
+    a.bytes("4d39c8") // cmp r8,r9
+    a.rel("0f84", "!escapeEnd")
+    a.bytes("410fb600b901000000") // movzx eax,byte [r8]; mov ecx,1
+    a.bytes("3c20"); a.rel("0f82", "!escapeControl")
+    a.bytes("3c7f"); a.rel("0f84", "!escapeControl")
+    a.bytes("3cc2"); a.rel("0f85", "!escapeNext")
+    a.bytes("498d50014c39ca") // lea rdx,[r8+1]; cmp rdx,r9
+    a.rel("0f83", "!escapeNext")
+    a.bytes("410fb64001") // movzx eax,byte [r8+1]
+    a.bytes("3c80"); a.rel("0f82", "!escapeNext")
+    a.bytes("3c9f"); a.rel("0f87", "!escapeNext")
+    a.bytes("b902000000") // mov ecx,2
+    a.rel("e9", "!escapeControl")
+    a.label("!escapeNext")
+    a.bytes("49ffc0") // inc r8
+    a.rel("e9", "!escapeLoop")
+    // eax = code point, ecx = encoded width. Flush the pending run first.
+    a.label("!escapeControl")
+    a.bytes("890424894c2404") // mov [rsp],eax; mov [rsp+4],ecx
+    a.bytes("4c89d64c89c24c29d2bf02000000") // rsi = r10; rdx = r8-r10; edi = 2
+    a.rel("e8", "!write")
+    a.bytes("8b0424") // mov eax,[rsp]
+    a.bytes("3c09"); a.rel("0f84", "!escapeTab")
+    a.bytes("3c0a"); a.rel("0f84", "!escapeLine")
+    a.bytes("3c0d"); a.rel("0f84", "!escapeReturn")
+    // \u{h} or \u{hh}: the code point is below 0xa0.
+    a.rel("4c8d1d", a.stringLabel("0123456789abcdef"))
+    a.bytes("4983c3088b142431c983fa10") // r11 += 8; edx = code; ecx = 0; cmp edx,16
+    a.rel("0f82", "!escapeLow")
+    a.bytes("89d0c1e804410fb6040388440c08ffc1") // high nibble
+    a.label("!escapeLow")
+    a.bytes("89d083e00f410fb6040388440c08ffc1") // low nibble
+    a.bytes("c6440c087dffc1890c24") // '}'; [rsp] = length
+    a.rel("488d35", a.stringLabel("\\u{"))
+    a.bytes("4883c608ba03000000bf02000000")
+    a.rel("e8", "!write")
+    a.bytes("488d7424088b1424bf02000000") // rsi = rsp+8; edx = length
+    a.rel("e8", "!write")
+    a.rel("e9", "!escapeDone")
+    a.label("!escapeTab")
+    a.rel("488d35", a.stringLabel("\\t"))
+    a.rel("e9", "!escapeShort")
+    a.label("!escapeLine")
+    a.rel("488d35", a.stringLabel("\\n"))
+    a.rel("e9", "!escapeShort")
+    a.label("!escapeReturn")
+    a.rel("488d35", a.stringLabel("\\r"))
+    a.label("!escapeShort")
+    a.bytes("4883c608ba02000000bf02000000")
+    a.rel("e8", "!write")
+    a.label("!escapeDone")
+    a.bytes("8b4c24044901c84d89c2") // r8 += width; r10 = r8
+    a.rel("e9", "!escapeLoop")
+    a.label("!escapeEnd")
+    a.bytes("4c89d64c89c24c29d2bf02000000") // flush the final run
+    a.rel("e8", "!write")
+    a.bytes("4883c410c3") // add rsp,16; ret
+}
+
 // rax is the handler address. Reuse the action header with bit 2 set.
 // A try inside an unwinding cleanup gets a fresh first-error slot.
 export fn registerHandler(a: Image) {
@@ -21,6 +87,7 @@ export fn registerHandler(a: Image) {
 }
 
 fn exceptions(a: Image) {
+    writeEscaped(a)
     failure(a, "!throwType", "throw expects a string")
     // eax points to immutable text. Defer diagnostics until all handlers
     // have declined the error, so caught failures never reach stderr.
@@ -32,7 +99,7 @@ fn exceptions(a: Image) {
 
     a.label("!uncaught")
     a.bytes("418b77e88b56044883c608bf02000000")
-    a.rel("e8", "!write")
+    a.rel("e8", "!writeEscaped")
     a.rel("488d35", a.stringLabel("\n"))
     a.bytes("4883c608ba01000000bf02000000")
     a.rel("e8", "!write")

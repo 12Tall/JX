@@ -479,7 +479,10 @@ impl Program<'_> {
                     }
                     "global" => globals
                         .get(key)
-                        .ok_or_else(|| format!("uninitialized {key}"))?
+                        .ok_or_else(|| {
+                            let name = key.rsplit('.').next().unwrap_or(key);
+                            format!("cannot access '{name}' before initialization")
+                        })?
                         .clone(),
                     "publish" => {
                         globals.insert(key, f.pop()?);

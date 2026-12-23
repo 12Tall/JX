@@ -63,7 +63,6 @@ export fn helpers(a: Image, arrays: bool, objects: bool, cleanups: bool, screen:
     failure(a, "!zero", "remainder by zero")
     failure(a, "!shift", "shift count must be in 0..31")
     failure(a, "!depth", "native stack limit")
-    failure(a, "!uninitialized", "uninitialized global")
 
     // The high half of rax is the kind. For a string, eax holds the
     // address of a length-prefixed literal in our low-address RX segment.

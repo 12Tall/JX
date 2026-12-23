@@ -3731,6 +3731,21 @@ try {{ print(String(a).length) }} catch(e) {{ print(e) }}
     exe, = native_build(out, host, [stages[-1]], path, name)
     stdout, _ = run(out, [exe])
     require(stdout.count(b"native scalar type mismatch") == len(probes), f"native operands: {stdout!r}")
+    # Uncaught diagnostics escape control characters, as the seed and the
+    # production backend do, so thrown text cannot forge terminal output.
+    name = "escaped-diagnostic"
+    path = name + ".jx"
+    (out / path).write_text('const x = "a\\tb\x1b[31m\x85\x7fc"\n'
+                            'try {throw x} catch(e) {print(e == x)}\nthrow x + "\\n!"\n')
+    escaped = b"a\\tb\\u{1b}[31m\\u{85}\\u{7f}c\\n!"
+    obj = out / (name + ".jxb")
+    run(out, [stages[-1], path, obj])
+    exe, = native_build(out, host, [stages[-1]], path, name)
+    app = out / f"{name}-production"
+    run(out, [seed, "build", path, "-o", app])
+    for cmd in [[seed, "run", path], [host, "run", obj], [exe], [app]]:
+        stdout, stderr = run(out, cmd, 1)
+        require(stdout == b"true\n" and escaped in stderr, f"{cmd}: {stdout!r} {stderr!r}")
     print("Runtime messages and display depth match the seed")
 
 
@@ -8725,7 +8740,7 @@ def native_failures(out, host, stages):
         ("rettype", "fn f():bool=>1\nprint(f())", b"type mismatch"),
         ("depth", "fn f(n:i32):i32 => n == 0 ? 0 : 1 + f(n-1)\nprint(f(500000))",
          b"native stack limit"),
-        ("early", "fn f() => x\nprint(f())\nconst x = 42", b"uninitialized global"),
+        ("early", "fn f() => x\nprint(f())\nconst x = 42", b"cannot access 'x' before initialization"),
         ("below", "print([1][-1])", b"index out of bounds"),
         ("above", "const xs = [1]\nxs[1] = 2", b"index out of bounds"),
         ("pop", "const xs: i32[] = []\nprint(xs.pop())", b"cannot pop an empty array"),

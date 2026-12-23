@@ -932,6 +932,8 @@ print(alias, xs.length)
 
 未知名称在编译时报错，与生产编译器一致；调用写作 `unknown function 'f'`，其他读写写作 `unknown variable 'x'`，与种子 VM 用词相同。可空检查对普通变量报告 `nullable 'n' requires a null check or ?? fallback`。字节码运行时的运算错误与种子 VM 相同：位运算报告 `bitwise operators require integer operands`，字符串与非字符串相加报告 `string concatenation requires two strings; use String(value)`，其他非数值操作数报告 `expected a number`，定长数组长度不符报告 `expected array of length 2, got 1`。`JSON.parse` 的目标是类或接口时，与生产编译器一样在编译时报告 `JSON.parse requires a plain struct target`。
 
+未捕获错误的文本按种子 VM 转义控制字符：制表符、换行和回车写作 `\t`、`\n`、`\r`，其他 C0、C1 控制字符和 DEL 写作 `\u{1b}` 这类形式，反斜杠和其他字符原样输出，抛出的字符串因此无法伪造终端输出。`catch` 收到的仍是原始文本。初始化前读取全局变量报告 `cannot access 'x' before initialization`。
+
 类型守卫保留自举版用词：字节码报告 `expected i32` 或 `expected m0.P`，写明期望的类型；原生程序的守卫和运算错误统一报告 `native scalar type mismatch`。种子 VM 对应的是 `expected an in-range i32 integer` 和 `expected matching struct type`。
 
 ### 作用域借用与区间
