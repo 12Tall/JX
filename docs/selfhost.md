@@ -96,7 +96,7 @@ readelf -lWd "$work/answer-native"
 
 支持普通递归。当前调用帧没有待执行的清理动作或异常处理器，且返回约束兼容时，尾调用复用调用帧。参数数量不同或函数与实例方法交替调用时，原生后端会移动实参并保留原调用者的返回地址。算术运算符方法（`+`、`-`、`*`、`/`、`%`）位于尾位置时同样复用调用帧，与种子 VM 一致；比较运算要在 `compareTo` 返回后转换结果，不复用。
 
-与种子 VM 一样，自举字节码和原生程序都最多允许 1,024 层嵌套调用，超出时报告可捕获的 `call depth exceeded`；尾调用不计层数。`catch` 捕获后恢复为捕获处所在帧的深度，清理动作从新的深度开始。原生程序另保留 2 MiB 栈空间检查，单帧过大时报告 `native stack limit`。自举编译器编译自身时调用栈最深 112 层；在表达式、语句、类型和模式各 64 层的嵌套上限内，实测最深约 322 层。
+与种子 VM 一样，自举字节码和原生程序都最多允许 1,024 层嵌套调用，超出时报告可捕获的 `call depth exceeded`；尾调用不计层数。`catch` 捕获后恢复为捕获处所在帧的深度。清理动作重新计数，自身算第 1 层，其内还可嵌套 1,023 层。原生程序另保留 2 MiB 栈空间检查，单帧过大时报告 `native stack limit`。自举编译器编译自身时调用栈最深 112 层；在表达式、语句、类型和模式各 64 层的嵌套上限内，实测最深约 322 层。
 
 动态类型错误、整数溢出、非法移位和整数对零取余可以用 [`try/catch`](#异常处理) 捕获。未捕获的异常会向标准错误写入诊断并退出。
 
@@ -934,7 +934,11 @@ print(alias, xs.length)
 
 未知名称在编译时报错，与生产编译器一致；调用写作 `unknown function 'f'`，其他读写写作 `unknown variable 'x'`，与种子 VM 用词相同。可空检查对普通变量报告 `nullable 'n' requires a null check or ?? fallback`。字节码运行时的运算错误与种子 VM 相同：位运算报告 `bitwise operators require integer operands`，字符串与非字符串相加报告 `string concatenation requires two strings; use String(value)`，其他非数值操作数报告 `expected a number`，定长数组长度不符报告 `expected array of length 2, got 1`。`JSON.parse` 的目标是类或接口时，与生产编译器一样在编译时报告 `JSON.parse requires a plain struct target`。
 
-未捕获错误的文本按种子 VM 转义控制字符：制表符、换行和回车写作 `\t`、`\n`、`\r`，其他 C0、C1 控制字符和 DEL 写作 `\u{1b}` 这类形式，反斜杠和其他字符原样输出，抛出的字符串因此无法伪造终端输出。`catch` 收到的仍是原始文本。初始化前读取全局变量报告 `cannot access 'x' before initialization`。
+未捕获错误的文本按种子 VM 转义控制字符：制表符、换行和回车写作 `\t`、`\n`、`\r`，其他 C0、C1 控制字符和 DEL 写作 `\u{1b}` 这类形式，反斜杠和其他字符原样输出，抛出的字符串因此无法伪造终端输出。`catch` 收到的仍是原始文本。初始化前读写全局变量报告 `cannot access 'x' before initialization`；函数在声明执行前给全局变量赋值时，先求值右侧再报错。
+
+与种子 VM 一样，编译时检查运算符方法的形状。运算符须恰好有一个必填形参，否则报告 `operator requires exactly one required parameter`。每条路径都须返回非空值，否则报告 `operator must return a value on every path`。方法带剩余形参时报告 `rest parameters require a free function`。导入未知标准模块报告 `unknown standard module 'std.x'`。`std.device`、`std.modbus`、`std.log`、`std.crypto` 和 `std.compress` 与生产编译器一样报告 `std.log requires the VM`。
+
+复合赋值和自增自减从不调用类的运算符方法。借用公式内、模块变量或元素借用期间的算术与比较也是如此。左操作数是类实例时报告可捕获的 `operator overloads are not allowed in updates or restricted borrow expressions`；数值和字符串照常运算。
 
 类型守卫保留自举版用词：字节码报告 `expected i32` 或 `expected m0.P`，写明期望的类型；原生程序的守卫和运算错误统一报告 `native scalar type mismatch`。种子 VM 对应的是 `expected an in-range i32 integer` 和 `expected matching struct type`。
 

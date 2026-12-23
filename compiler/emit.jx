@@ -3,6 +3,7 @@
 import { ArrayWrite, ClassInfo, DefaultAlias, DefaultEffect, Graph, Parameter, Symbol, Unit, find, inSet, jsonArity } from "./link"
 import { mapProgram } from "./kernels"
 import { arrange } from "./arguments"
+import { overloadable } from "./loans"
 import { returnsValue, fallsThrough } from "./parser"
 import { replaceAll } from "std.string"
 import { utf8Length } from "std.unicode"
@@ -1094,8 +1095,15 @@ class Code(u: Unit, out: string[], locals: Symbol[], members: Symbol[],
             const template = s.name.slice(0, angle)
             if find(members, template) >= 0 { u.fail(id, "member shadows generic class '" + template + "'"); return }
         }
-        if s.kind == "Pending" { emit("uninitialized " + s.name); return }
-        if s.kind == "Unbound" { emit("raise unknown function '" + s.name + "'"); return }
+        if s.kind == "Pending" ? true : s.kind == "Unbound" {
+            // The call fails before its arguments run, but like the seed
+            // VM, still check them. Their code is discarded.
+            const mark = out.length
+            for item in parts { expression(u.kind(item) == "Named" ? u.kids(item)[0] : item) }
+            while out.length > mark { out.pop() }
+            emit(s.kind == "Pending" ? "uninitialized " + s.name : "raise unknown function '" + s.name + "'")
+            return
+        }
         if s.callback { read(id, s); method("call", parts, false); return }
         if s.kind == "Interface" { u.fail(id, "cannot construct interface '" + s.name + "'"); return }
         if s.kind == "Self" { u.fail(id, "'this' is not callable"); return }
@@ -1433,6 +1441,8 @@ class Code(u: Unit, out: string[], locals: Symbol[], members: Symbol[],
         fix(done, 0)
     }
 
+    restricted(id: i32): bool => u.tree.tokens[u.tree.nodes[id].at].kind == "Restricted"
+
     expression(id: i32, expected: string = "", rowWatch: i32 = -1) {
         if u.error != "" { return }
         const k = u.kind(id)
@@ -1624,7 +1634,7 @@ class Code(u: Unit, out: string[], locals: Symbol[], members: Symbol[],
             }
             if k == "Array" { emit("array " + String(parts.length)) }
             else if k == "Template" { emit("join " + String(parts.length)) }
-            else if k == "Binary" { emit("bin " + op) }
+            else if k == "Binary" { emit("bin " + op + ((restricted(id) ? overloadable(op) : false) ? "!" : "")) }
             else if k == "Unary" {
                 if !inSet(op, " - ! ~ ") { u.fail(id, "unsupported unary operator"); return }
                 emit("un " + op)
@@ -1659,6 +1669,16 @@ class Code(u: Unit, out: string[], locals: Symbol[], members: Symbol[],
         if s.kind == "Captured" { u.fail(id, "cannot assign to const '" + s.name + "'") }
         if !inSet(s.kind, " Field Mutable Cell CapturedCell Pending let ") { u.fail(id, "cannot assign to '" + s.name + "'") }
         return s
+    }
+
+    // A function can run before a module binding is declared. Like the
+    // seed VM, an assignment then fails after its value is ready.
+    commit(store: string) {
+        if store.indexOf("publish ") == 0 {
+            emit("global " + store.slice(8, store.length))
+            emit("drop")
+        }
+        emit(store)
     }
 
     destination(s: Symbol): string {
@@ -1741,10 +1761,14 @@ class Code(u: Unit, out: string[], locals: Symbol[], members: Symbol[],
             remember(s, inSet(op, " = ??= ") ? value == 1 : true)
         }
         if logical { requirePresent(parts[1]); emit("guard bool") }
-        if changed ? skip < 0 : false { emit("bin " + op.slice(0, op.length - 1)) }
+        if changed ? skip < 0 : false {
+            // Like the seed VM, an update never calls a class operator.
+            const base = op.slice(0, op.length - 1)
+            emit("bin " + base + (overloadable(base) ? "!" : ""))
+        }
         if u.kind(id) == "LoanStore" { emit("guard #loanScalar") }
         if annotation != "" { guardType(annotation) }
-        if replace == "" { emit(store) }
+        if replace == "" { commit(store) }
         else {
             // The RHS can throw or update this very binding. Fetch its
             // current cell only after the replacement is ready.
@@ -1910,7 +1934,7 @@ class Code(u: Unit, out: string[], locals: Symbol[], members: Symbol[],
                 if s.kind == "Field" { emit("self") }
                 emit(saved)
                 if s.annotation != "" { guardType(s.annotation) }
-                emit(destination(s))
+                commit(destination(s))
             } else {
                 emit(saved)
                 const name = u.word(leaf)
