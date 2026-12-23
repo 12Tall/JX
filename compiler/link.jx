@@ -276,16 +276,20 @@ export class Unit(path: string, tag: string, tree: Tree, names: Symbol[], number
 
     // Resolve forward declarations before checking field cycles. Imported
     // classes already carry the resolved layout from their declaring unit.
-    linkClass(s: Symbol, depth: i32, composing: bool = false) {
+    // A cycle is reported at the parent or component reference that closes it.
+    linkClass(s: Symbol, depth: i32, composing: bool = false, from: i32 = -1) {
         const info = s.classes[0]
         const edge = composing ? "composition" : "inheritance"
-        if info.visiting { fail(s.node, edge + " cycle at '" + s.name + "'"); return }
+        if info.visiting { fail(from >= 0 ? from : s.node, edge + " cycle involving '" + s.name + "'"); return }
         if info.depth > 0 { return }
         if depth > 64 { fail(s.node, edge + " depth exceeds 64 classes"); return }
         info.visiting = true
         const parts = kids(s.node)
         const interfaces: string[] = []
         const contracts: Symbol[] = []
+        // The interface that required each contract, for diagnostics.
+        const owners: string[] = []
+        const sites: i32[] = []
         for part in parts {
             if kind(part) != "Base" { continue }
             const index = find(names, word(part))
@@ -301,9 +305,9 @@ export class Unit(path: string, tag: string, tree: Tree, names: Symbol[], number
                 interfaces.push(spec.target)
                 for req in spec.classes[0].methods {
                     const prior = find(contracts, req.name)
-                    if prior < 0 { contracts.push(req) }
+                    if prior < 0 { contracts.push(req); owners.push(spec.name); sites.push(part) }
                     else if !matchesContract(contracts[prior], req) {
-                        fail(part, "incompatible interface signatures for method '" + req.name + "'")
+                        fail(part, "incompatible interface signatures for method '" + req.name + "' in '" + owners[prior] + "' and '" + spec.name + "'")
                         return
                     }
                 }
@@ -315,7 +319,7 @@ export class Unit(path: string, tag: string, tree: Tree, names: Symbol[], number
                 return
             }
             const base = names[index]
-            linkClass(base, depth + 1, composing)
+            linkClass(base, depth + 1, composing, part)
             if error != "" { return }
             const parent = base.classes[0]
             if parent.depth >= 64 { fail(part, "inheritance depth exceeds 64 classes"); return }
@@ -379,22 +383,22 @@ export class Unit(path: string, tag: string, tree: Tree, names: Symbol[], number
         info.layout.required = info.layout.total
         if info.base >= 0 ? !info.explicit : false { inheritParams(s, info) }
         for part in parts {
-            if kind(part) == "Method" { linkMethod(part, s, info, contracts) }
+            if kind(part) == "Method" { linkMethod(part, s, info, contracts, owners) }
             if error != "" { return }
         }
         if info.components.length > 0 {
             installComponents(s, info)
             if error != "" { return }
         }
-        for req in contracts {
+        for req, r in contracts {
             const index = find(info.methods, req.name)
             if index < 0 {
-                fail(s.node, "class '" + s.name + "' is missing method '" + req.name + "'")
+                fail(sites[r], "class '" + s.name + "' is missing method '" + req.name + "' required by interface '" + owners[r] + "'")
                 return
             }
             const actual = info.methods[index]
             if !actual.complete ? true : !matchesContract(actual, req) {
-                fail(s.node, "interface signature mismatch for method '" + req.name + "'")
+                fail(sites[r], "interface signature mismatch for method '" + req.name + "' in '" + owners[r] + "'")
                 return
             }
             // An untyped parent method remains usable on the parent. Only
@@ -426,13 +430,13 @@ export class Unit(path: string, tag: string, tree: Tree, names: Symbol[], number
         return kind(parts[parts.length - 1]) == "Alias"
     }
 
-    checkEarlier(id: i32, labels: string[], preceding: i32) {
+    checkEarlier(id: i32, labels: string[], preceding: i32, alias: string, site: i32) {
         if inSet(kind(id), " Name Call ") {
             for i in preceding..labels.length {
-                if word(id) == labels[i] { fail(id, "component cannot use later parameter '" + labels[i] + "'"); return }
+                if word(id) == labels[i] { fail(site, "component '" + alias + "' cannot use later parameter '" + labels[i] + "'"); return }
             }
         }
-        for part in kids(id) { checkEarlier(part, labels, preceding) }
+        for part in kids(id) { checkEarlier(part, labels, preceding, alias, site) }
     }
 
     linkComponent(s: Symbol, info: ClassInfo, id: i32, preceding: i32, depth: i32) {
@@ -444,7 +448,7 @@ export class Unit(path: string, tag: string, tree: Tree, names: Symbol[], number
             return
         }
         const target = names[index]
-        linkClass(target, depth + 1, true)
+        linkClass(target, depth + 1, true, id)
         if error != "" { return }
         const level = target.classes[0].depth + 1
         if level > 64 { fail(id, "composition depth exceeds 64 classes"); return }
@@ -463,7 +467,7 @@ export class Unit(path: string, tag: string, tree: Tree, names: Symbol[], number
             return
         }
         if preceding < s.total {
-            for arg in componentArgs(id) { checkEarlier(arg, s.labels, preceding) }
+            for arg in componentArgs(id) { checkEarlier(arg, s.labels, preceding, alias, id) }
         }
         const key = "#" + s.target + "." + alias
         const field = Symbol(alias, key, "Component", false)
@@ -486,7 +490,7 @@ export class Unit(path: string, tag: string, tree: Tree, names: Symbol[], number
                 }
                 let collides = prior >= 0
                 for name in info.layout.labels { if name == m.name { collides = true } }
-                if collides { fail(field.node, "component method conflict for '" + m.name + "'"); return }
+                if collides { fail(field.node, "component method conflict for '" + m.name + "'; define it explicitly on the outer class"); return }
                 const forward = Symbol(m.name, dest, "Method", false, m.required, m.total,
                     m.annotation, m.labels, m.types)
                 forward.component = field.target
@@ -569,7 +573,7 @@ export class Unit(path: string, tag: string, tree: Tree, names: Symbol[], number
         return ""
     }
 
-    linkMethod(id: i32, s: Symbol, info: ClassInfo, contracts: Symbol[]) {
+    linkMethod(id: i32, s: Symbol, info: ClassInfo, contracts: Symbol[], owners: string[]) {
         const parts = routineParts(id)
         const method = signature(id, s.target, false)
         const body = parts[parts.length - 1]
@@ -587,7 +591,7 @@ export class Unit(path: string, tag: string, tree: Tree, names: Symbol[], number
         if contract >= 0 {
             const req = contracts[contract]
             if !method.complete ? true : !matchesContract(method, req) {
-                fail(id, "interface signature mismatch for method '" + label + "'")
+                fail(id, "interface signature mismatch for method '" + label + "' in '" + owners[contract] + "'")
                 return
             }
             method.types = req.types
