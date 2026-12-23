@@ -551,14 +551,16 @@ impl Program<'_> {
                         if !obj.parsed {
                             return Err("JSON.parse expected an object".into());
                         }
+                        // A decoder is named #json plus the struct target.
+                        let record = f.function.name.rsplit('.').next().unwrap_or("");
                         if op.name == "exact" {
                             if obj.field_count() != n {
-                                return Err("JSON.parse unexpected field".into());
+                                return Err(format!("JSON.parse unexpected field for '{record}'"));
                             }
                             continue;
                         }
                         if !obj.has(key) {
-                            return Err(format!("JSON.parse missing field '{key}'"));
+                            return Err(format!("JSON.parse missing field '{record}.{key}'"));
                         }
                         v.get(key)?
                     }

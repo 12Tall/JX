@@ -2874,6 +2874,16 @@ CLASS_ERRORS = {
     "import-write": ('import {min} from "std.math"\nmin = 2', "2:1: cannot assign to read-only import 'min'"),
     "module-const-write": ("const c = 1\nc = 2", "2:1: cannot assign to const 'c'"),
     "collection-name": ('import {Map} from "std.collections"\nprint(Map)', "2:7: 'Map' expects two type arguments"),
+    "diag-assign-index": ("let a = [0]; [a[0]] = [1]",
+        "1:14: invalid assignment target"),
+    "diag-assign-literal": ("let a = 0; [a, 1] = [1, 2]",
+        "1:12: invalid assignment target"),
+    "diag-lib-args-name": (COLLECTION_IMPORT + "Map<i32,i32>([])",
+        "2:1: 'Map<i32,i32>' expects no constructor arguments"),
+    "diag-lib-type-hint": (COLLECTION_IMPORT + "class User\nQueue<User>()",
+        "3:7: unsupported collection type argument 'User'; expected i32, i64, f64, bool or string"),
+    "diag-generic-hint": ("class Stack<T>(items:T[])\nprint(42)\nStack([])",
+        "3:1: cannot infer type parameter 'T' for 'Stack'; specify a type argument"),
     "class-inherit-cycle": ("class B : B",
         "1:11: inheritance cycle involving 'B'"),
     "class-compose-cycle": ("class X(...Y)\nclass Y(...Z)\nclass Z(...X)",
@@ -3970,6 +3980,19 @@ print(read(C(1)))
 """
     worker_cases(seed, out, host, stages[-1], "name-values", "",
                  [(generic, "unknown variable 'Box'"), (properties, "property 'y' not found")])
+    # Like the seed VM, range endpoints are i32 values only and a JSON
+    # binding names the struct it decodes.
+    typed = """struct Row { n: i32, enabled: bool }
+for x in 0..3 { print(x) }
+try { for x in 0..2.0 { print(x) } } catch(e) { print(e) }
+try { const r: Row = JSON.parse('{"n":2}'); print(r.n) } catch(e) { print(e) }
+try { const r: Row = JSON.parse('{"n":2,"enabled":true,"extra":1}'); print(r.n) } catch(e) { print(e) }
+let f = 1.5
+f++
+print(f)
+for x in 0..true {}
+"""
+    worker_cases(seed, out, host, stages[-1], "typed-values", "", [(typed, "range endpoints must be i32")])
     worker_cases(seed, out, host, stages[-1], "param-calls", "",
                  [(plain, "value is not callable"), (mixed, "value is not callable")])
     print("Runtime messages and display depth match the seed")
@@ -9495,16 +9518,17 @@ try {throw "root"} catch(e) {throw e+"!"}
         ("badascii", 'import {isAscii} from "std.ascii"\nprint(isAscii(1))', b"isAscii expects a string"),
         ("badsubmit", 'import {buffer,borrowRead} from "std.resource"\nimport {slot,submit} from "std.task"\n'
                       "submit(slot(),borrowRead(buffer(1)))", b"submit expects a task slot and a buffer"),
+        ("badincrement", "let s = '3'\ns++", b"expected a number"),
     ]:
         path = f"{name}.jx"
         (out / path).write_text(source)
-        if name.startswith(("badmethod", "badcode", "badascii", "badsubmit")):
+        if name.startswith(("badmethod", "badcode", "badascii", "badsubmit", "badincrement")):
             _, diagnostic = run(out, [seed, "run", path], 1)
             require(reason in diagnostic, f"{name}: seed {diagnostic!r}")
         errors = [run(out, [host, "run", obj], 1) for obj in build(path, name)]
         require(len(set(errors)) == 1 and reason in errors[0][1], name)
 
-    print("10 matching JXB1 runtime errors checked")
+    print("11 matching JXB1 runtime errors checked")
 
     for body, reason in [
         ("undefined\nret", b"invalid instruction"),

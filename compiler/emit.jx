@@ -1861,7 +1861,9 @@ class Code(u: Unit, out: string[], locals: Symbol[], members: Symbol[],
             emit("bin ==")
             skip = emit("unless")
         }
-        if parts.length == 1 { emit("number 1") }
+        // Like the seed VM, an increment is numeric only: x - (-1) rejects a
+        // string with "expected a number" and keeps every numeric result.
+        if parts.length == 1 { emit(op == "++" ? "number -1" : "number 1") }
         else {
             const watch = callbackRoot(id)
             if watch >= 0 { holdCallbacks(parts[1], watch, true) }
@@ -1886,7 +1888,7 @@ class Code(u: Unit, out: string[], locals: Symbol[], members: Symbol[],
         if logical { requirePresent(parts[1]); emit("guard bool") }
         if changed ? skip < 0 : false {
             // Like the seed VM, an update never calls a class operator.
-            const base = op.slice(0, op.length - 1)
+            const base = op == "++" ? "-" : op.slice(0, op.length - 1)
             emit("bin " + base + (overloadable(base) ? "!" : ""))
         }
         if u.kind(id) == "LoanStore" { emit("guard #loanScalar") }
@@ -3489,11 +3491,12 @@ class Code(u: Unit, out: string[], locals: Symbol[], members: Symbol[],
             const limit = bind("", "Local")
             counter = bind("", "Mutable")
             if range {
+                // Like the seed VM, range endpoints are i32 values only.
                 expression(u.kids(source)[0])
-                emit("guard i32")
+                emit("guard #range")
                 emit("store " + counter)
                 expression(u.kids(source)[1])
-                emit("guard i32")
+                emit("guard #range")
             } else {
                 emit("number 0")
                 emit("store " + counter)

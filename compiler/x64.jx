@@ -1250,7 +1250,10 @@ class Backend(a: Image, lines: string[], functions: Routine[], globals: string[]
             const member = inSet(op, " < <= > >= ") ? "compareTo" : op
             let overloaded = false
             if layout.active() ? inSet(op, " + - * / % < <= > >= ") : false {
-                for callee in functions { if callee.member == member { overloaded = true } }
+                // An increment is emitted as x - (-1), so + and - share the check.
+                for callee in functions {
+                    if callee.member == member ? true : inSet(op, " + - ") ? inSet(callee.member, " + - ") : false { overloaded = true }
+                }
             }
             if overloaded {
                 a.bytes("8b9424"); a.word(12) // edx = high half of the left operand
@@ -1295,6 +1298,12 @@ class Backend(a: Image, lines: string[], functions: Routine[], globals: string[]
             a.label("!scalarOK")
             a.bytes("c3")
             failure(a, "!loanScalar", "slot borrow requires a scalar value; use &array[index] for elements")
+            return
+        }
+        if kind == "#range" {
+            guard(a, "i32", "!rangeEndpoint")
+            a.bytes("c3")
+            failure(a, "!rangeEndpoint", "range endpoints must be i32")
             return
         }
         if kind == "#loanIndex" {
@@ -1478,17 +1487,27 @@ class Backend(a: Image, lines: string[], functions: Routine[], globals: string[]
                 // both the key and the value of every pair.
                 a.bytes("584889c248c1ea2081fa01000100")
                 a.rel("0f85", "!jsonObject")
+                // Like the seed VM, name the struct this decoder binds.
+                let record = f.name
+                for c, index in f.name { if c == "." { record = f.name.slice(index + 1, f.name.length) } }
+                const fail = "!jsonField" + String(a.offset())
+                const done = fail + "Done"
                 if op == "exact" {
                     a.bytes("89c08138")
                     a.word(2 * integer(a, key))
-                    a.rel("0f85", "!jsonExtra")
+                    a.rel("0f85", fail)
+                    a.rel("e9", done)
+                    failure(a, fail, "JSON.parse unexpected field for '" + record + "'")
                 } else {
                     a.rel("8d0d", a.stringLabel(key))
                     a.rel("e8", "!lookup")
                     a.bytes("4d85db")
-                    a.rel("0f84", "!jsonMissing")
+                    a.rel("0f84", fail)
                     a.bytes("41ff33") // push [r11]
+                    a.rel("e9", done)
+                    failure(a, fail, "JSON.parse missing field '" + record + "." + key + "'")
                 }
+                a.label(done)
             }
             else if line == "get length" { length() }
             else if op == "get" ? (i < guardedUntil ? (!layout.dynamic ? !layout.hasField(key) : false) : false) : false {
