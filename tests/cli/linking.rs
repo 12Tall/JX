@@ -343,3 +343,108 @@ fn invalid_objects_and_incompatible_targets_fail_before_publication() {
     );
     assert!(!p.0.join("app").exists());
 }
+
+// The record must say what readelf sees: members for archives, DT_NEEDED and
+// the loader only for a shared library, and the C ABI call in the source.
+#[test]
+fn trust_report_matches_readelf_for_every_link_input() {
+    let p = Project::new("link-trust");
+    compile(&p, MIX);
+    p.write(
+        "sum.c",
+        "#include \"probe.h\"\nint32_t jx_probe_sum(const uint8_t *s, size_t n, int32_t len, int64_t *out) {*out = n; return len == 1 ? 0 : -1;}",
+    );
+    let member = "a-long-archive-member-name.o";
+    tool(&p, "cc", &["-O2", "-fPIC", "-c", "sum.c", "-o", member]);
+    tool(&p, "ar", &["rcs", "probe.a", member]);
+    // One object and one shared library that define both symbols.
+    tool(&p, "ld", &["-r", "probe.o", member, "-o", "both.o"]);
+    tool(&p, "cc", &["-shared", "both.o", "-o", "both.so"]);
+    p.write(
+        "main.jx",
+        "import {mix,byteSum} from 'std.abiProbe'\nprint(byteSum('abc',1),mix(1,2,3))",
+    );
+    let explain = success(p.jx(&["check", "main.jx", "--explain"]));
+    assert!(
+        explain.contains("main.jx:2:7: <module>: calls byteSum from std.abiProbe (C ABI)")
+            && explain.contains("main.jx: trust boundary: C ABI"),
+        "{explain}"
+    );
+    let dir = std::fs::canonicalize(&p.0).unwrap().display().to_string();
+    for (option, input, kind, mode, members) in [
+        (
+            "",
+            "bundled probe.o".to_string(),
+            "object",
+            "static",
+            ["null", "null"],
+        ),
+        (
+            "--link-static=both.o",
+            format!("{dir}/both.o"),
+            "object",
+            "static",
+            ["null", "null"],
+        ),
+        (
+            "--link-static=probe.a",
+            format!("{dir}/probe.a"),
+            "archive",
+            "static",
+            ["\"probe.o\"", "\"a-long-archive-member-name.o\""],
+        ),
+    ] {
+        let app = format!("app{}", option.len());
+        let report = format!("{app}.json");
+        let mut args = vec!["build", "main.jx", "-o", &app];
+        let flag = format!("--trust-report={report}");
+        args.push(&flag);
+        if !option.is_empty() {
+            args.push(option);
+        }
+        success(p.jx(&args));
+        let text = std::fs::read_to_string(p.0.join(&report)).unwrap();
+        let expected = format!(
+            "\"link\": {{\n    \"input\": \"{input}\",\n    \"kind\": \"{kind}\",\n    \"mode\": \"{mode}\",\n    \"symbols\": [{{\"name\": \"jx_probe_mix\", \"member\": {}}}, {{\"name\": \"jx_probe_sum\", \"member\": {}}}]\n  }}",
+            members[0], members[1]
+        );
+        assert!(text.contains(&expected), "{option}\n{text}");
+        assert!(
+            text.contains("\"interpreter\": null,\n    \"needed\": [],"),
+            "{text}"
+        );
+        assert!(tool(&p, "readelf", &["-d", &app]).contains("There is no dynamic section"));
+        assert!(!tool(&p, "readelf", &["-lW", &app]).contains("program interpreter"));
+        success(run(&p, &app));
+    }
+    success(p.jx(&[
+        "build",
+        "main.jx",
+        "-o",
+        "shared",
+        "--link-shared=both.so",
+        "--trust-report=shared.json",
+    ]));
+    let text = std::fs::read_to_string(p.0.join("shared.json")).unwrap();
+    let dynamic = tool(&p, "readelf", &["-d", "shared"]);
+    let needed: Vec<_> = dynamic
+        .lines()
+        .filter(|l| l.contains("(NEEDED)"))
+        .filter_map(|l| l.split_once("Shared library: [")?.1.strip_suffix(']'))
+        .collect();
+    assert_eq!(needed, [format!("{dir}/both.so")]);
+    let interp = tool(&p, "readelf", &["-lW", "shared"]);
+    let loader = interp
+        .split_once("program interpreter: ")
+        .and_then(|(_, t)| t.split_once(']'))
+        .unwrap()
+        .0;
+    assert!(
+        text.contains("\"kind\": \"shared library\",\n    \"mode\": \"shared\"")
+            && text.contains(&format!(
+                "\"interpreter\": \"{loader}\",\n    \"needed\": [\"{}\"],",
+                needed[0]
+            )),
+        "{text}"
+    );
+}

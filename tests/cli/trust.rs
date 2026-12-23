@@ -106,3 +106,139 @@ fn trust_boundary_names_element_and_field_borrows() {
     }
     assert_eq!(success(p.jx(&["run", "main.jx"])), "[6] 6\n");
 }
+
+fn report(p: &Project, args: &[&str]) -> String {
+    let mut all = vec!["build", "main.jx", "-o", "app", "--trust-report=trust.json"];
+    all.extend_from_slice(args);
+    success(p.jx(&all));
+    std::fs::read_to_string(p.0.join("trust.json")).unwrap()
+}
+
+#[test]
+fn build_report_lists_linked_services_and_reads_dependencies_from_the_image() {
+    let p = Project::new("trust-build");
+    p.write(
+        "main.jx",
+        r#"import { readText } from "std.fs"
+import { unixMillis } from "std.time"
+import { openScreen, closeScreen, panel } from "std.tui"
+const text, err = readText("missing.txt", 64)
+print(err != null, unixMillis() > 0, panel("a", "b", 8, 3, false).length > 0)
+if false { openScreen(false); closeScreen() }
+"#,
+    );
+    assert_eq!(
+        report(&p, &[]),
+        r#"{
+  "version": 1,
+  "source": "main.jx",
+  "platform": "x86_64-linux",
+  "backend": "jx",
+  "services": [
+    {"name": "closeScreen", "boundary": "terminal"},
+    {"name": "openScreen", "boundary": "terminal"},
+    {"name": "readText", "boundary": "file system"},
+    {"name": "unixMillis", "boundary": "clock"}
+  ],
+  "link": null,
+  "dynamic": {
+    "interpreter": null,
+    "needed": [],
+    "imports": []
+  }
+}
+"#
+    );
+    assert_eq!(success(p.app()), "true true true\n");
+
+    // Windows imports come from the PE import table; check them independently.
+    std::fs::remove_file(p.0.join("app")).unwrap();
+    std::fs::remove_file(p.0.join("trust.json")).unwrap();
+    p.write("main.jx", "print(6 * 7)\n");
+    let windows = report(&p, &["--backend=jx", "--target=x86_64-windows"]);
+    assert!(
+        windows.contains("\"platform\": \"x86_64-windows\""),
+        "{windows}"
+    );
+    assert!(windows.contains("\"services\": [],"), "{windows}");
+    assert!(
+        windows.contains(r#""imports": [{"library": "KERNEL32.dll", "functions": ["GetStdHandle", "WriteFile", "ExitProcess"]}]"#),
+        "{windows}"
+    );
+    let dump = success(
+        Command::new("objdump")
+            .args(["-p", "app"])
+            .current_dir(&p.0)
+            .output()
+            .unwrap(),
+    );
+    // Binutils versions differ in columns; each entry ends with the name.
+    let names: Vec<_> = dump
+        .lines()
+        .skip_while(|l| !l.contains("DLL Name: KERNEL32.dll"))
+        .skip(2)
+        .map_while(|l| l.split_whitespace().last())
+        .collect();
+    assert_eq!(
+        names,
+        ["GetStdHandle", "WriteFile", "ExitProcess"],
+        "{dump}"
+    );
+
+    std::fs::remove_file(p.0.join("app")).unwrap();
+    std::fs::remove_file(p.0.join("trust.json")).unwrap();
+    let arm = report(&p, &["--backend=jx", "--target=aarch64-linux"]);
+    assert!(
+        arm.contains("\"platform\": \"aarch64-linux\"")
+            && arm.contains("\"interpreter\": null,\n    \"needed\": [],\n    \"imports\": []"),
+        "{arm}"
+    );
+}
+
+#[test]
+fn trust_report_failures_publish_nothing() {
+    let p = Project::new("trust-failures");
+    p.write("main.jx", "print(1)\n");
+    let none = |p: &Project| !p.0.join("app").exists() && !p.0.join("trust.json").exists();
+    for (args, message) in [
+        (
+            &["--backend=rust", "--trust-report=trust.json"][..],
+            "--trust-report requires the JX backend",
+        ),
+        (
+            &["--backend=llvm", "--trust-report=trust.json"],
+            "--trust-report requires the JX backend",
+        ),
+        (&["--trust-report="], "--trust-report requires a file path"),
+        (&["--trust-report"], "--trust-report requires a file path"),
+        (
+            &["--trust-report=trust.json", "--trust-report=other.json"],
+            "duplicate --trust-report",
+        ),
+    ] {
+        let mut all = vec!["build", "main.jx", "-o", "app"];
+        all.extend_from_slice(args);
+        failure(p.jx(&all), message);
+        assert!(none(&p) && !p.0.join("other.json").exists());
+    }
+    // An existing report is kept and the program is not published.
+    p.write("trust.json", "keep");
+    failure(
+        p.jx(&["build", "main.jx", "-o", "app", "--trust-report=trust.json"]),
+        "trust.json: ",
+    );
+    assert!(!p.0.join("app").exists());
+    assert_eq!(
+        std::fs::read_to_string(p.0.join("trust.json")).unwrap(),
+        "keep"
+    );
+    // An existing program is kept and the new report is removed again.
+    std::fs::remove_file(p.0.join("trust.json")).unwrap();
+    p.write("app", "old");
+    failure(
+        p.jx(&["build", "main.jx", "-o", "app", "--trust-report=trust.json"]),
+        "app: ",
+    );
+    assert_eq!(std::fs::read_to_string(p.0.join("app")).unwrap(), "old");
+    assert!(!p.0.join("trust.json").exists());
+}

@@ -6,6 +6,8 @@ pub(super) struct Definition<'a> {
     pub section: &'a [u8],
     pub offset: usize,
     pub alignment: usize,
+    // Archive member that supplied the symbol, for the trust report only.
+    pub member: Option<String>,
 }
 
 type Definitions<'a> = BTreeMap<Symbol, Definition<'a>>;
@@ -38,7 +40,9 @@ pub(super) fn resolve<'a>(
         if shared {
             return Err("expected an ELF shared library, got an archive".into());
         }
-        // Skip GNU archive metadata. Member names are not used for binding.
+        // Skip GNU archive metadata. Member names are not used for binding,
+        // only reported: GNU short names end in '/', long ones index '//'.
+        let mut long_names: &[u8] = &[];
         while !rest.is_empty() {
             let header = rest.get(..60).ok_or("truncated archive header")?;
             if &header[58..] != b"`\n" {
@@ -49,18 +53,29 @@ pub(super) fn resolve<'a>(
                 .and_then(|s| s.trim().parse().ok())
                 .ok_or("invalid archive member size")?;
             let member = rest[60..].get(..size).ok_or("truncated archive member")?;
-            if !header.starts_with(b"/ ")
-                && !header.starts_with(b"// ")
-                && !header.starts_with(b"/SYM64/ ")
-            {
-                inspect(member, false, needed, &mut found)?;
+            if header.starts_with(b"// ") {
+                long_names = member;
+            } else if !header.starts_with(b"/ ") && !header.starts_with(b"/SYM64/ ") {
+                let field = String::from_utf8_lossy(&header[..16]);
+                let field = field.trim_end();
+                let name = match field
+                    .strip_prefix('/')
+                    .and_then(|n| n.parse::<usize>().ok())
+                {
+                    Some(at) => long_names
+                        .get(at..)
+                        .and_then(|t| t.split(|&c| c == b'\n').next())
+                        .map(|n| String::from_utf8_lossy(n).trim_end_matches('/').to_string()),
+                    None => Some(field.trim_end_matches('/').to_string()),
+                };
+                inspect(member, false, needed, &mut found, name)?;
             }
             rest = rest
                 .get(60 + size + (size & 1)..)
                 .ok_or("missing archive padding")?;
         }
     } else {
-        inspect(input, shared, needed, &mut found)?;
+        inspect(input, shared, needed, &mut found, None)?;
     }
     Ok(found)
 }
@@ -70,6 +85,7 @@ fn inspect<'a>(
     shared: bool,
     needed: &BTreeSet<Symbol>,
     found: &mut Definitions<'a>,
+    member: Option<String>,
 ) -> Result<()> {
     if file.len() < 64
         || !file.starts_with(b"\x7fELF\x02\x01\x01")
@@ -198,6 +214,7 @@ fn inspect<'a>(
                     section: body,
                     offset,
                     alignment,
+                    member: member.clone(),
                 },
             )
             .is_some()

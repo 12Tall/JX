@@ -5,6 +5,8 @@
 ["v0.6.0 · 信任边界"]
 "trust::check_lists_raw_borrows_and_service_calls_and_marks_pure_modules" = "jx check 按源文件列出 raw 借用与系统服务调用，标准模块不单列，无越界的文件标为纯 JX"
 "trust::trust_boundary_names_element_and_field_borrows" = "raw 访问注明所借的元素或字段及借用位置，读写分别记录"
+"trust::build_report_lists_linked_services_and_reads_dependencies_from_the_image" = "构建记录列出实际调用的服务，从 ELF 与 PE 读回依赖，Windows 导入与 objdump 一致"
+"trust::trust_report_failures_publish_nothing" = "非 JX 后端、缺少路径、重复选项或已有文件时不发布程序与记录"
 
 ["v0.5.0 · Linux AArch64 和 Windows x64"]
 "machine::cross_targets_allocate_only_for_aggregates_and_import_pid_on_demand" = "无外部工具链交叉生成数组和对象程序，检查零填充段、进程编号导入和可重复构建"
