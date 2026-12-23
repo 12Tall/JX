@@ -7,6 +7,7 @@ import { arrange } from "./arguments"
 import { Collection } from "./collections"
 import { specialize } from "./generics"
 import { readText } from "std.fs"
+import { currentDir } from "std.os"
 import { split } from "std.string"
 import { utf8Length } from "std.unicode"
 
@@ -65,8 +66,12 @@ export class Unit(path: string, tag: string, tree: Tree, names: Symbol[], number
     fail(id: i32, reason: string) {
         if error != "" { return }
         const token = tree.tokens[tree.nodes[id].pos]
-        error = `${path}:${token.line}:${token.col}: ${reason}`
+        error = `${shown()}:${token.line}:${token.col}: ${reason}`
     }
+
+    // Like the seed VM, the entry module keeps its given path and other
+    // user modules use their absolute path. Library modules keep their name.
+    shown(): string => tag == "m0" ? path : tag[0] == "m" ? absolute(path) : path
 
     plain(id: i32): i32 => kind(id) == "Export" ? kids(id)[0] : id
 
@@ -757,6 +762,22 @@ fn parent(path: string): string {
     return path.slice(0, stop)
 }
 
+// Like the seed VM, diagnostics name modules by absolute path. A relative
+// path is resolved lexically against the working directory.
+fn absolute(path: string): string {
+    if path.indexOf("/") == 0 { return canonical(path) }
+    const dir, problem = currentDir()
+    if problem != null { return canonical(path) }
+    return canonical(dir + "/" + path)
+}
+
+// The text the seed VM prints for a failed file read.
+fn ioText(problem: string): string {
+    if problem == "NotFound" { return "No such file or directory (os error 2)" }
+    if problem == "PermissionDenied" { return "Permission denied (os error 13)" }
+    return problem
+}
+
 fn canonical(path: string): string {
     const absolute = path.indexOf("/") == 0
     const parts: string[] = []
@@ -779,11 +800,30 @@ fn canonical(path: string): string {
 export class Graph(units: Unit[], order: i32[], error: string = "", bytes: i32 = 0) {
     // Keep embedded modules separate from user files, including a file
     // whose canonical path is exactly the module name.
-    load(path: string, embedded: string = ""): i32 {
+    // The name a load-time diagnostic shows, as for Unit.shown.
+    display(path: string, embedded: string): string {
+        if embedded != "" { return path }
+        for item in units { if item.tag == "m0" { return item.path == path ? path : absolute(path) } }
+        return path
+    }
+
+    load(path: string, embedded: string = "", from: i32 = -1, site: i32 = -1, spec: string = "", shown: string = ""): i32 {
         const prefix = embedded == "" ? "m" : "s"
         for item, number in units {
             if item.tag[0] == prefix ? item.path == path : false {
-                if !item.ready { error = path + ": cyclic import"; return -1 }
+                if !item.ready {
+                    if from < 0 { error = path + ": cyclic import"; return -1 }
+                    // Modules still loading form the import stack.
+                    let chain = ""
+                    let started = false
+                    for open in units {
+                        if open.tag[0] != "m" ? true : open.ready { continue }
+                        if open.path == path { started = true }
+                        if started { chain += absolute(open.path) + " -> " }
+                    }
+                    units[from].fail(site, "circular import detected: " + chain + absolute(path))
+                    return -1
+                }
                 return number
             }
         }
@@ -792,7 +832,14 @@ export class Graph(units: Unit[], order: i32[], error: string = "", bytes: i32 =
         let source = embedded
         if embedded == "" {
             const content, problem = readText(path, 1048576)
-            if problem != null { error = path + ": " + problem; return -1 }
+            if problem != null {
+                if from >= 0 {
+                    units[from].fail(site, "cannot resolve import '" + spec + "' (" + shown + "): " + ioText(problem))
+                    return -1
+                }
+                error = path + ": " + problem
+                return -1
+            }
             bytes += utf8Length(content)
             if bytes > 4194304 { error = "source limit exceeded"; return -1 }
             source = content
@@ -800,7 +847,7 @@ export class Graph(units: Unit[], order: i32[], error: string = "", bytes: i32 =
         if isProto {
             const proto = compileProto(source)
             if proto.error != "" {
-                error = `${path}:${proto.line}:${proto.col}: ${proto.error}`
+                error = `${display(path, embedded)}:${proto.line}:${proto.col}: ${proto.error}`
                 return -1
             }
             source = proto.source
@@ -818,7 +865,7 @@ export class Graph(units: Unit[], order: i32[], error: string = "", bytes: i32 =
         const collections: Collection[] = []
         if tree.message == "" { specialize(tree, collections) }
         if tree.message != "" {
-            error = `${path}:${tree.line}:${tree.col}: ${tree.message}`
+            error = `${display(path, embedded)}:${tree.line}:${tree.col}: ${tree.message}`
             return -1
         }
         const index = units.length
@@ -853,7 +900,7 @@ export class Graph(units: Unit[], order: i32[], error: string = "", bytes: i32 =
             checkLoans(tree, unit.helpers, unit.tag, layouts)
         }
         if tree.message != "" {
-            error = `${path}:${tree.line}:${tree.col}: ${tree.message}`
+            error = `${display(path, embedded)}:${tree.line}:${tree.col}: ${tree.message}`
             return -1
         }
         const imports = unit.names
@@ -924,14 +971,27 @@ export class Graph(units: Unit[], order: i32[], error: string = "", bytes: i32 =
         }
         let dep = -1
         if !standard {
-            if file.indexOf("./") != 0 {
-                if file.indexOf("../") != 0 { unit.fail(id, "expected relative module path"); return }
+            // Like the seed VM, check the spelling before the file system.
+            if file.indexOf("./") != 0 ? file.indexOf("../") != 0 : false {
+                unit.fail(id, "import path '" + file + "' must start with './' or '../'")
+                return
+            }
+            let leaf = file
+            for c, index in file { if c == "/" { leaf = file.slice(index + 1, file.length) } }
+            if leaf == "" ? true : leaf == "." ? true : leaf == ".." {
+                unit.fail(id, "import path '" + file + "' must name a .jx file")
+                return
+            }
+            let ext = ""
+            for c, index in leaf { if c == "." ? index > 0 : false { ext = leaf.slice(index + 1, leaf.length) } }
+            if ext != "" ? ext != "jx" ? ext != "proto" : false : false {
+                unit.fail(id, "import path '" + file + "' must use the .jx extension or explicitly name a .proto file")
+                return
             }
             let path = parent(unit.path) + file
-            const hasJx = path.length >= 3 ? path.slice(path.length - 3, path.length) == ".jx" : false
-            const hasProto = path.length >= 6 ? path.slice(path.length - 6, path.length) == ".proto" : false
-            if !hasJx ? !hasProto : false { path += ".jx" }
-            dep = load(canonical(path))
+            let shown = absolute(parent(unit.path) + ".") + "/" + file
+            if ext == "" { path += ".jx"; shown += ".jx" }
+            dep = load(canonical(path), "", unit.number, id, file, shown)
             if dep < 0 { return }
         }
         for j in 0..(parts.length - 1) {
@@ -953,7 +1013,7 @@ export class Graph(units: Unit[], order: i32[], error: string = "", bytes: i32 =
             } else {
                 if dep < 0 {
                     const source = embeddedSource(file)
-                    if source == "" { unit.fail(parts[j], "unsupported import " + file + "." + name); return }
+                    if source == "" { unit.fail(parts[j], "module '" + file + "' does not export '" + name + "'"); return }
                     dep = load(file, source)
                     if dep < 0 { return }
                 }
@@ -973,8 +1033,8 @@ export class Graph(units: Unit[], order: i32[], error: string = "", bytes: i32 =
                 const table = units[dep].names
                 const slot = find(table, exported)
                 if slot < 0 ? true : !table[slot].visible {
-                    if standard { unit.fail(parts[j], "unsupported import " + file + "." + name); return }
-                    unit.fail(parts[j], file + " does not export " + name)
+                    const owner = standard ? file : absolute(units[dep].path)
+                    unit.fail(parts[j], "module '" + owner + "' does not export '" + name + "'")
                     return
                 }
                 const s = table[slot]

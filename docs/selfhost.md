@@ -1208,6 +1208,8 @@ cmp "$work/a" "$work/b"
 
 每个模块上限 1 MiB，全图最多 64 个模块、4 MiB 源码。字节码产物最多 16 MiB，字节码调用栈最多 1,024 层嵌套调用，与种子 VM 相同。相对路径按词法归一，建议使用无符号链接的源码树。
 
+导入错误与种子 VM 用词相同：路径须以 `./` 或 `../` 开头，扩展名只能是 `.jx` 或 `.proto`；找不到文件时报告 `cannot resolve import './absent' (/绝对路径/./absent.jx): No such file or directory (os error 2)`，循环导入列出各模块的绝对路径，缺少导出名报告 `module 'std.math' does not export 'missing'`。入口模块的错误前缀保留命令行给出的路径，其他模块使用绝对路径。种子 VM 按实际文件系统解析路径，`./dir/../dep` 要求 `dir` 存在；自举版只按词法归一。
+
 单线程协程（`jx run 文件.jx --coroutines 入口名...`）是种子 VM 的实验功能，自举版不移植。生产编译器同样不支持：严格 AOT 拒绝 `yieldNow`，`jx build` 没有 `--coroutines` 选项。自举版在编译时拒绝 `yieldNow`、`awaitTask`、`cancelTasks`、`sleepMs`、`awaitStdinByte` 和 `awaitStdoutByte`，报告 `unknown function 'yieldNow'` 这类信息，与生产编译器一致。[`std.net`](network.md) 在协程之外的阻塞调用照常可用；隔离 VM 工作线程（`--isolated=N`）也只属于种子 VM。
 
 字节码支持函数、类、默认参数、数组、模板、条件、`while`、`do…while`、三段式 `for`、范围与集合迭代、`switch` 和分支贯穿。结构体和嵌套数组使用与原生路径相同的类型标注。

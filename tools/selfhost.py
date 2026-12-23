@@ -2940,7 +2940,7 @@ ERRORS = {
     "deep-arity": ('import {deepEqual as same} from "std.compare"\nsame(1)', "deepEqual expects two arguments"),
     "clock-arity": ('import {unixMillis as now} from "std.time"\nnow(1)', "unixMillis expects no arguments"),
     "random-arity": ('import {secureI32 as draw} from "std.random"\ndraw(1)', "secureI32 expects no arguments"),
-    "bytes-private": ('import {find} from "std.bytes"', "unsupported import std.bytes.find"),
+    "bytes-private": ('import {find} from "std.bytes"', "1:9: module 'std.bytes' does not export 'find'"),
     "find-arity": ('import {find as locate} from "std.string"\nlocate("x")', "find expects two arguments"),
     "unsigned-named": ("print(u32(x:1))", "u32 does not accept named arguments"),
     "math-named": ('import {abs as mag} from "std.math"\nmag(x:1)', "abs does not accept named arguments"),
@@ -3007,9 +3007,13 @@ ERRORS = {
     "conversion-arity": ("print(String(1, 2))", "1:7: String expects one argument"),
     "conversion-named": ("print(i32(x: 1))", "1:7: i32 does not accept named arguments"),
     "scope": ("if true { const x = 1 }\nprint(x)", "unknown variable 'x'"),
-    "private": ('import {hidden} from "./fixture"', "does not export hidden"),
-    "absent": ('import {bad} from "./missing"', "missing.jx: NotFound"),
-    "cycle": ('import {bad} from "./dir/../cycle"', "cyclic import"),
+    "private": ('import {hidden} from "./fixture"', "fixture.jx' does not export 'hidden'"),
+    "absent": ('import {bad} from "./missing"', "/./missing.jx): No such file or directory (os error 2)"),
+    "cycle": ('import {bad} from "./dir/../cycle"', "circular import detected: /"),
+    "import-bare": ('import {bad} from "dep"', "1:1: import path 'dep' must start with './' or '../'"),
+    "import-extension": ('import {bad} from "./legacy.js"',
+                         "1:1: import path './legacy.js' must use the .jx extension or explicitly name a .proto file"),
+    "import-directory": ('import {bad} from "./dir/"', "1:1: import path './dir/' must name a .jx file"),
 }
 EXTRA = '''import {Counter as C, bump} from "./fixture"
 import {get} from "./fixture.jx"
