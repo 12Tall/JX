@@ -564,7 +564,7 @@ impl Program<'_> {
                             && obj.class() != f.function.name
                             && !obj.has_slot(key)
                         {
-                            return Err(format!("missing field '{key}'"));
+                            return Err(format!("property '{key}' not found"));
                         }
                         if obj.class() != f.function.name {
                             v.check_edge(&base, "property assignment")?;

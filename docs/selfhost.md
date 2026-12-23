@@ -938,7 +938,7 @@ print(alias, xs.length)
 
 与种子 VM 一样，编译时检查运算符方法的形状。运算符须恰好有一个必填形参，否则报告 `operator requires exactly one required parameter`。每条路径都须返回非空值，否则报告 `operator must return a value on every path`。方法带剩余形参时报告 `rest parameters require a free function`。导入未知标准模块报告 `unknown standard module 'std.x'`。`std.device`、`std.modbus`、`std.log`、`std.crypto` 和 `std.compress` 与生产编译器一样报告 `std.log requires the VM`。
 
-调用局部变量报告 `'h' is not callable`；形参保存的值不是回调时，求值实参后报告可捕获的 `value is not callable`。把函数、类、结构体或接口的名字当作值读取时，运行到该处才报告可捕获的 `unknown variable 'f'`。调用保存非函数值的模块变量时，先求值实参，再报告可捕获的 `unknown function 'h'`。返回借用的函数被内联后，仍按形参类型转换标量实参，`at(a, 1.0)` 的下标转为 `1`。
+调用局部变量报告 `'h' is not callable`；形参保存的值不是回调时，求值实参后报告可捕获的 `value is not callable`。把函数、类、泛型类、结构体或接口的名字当作值读取或赋值时，运行到该处才报告可捕获的 `unknown variable 'f'`；普通赋值先求值右侧，复合赋值先读取。不带类型实参的集合名在编译时报告 `'Map' expects two type arguments`。读写不存在的属性报告 `property 'y' not found`。给常量赋值报告 `cannot assign to const 'c'`，给导入的名字赋值报告 `cannot assign to read-only import 'min'`。调用保存非函数值的模块变量时，先求值实参，再报告可捕获的 `unknown function 'h'`。返回借用的函数被内联后，仍按形参类型转换标量实参，`at(a, 1.0)` 的下标转为 `1`。
 
 复合赋值和自增自减从不调用类的运算符方法。借用公式内、模块变量或元素借用期间的算术与比较也是如此。左操作数是类实例时报告可捕获的 `operator overloads are not allowed in updates or restricted borrow expressions`；数值和字符串照常运算。
 

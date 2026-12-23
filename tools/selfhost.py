@@ -2871,6 +2871,9 @@ CLASS_ERRORS = {
     "pair-cycle": ("class A(xs:[[B;2];1])\nstruct B {a:A}", "class 'A' has a required field cycle"),
     "struct-cycle": ("struct P { xs:[P;1] }", "struct 'P' has a required field cycle"),
     "step-decl": ("for (let i=0;i<3;let x=1) {}", "reserved name 'let'"),
+    "import-write": ('import {min} from "std.math"\nmin = 2', "2:1: cannot assign to read-only import 'min'"),
+    "module-const-write": ("const c = 1\nc = 2", "2:1: cannot assign to const 'c'"),
+    "collection-name": ('import {Map} from "std.collections"\nprint(Map)', "2:7: 'Map' expects two type arguments"),
     "local-call": ("fn f() { let h = 1; return h(2) }\nf()", "1:28: 'h' is not callable"),
     "local-const-call": ("fn f() { const h = 1; return h(2) }\nf()", "1:30: 'h' is not callable"),
     "operator-pair": ("class A { operator +(a, b) => 1 }", "1:20: operator requires exactly one required parameter"),
@@ -2914,7 +2917,7 @@ ERRORS = {
     "catch-body": ("try {} catch (err) print(err)", "expected '{'"),
     "catch-receiver": ("try {} catch (this) {}", "invalid catch binding"),
     "catch-duplicate": ("try {} catch (e) {let e=1}", "'e' is already defined"),
-    "catch-write": ("try {} catch (e) {e=1}", "cannot assign to 'e'"),
+    "catch-write": ("try {} catch (e) {e=1}", "cannot assign to const 'e'"),
     "catch-leak": ("try {} catch (err) {}\nprint(err)", "unknown variable 'err'"),
     "try-leak": ("try {const data=1} catch (e) {print(data)}", "unknown variable 'data'"),
     "throw-empty": ("throw;", "throw needs an expression on the same line"),
@@ -2931,7 +2934,7 @@ ERRORS = {
     "pattern-local": ("fn f([x]) {let x=1}", "'x' is already defined"),
     "pattern-index": ("for {x:y},y in [] {}", "'y' is already defined"),
     "pattern-loop": ("for [x] in [] {let x=1}", "'x' is already defined"),
-    "pattern-const": ("const [x]=[1];[x]=[2]", "cannot assign to 'x'"),
+    "pattern-const": ("const [x]=[1];[x]=[2]", "1:16: cannot assign to const 'x'"),
     "pattern-leak": ("for [x] in [[1]] {} print(x)", "unknown variable 'x'"),
     "pattern-header": ("for (let [x]=[1];false;) {}", "expected identifier"),
     "pattern-annotation": ("let [x]:i32[]=[1]", "expected '='"),
@@ -2952,7 +2955,7 @@ ERRORS = {
     "json-arity": ("print(JSON.stringify())", "wrong argument count"),
     "json-alias": ('import {stringify as enc} from "std.json"\nenc(1,2)', "wrong argument count"),
     "has-arity": ("print(JSON.has({}))", "wrong argument count"),
-    "frozen": ("const x=1; ({x}={x:2})", "cannot assign to 'x'"),
+    "frozen": ("const x=1; ({x}={x:2})", "1:14: cannot assign to const 'x'"),
     "removed": ("print(undefined)", "'undefined' was removed, use null"),
     "syntax": ("fn broken() {", "expected '}'"),
     "unicode": ("const 名 = 1\r\nprint(1__2)", "2:8: numeric separator"),
@@ -2961,7 +2964,7 @@ ERRORS = {
     "call-name": ("print(missing(1))", "unknown function 'missing'"),
     "nullable-name": ("fn f(n:?i32):i32 => n+1\nprint(f(1))", "nullable 'n' requires a null check or ?? fallback"),
     "json-class": ('class C(n:i32)\nconst x:C=JSON.parse("{}")', "JSON.parse requires a plain struct target"),
-    "const": ("const a = 1\na++", "cannot assign to 'a'"),
+    "const": ("const a = 1\na++", "2:1: cannot assign to const 'a'"),
     "type": ("const x: Missing = 1", "unknown type 'Missing'"),
     "arity": ("fn f(x) => x\nf()", "wrong argument count"),
     "scope": ("if true { const x = 1 }\nprint(x)", "unknown variable 'x'"),
@@ -3897,6 +3900,33 @@ try { const g = String; print(g) } catch(e) { print(e) }
 print(C)
 """
     worker_cases(seed, out, host, stages[-1], "type-values", "", [(names, "unknown variable 'C'")])
+    # Generic class names behave the same. Writing any of these names runs a
+    # plain value first, while an update fails on its read.
+    generic = """fn s() { print("rhs"); return 1 }
+class Box<T>(x: T)
+fn inc() => 1
+print(0)
+try { print(Box) } catch(e) { print(e) }
+try { Box = s() } catch(e) { print(e) }
+try { inc = s() } catch(e) { print(e) }
+try { Box += s() } catch(e) { print(e) }
+const b: Box<i32> = Box(2)
+print(b.x)
+print(Box)
+"""
+    # Like the seed VM, a missing property names itself on any receiver.
+    properties = """class C(x) { m() => 1 }
+struct P { x: i32 }
+fn read(o) => o.y
+print(0)
+try { print(C(1).m) } catch(e) { print(e) }
+try { print(P { x: 1 }.y) } catch(e) { print(e) }
+for v in [5, "s", [1], null] { try { print(read(v)) } catch(e) { print(e) } }
+try { C(1).newKey = 1 } catch(e) { print(e) }
+print(read(C(1)))
+"""
+    worker_cases(seed, out, host, stages[-1], "name-values", "",
+                 [(generic, "unknown variable 'Box'"), (properties, "property 'y' not found")])
     worker_cases(seed, out, host, stages[-1], "param-calls", "",
                  [(plain, "value is not callable"), (mixed, "value is not callable")])
     print("Runtime messages and display depth match the seed")
@@ -8815,8 +8845,8 @@ def native_failures(out, host, stages):
          b"expected a single Unicode scalar"),
         ("badexit", 'import {setExitCode} from "std.process"\nsetExitCode(256)',
          b"exit code must be in 0..255"),
-        ("field", "class A(x)\nclass B(y)\nprint(B(1).x)", b"missing or uninitialized field"),
-        ("fixedfield", "class A(x)\nconst obj={}\nA(1).newKey=1", b"missing or uninitialized field"),
+        ("field", "class A(x)\nclass B(y)\nprint(B(1).x)", b"property 'x' not found"),
+        ("fixedfield", "class A(x)\nconst obj={}\nA(1).newKey=1", b"property 'newKey' not found"),
         ("has-key", "print(JSON.has({},1))", b"JSON.has expects an object"),
         ("has-target", 'print(JSON.has([],"x"))', b"JSON.has expects an object"),
         ("ascii-low", 'import {fromCode} from "std.ascii"\nprint(fromCode(-1))',
@@ -8937,10 +8967,10 @@ def native_failures(out, host, stages):
             dest = out / "rejected.jxe"
             _, err = run(out, [compiler, "unsupported-native.jx", dest, "--native"], 1)
             require(error in err and not dest.exists(), f"{source}: {err!r}")
-    # JXB resolves fields at run time. Native can already reject a field
-    # or method that no shape in this program exposes.
+    # Like the seed VM, both backends report a missing property when it is
+    # read. Native can already reject a method no shape in this program has.
     for name, access, reason in [
-        ("storage", "Stack<i32>()._items", b"_items"),
+        ("storage", "Stack<i32>()._items", b"property '_items' not found"),
         ("helper", "Map<i32,string>()._find(1)", b"_find"),
     ]:
         path = f"private-{name}.jx"
@@ -8949,6 +8979,11 @@ def native_failures(out, host, stages):
         run(out, [stages[0], path, obj])
         stdout, stderr = run(out, [host, "run", obj], 1)
         require(not stdout and reason in stderr, f"{access}: {stderr!r}")
+        if name == "storage":
+            for exe in native_build(out, host, stages, path, f"private-{name}"):
+                stdout, stderr = run(out, [exe], 1)
+                require(not stdout and reason in stderr, f"{access}: native {stderr!r}")
+            continue
         for compiler in stages:
             dest = out / "private.jxe"
             _, err = run(out, [compiler, path, dest, "--native"], 1)
@@ -9410,7 +9445,7 @@ try {throw "root"} catch(e) {throw e+"!"}
         ("badarg", "fn f(x:i32)=>x\nprint(f('a'))", b"expected i32"),
         ("badret", "fn f():bool=>1\nprint(f())", b"expected bool"),
         ("badpattern", "const {length}=[1]", b"object destructuring requires an object"),
-        ("badfield", "class A(x)\nconst obj={}\nA(1).newKey=1", b"missing field"),
+        ("badfield", "class A(x)\nconst obj={}\nA(1).newKey=1", b"property 'newKey' not found"),
     ]:
         path = f"{name}.jx"
         (out / path).write_text(source)
