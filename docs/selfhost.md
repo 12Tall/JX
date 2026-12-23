@@ -1560,7 +1560,7 @@ print(tryClose(a), tryClose(b))
 
 [双路变换](../examples/parallel.jx)分别对三个整数求绝对值和线性变换。[标定示例](../examples/kernels.jx)用局部常量、提前返回和助手函数处理输入。[限时示例](../examples/deadline.jx)演示零毫秒轮询与重试。
 
-`startMap(q, f)` 的第二个参数须是顶层函数名，可以是导入别名。入口和助手都须显式声明一个 `i32` 参数及 `i32` 返回值。助手在声明模块中解析，可使用该模块未导出的函数。
+`startMap(q, f)` 的第二个参数须是顶层函数名，可以是导入别名。与种子 VM 一样，编译器先检查实参个数和标签，再在检查任何函数体之前拒绝不合格的入口，报告 `startMap requires a named, closed fn(i32): i32 with scalar constants, branches and closed calls only (at most 64 nodes and 8 call levels)`。入口和助手都须显式声明一个 `i32` 参数及 `i32` 返回值。助手在声明模块中解析，可使用该模块未导出的函数。
 
 [编译检查](../compiler/kernels.jx)会展开助手，最多允许 64 个节点和 8 层调用。允许局部 `const`、整数算术、位运算、比较、条件选择、分支和提前返回。捕获全局值、递归、循环和有副作用的调用会被拒绝。
 

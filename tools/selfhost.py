@@ -2874,6 +2874,16 @@ CLASS_ERRORS = {
     "import-write": ('import {min} from "std.math"\nmin = 2', "2:1: cannot assign to read-only import 'min'"),
     "module-const-write": ("const c = 1\nc = 2", "2:1: cannot assign to const 'c'"),
     "collection-name": ('import {Map} from "std.collections"\nprint(Map)', "2:7: 'Map' expects two type arguments"),
+    "kernel-arity": ('import {slot,startMap} from "std.task"\nconst q=slot()\nparallel {startMap(q)}',
+                     "3:11: startMap expects two arguments"),
+    "kernel-named": ('import {slot,startMap} from "std.task"\nfn f(x:i32):i32=>x\nconst q=slot()\nparallel {startMap(q,program:f)}',
+                     "4:11: startMap does not accept named arguments"),
+    "kernel-plan-arity": ('import {buffer} from "std.resource"\nimport {planWriteMap} from "std.task"\nfn f(x:i32):i32=>x\n'
+                          'const b=buffer(2)\nparallel all {planWriteMap(b,0,f)}', "5:15: planWriteMap expects four arguments"),
+    "kernel-order": ('import {slot,startMap} from "std.task"\nfn g(x:i32):i32=>x\nfn f(x:i32):i32=>g()\nconst q=slot()\n'
+                     'parallel {startMap(q,f)}', "5:22: startMap requires a named, closed fn(i32): i32 with scalar constants, branches and closed calls only (at most 64 nodes and 8 call levels)"),
+    "kernel-local": ('import {slot,startMap} from "std.task"\nfn f(x:i32):i32=>x\n'
+                     'fn run(f) { const q=slot(); parallel {startMap(q,f)} }\nrun(1)', "3:50: startMap requires a named, closed fn(i32): i32 with scalar constants, branches and closed calls only (at most 64 nodes and 8 call levels)"),
     "local-call": ("fn f() { let h = 1; return h(2) }\nf()", "1:28: 'h' is not callable"),
     "local-const-call": ("fn f() { const h = 1; return h(2) }\nf()", "1:30: 'h' is not callable"),
     "operator-pair": ("class A { operator +(a, b) => 1 }", "1:20: operator requires exactly one required parameter"),

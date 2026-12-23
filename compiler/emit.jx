@@ -1038,6 +1038,49 @@ class Code(u: Unit, out: string[], locals: Symbol[], members: Symbol[],
         }
     }
 
+    // Like the seed VM, a kernel call checks its labels and arity, then
+    // requires a named module function. Returns false after a failure.
+    kernelShape(id: i32, op: string): bool {
+        const parts = u.kids(id)
+        for item in parts {
+            if u.kind(item) == "Named" { u.fail(id, op + " does not accept named arguments"); return false }
+        }
+        const count = op == "planWriteMap" ? 4 : 2
+        if parts.length != count {
+            u.fail(id, op + " expects " + (count == 4 ? "four arguments" : "two arguments"))
+            return false
+        }
+        // A local or parameter of the same name hides the module function.
+        const last = parts[count - 1]
+        const at = u.kind(last) == "Name" ? find(u.names, u.word(last)) : -1
+        if at < 0 ? true : u.names[at].kind != "Function" ? true : find(locals, u.word(last)) >= 0 {
+            kernelFailure(last, op)
+            return false
+        }
+        return true
+    }
+
+    kernelFailure(id: i32, op: string) {
+        u.fail(id, op + " requires a named, closed fn(i32): i32 with scalar constants, branches and closed calls only (at most 64 nodes and 8 call levels)")
+    }
+
+    // The seed VM rewrites kernel arguments before it checks any function
+    // body, so report a rejected kernel before errors inside it.
+    checkKernels() {
+        for i in 0..u.tree.nodes.length {
+            if u.error != "" { return }
+            if u.kind(i) != "Call" { continue }
+            const index = find(u.names, u.word(i))
+            if index < 0 { continue }
+            const op = taskCall(u.names[index].target)
+            if !inSet(op, " startMap planMap planWriteMap ") { continue }
+            if !kernelShape(i, op) { return }
+            const parts = u.kids(i)
+            const kernel = parts[parts.length - 1]
+            if !mapProgram(units, u.names[find(u.names, u.word(kernel))], []) { kernelFailure(kernel, op) }
+        }
+    }
+
     taskCall(target: string): string {
         for unit in units {
             if unit.tag[0] != "s" ? true : unit.path != "std.task" { continue }
@@ -1126,15 +1169,11 @@ class Code(u: Unit, out: string[], locals: Symbol[], members: Symbol[],
         if s.target.indexOf("s") == 0 {
             const op = taskCall(s.target)
             if inSet(op, " startMap planMap planWriteMap ") {
-                const last = op == "planWriteMap" ? 3 : 1
-                if parts.length == last + 1 ? u.kind(parts[last]) == "Name" : false {
-                    for i in 0..last { expression(parts[i]) }
-                    if mapProgram(units, resolve(parts[last]), out) {
-                        emit("call " + s.target + " " + String(last + 1))
-                        return
-                    }
-                }
-                u.fail(id, op + " requires a named, closed fn(i32): i32")
+                if !kernelShape(id, op) { return }
+                const last = parts.length - 1
+                for i in 0..last { expression(parts[i]) }
+                if !mapProgram(units, resolve(parts[last]), out) { kernelFailure(parts[last], op); return }
+                emit("call " + s.target + " " + String(last + 1))
                 return
             }
             if inSet(op, " after afterBoth afterEither ") {
@@ -5291,6 +5330,8 @@ export fn generate(graph: Graph, output: string[]) {
             if s.kind == "Struct" ? s.target == unit.tag + "." + s.name : false { records.push(s) }
         }
         const code = Code(unit, output, [], [], [], [], records, needed, graph.units)
+        code.checkKernels()
+        if unit.error != "" { graph.error = unit.error; return }
         code.products = products
         code.callbackParams = callbackParams
         code.dropPaths = dropPaths
