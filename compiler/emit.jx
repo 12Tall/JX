@@ -1087,6 +1087,90 @@ class Code(u: Unit, out: string[], locals: Symbol[], members: Symbol[],
         u.fail(id, op + " requires a named, closed fn(i32): i32 with scalar constants, branches and closed calls only (at most 64 nodes and 8 call levels)")
     }
 
+    // The seed VM and the production compiler resolve module-level code
+    // before function, method and closure bodies. After a failed compile,
+    // report the first unknown name at module level when there is one.
+    preferModuleName() {
+        if u.error.indexOf("unknown function '") < 0 ? u.error.indexOf("unknown variable '") < 0 : false { return }
+        // Fallible bindings are checked before any name is resolved.
+        const fallible = firstFallible(u.tree.root)
+        if fallible >= 0 {
+            u.error = ""
+            u.fail(fallible, "a fallible binding requires a call to std.fs.readText or another paired standard function")
+            return
+        }
+        const known: string[] = []
+        for wrapper in u.kids(u.tree.root) { declaredNames(u.plain(wrapper), known) }
+        for wrapper in u.kids(u.tree.root) {
+            const found = firstUnknown(u.plain(wrapper), known)
+            if found < 0 { continue }
+            u.error = ""
+            u.fail(found, (u.kind(found) == "Call" ? "unknown function '" : "unknown variable '") + u.word(found) + "'")
+            return
+        }
+    }
+
+    deferredBody(k: string): bool => inSet(k, " Function Class Struct Interface Import Closure Lambda ")
+
+    firstFallible(id: i32): i32 {
+        const parts = u.kids(id)
+        if u.kind(id) == "Define" ? parts.length == 3 ? u.kind(parts[1]) == "Name" : false : false {
+            const value = parts[2]
+            if u.kind(value) != "Call" { return value }
+            const index = find(u.names, u.word(value))
+            const target = index < 0 ? "" : u.names[index].target
+            if !inSet(target, " @arg @readText @readStdin @writeStdout @writeStderr @writeTextNew @replaceTextIfUnchanged " +
+                "@joinPath @makeDir @removeDir @readDir @currentDir @getEnv @runProcess ") { return value }
+        }
+        for c in parts {
+            const found = firstFallible(c)
+            if found >= 0 { return found }
+        }
+        return -1
+    }
+
+    declaredNames(id: i32, known: string[]) {
+        const k = u.kind(id)
+        if deferredBody(k) { return }
+        const parts = u.kids(id)
+        if k == "Define" ? true : k == "ForIn" { bindingNames(parts[0], known) }
+        if k == "Try" ? parts.length > 1 : false { bindingNames(parts[1], known) }
+        for c in parts { declaredNames(c, known) }
+    }
+
+    bindingNames(id: i32, known: string[]) {
+        if u.kind(id) == "Name" { known.push(u.word(id)) }
+        for c in u.kids(id) { bindingNames(c, known) }
+    }
+
+    firstUnknown(id: i32, known: string[]): i32 {
+        const k = u.kind(id)
+        if deferredBody(k) { return -1 }
+        // Like the seed VM, a call resolves its arguments before its callee.
+        if k == "Call" {
+            for c in u.kids(id) {
+                const found = firstUnknown(c, known)
+                if found >= 0 { return found }
+            }
+        }
+        if k == "Name" ? true : k == "Call" {
+            const label = u.word(id)
+            let seen = find(u.names, label) >= 0 ? true : label.indexOf("<") >= 0
+            if !seen { seen = inSet(label, " String i32 i64 f64 u8 u16 u32 JSON this super ") }
+            if !seen { for name in known { if name == label { seen = true; break } } }
+            if !seen { return id }
+        }
+        if k == "Call" { return -1 }
+        for c, i in u.kids(id) {
+            // Skip the binding side of declarations.
+            if i == 0 ? inSet(k, " Define ForIn ") : false { continue }
+            if i == 1 ? k == "Try" : false { continue }
+            const found = firstUnknown(c, known)
+            if found >= 0 { return found }
+        }
+        return -1
+    }
+
     // The seed VM rewrites kernel arguments before it checks any function
     // body, so report a rejected kernel before errors inside it.
     checkKernels() {
@@ -5380,7 +5464,7 @@ export fn generate(graph: Graph, output: string[]) {
         }
         const code = Code(unit, output, [], [], [], [], records, needed, graph.units)
         code.checkKernels()
-        if unit.error != "" { graph.error = unit.error; return }
+        if unit.error != "" { code.preferModuleName(); graph.error = unit.error; return }
         code.products = products
         code.callbackParams = callbackParams
         code.dropPaths = dropPaths
@@ -5390,7 +5474,7 @@ export fn generate(graph: Graph, output: string[]) {
             }
         }
         code.prepareResults(inferred)
-        if unit.error != "" { graph.error = unit.error; return }
+        if unit.error != "" { code.preferModuleName(); graph.error = unit.error; return }
         // A helper module may only package parameters, with the actual
         // resource operations confined to the importer.
         if handles ? !unit.handles : false {
@@ -5412,7 +5496,7 @@ export fn generate(graph: Graph, output: string[]) {
             probe.discovering = checkParameters ? true : unit.handles
             probe.nullable = code.nullable
             probe.compile()
-            if unit.error != "" { graph.error = unit.error; return }
+            if unit.error != "" { code.preferModuleName(); graph.error = unit.error; return }
             code.boxed = probe.boxed
             code.rebindings = probe.rebindings
             code.escaping = probe.escaping
@@ -5445,7 +5529,7 @@ export fn generate(graph: Graph, output: string[]) {
             break
         }
         code.compile()
-        if unit.error != "" { graph.error = unit.error; return }
+        if unit.error != "" { code.preferModuleName(); graph.error = unit.error; return }
     }
     const helpers = Code(graph.units[0], output, [], [], [], [], records, needed, graph.units)
     helpers.dropPaths = dropPaths

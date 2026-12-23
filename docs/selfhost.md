@@ -934,7 +934,7 @@ print(alias, xs.length)
 
 索引非数组、给字符串下标赋值和 `for in` 遍历非数组的错误文本与种子 VM 相同。`std.resource` 和 `std.task` 由 JX 实现，参数类型不符时同样报告 `read expects a buffer lease and an i32 index` 这类信息，而非形参守卫的 `expected s1.Lease`。
 
-未知名称在编译时报错，与生产编译器一致；调用写作 `unknown function 'f'`，其他读写写作 `unknown variable 'x'`，与种子 VM 用词相同。可空检查对普通变量报告 `nullable 'n' requires a null check or ?? fallback`。字节码运行时的运算错误与种子 VM 相同：位运算报告 `bitwise operators require integer operands`，字符串与非字符串相加报告 `string concatenation requires two strings; use String(value)`，其他非数值操作数报告 `expected a number`，定长数组长度不符报告 `expected array of length 2, got 1`。`JSON.parse` 的目标是类或接口时，与生产编译器一样在编译时报告 `JSON.parse requires a plain struct target`。
+未知名称在编译时报错，与生产编译器一致。与种子 VM 和生产编译器一样，先检查成对结果的绑定，再按顺序检查模块级代码，最后检查函数、方法和闭包体；调用先检查实参再检查被调用的名字。调用写作 `unknown function 'f'`，其他读写写作 `unknown variable 'x'`，与种子 VM 用词相同。可空检查对普通变量报告 `nullable 'n' requires a null check or ?? fallback`。字节码运行时的运算错误与种子 VM 相同：位运算报告 `bitwise operators require integer operands`，字符串与非字符串相加报告 `string concatenation requires two strings; use String(value)`，其他非数值操作数报告 `expected a number`，定长数组长度不符报告 `expected array of length 2, got 1`。`JSON.parse` 的目标是类或接口时，与生产编译器一样在编译时报告 `JSON.parse requires a plain struct target`。
 
 `jx check` 和 `jx build` 在编译时拒绝的程序，自举版同样拒绝，即使 `jx run` 因所在分支或函数从未执行而不报错。例如只检查了另一个结果的错误就读取 `runProcess` 的状态码，生产编译器和自举版都报告 `unchecked result 'code'; check its error against null first`，`jx run` 则照常运行。
 
