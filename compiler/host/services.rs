@@ -233,6 +233,25 @@ pub fn call(name: &str, args: &[V]) -> Result<V> {
         ("@i32", [Float(x)]) if *x == f64::from(*x as i32) => Int(*x as i32),
         ("@i32", _) => return Err("expected an in-range i32 integer".into()),
         ("@f64", [v]) => Float(v.real()?),
-        _ => return Err(format!("invalid host call {name}")),
+        _ => return Err(wrong_type(name)),
     })
+}
+
+// Like the seed VM, name the function and the arguments it accepts.
+fn wrong_type(name: &str) -> String {
+    let short = name.trim_start_matches('@');
+    let expected = match short {
+        "isAlphabetic" | "isAlphanumeric" | "isWhitespace" | "isAscii" | "quoteChar"
+        | "toUpper" | "toLower" | "utf8Length" | "writeStdout" | "writeStderr" => "a string",
+        "codeAt" | "utf8ByteAt" => "a string and an i32 index",
+        "fromCode" | "readStdin" | "arg" | "setExitCode" => "an i32",
+        "utf8Char" => "a UTF-8 word and its size",
+        "readText" => "a string path and an i32 limit",
+        "writeTextNew" => "two strings",
+        "replaceTextIfUnchanged" => "a path, expected text and replacement text",
+        "argCount" => "no arguments",
+        "deepEqual" => "two values",
+        _ => return format!("invalid host call {name}"),
+    };
+    format!("{short} expects {expected}")
 }

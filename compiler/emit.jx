@@ -8,6 +8,29 @@ import { returnsValue, fallsThrough } from "./parser"
 import { replaceAll } from "std.string"
 import { utf8Length } from "std.unicode"
 
+// A built-in's argument count in the seed VM's words.
+export fn countWords(n: i32): string {
+    if n == 0 { return "no arguments" }
+    if n == 1 { return "one argument" }
+    const words = ["two", "three", "four", "five", "six"]
+    return (n <= 6 ? words[n - 2] : String(n)) + " arguments"
+}
+
+// Like the seed VM, a user function names its arity range and the count it got.
+export fn arityError(name: string, required: i32, total: i32, got: i32): string {
+    const expected = required != total ? String(required) + " to " + String(total) + " arguments" :
+        total == 1 ? "1 argument" : String(total) + " arguments"
+    return "'" + name + "' expects " + expected + ", got " + String(got)
+}
+
+// The seed VM names the arguments each JSON function accepts.
+export fn jsonArityError(op: string): string {
+    if op == "parse" { return "JSON.parse expects one string" }
+    if op == "has" { return "JSON.has expects an object and a string key" }
+    if op == "stringify" { return "JSON.stringify expects one value" }
+    return "wrong argument count for 'JSON." + op + "'"
+}
+
 fn escape(value: string): string {
     let s = value
     if s.indexOf("\\") >= 0 { s = replaceAll(s, "\\", "\\\\") }
@@ -1081,6 +1104,19 @@ class Code(u: Unit, out: string[], locals: Symbol[], members: Symbol[],
         }
     }
 
+    // The export name of a std.task or std.resource function, or of a
+    // built-in conversion. The seed VM implements both as built-ins.
+    libraryName(s: Symbol): string {
+        if s.kind != "Function" { return "" }
+        if inSet(s.target, " @String @i32 @i64 @f64 ") { return s.target.slice(1, s.target.length) }
+        for unit in units {
+            if unit.tag[0] != "s" ? true : !inSet(unit.path, " std.task std.resource ") { continue }
+            const prefix = unit.tag + "."
+            if s.target.indexOf(prefix) == 0 { return s.target.slice(prefix.length, s.target.length) }
+        }
+        return ""
+    }
+
     taskCall(target: string): string {
         for unit in units {
             if unit.tag[0] != "s" ? true : unit.path != "std.task" { continue }
@@ -1131,10 +1167,20 @@ class Code(u: Unit, out: string[], locals: Symbol[], members: Symbol[],
                 return
             }
             if parts.length != s.total {
-                const arity = s.total == 0 ? "no arguments" : s.total == 1 ? "one argument" : s.total == 2 ? "two arguments" : s.total == 3 ? "three arguments" : s.total == 4 ? "four arguments" : s.total == 5 ? "five arguments" : "six arguments"
-                u.fail(id, name + " expects " + arity)
+                u.fail(id, name + " expects " + countWords(s.total))
                 return
             }
+        }
+        const library = libraryName(s)
+        if library != "" {
+            // The seed VM implements these as built-ins: no labels and an
+            // exact argument count, named by their export.
+            for item in parts {
+                if u.kind(item) == "Named" { u.fail(id, library + " does not accept named arguments"); return }
+            }
+            // Dependency calls receive their source location as a hidden argument.
+            const visible = inSet(library, " after afterBoth afterEither ") ? s.total - 1 : s.total
+            if parts.length != visible { u.fail(id, library + " expects " + countWords(visible)); return }
         }
         const angle = s.name.indexOf("<")
         if angle > 0 ? members.length > 0 : false {
@@ -1259,7 +1305,7 @@ class Code(u: Unit, out: string[], locals: Symbol[], members: Symbol[],
             count = s.total
         } else {
             if count < s.required ? true : count > s.total {
-                u.fail(id, "wrong argument count for '" + s.name + "'")
+                u.fail(id, arityError(s.name, s.required, s.total, count))
                 return
             }
             for arg, i in parts {
@@ -1612,7 +1658,7 @@ class Code(u: Unit, out: string[], locals: Symbol[], members: Symbol[],
         else if k == "MethodCall" ? jsonBuiltin(parts[0]) : false {
             const count = jsonArity(op)
             if count < 0 { u.fail(id, "unsupported JSON method " + op); return }
-            if parts.length != count + 1 { u.fail(id, "wrong argument count for 'JSON." + op + "'"); return }
+            if parts.length != count + 1 { u.fail(id, jsonArityError(op)); return }
             for i in 1..parts.length { expression(parts[i]) }
             emit("call @" + op + " " + String(count))
             if op == "parse" ? !plainTarget(expected) : false {
