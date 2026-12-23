@@ -1108,6 +1108,17 @@ class Code(u: Unit, out: string[], locals: Symbol[], members: Symbol[],
         if s.kind == "Interface" { u.fail(id, "cannot construct interface '" + s.name + "'"); return }
         if s.kind == "Self" { u.fail(id, "'this' is not callable"); return }
         if s.kind == "Field" { u.fail(id, "field '" + s.name + "' is not callable"); return }
+        if inSet(s.kind, " let const ") {
+            // Like the seed VM, a module value fails as a function only
+            // after its arguments run.
+            for item in parts {
+                expression(u.kind(item) == "Named" ? u.kids(item)[0] : item)
+                emit("drop")
+            }
+            emit("raise unknown function '" + s.name + "'")
+            return
+        }
+        if inSet(s.kind, " Local Mutable Cell CapturedCell ") { u.fail(id, "'" + s.name + "' is not callable"); return }
         if !inSet(s.kind, " Method Function Class ") { u.fail(id, "expected a callable"); return }
         if s.target.indexOf("s") == 0 {
             const op = taskCall(s.target)
@@ -1467,6 +1478,10 @@ class Code(u: Unit, out: string[], locals: Symbol[], members: Symbol[],
         else if k == "LoanScalar" {
             expression(parts[0])
             emit("guard #loanScalar")
+        }
+        else if k == "ParamGuard" {
+            expression(parts[0])
+            guardType(op)
         }
         else if k == "LoanIdentity" {
             expression(parts[0])

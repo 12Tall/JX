@@ -17,6 +17,15 @@ export fn overloadable(op: string): bool {
     return false
 }
 
+// A primitive annotation in its canonical spelling; other types give "".
+fn scalarType(label: string): string {
+    if label == "int32" { return "i32" }
+    if label == "int64" { return "i64" }
+    if label == "float64" { return "f64" }
+    for t in ["i32", "i64", "f64", "bool", "string"] { if t == label { return t } }
+    return ""
+}
+
 class Alias(label: string, root: i32, module: bool, annotation: string, pattern: bool = false)
 
 // Projection types use the same module-qualified names and array lengths
@@ -34,8 +43,8 @@ export fn fixedPrefix(digits: string): string {
 // No node or token indices cross module boundaries. For projections,
 // bounds are decimal constants or an empty slot consuming the next argument.
 export class BorrowHelper(name: string, visible: bool, params: string[], borrowed: bool[],
-    write: i32 = -1, projection: string = "", bounds: string[] = [], ownerType: string = "") {
-    alias(local: string): BorrowHelper => BorrowHelper(local, false, params, borrowed, write, projection, bounds, ownerType)
+    write: i32 = -1, projection: string = "", bounds: string[] = [], ownerType: string = "", scalars: string[] = []) {
+    alias(local: string): BorrowHelper => BorrowHelper(local, false, params, borrowed, write, projection, bounds, ownerType, scalars)
     entry(label: string): string => projection == "" ? label + "#borrow" : ""
 
     slot(label: string): i32 {
@@ -292,6 +301,9 @@ class LoanChecker(tree: Tree, flow: LoanFlow, layouts: BorrowLayout[], expected:
                         }
                         h.params.push(word(p))
                         h.borrowed.push(false)
+                        // An inlined projection still checks its scalar parameters.
+                        const last = param[param.length - 1]
+                        h.scalars.push(param.length > 1 ? kind(last) == "Type" ? kids(last).length == 1 ? scalarType(word(kids(last)[0])) : "" : "" : "")
                     }
                     if !summarize(h, stmt) { fail(stmt, "expected a closed scalar borrow formula"); return }
                     helpers.push(h)
@@ -320,7 +332,14 @@ class LoanChecker(tree: Tree, flow: LoanFlow, layouts: BorrowLayout[], expected:
             const indices: i32[] = []
             let next = 1
             for b in h.bounds {
-                if b == "" { indices.push(args[next]); next++ }
+                if b == "" {
+                    // An i32 literal needs no conversion and stays visible to
+                    // static disjointness checks.
+                    let scalar = next < h.scalars.length ? h.scalars[next] : ""
+                    if scalar == "i32" ? flow.literal(args[next]) >= 0 : false { scalar = "" }
+                    indices.push(scalar == "" ? args[next] : makeNode("ParamGuard", makeToken(id, "Word", scalar), pos, [args[next]]))
+                    next++
+                }
                 else { indices.push(makeNode("Number", makeToken(id, "Number", b), pos, [])) }
             }
             const sub = indices.length == 1 ? indices[0] : makeNode("Range", makeToken(id, "Symbol", ".."), pos, indices)
@@ -1234,13 +1253,27 @@ class LoanChecker(tree: Tree, flow: LoanFlow, layouts: BorrowLayout[], expected:
                     const hi = kids(sub)[1]
                     lowerExpr(lo)
                     lowerExpr(hi)
+                    const defTok = makeToken(s, "Word", "const")
+                    let first = lo
+                    let second = hi
+                    if kind(lo) == "ParamGuard" {
+                        // Like a call, convert parameters only after both
+                        // arguments have run, in parameter order.
+                        const rawLo = name(s, loan.idxVar + "_raw")
+                        outStmts.push(makeNode("Define", defTok, tree.nodes[s].pos, [rawLo, kids(lo)[0]]))
+                        first = makeNode("ParamGuard", tree.nodes[lo].at, tree.nodes[s].pos, [name(s, loan.idxVar + "_raw")])
+                        if kind(hi) == "ParamGuard" {
+                            const rawHi = name(s, loan.endVar + "_raw")
+                            outStmts.push(makeNode("Define", defTok, tree.nodes[s].pos, [rawHi, kids(hi)[0]]))
+                            second = makeNode("ParamGuard", tree.nodes[hi].at, tree.nodes[s].pos, [name(s, loan.endVar + "_raw")])
+                        }
+                    }
                     const loTok = makeToken(s, "Word", loan.idxVar)
                     const loName = makeNode("Name", loTok, tree.nodes[s].pos, [])
-                    const defTok = makeToken(s, "Word", "const")
-                    outStmts.push(makeNode("Define", defTok, tree.nodes[s].pos, [loName, lo]))
+                    outStmts.push(makeNode("Define", defTok, tree.nodes[s].pos, [loName, first]))
                     const hiTok = makeToken(s, "Word", loan.endVar)
                     const hiName = makeNode("Name", hiTok, tree.nodes[s].pos, [])
-                    outStmts.push(makeNode("Define", defTok, tree.nodes[s].pos, [hiName, hi]))
+                    outStmts.push(makeNode("Define", defTok, tree.nodes[s].pos, [hiName, second]))
                 }
                 if loan.idxVar != "" {
                     outStmts.push(makeNode("LoanCheck", tree.nodes[init].at, tree.nodes[init].pos, endpoints(init, loan)))
