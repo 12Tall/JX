@@ -502,10 +502,10 @@ impl V {
                 .find(|(k, _)| k == key)
                 .map(|(_, v)| v.clone())
                 .or_else(|| o.lineage.is_empty().then_some(Null))
-                .ok_or_else(|| format!("missing field '{key}'")),
+                .ok_or_else(|| format!("property '{key}' not found")),
             Array(a) if key == "length" => Ok(Int(a.items.borrow().len() as i32)),
             Text(s) if key == "length" => Ok(Int(s.chars().count() as i32)),
-            _ => Err(format!("invalid field '{key}'")),
+            _ => Err(format!("property '{key}' not found")),
         }
     }
     pub fn at(&self, index: i32) -> Result<V> {

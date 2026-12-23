@@ -1482,6 +1482,7 @@ class Code(u: Unit, out: string[], locals: Symbol[], members: Symbol[],
             expression(parts[0])
             emit("guard #loanScalar")
         }
+        else if k == "TemplateName" { emit("raise unknown variable '" + op + "'") }
         else if k == "ParamGuard" {
             expression(parts[0])
             guardType(op)
@@ -1685,8 +1686,19 @@ class Code(u: Unit, out: string[], locals: Symbol[], members: Symbol[],
         if s.kind == "Self" { u.fail(id, "cannot rebind 'this'") }
         if s.kind == "Method" { u.fail(id, "cannot assign to method '" + s.name + "'") }
         if s.kind == "Captured" { u.fail(id, "cannot assign to const '" + s.name + "'") }
+        if inSet(s.kind, " const Function Class Struct Interface ") ? imported(s) : false {
+            u.fail(id, "cannot assign to read-only import '" + u.word(id) + "'")
+        }
+        if inSet(s.kind, " const Local ") { u.fail(id, "cannot assign to const '" + s.name + "'") }
         if !inSet(s.kind, " Field Mutable Cell CapturedCell Pending let ") { u.fail(id, "cannot assign to '" + s.name + "'") }
         return s
+    }
+
+    // A module binding that belongs to another module or the standard
+    // library. Built-in conversions such as String are not imports.
+    imported(s: Symbol): bool {
+        if s.target.indexOf(u.tag + ".") == 0 ? true : s.target.indexOf("@" + u.tag + ".") == 0 { return false }
+        return !inSet(s.target, " @String @i32 @i64 @f64 @u8 @u16 @u32 ")
     }
 
     // A function can run before a module binding is declared. Like the
@@ -1714,6 +1726,14 @@ class Code(u: Unit, out: string[], locals: Symbol[], members: Symbol[],
         const op = u.word(id)
         const changed = op != "="
         const left = parts[0]
+        const named = u.kind(left) == "Name" ? resolve(left) : Symbol("", "", "", false)
+        if u.kind(left) == "TemplateName" ? true : inSet(named.kind, " Function Class Struct Interface ") ? !imported(named) : false {
+            // Like the seed VM, a function or type name is no variable.
+            // Plain assignment runs its value first; an update reads first.
+            if !changed { expression(parts[1]); emit("drop") }
+            emit("raise unknown variable '" + u.word(left) + "'")
+            return
+        }
         const target = u.kids(left)
         let store = ""
         let annotation = ""

@@ -208,8 +208,8 @@ export class Layout(shapes: Shape[], keys: string[], dynamic: bool = false, pres
             a.label(fixed)
         }
         if !hasField(key) {
-            if !dynamic { a.fail("unknown native field " + key); return }
-            a.rel("e9", "!fieldError")
+            // Like the seed VM, no receiver has this property.
+            failure(a, "!noField" + String(a.offset()), "property '" + key + "' not found")
         } else {
             // A fresh constructor receiver cannot be reachable yet.
             if write ? !initializing : false {
@@ -365,7 +365,7 @@ export class Layout(shapes: Shape[], keys: string[], dynamic: bool = false, pres
                 a.bytes("05"); a.word(field * 8) // add eax,disp32
                 a.bytes("c3")
             }
-            a.rel("e9", "!fieldError")
+            failure(a, "!missing." + key, "property '" + key + "' not found")
         }
     }
 }

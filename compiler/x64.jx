@@ -1492,7 +1492,7 @@ class Backend(a: Image, lines: string[], functions: Routine[], globals: string[]
             }
             else if line == "get length" { length() }
             else if op == "get" ? (i < guardedUntil ? (!layout.dynamic ? !layout.hasField(key) : false) : false) : false {
-                failure(a, "!missingField" + String(a.offset()), "missing or uninitialized field")
+                failure(a, "!missingField" + String(a.offset()), "property '" + key + "' not found")
             }
             else if op == "get" ? true : op == "put" { layout.access(a, key, op == "put", constructor) }
             else if op == "items" { collection(line) }

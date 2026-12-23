@@ -217,14 +217,24 @@ class Expansion(tree: Tree, templates: Template[], instances: string[], items: i
         if lookup(word(id)) >= 0 { fail(id, "binding shadows generic class '" + word(id) + "'") }
     }
 
-    visit(id: i32, inside: bool) {
+    visit(id: i32, inside: bool, typed: bool = false) {
         if tree.message != "" { return }
         const k = kind(id)
         const parts = kids(id)
+        if k == "Import" { return }
         if k == "Param" ? true : k == "Define" { binding(parts[0]) }
         if k == "Method" { binding(kind(parts[0]) == "Override" ? parts[1] : parts[0]) }
         if k == "Component" { binding(kind(parts[parts.length - 1]) == "Alias" ? kids(parts[parts.length - 1])[0] : parts[0]) }
         if k == "Closure" ? inside : false { fail(id, "closures cannot be nested in closures or class bodies"); return }
+        // Like the seed VM, a generic class is no value. Reading its name
+        // fails when it runs.
+        if (k == "Name" ? !inside ? !typed : false : false) ? lookup(word(id)) >= 0 : false {
+            const t = templates[lookup(word(id))]
+            if t.family == "" { tree.nodes[id].kind = "TemplateName"; return }
+            // A collection name without type arguments is rejected while compiling.
+            fail(id, "'" + t.name + "' expects " + (t.family == "Map" ? "two type arguments" : "one type argument"))
+            return
+        }
         if k == "Type" ? true : k == "Call" {
             const index = lookup(word(id))
             if index >= 0 {
@@ -232,7 +242,8 @@ class Expansion(tree: Tree, templates: Template[], instances: string[], items: i
                 use(id, templates[index])
             }
         }
-        for child in kids(id) { visit(child, inside) }
+        // Names inside a type annotation are types, not values.
+        for child in kids(id) { visit(child, inside, typed ? true : k == "Type") }
         if k == "Define" ? parts.length == 3 : false {
             if kind(parts[1]) != "Type" ? true : kind(parts[2]) != "Call" { return }
             const expected = canonical(word(parts[1]))
