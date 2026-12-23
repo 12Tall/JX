@@ -287,6 +287,8 @@ print(hits[0].start, hits[0].text, mean(lengths))
 
 生产版 Linux x86-64 默认 `jx build` 也能编译上面的示例。可以用 `for in` 遍历 `findAll` 返回的匹配和 `fft` 返回的实部或虚部数组。程序按引用计数回收返回值和已编译模式。
 
+两种自举后端与生产编译器一样用 x87 `fsincos` 计算 `fft` 和 `ifft` 的旋转因子，种子 VM 则用 Rust 的 `sin_cos`。长度不是 2 的幂时，结果可能在最后一位不同，例如长度 97 的逆变换得到 `2`，种子 VM 得到 `1.9999999999999998`。自举版以生产编译器为准。
+
 ### 终端绘图
 
 两种自举后端支持 [`std.tui`](tui.md) 的 `panel`、`beside`、`menu`、`gauge`、`chart` 和 `wireframe`。可编译[单帧仪表盘](../examples/tui_snapshot.jx)，向标准输出写入普通文本。
@@ -933,6 +935,8 @@ print(alias, xs.length)
 索引非数组、给字符串下标赋值和 `for in` 遍历非数组的错误文本与种子 VM 相同。`std.resource` 和 `std.task` 由 JX 实现，参数类型不符时同样报告 `read expects a buffer lease and an i32 index` 这类信息，而非形参守卫的 `expected s1.Lease`。
 
 未知名称在编译时报错，与生产编译器一致；调用写作 `unknown function 'f'`，其他读写写作 `unknown variable 'x'`，与种子 VM 用词相同。可空检查对普通变量报告 `nullable 'n' requires a null check or ?? fallback`。字节码运行时的运算错误与种子 VM 相同：位运算报告 `bitwise operators require integer operands`，字符串与非字符串相加报告 `string concatenation requires two strings; use String(value)`，其他非数值操作数报告 `expected a number`，定长数组长度不符报告 `expected array of length 2, got 1`。`JSON.parse` 的目标是类或接口时，与生产编译器一样在编译时报告 `JSON.parse requires a plain struct target`。
+
+`jx check` 和 `jx build` 在编译时拒绝的程序，自举版同样拒绝，即使 `jx run` 因所在分支或函数从未执行而不报错。例如只检查了另一个结果的错误就读取 `runProcess` 的状态码，生产编译器和自举版都报告 `unchecked result 'code'; check its error against null first`，`jx run` 则照常运行。
 
 未捕获错误的文本按种子 VM 转义控制字符：制表符、换行和回车写作 `\t`、`\n`、`\r`，其他 C0、C1 控制字符和 DEL 写作 `\u{1b}` 这类形式，反斜杠和其他字符原样输出，抛出的字符串因此无法伪造终端输出。`catch` 收到的仍是原始文本。初始化前读写全局变量报告 `cannot access 'x' before initialization`；函数在声明执行前给全局变量赋值时，先求值右侧再报错。
 
