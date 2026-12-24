@@ -86,6 +86,41 @@ impl Encoder {
     }
 }
 
+/// Colour spans in byte offsets for a terminal, using the jx-lsp colours:
+/// 0 keyword, 1 type, 2 function, 3 variable, 4 property, 5 string,
+/// 6 number, 7 comment, 8 operator.
+pub(crate) fn spans(source: &str) -> Vec<(usize, usize, u8)> {
+    let tokens = editor_tokens(source);
+    let mut cursor = Cursor::new(source);
+    let mut out = vec![];
+    let mut prev = "";
+    for (i, token) in tokens.iter().enumerate() {
+        let next = tokens.get(i + 1).map_or("", spelling);
+        let adjacent = tokens.get(i + 1).is_some_and(|t| end(token) == t.pos);
+        let color = color(token, prev, next, adjacent);
+        if !is_comment(token) {
+            prev = spelling(token);
+        }
+        let Some(color) = color else { continue };
+        cursor.advance(token.pos);
+        let start = cursor.byte;
+        cursor.advance(end(token));
+        out.push((start, cursor.byte, color as u8));
+    }
+    out
+}
+
+/// Byte offset where the editor lexer stopped. Text after it that opens a
+/// string, template or comment was left unterminated.
+pub(crate) fn lexed_end(source: &str) -> usize {
+    let tokens = editor_tokens(source);
+    let mut cursor = Cursor::new(source);
+    if let Some(last) = tokens.iter().rev().find(|t| !matches!(t.kind, Kind::End)) {
+        cursor.advance(end(last));
+    }
+    cursor.byte
+}
+
 pub(crate) fn highlight(source: &str) -> String {
     let tokens = editor_tokens(source);
     let mut cursor = Cursor::new(source);

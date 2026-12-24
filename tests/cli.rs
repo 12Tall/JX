@@ -1202,7 +1202,7 @@ fn repl_keeps_bindings_across_multiline_functions_and_errors() {
 }
 
 #[test]
-fn repl_help_is_unpaged_and_preserves_the_session() {
+fn repl_help_lists_topics_looks_up_names_and_preserves_the_session() {
     let mut child = Command::new(JX)
         .arg("repl")
         .stdin(Stdio::piped())
@@ -1212,13 +1212,25 @@ fn repl_help_is_unpaged_and_preserves_the_session() {
         .unwrap();
     let script = b"let n: i32 = 21\n?\n\
         function twice(x: i32): i32 {\nreturn x + x;\n}\n\
-        twice(n)\n.help\n(true\n?\nn + 1 : 0)\n.exit\n99\n";
+        twice(n)\n.help\n(true\n?\nn + 1 : 0)\n.help all\n.help twice\n.exit\n99\n";
     child.stdin.take().unwrap().write_all(script).unwrap();
     let stdout = success(child.wait_with_output().unwrap());
-    let first = stdout.strip_suffix("22\n").unwrap();
-    let (first, second) = first.split_once("42\n").unwrap();
-    assert_eq!(first, second, "both aliases should print the same manual");
-    assert!(first.starts_with(concat!("JX ", env!("CARGO_PKG_VERSION"), " REPL help\n")));
+    let (head, rest) = stdout.split_once("\n22\n").unwrap();
+    let (first, second) = head.split_once("42\n").unwrap();
+    assert_eq!(
+        first,
+        format!("{second}\n"),
+        "both aliases print the topic index"
+    );
+    let title = concat!("JX ", env!("CARGO_PKG_VERSION"), " REPL help\n");
+    assert!(
+        first.starts_with(title) && first.contains(".help syntax"),
+        "{first}"
+    );
+    let (manual, lookup) = rest.split_once("Help for twice\n").unwrap();
+    assert!(manual.starts_with(title));
+    assert!(lookup.contains("function twice(x: i32): i32"), "{lookup}");
+    let first = manual;
     for expected in [
         "Syntax",
         "let n: i32",

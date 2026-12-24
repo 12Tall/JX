@@ -353,3 +353,21 @@ pub(crate) fn query(
         _ => Err(-32601),
     }
 }
+
+/// Hover text for the last declaration of `name` in `source`, for the REPL:
+/// a binding, function, type, method or import defined in this session.
+pub(crate) fn describe(source: &str, name: &str) -> Option<String> {
+    let unit = Unit::new(String::new(), None, Rc::from(source));
+    let declared = |i: usize| {
+        declaration(unit.prev(i)).is_some()
+            || matches!(
+                unit.roles.get(&i),
+                Some(Role::Function | Role::Method | Role::Type)
+            )
+            || unit.imports.iter().any(|import| import.local == i)
+    };
+    let i = (0..unit.tokens.len())
+        .rev()
+        .find(|&i| unit.at(i) == name && declared(i))?;
+    Some(unit.hover(i))
+}

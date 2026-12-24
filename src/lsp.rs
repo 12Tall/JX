@@ -247,3 +247,62 @@ fn publish(
         ),
     )
 }
+
+/// Editor services for the REPL: one in-memory buffer, the same completion
+/// and colours as jx-lsp, and no file access beyond what jx-lsp would do.
+pub(crate) mod assist {
+    use super::*;
+
+    const URI: &str = "repl:session";
+
+    fn server(source: &str) -> Server {
+        let mut server = Server::default();
+        server.docs.insert(
+            Rc::from(URI),
+            Document {
+                path: None,
+                version: 0,
+                source: Rc::from(source),
+                imports: HashSet::new(),
+            },
+        );
+        server
+    }
+
+    /// Sorted completion candidates at a byte offset of `source`.
+    pub(crate) fn complete(source: &str, byte: usize) -> Vec<String> {
+        let server = server(source);
+        document::names_at(source, byte, |receiver| {
+            document::members(&server, URI, receiver)
+        })
+    }
+
+    /// Colour spans as (start byte, end byte, jx-lsp token type).
+    pub(crate) fn colors(source: &str) -> Vec<(usize, usize, u8)> {
+        document::spans(source)
+    }
+
+    /// Hover text for the last declaration of `name` in `source`.
+    pub(crate) fn describe(source: &str, name: &str) -> Option<String> {
+        document::describe(source, name)
+    }
+
+    /// The function name of the innermost call open before `byte`.
+    pub(crate) fn call_at(source: &str, byte: usize) -> Option<String> {
+        document::call_at(source, byte)
+    }
+
+    /// True when `byte` is inside a string or comment, even an unterminated one.
+    pub(crate) fn in_literal(source: &str, byte: usize) -> bool {
+        let rest = source
+            .get(document::lexed_end(source)..byte)
+            .unwrap_or("")
+            .trim_start();
+        rest.starts_with(['\'', '"', '`'])
+            || rest.starts_with("//")
+            || rest.starts_with("/*")
+            || document::spans(source)
+                .iter()
+                .any(|&(s, e, c)| matches!(c, 5 | 7) && s < byte && byte <= e)
+    }
+}

@@ -48,7 +48,7 @@ impl Items {
 
 // Import lists are useful precisely when they are incomplete, before the
 // parser can build a program. Use the compiler's registry for actual exports.
-fn imports(tokens: &[Token], pos: Pos, names: &mut Items) -> Option<String> {
+fn imports(tokens: &[Token], pos: Pos, names: &mut Items) -> Option<Items> {
     let mut i = 0;
     while i + 1 < tokens.len() {
         if spelling(&tokens[i]) != "import" || spelling(&tokens[i + 1]) != "{" {
@@ -78,7 +78,7 @@ fn imports(tokens: &[Token], pos: Pos, names: &mut Items) -> Option<String> {
         {
             let mut exports = Items::default();
             exports.standard(module);
-            return Some(exports.list());
+            return Some(exports);
         }
     }
     None
@@ -91,13 +91,19 @@ pub(crate) fn complete(
     members: impl FnOnce(usize) -> Vec<(String, u8)>,
 ) -> Option<String> {
     let pos = Cursor::new(source).locate(line, character)?;
+    Some(candidates(source, pos, members).list())
+}
+
+/// Completion candidates at `pos`, shared by jx-lsp and the REPL. `members`
+/// receives the token index of the receiver before a '.'.
+fn candidates(source: &str, pos: Pos, members: impl FnOnce(usize) -> Vec<(String, u8)>) -> Items {
     let mut tokens = editor_tokens(source);
     for token in &tokens {
         if token.pos < pos
             && pos < end(token)
             && (is_comment(token) || matches!(token.kind, Kind::Text(_) | Kind::Template { .. }))
         {
-            return Some("[]".into());
+            return Items::default();
         }
     }
     tokens.retain(|token| !is_comment(token));
@@ -115,10 +121,10 @@ pub(crate) fn complete(
         } else if before > 1 {
             items.0.extend(members(before - 2));
         }
-        return Some(items.list());
+        return items;
     }
     if let Some(exports) = imports(&tokens, pos, &mut items) {
-        return Some(exports);
+        return exports;
     }
     for word in KEYWORDS.split_whitespace() {
         items.add(word, 14);
@@ -186,5 +192,52 @@ pub(crate) fn complete(
     for scope in scopes {
         result.0.extend(scope.0);
     }
-    Some(result.list())
+    result
+}
+
+/// Candidate names at a byte offset, sorted, for the REPL.
+pub(crate) fn names_at(
+    source: &str,
+    byte: usize,
+    members: impl FnOnce(usize) -> Vec<(String, u8)>,
+) -> Vec<String> {
+    let mut cursor = Cursor::new(source);
+    while cursor.byte < byte && cursor.step() {}
+    candidates(source, cursor.pos, members)
+        .0
+        .into_keys()
+        .collect()
+}
+
+/// The function name of the innermost call left open before `byte`, for the
+/// REPL's parameter hint. Declarations such as `fn f(` are not calls.
+pub(crate) fn call_at(source: &str, byte: usize) -> Option<String> {
+    let mut cursor = Cursor::new(source);
+    while cursor.byte < byte && cursor.step() {}
+    let pos = cursor.pos;
+    let tokens: Vec<_> = editor_tokens(source)
+        .into_iter()
+        .filter(|t| !is_comment(t) && t.pos < pos)
+        .collect();
+    let mut open: Vec<Option<String>> = vec![];
+    for (i, token) in tokens.iter().enumerate() {
+        match spelling(token) {
+            "(" => {
+                let callee = match tokens.get(i.wrapping_sub(1)).map(|t| &t.kind) {
+                    Some(Kind::Word(name))
+                        if i < 2 || !matches!(spelling(&tokens[i - 2]), "fn" | "function") =>
+                    {
+                        Some(name.clone())
+                    }
+                    _ => None,
+                };
+                open.push(callee);
+            }
+            ")" => {
+                open.pop();
+            }
+            _ => {}
+        }
+    }
+    open.pop().flatten()
 }
