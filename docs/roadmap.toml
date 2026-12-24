@@ -21,7 +21,10 @@
 "u64::u64_fields_arrays_parameters_and_literal_contexts" = "字段、定长与动态数组、形参默认值、命名参数和方法调用中的字面量按 u64 处理"
 "u64::u64_rejects_overflow_narrowing_and_implicit_mixing" = "上溢、下溢、负值、非法收窄、超范围字面量和隐式混用在对应位置报错"
 "u64::u64_byte_order_round_trips_through_std_bytes" = "std.bytes 按大端和小端拆分并还原八字节 u64"
-"u64::backends_without_u64_reject_it_before_output" = "尚不支持 u64 的后端在输出前报错，同模块的其他标准辅助函数照常构建"
+"u64::backends_without_u64_reject_it_before_output" = "Rust、Windows 和 AArch64 后端在输出前报错，同模块的其他标准辅助函数照常构建"
+"u64::u64_composite_shapes_on_the_vm" = "嵌套数组、含 u64 字段和数组的结构体、JSON、深比较、闭包、复合赋值和带字面量分支的条件表达式"
+"u64::jx_backend_matches_the_vm_for_u64" = "默认 JX 后端构建以上全部程序和错误用例，输出、退出状态、错误信息和位置与 VM 一致"
+"u64::jit_leaves_u64_functions_to_the_vm" = "--jit 把用到 u64 的函数留给 VM，仍编译同一程序中的其他函数"
 
 ["v0.6.0 · REPL 补全、高亮与帮助"]
 "repl_help_lists_topics_looks_up_names_and_preserves_the_session" = "? 与 .help 显示主题目录，.help all 显示完整帮助，.help 名字 显示会话中定义的函数；重定向时不输出颜色"

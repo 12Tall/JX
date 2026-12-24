@@ -83,6 +83,7 @@ impl Unsigned {
         let n = match value {
             Value::Int(n) => i64::from(*n),
             Value::Long(n) => *n,
+            Value::ULong(n) => i64::try_from(*n).map_err(|_| pos.error(self.error()))?,
             // Every in-range value is exactly representable as f64.
             Value::Number(n) if n.is_finite() && n.fract() == 0.0 => *n as i64,
             _ => return Err(pos.error(self.error())),
@@ -248,6 +249,7 @@ pub enum BinaryOp {
 }
 
 pub(crate) const U64_EXPECTED: &str = "expected an in-range u64 integer";
+pub(crate) const U64_DYNAMIC: &str = "JX backend: a u64 in a dynamic value requires the VM";
 pub(crate) const U64_BACKEND: &str =
     "u64 is supported by the VM only; this backend cannot build it";
 

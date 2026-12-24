@@ -121,7 +121,7 @@ impl Code {
                 self.emit(&[0x48, 0x63, 0xff]); // movsxd rdi,edi
             }
             self.emit(&[0x48, 0x89, 0xe6, 0x48, 0x83, 0xec, INTEGER_BUFFER]);
-            self.decimal_digits()?;
+            self.decimal_digits(src.1 == Kind::ULong)?;
             self.emit(&[0x48, 0x8d, 0x4c, 0x24, INTEGER_BUFFER, 0x48, 0x29, 0xf1]);
         }
         self.alloc_text();

@@ -99,7 +99,7 @@ impl Lower<'_> {
         };
         match src.1 {
             Variant => self.tagged_number(src, ty, &[Int, Long, Float], width.error(), pos, cast),
-            Int | Long | Float => cast(self, src),
+            Int | Long | Kind::ULong | Float => cast(self, src),
             _ => Err(pos.error("numeric conversion expects a number")),
         }
     }
@@ -112,6 +112,9 @@ impl Lower<'_> {
         pos: Pos,
     ) -> Result<Slot> {
         use Kind::{Float, Int, Long};
+        if ty == Kind::ULong {
+            return Err(pos.error(crate::value::U64_DYNAMIC));
+        }
         let message = match ty {
             Int => "expected an in-range i32 integer",
             Long => "expected an in-range i64 integer",
@@ -173,6 +176,8 @@ impl Lower<'_> {
             "~" => {
                 let mask = if src.1 == Kind::Long {
                     self.long(pos, -1)?
+                } else if src.1 == Kind::ULong {
+                    self.ulong(pos, u64::MAX)?
                 } else {
                     src.expect(Kind::Int, arg)?;
                     self.imm(pos, Kind::Int, -1)?

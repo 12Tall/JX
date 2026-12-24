@@ -107,6 +107,8 @@ jx_json_writer:
     je .Ljs_long
     cmp esi, 10
     je .Ljs_float
+    cmp esi, 14
+    je .Ljs_unsigned
     mov eax, -6
 .Ljs_leave:
     add rsp, 32
@@ -139,6 +141,9 @@ jx_json_writer:
     jmp .Ljs_leave
 .Ljs_float:
     call .Ljs_number
+    jmp .Ljs_leave
+.Ljs_unsigned:
+    call .Ljs_unsigned_integer
     jmp .Ljs_leave
 
 .Ljs_array:
@@ -268,14 +273,16 @@ jx_json_writer:
     call .Ljs_byte
     jmp .Ljs_leave
 
-// Only unboxed i64 and f64 consume two words. An array of either still
-// occupies one word when nested in another array or in a field.
+// Only unboxed i64, u64 and f64 consume two words. An array of any of them
+// still occupies one word when nested in another array or in a field.
 .Ljs_load:
     mov rdi, [rsp+8]
     mov ecx, 4
     cmp esi, 9
     je .Ljs_wide
     cmp esi, 10
+    je .Ljs_wide
+    cmp esi, 14
     je .Ljs_wide
     mov edi, [rdi]
     ret

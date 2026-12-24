@@ -73,6 +73,14 @@ impl Lower<'_> {
         if src.1 == Kind::Variant {
             return Ok(src);
         }
+        // Dynamic operations dispatch on signed tags only.
+        let mut leaf = src.1;
+        while let Some(element) = leaf.element() {
+            leaf = element;
+        }
+        if leaf == Kind::ULong {
+            return Err(pos.error(crate::value::U64_DYNAMIC));
+        }
         if !self
             .module
             .is_some_and(|(prepared, _)| src.1.can_box(prepared))
@@ -324,6 +332,8 @@ impl Lower<'_> {
     ) -> Result<Slot> {
         let result = if op == "+" && left.1 == Kind::Text {
             self.concat(pos, left, right)?
+        } else if left.1 == Kind::ULong || right.1 == Kind::ULong {
+            self.ulong_binary(pos, op, left, right)?
         } else if left.1 == Kind::Long || right.1 == Kind::Long {
             self.long_binary(pos, op, left, right)?
         } else if op == "/" || left.1 == Kind::Float || right.1 == Kind::Float {

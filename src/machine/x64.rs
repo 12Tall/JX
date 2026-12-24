@@ -84,6 +84,7 @@ pub(super) struct Code {
     frame_bytes: HashMap<usize, i32>,
     calls: Vec<(usize, usize)>,
     prints: Vec<usize>,
+    unsigned_prints: Vec<usize>,
     decimal_calls: Vec<usize>,
     elementary_calls: Vec<usize>,
     text_prints: Vec<usize>,
@@ -265,10 +266,123 @@ impl Code {
         self.emit(&[0x29, 0xd0]); // sub eax,edx
         true
     }
+    // RAX holds an i32, i64 or f64 bits; leave its exact u64 value.
+    fn cast_to_unsigned(&mut self, pos: Pos, from: Kind) -> Result<(), String> {
+        const EXPECTED: &str = crate::value::U64_EXPECTED;
+        match from {
+            Kind::Int | Kind::Long => {
+                if from == Kind::Int {
+                    self.emit(&[0x48, 0x63, 0xc0]); // movsxd rax,eax
+                }
+                self.emit(&[0x48, 0x85, 0xc0]);
+                self.guard(0x79, pos, EXPECTED); // jns
+            }
+            Kind::Float => {
+                // Below 2^63 (or NaN) take the signed path, which rejects
+                // fractions, NaN and negatives. Above it, every double is an
+                // integer: subtract 2^63, convert, and set the top bit again.
+                self.emit(&[0x48, 0xb9]);
+                self.emit(&0x43e0_0000_0000_0000_u64.to_le_bytes()); // 2^63
+                self.emit(&[0x66, 0x48, 0x0f, 0x6e, 0xc9]); // movq xmm1,rcx
+                self.emit(&[0x66, 0x48, 0x0f, 0x6e, 0xc0]); // movq xmm0,rax
+                self.emit(&[0x66, 0x0f, 0x2e, 0xc1]); // ucomisd xmm0,xmm1
+                let big = self.offset(&[0x0f, 0x83]); // jae
+                self.narrow(pos, Kind::Long, EXPECTED);
+                self.emit(&[0x48, 0x85, 0xc0]);
+                self.guard(0x79, pos, EXPECTED); // jns (keeps -0.0 as 0)
+                let done = self.offset(&[0xe9]);
+                self.here(big)?;
+                self.emit(&[0xf2, 0x0f, 0x5c, 0xc1]); // subsd xmm0,xmm1
+                self.emit(&[0x66, 0x48, 0x0f, 0x7e, 0xc0]); // movq rax,xmm0
+                self.narrow(pos, Kind::Long, EXPECTED);
+                self.emit(&[0x48, 0x0f, 0xba, 0xf8, 63]); // btc rax,63
+                self.here(done)?;
+            }
+            _ => return Err("invalid IR u64 conversion".into()),
+        }
+        Ok(())
+    }
+    // RAX holds a u64; leave it as an in-range i32, i64 or rounded f64.
+    fn cast_from_unsigned(&mut self, pos: Pos, to: Kind) {
+        match to {
+            Kind::Int => {
+                self.emit(&[0xb9, 0xff, 0xff, 0xff, 0x7f, 0x48, 0x39, 0xc8]); // cmp rax,i32::MAX
+                self.guard(0x76, pos, "expected an in-range i32 integer"); // jbe
+            }
+            Kind::Long => {
+                self.emit(&[0x48, 0x85, 0xc0]);
+                self.guard(0x79, pos, "expected an in-range i64 integer"); // jns
+            }
+            _ => {
+                // Round to nearest like `as f64`: halve with a sticky low bit
+                // above i64::MAX, convert, then double.
+                self.emit(&[0x48, 0x85, 0xc0, 0x78, 7]); // test rax,rax; js big
+                self.emit(&[0xf2, 0x48, 0x0f, 0x2a, 0xc0, 0xeb, 21]); // cvtsi2sd; jmp done
+                self.emit(&[0x48, 0x89, 0xc1, 0x48, 0xd1, 0xe9]); // mov rcx,rax; shr rcx,1
+                self.emit(&[0x83, 0xe0, 1, 0x48, 0x09, 0xc1]); // and eax,1; or rcx,rax
+                self.emit(&[0xf2, 0x48, 0x0f, 0x2a, 0xc1, 0xf2, 0x0f, 0x58, 0xc0]); // cvtsi2sd; addsd
+                self.emit(&[0x66, 0x48, 0x0f, 0x7e, 0xc0]); // done: movq rax,xmm0
+            }
+        }
+    }
     fn arithmetic(&mut self, op: &str, pos: Pos) -> Result<(), String> {
         self.integer_binary(op, pos, Kind::Int)
     }
+    // RAX = left, RCX = right, both u64. RDX is scratch for MUL and DIV.
+    // The carry flag reports unsigned overflow and underflow.
+    fn unsigned_binary(&mut self, op: &str, pos: Pos) -> Result<(), String> {
+        match op {
+            "+" => {
+                self.emit(&[0x48, 0x01, 0xc8]);
+                self.guard(0x73, pos, "u64 overflow"); // jnc
+            }
+            "-" => {
+                self.emit(&[0x48, 0x29, 0xc8]);
+                self.guard(0x73, pos, "u64 underflow"); // jnc
+            }
+            "*" => {
+                self.emit(&[0x48, 0xf7, 0xe1]); // mul rcx: RDX:RAX
+                self.guard(0x71, pos, "u64 overflow"); // jno: RDX is zero
+            }
+            "&" => self.emit(&[0x48, 0x21, 0xc8]),
+            "|" => self.emit(&[0x48, 0x09, 0xc8]),
+            "^" => self.emit(&[0x48, 0x31, 0xc8]),
+            "<<" | ">>" | ">>>" => {
+                self.emit(&[0x48, 0x83, 0xf9, 64]); // cmp rcx,64
+                self.guard(0x72, pos, "shift count must be in 0..63"); // jb
+                // Both right shifts fill with zeros: there is no sign bit.
+                let shift = if op == "<<" { 0xe0 } else { 0xe8 };
+                self.emit(&[0x48, 0xd3, shift]);
+            }
+            "%" => {
+                self.emit(&[0x48, 0x85, 0xc9]); // test rcx,rcx
+                self.guard(0x75, pos, "remainder by zero");
+                self.emit(&[0x31, 0xd2, 0x48, 0xf7, 0xf1, 0x48, 0x89, 0xd0]); // div rcx; mov rax,rdx
+            }
+            "min" | "max" => {
+                self.emit(&[0x48, 0x39, 0xc8]); // cmp rax,rcx
+                // cmova for min, cmovb for max
+                self.emit(&[0x48, 0x0f, if op == "min" { 0x47 } else { 0x42 }, 0xc1]);
+            }
+            _ => {
+                let cc = match op {
+                    "==" => 4,
+                    "!=" => 5,
+                    "<" => 2,
+                    "<=" => 6,
+                    ">" => 7,
+                    ">=" => 3,
+                    _ => return Err("invalid u64 operation".into()),
+                };
+                self.emit(&[0x48, 0x39, 0xc8, 0x0f, 0x90 | cc, 0xc0, 0x0f, 0xb6, 0xc0]);
+            }
+        }
+        Ok(())
+    }
     fn integer_binary(&mut self, op: &str, pos: Pos, kind: Kind) -> Result<(), String> {
+        if kind == Kind::ULong {
+            return self.unsigned_binary(op, pos);
+        }
         // RAX = left, RCX = right. RDX is scratch for signed division.
         // REX.W applies to the instruction immediately following it.
         let long = kind == Kind::Long;
@@ -577,6 +691,8 @@ impl Code {
                         (Kind::Float, Kind::Long) => {
                             self.narrow(*pos, Kind::Long, "expected an in-range i64 integer")
                         }
+                        (from, Kind::ULong) => self.cast_to_unsigned(*pos, from)?,
+                        (Kind::ULong, to) => self.cast_from_unsigned(*pos, to),
                         _ => return Err("invalid IR i64 conversion".into()),
                     }
                     self.save(0, *dst);
@@ -592,7 +708,8 @@ impl Code {
                     // extension makes a negative i32 fail even at u32::MAX.
                     match src.1 {
                         Kind::Int => self.emit(&[0x48, 0x63, 0xc0]), // movsxd rax,eax
-                        Kind::Long => (),
+                        // An unsigned compare checks a u64 against the maximum.
+                        Kind::Long | Kind::ULong => (),
                         Kind::Float => self.narrow(*pos, Kind::Long, width.error()),
                         _ => return Err("invalid IR unsigned conversion".into()),
                     }
@@ -612,6 +729,10 @@ impl Code {
                     if src.1 == Kind::Long {
                         self.emit(&[0x48, 0xf7, 0xd8]); // neg rax
                         self.guard(0x71, *pos, "i64 overflow");
+                    } else if src.1 == Kind::ULong {
+                        // Only zero has a u64 negation, itself.
+                        self.emit(&[0x48, 0x85, 0xc0]);
+                        self.guard(0x74, *pos, "u64 underflow");
                     } else {
                         self.emit(&[0x48, 0x0f, 0xba, 0xf8, 63]); // btc rax,63 (preserve signed zero)
                     }
@@ -1075,6 +1196,7 @@ impl Code {
         if !code.elementary_calls.is_empty()
             || !code.decimal_calls.is_empty()
             || !code.prints.is_empty()
+            || !code.unsigned_prints.is_empty()
             || !code.text_prints.is_empty()
             || !code.record_prints.is_empty()
             || code.arrays != 0
@@ -1085,14 +1207,14 @@ impl Code {
         code.finish_pool()?;
         Ok(code)
     }
-    fn print_int(&mut self) -> Result<(), String> {
+    fn print_int(&mut self, unsigned: bool) -> Result<(), String> {
         // Build decimal digits backwards in a local buffer so calling
         // stdout_write never clobbers the digits.
         let sep = INTEGER_BUFFER - 1;
         self.emit(&[0x48, 0x83, 0xec, INTEGER_BUFFER]);
         self.emit(&[0x40, 0x88, 0x74, 0x24, sep]); // mov [rsp+sep],sil
         self.emit(&[0x48, 0x8d, 0x74, 0x24, sep]); // lea rsi,[rsp+sep]
-        self.decimal_digits()?;
+        self.decimal_digits(unsigned)?;
         self.emit(&[0x48, 0x8d, 0x54, 0x24, INTEGER_BUFFER, 0x48, 0x29, 0xf2]); // rdx=end-rsi
         self.emit(&[0x80, 0x7c, 0x24, sep, 0, 0x75, 3, 0x48, 0xff, 0xca]); // omit NUL separator
         self.call_stdout_write();
@@ -1155,18 +1277,25 @@ impl Code {
         self.emit(&[0xc3]);
         Ok(())
     }
-    fn decimal_digits(&mut self) -> Result<(), String> {
-        // Negating i64::MIN gives its exact unsigned magnitude for DIV.
-        self.emit(&[
-            0x48, 0x89, 0xf8, 0x48, 0x85, 0xff, 0x79, 3, 0x48, 0xf7, 0xd8,
-        ]);
+    // RDI holds an i64, or a u64 when `unsigned`: all 64 bits are magnitude.
+    fn decimal_digits(&mut self, unsigned: bool) -> Result<(), String> {
+        if unsigned {
+            self.emit(&[0x48, 0x89, 0xf8]); // mov rax,rdi
+        } else {
+            // Negating i64::MIN gives its exact unsigned magnitude for DIV.
+            self.emit(&[
+                0x48, 0x89, 0xf8, 0x48, 0x85, 0xff, 0x79, 3, 0x48, 0xf7, 0xd8,
+            ]);
+        }
         self.emit(&[0xb9, 10, 0, 0, 0]);
         let digit = self.bytes.len();
         self.emit(&[0x31, 0xd2, 0x48, 0xf7, 0xf1, 0x80, 0xc2, 48]); // xor edx,edx; div rcx; add dl,'0'
         self.emit(&[0x48, 0xff, 0xce, 0x88, 0x16, 0x48, 0x85, 0xc0]);
         let again = self.offset(&[0x0f, 0x85]);
         self.patch(again, digit)?;
-        self.emit(&[0x48, 0x85, 0xff, 0x79, 6, 0x48, 0xff, 0xce, 0xc6, 0x06, 45]); // negative sign
+        if !unsigned {
+            self.emit(&[0x48, 0x85, 0xff, 0x79, 6, 0x48, 0xff, 0xce, 0xc6, 0x06, 45]); // negative sign
+        }
         Ok(())
     }
     // EAX retains either the positive final write count or Linux -errno.
@@ -1320,7 +1449,13 @@ impl Code {
             for at in std::mem::take(&mut c.prints) {
                 c.here(at)?;
             }
-            c.print_int()?;
+            c.print_int(false)?;
+        }
+        if !c.unsigned_prints.is_empty() {
+            for at in std::mem::take(&mut c.unsigned_prints) {
+                c.here(at)?;
+            }
+            c.print_int(true)?;
         }
         if !c.text_prints.is_empty() {
             for at in std::mem::take(&mut c.text_prints) {

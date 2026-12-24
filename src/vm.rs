@@ -153,18 +153,6 @@ fn collect_structs(
 struct Resolver<'a> {
     existing: &'a Structs,
     pending: &'a Structs,
-    // The enclosing function returns u64, so its returns are u64 contexts.
-    returns_u64: std::cell::Cell<bool>,
-}
-
-// A u64 declaration, parameter or element type: its literal initializer
-// may exceed i64.
-fn u64_context(ty: &Type) -> bool {
-    match ty {
-        Type::U64 => true,
-        Type::Nullable(inner) | Type::Array(inner, _) | Type::DynArray(inner) => u64_context(inner),
-        _ => false,
-    }
 }
 
 impl Resolver<'_> {
@@ -177,53 +165,29 @@ impl Resolver<'_> {
     }
 
     fn expr(&self, expr: &mut Expr) -> Result<()> {
-        self.expr_in(expr, false)
-    }
-
-    /// A decimal literal beyond i64 is a u64 only in a u64 context, next to
-    /// an operator or as an argument, where a u64 can take it; anywhere else
-    /// it keeps the old error.
-    fn expr_in(&self, expr: &mut Expr, wide: bool) -> Result<()> {
         match &mut expr.kind {
-            Expression::Literal(Value::ULong(n)) if !wide && *n > i64::MAX as u64 => {
-                return Err(expr.pos.error("integer literal outside i64 range"));
-            }
             Expression::Literal(_) | Expression::Name(_) => {}
             Expression::Unary(_, operand) | Expression::Property(operand, _) => {
                 self.expr(operand)?
             }
-            Expression::Binary(_, lhs, rhs) => {
-                self.expr_in(lhs, true)?;
-                self.expr_in(rhs, true)?;
-            }
-            Expression::ShortCircuit(_, lhs, rhs) | Expression::Index(lhs, rhs) => {
+            Expression::ShortCircuit(_, lhs, rhs)
+            | Expression::Binary(_, lhs, rhs)
+            | Expression::Index(lhs, rhs) => {
                 self.expr(lhs)?;
                 self.expr(rhs)?;
             }
             Expression::Choose(test, yes, no) => {
                 self.expr(test)?;
-                self.expr_in(yes, wide)?;
-                self.expr_in(no, wide)?;
+                self.expr(yes)?;
+                self.expr(no)?;
             }
-            // A parameter decides: a u64 takes the literal, any other type
-            // rejects it at the call boundary.
-            Expression::Call(_, args) | Expression::MethodCall { args, .. } => {
-                for arg in &mut args.values {
-                    self.expr_in(arg, true)?;
-                }
+            Expression::Call(_, args) => self.exprs(&mut args.values)?,
+            Expression::Spread(_, args) | Expression::Array(args) | Expression::Template(args) => {
+                self.exprs(args)?
             }
-            Expression::Array(args) => {
-                for arg in args {
-                    self.expr_in(arg, wide)?;
-                }
+            Expression::MethodCall { args, .. } | Expression::Arithmetic(_, args) => {
+                self.exprs(&mut args.values)?
             }
-            Expression::Spread(_, args) | Expression::Template(args) => self.exprs(args)?,
-            Expression::Arithmetic(_, args) => {
-                for arg in &mut args.values {
-                    self.expr_in(arg, true)?;
-                }
-            }
-
             Expression::Record(kind, fields) => {
                 if let RecordKind::Named(name) = kind {
                     let def = self
@@ -264,9 +228,8 @@ impl Resolver<'_> {
             Statement::StructDecl(..) | Statement::Break | Statement::Continue => {}
             Statement::Define(param, _, expr) => {
                 self.ty(&mut param.ty, stmt.pos)?;
-                self.expr_in(expr, u64_context(&param.ty))?;
+                self.expr(expr)?;
             }
-            Statement::Return(expr) => self.expr_in(expr, self.returns_u64.get())?,
             Statement::DefinePattern(pattern, _, expr) => {
                 self.expr(expr)?;
                 for default in pattern.defaults_mut() {
@@ -274,6 +237,7 @@ impl Resolver<'_> {
                 }
             }
             Statement::Assign(_, expr)
+            | Statement::Return(expr)
             | Statement::Throw(expr)
             | Statement::Defer { call: expr, .. }
             | Statement::Evaluate(expr) => self.expr(expr)?,
@@ -298,14 +262,11 @@ impl Resolver<'_> {
                         }
                     }
                     if let Some(default) = &mut param.default {
-                        self.expr_in(default, u64_context(&param.ty))?;
+                        self.expr(default)?;
                     }
                 }
                 self.ty(result, stmt.pos)?;
-                let outer = self.returns_u64.replace(u64_context(result));
-                let checked = self.statements(body);
-                self.returns_u64.set(outer);
-                checked?;
+                self.statements(body)?;
             }
             Statement::Block(body) => self.statements(body)?,
             Statement::Try(a, b) => {
@@ -329,8 +290,7 @@ impl Resolver<'_> {
                 self.expr(value)?;
                 for arm in arms {
                     if let Some(test) = &mut arm.test {
-                        // Compared with the discriminant like an operand.
-                        self.expr_in(test, true)?;
+                        self.expr(test)?;
                     }
                     self.statements(&mut arm.body)?;
                 }
@@ -2811,10 +2771,12 @@ impl Vm {
         )
         .map_err(located)?;
         self.next_struct += structs.len();
+        if let Some(pos) = crate::unsigned::wide_literal(&body) {
+            return Err(located(pos.error("integer literal outside i64 range")));
+        }
         Resolver {
             existing: &visible_structs,
             pending: &structs,
-            returns_u64: Default::default(),
         }
         .statements(&mut body)
         .map_err(located)?;

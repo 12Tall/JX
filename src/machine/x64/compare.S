@@ -78,6 +78,8 @@ jx_compare:
     jne .Lcmp_no
     cmp eax, 9
     je .Lcmp_long
+    cmp eax, 14                  // u64: the same bits, and only with a u64
+    je .Lcmp_long
     cmp eax, 10
     je .Lcmp_float
     cmp eax, 3
@@ -266,9 +268,12 @@ jx_compare:
 .Lcmp_load:
     // Test the entire descriptor so arrays of wide arrays still use handles.
     movzx eax, dx
+    cmp eax, 14
+    je .Lcmp_left_wide
     sub eax, 9
     cmp eax, 1
     ja .Lcmp_left_word
+.Lcmp_left_wide:
     mov rdi, [rdi]
     add qword ptr [rbx-32], 4
     jmp .Lcmp_right_value
@@ -277,9 +282,12 @@ jx_compare:
 .Lcmp_right_value:
     mov ecx, edx
     shr ecx, 16
+    cmp ecx, 14
+    je .Lcmp_right_wide
     sub ecx, 9
     cmp ecx, 1
     ja .Lcmp_right_word
+.Lcmp_right_wide:
     mov rsi, [rsi]
     add qword ptr [rbx-24], 4
     jmp .Lcmp_visit

@@ -1595,8 +1595,10 @@ impl Probe<'_, '_> {
         }
         Ok(match &e.kind {
             Literal(Value::Int(_)) if hint == Some(&Type::I64) => Type::I64,
+            Literal(Value::Int(0..) | Value::Long(0..)) if hint == Some(&Type::U64) => Type::U64,
             Literal(Value::Int(_)) => Type::I32,
             Literal(Value::Long(_)) => Type::I64,
+            Literal(Value::ULong(_)) => Type::U64,
             Literal(Value::Kernel(_)) => Type::Kernel,
             Literal(Value::Bool(_)) => Type::Bool,
             Literal(Value::Text(_)) => Type::String,
@@ -1651,6 +1653,7 @@ impl Probe<'_, '_> {
                 match *op {
                     "==" | "!=" | "<" | ">" | "<=" | ">=" => Type::Bool,
                     _ if is_variant(&a) || is_variant(&b) => variant(),
+                    _ if a == Type::U64 || b == Type::U64 => Type::U64,
                     _ if *op == "/" && a != Type::I64 && b != Type::I64 => Type::Number,
                     _ if a == Type::Number || b == Type::Number => Type::Number,
                     _ if a == Type::I64 || b == Type::I64 => Type::I64,
@@ -1960,6 +1963,10 @@ impl Probe<'_, '_> {
                             ty => ty,
                         }
                     } else if matches!(f, crate::stdlib::Builtin::Min | crate::stdlib::Builtin::Max)
+                        && values.contains(&Type::U64)
+                    {
+                        Type::U64
+                    } else if matches!(f, crate::stdlib::Builtin::Min | crate::stdlib::Builtin::Max)
                         && values.contains(&Type::I64)
                     {
                         Type::I64
@@ -2034,20 +2041,20 @@ impl Probe<'_, '_> {
             if is_variant(&ty) || is_variant(&rhs) {
                 return Ok(variant());
             }
-            return Ok(
-                if *op == "/" && ty != Type::I64 && rhs != Type::I64
-                    || ty == Type::Number
-                    || rhs == Type::Number
-                {
-                    Type::Number
-                } else if ty == Type::I64 || rhs == Type::I64 {
-                    Type::I64
-                } else if *op == "+" {
-                    known(ty, rhs)
-                } else {
-                    Type::I32
-                },
-            );
+            return Ok(if ty == Type::U64 || rhs == Type::U64 {
+                Type::U64
+            } else if *op == "/" && ty != Type::I64 && rhs != Type::I64
+                || ty == Type::Number
+                || rhs == Type::Number
+            {
+                Type::Number
+            } else if ty == Type::I64 || rhs == Type::I64 {
+                Type::I64
+            } else if *op == "+" {
+                known(ty, rhs)
+            } else {
+                Type::I32
+            });
         }
         if let Some(bound) = poly::bound_id(&ty) {
             self.solver.defs.sites.remove(&site);
