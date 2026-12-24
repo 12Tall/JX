@@ -11,7 +11,7 @@ JX 是一门独立的编程语言，面向系统工具、并发服务和计算�
 
 > **MVP · Linux x86-64**：当前源码只接受 `.jx` 源文件，可用交互式 REPL，并把静态子集编译为独立的 Linux 可执行文件。完整兼容 ECMAScript 或 Node.js 不是设计目标。
 
-**[v0.5.0](https://github.com/12Tall/JX/releases/tag/v0.5.0)**　用 JX 编写的[自举编译器](docs/selfhost.md)已完成，可多代重建并与种子 VM [保持一致](docs/selfhost.md#与种子-vm-的一致性)。新增可空标量、异常处理、Lambda、解构与展开。
+**[v0.6.0](https://github.com/12Tall/JX/releases/tag/v0.6.0)**　新增 [u64](docs/manual.md#u64) 和[信任边界报告](docs/manual.md#信任边界开发版)。[REPL](docs/manual.md#2-repl) 支持补全、着色和分主题帮助，[jx-lsp](docs/manual.md#jx-lsp) 编辑后的诊断更快。
 
 [泛型栈示例](examples/generic_stack.jx)用同一份类定义存放页码和编辑记录。可从 `Stack([3, 7])` 推断元素类型，空栈写作 `Stack<i32>([])`。详见[泛型类](docs/manual.md#泛型类开发版)。
 
