@@ -217,3 +217,58 @@ fn explain_compares_function_summaries_with_expansions() {
     let plain = success(p.jx(&["check", "main.jx"]));
     assert!(!plain.contains("ummar"), "{plain}");
 }
+
+// A loop or recursion stops the expansion; the callee's summary still says
+// what it can write, so facts it cannot touch survive and true cycles show.
+#[test]
+fn summaries_resolve_loops_and_recursion_without_false_cycles() {
+    let p = Project::new("check-summary-apply");
+    p.write(
+        "main.jx",
+        "fn fill(box, v) {\n  let i = 0\n  while i < 2 { i += 1 }\n  box.child = v\n}\nconst a = {}; const b = {}\nfill(a, b)\nb.back = a\n",
+    );
+    all_reject(
+        &p,
+        "main.jx:8:3: safety: property assignment would create a cycle",
+    );
+    let info = {
+        p.write("main.jx", "fn fill(box, v) {\n  let i = 0\n  while i < 2 { i += 1 }\n  box.child = v\n}\nconst a = {}; const b = {}\nfill(a, b)\n");
+        explain(&p)
+    };
+    assert!(
+        info.contains("main.jx:7:1: <module>: call effects taken from the summary of 'fill'"),
+        "{info}"
+    );
+    p.write(
+        "main.jx",
+        "fn walk(box, n: i32) {\n  if n > 0 { walk(box, n - 1) }\n  box.seen = true\n}\nconst c = {}; const d = {}\nc.x = d\nconst q = {}\nwalk(q, 3)\nd.y = c\n",
+    );
+    all_reject(
+        &p,
+        "main.jx:9:3: safety: property assignment would create a cycle",
+    );
+    // Mutual recursion: while g's summary is computed, f's is computed from
+    // g's provisional one, which lacks g's own write to a.mark. That partial
+    // summary of f must not be reused, or x.mark = y would survive f(x, 2)
+    // and y.back = x would report a cycle that cannot happen.
+    p.write(
+        "main.jx",
+        "fn f(a, n: i32) {\n  let i = 0\n  while i < 1 { i += 1 }\n  a.other = {}\n  if n > 0 { g(a, n - 1) }\n}\nfn g(a, n: i32) {\n  let i = 0\n  while i < 1 { i += 1 }\n  a.mark = {}\n  if n > 0 { f(a, n - 1) }\n}\nconst x = {}; const y = {}\nx.mark = y\nf(x, 2)\ny.back = x\nprint(x.mark == y)\n",
+    );
+    success(p.jx(&["check", "main.jx"]));
+    assert_eq!(
+        success(p.jx(&["run", "main.jx", "--check-safety"])),
+        "false\n"
+    );
+    // The recursive call swaps its arguments, so the write to b.child only
+    // shows on the second round. Stopping early would keep y.child = x.
+    p.write(
+        "main.jx",
+        "fn swap(a, b, n: i32) {\n  let i = 0\n  while i < 1 { i += 1 }\n  a.child = {}\n  if n > 0 { swap(b, a, n - 1) }\n}\nconst x = {}; const y = {}\ny.child = x\nswap(x, y, 2)\nx.back = y\nprint(y.child == x)\n",
+    );
+    success(p.jx(&["check", "main.jx"]));
+    assert_eq!(
+        success(p.jx(&["run", "main.jx", "--check-safety"])),
+        "false\n"
+    );
+}

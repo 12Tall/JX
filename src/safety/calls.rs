@@ -123,9 +123,8 @@ impl<'a> Body<'a, '_> {
                 && self.analysis.nesting < 32
                 && !self.analysis.stack.contains(&id)
         }) else {
-            if self.summarize
-                && self.analysis.apply_general
-                && let Some(result) = self.use_general(s, id, &actual, e.pos)
+            if self.analysis.apply_general
+                && let Some(result) = self.use_general(s, id, &actual, e.pos)?
             {
                 return Ok(result);
             }
