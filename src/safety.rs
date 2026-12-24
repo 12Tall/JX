@@ -6,6 +6,7 @@ mod facts;
 pub(crate) mod functions;
 pub(crate) mod loans;
 mod program;
+mod reuse;
 mod routes;
 mod summary;
 mod transfer;
@@ -86,28 +87,84 @@ fn trust_lines(graph: &ModuleGraph) -> String {
 }
 
 pub(crate) fn check_graph(graph: ModuleGraph, explain: bool) -> ModuleResult<Analysis> {
-    check_graph_reusing(graph, explain, HashMap::new())
+    check_graph_reusing(graph, explain, Reuse::default())
 }
 
-/// Per-function standalone results of a module: returned parameter, purity
-/// and the budget the inspection used. Valid while the module and all its
-/// imports are unchanged, which the module cache guarantees.
-pub(crate) type Prior = (Option<usize>, bool, usize);
+/// A standalone result: returned parameter, purity, the main budget the
+/// inspection used, what its summaries drew from the shared pool, and the
+/// graph size of a body too large to keep.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Prior {
+    forwards: Option<usize>,
+    pure: bool,
+    cost: usize,
+    drawn: usize,
+    size: Option<usize>,
+}
 
-/// Check a graph, reusing standalone results for some modules by index.
+impl Prior {
+    #[cfg(test)]
+    pub(crate) fn sample() -> Self {
+        Self {
+            forwards: None,
+            pure: true,
+            cost: 1,
+            drawn: 0,
+            size: None,
+        }
+    }
+
+    /// Equal results. The pool drawn depends on which summaries earlier
+    /// functions had already computed, so it may differ.
+    #[cfg(debug_assertions)]
+    pub(crate) fn same(&self, other: &Self) -> bool {
+        (self.forwards, self.pure, self.cost, self.size)
+            == (other.forwards, other.pure, other.cost, other.size)
+    }
+}
+
+/// Standalone results from an earlier check. Whole modules by index, valid
+/// while the module and all its imports are unchanged (the module cache
+/// guarantees it), and functions of the entry by key, valid with `print`,
+/// the fingerprint of every module before the entry.
+#[derive(Default)]
+pub(crate) struct Reuse {
+    pub modules: HashMap<usize, Vec<Prior>>,
+    pub functions: HashMap<u64, Prior>,
+    pub print: Option<u64>,
+    // Identity of each module before the entry, when known.
+    pub ids: Vec<Option<u64>>,
+}
+
+const POOL: usize = 8_000_000;
+
+/// Check a graph, reusing earlier standalone results where still valid.
 pub(crate) fn check_graph_reusing(
     graph: ModuleGraph,
     explain: bool,
-    prior: HashMap<usize, Vec<Prior>>,
+    reuse: Reuse,
 ) -> ModuleResult<Analysis> {
     let mut pass = Analysis::new(explain);
-    pass.prior = prior;
+    pass.reuse = reuse;
     crate::Vm::default().process_graph(
         graph,
         false,
         None::<&mut std::io::Sink>,
         Some(&mut pass),
     )?;
+    Ok(pass)
+}
+
+/// The same check, also keeping prepared dependencies in `warm`.
+pub(crate) fn check_graph_warm(
+    graph: ModuleGraph,
+    reuse: Reuse,
+    warm: &mut crate::vm::Warm,
+) -> ModuleResult<Analysis> {
+    let ids = reuse.ids.clone();
+    let mut pass = Analysis::new(false);
+    pass.reuse = reuse;
+    crate::Vm::check_warm(warm, graph, &ids, &mut pass)?;
     Ok(pass)
 }
 
@@ -137,9 +194,15 @@ pub(crate) struct Analysis {
     // Calls that cannot be expanded use general summaries, in the main
     // analysis and in summaries alike, so both stay comparable.
     apply_general: bool,
-    // Standalone results reused from an earlier check, and those produced now.
-    prior: HashMap<usize, Vec<Prior>>,
+    // Standalone results reused from an earlier check, and those produced
+    // now: by module index, and for the entry's functions by key.
+    reuse: Reuse,
     pub(crate) produced: HashMap<usize, Vec<Prior>>,
+    pub(crate) produced_functions: HashMap<u64, Prior>,
+    // Pool drawn by reused functions when they were analysed, and whether
+    // anything was reused at all.
+    skipped_draw: usize,
+    reused: bool,
     // Provisional summaries of recursive groups, and which were consulted.
     provisional: HashMap<summary::Key, Rc<std::result::Result<summary::Summary, &'static str>>>,
     consulted: Vec<usize>,
@@ -187,11 +250,14 @@ impl Analysis {
             totals: summary::Totals::default(),
             general: HashMap::new(),
             computing: HashSet::new(),
-            pool: 8_000_000,
+            pool: POOL,
             general_totals: summary::Totals::default(),
             apply_general: true,
-            prior: HashMap::new(),
+            reuse: Reuse::default(),
             produced: HashMap::new(),
+            produced_functions: HashMap::new(),
+            skipped_draw: 0,
+            reused: false,
             provisional: HashMap::new(),
             consulted: vec![],
         }
@@ -201,27 +267,69 @@ impl Analysis {
         Ok(())
     }
     pub(crate) fn analyze(&mut self, graph: &ModuleGraph) -> ModuleResult<()> {
-        let mut program = Program::index(&graph.modules, self)?;
+        let result = self.analyze_once(graph);
+        // Summaries draw on one shared pool, and a fresh check would also
+        // compute those of reused functions. Pool pressure could make the
+        // two differ, so then check again without reusing anything.
+        let bound = (POOL - self.pool) + self.skipped_draw;
+        if self.reused && bound > POOL - summary::SUMMARY_BUDGET {
+            *self = Analysis::new(self.explain);
+            return self.analyze_once(graph);
+        }
+        result
+    }
+
+    fn analyze_once(&mut self, graph: &ModuleGraph) -> ModuleResult<()> {
+        let mut program = Program::index(&graph.modules)?;
         self.modules = graph.modules.len();
+        let entry = graph.modules.len() - 1;
+        let keys = match (&graph.modules[entry].shape, self.reuse.print) {
+            (Some(shape), Some(print)) => {
+                reuse::keys(&program, &graph.modules[entry], entry, shape, print)
+            }
+            _ => vec![],
+        };
+        let mut order = vec![0usize; graph.modules.len()];
+        let found: Vec<(Option<u64>, Option<Prior>)> = program
+            .functions
+            .iter()
+            .map(|f| {
+                let nth = order[f.module];
+                order[f.module] += 1;
+                let key = keys.get(nth).filter(|_| f.module == entry).copied();
+                let prior = match key {
+                    Some(key) => self.reuse.functions.get(&key),
+                    None => self.reuse.modules.get(&f.module).and_then(|r| r.get(nth)),
+                };
+                (key, prior.copied())
+            })
+            .collect();
+        let sizes = program.plan(self, |id| found[id].1.and_then(|p| p.size))?;
         // Standalone bodies never assume initialization-time globals: they
         // might be called later, after a rebind through a different module.
-        let mut order = vec![0usize; graph.modules.len()];
-        for id in 0..program.functions.len() {
+        for (id, &(key, prior)) in found.iter().enumerate() {
             let f = &program.functions[id];
             let module = f.module;
-            let nth = order[module];
-            order[module] += 1;
-            // Unchanged module: same results, and the same budget charged, so a
-            // reused check fails exactly where a fresh one would.
-            if let Some(&(forwards, pure, cost)) = self.prior.get(&module).and_then(|r| r.get(nth))
+            // Unchanged: same results, and the same budget charged. Without
+            // enough budget left, inspect it again to fail where a fresh
+            // check would.
+            if let Some(prior) = prior
+                && prior.cost <= self.budget
             {
-                let pos = f.body.first().map_or(Pos { line: 1, col: 1 }, |s| s.pos);
-                self.charge(cost, pos)
-                    .map_err(|e| ModuleError::new(&graph.modules[module].source, e))?;
-                program.functions[id].forwards = forwards;
-                program.functions[id].pure = pure;
+                self.budget -= prior.cost;
+                self.skipped_draw += prior.drawn;
+                self.reused = true;
+                program.functions[id].forwards = prior.forwards;
+                program.functions[id].pure = prior.pure;
+                match key {
+                    Some(key) => {
+                        self.produced_functions.insert(key, prior);
+                    }
+                    None => self.produced.entry(module).or_default().push(prior),
+                }
                 continue;
             }
+            let pool = self.pool;
             let before = self.budget;
             let map = |e| ModuleError::new(&graph.modules[module].source, e);
             let rebuilt;
@@ -264,10 +372,19 @@ impl Analysis {
             self.stack.pop();
             program.functions[id].forwards = forward;
             program.functions[id].pure = pure;
-            self.produced
-                .entry(module)
-                .or_default()
-                .push((forward, pure, before - self.budget));
+            let result = Prior {
+                forwards: forward,
+                pure,
+                cost: before - self.budget,
+                drawn: pool - self.pool,
+                size: sizes[id],
+            };
+            match key {
+                Some(key) => {
+                    self.produced_functions.insert(key, result);
+                }
+                None => self.produced.entry(module).or_default().push(result),
+            }
         }
         let mut world = State::default();
         for (module, m) in graph.modules.iter().enumerate() {

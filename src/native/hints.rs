@@ -346,6 +346,7 @@ mod tests {
             forwards: Default::default(),
             implements: Default::default(),
             hidden: Default::default(),
+            shape: None,
             body: program.body,
         }
     }

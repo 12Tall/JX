@@ -42,7 +42,7 @@ fn wrap(e: &mut Expr, ty: &Type, optional: bool) {
 // return both an array and a read from itself. In that case a possible
 // null result takes precedence over facts about the array's elements.
 // A later non-null proof (e.g. a forward fallback) can still supersede it.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 enum State {
     Unknown,
     NullableCallback,
@@ -425,6 +425,9 @@ struct Global {
 pub(crate) struct Bindings {
     functions: HashMap<String, Rc<Signature>>,
     values: HashMap<String, Global>,
+    // Inferred states of all module bindings after the latest check. Casts
+    // inserted into any function depend on them.
+    pub(crate) digest: u64,
 }
 
 impl Bindings {
@@ -530,6 +533,17 @@ impl Bindings {
             }
             check_body(body, &functions, global_slots(&globals), &callbacks)?;
         }
+        let mut states: Vec<_> = globals
+            .iter()
+            .map(|(name, g)| (name, g.mutable, g.state))
+            .collect();
+        states.sort_unstable_by(|a, b| a.0.cmp(b.0));
+        published.digest = {
+            use std::hash::{Hash, Hasher};
+            let mut hasher = std::hash::DefaultHasher::new();
+            (active, states).hash(&mut hasher);
+            hasher.finish()
+        };
         for stmt in body {
             match &stmt.kind {
                 S::Function(name, ..) if visible(name) => {

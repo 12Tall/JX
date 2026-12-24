@@ -49,6 +49,8 @@ struct Server {
     docs: BTreeMap<Rc<str>, Document>,
     // Prepared dependencies reused across checks while unchanged.
     modules: crate::module::Cache,
+    // Dependencies prepared for the VM by earlier checks.
+    warm: crate::vm::Warm,
 }
 
 fn serve() -> io::Result<()> {
@@ -205,9 +207,17 @@ impl Server {
     }
 
     fn check(&mut self, uri: &str, out: &mut impl Write) -> io::Result<()> {
-        let Self { docs, modules, .. } = self;
+        let Self {
+            docs,
+            modules,
+            warm,
+            ..
+        } = self;
         let doc = &docs[uri];
         let mut imports = HashSet::new();
+        // The dependency fingerprint and outcome of a reusing check.
+        #[cfg(debug_assertions)]
+        let mut checked = None;
         let result = if let Some(path) = &doc.path {
             ModuleGraph::from_buffer_cached(
                 path,
@@ -224,8 +234,15 @@ impl Server {
             .and_then(|graph| {
                 let paths: Vec<_> = graph.modules.iter().map(|m| m.path.clone()).collect();
                 let prior = modules.prior(&graph);
-                let pass = crate::safety::check_graph_reusing(graph, false, prior)?;
-                modules.record(&paths, pass.produced);
+                #[cfg(debug_assertions)]
+                let print = prior.print;
+                let outcome = crate::safety::check_graph_warm(graph, prior, warm);
+                #[cfg(debug_assertions)]
+                {
+                    checked = Some((print, verify::outcome(&outcome)));
+                }
+                let pass = outcome?;
+                modules.record(&paths, pass.produced, pass.produced_functions);
                 Ok(())
             })
         } else {
@@ -234,6 +251,20 @@ impl Server {
                 .map(|_| ())
                 .map_err(|e| ModuleError::new(uri, e))
         };
+        // Reuse may change speed, never results: compare with a fresh check.
+        #[cfg(debug_assertions)]
+        if let (Some((print, got)), Some(path)) = (checked, &doc.path) {
+            let lookup = &mut |dep: &std::path::Path| {
+                docs.values()
+                    .find(|d| d.path.as_deref() == Some(dep))
+                    .map(|d| d.source.clone())
+            };
+            let fresh = verify::fresh(path, uri, &doc.source, lookup, print);
+            assert!(
+                verify::same(&fresh, &got),
+                "incremental check differs from a fresh one:\n{got:?}\n{fresh:?}"
+            );
+        }
         let diagnostic = result
             .err()
             .map(|e| document::diagnostic(uri, &doc.source, e))
@@ -318,5 +349,61 @@ pub(crate) mod assist {
             || document::spans(source)
                 .iter()
                 .any(|&(s, e, c)| matches!(c, 5 | 7) && s < byte && byte <= e)
+    }
+}
+
+/// Debug builds compare every reusing check with a fresh one.
+#[cfg(debug_assertions)]
+mod verify {
+    use crate::module::{ModuleGraph, ModuleResult};
+    use crate::safety::{Analysis, Prior};
+    use std::collections::HashMap;
+    use std::path::Path;
+
+    type Results = (HashMap<usize, Vec<Prior>>, HashMap<u64, Prior>);
+    pub(super) type Outcome = Result<Results, String>;
+
+    pub(super) fn outcome(result: &ModuleResult<Analysis>) -> Outcome {
+        match result {
+            Ok(pass) => Ok((pass.produced.clone(), pass.produced_functions.clone())),
+            Err(e) => Err(format!("{}:{}: {}", e.source, e.error.pos, e.error.message)),
+        }
+    }
+
+    pub(super) fn fresh(
+        path: &Path,
+        uri: &str,
+        text: &str,
+        lookup: &mut crate::module::Overlay<'_>,
+        print: Option<u64>,
+    ) -> Outcome {
+        let mut cache = crate::module::Cache::default();
+        let graph = ModuleGraph::from_buffer_cached(path, uri, text, lookup, &mut cache)
+            .expect("the same text loads again");
+        let reuse = crate::safety::Reuse {
+            print,
+            ..Default::default()
+        };
+        outcome(&crate::safety::check_graph_reusing(graph, false, reuse))
+    }
+
+    pub(super) fn same(a: &Outcome, b: &Outcome) -> bool {
+        match (a, b) {
+            (Ok((modules, functions)), Ok((other_modules, other_functions))) => {
+                let lists = |x: &Vec<Prior>, y: &Vec<Prior>| {
+                    x.len() == y.len() && x.iter().zip(y).all(|(p, q)| p.same(q))
+                };
+                modules.len() == other_modules.len()
+                    && modules
+                        .iter()
+                        .all(|(i, x)| other_modules.get(i).is_some_and(|y| lists(x, y)))
+                    && functions.len() == other_functions.len()
+                    && functions
+                        .iter()
+                        .all(|(k, p)| other_functions.get(k).is_some_and(|q| p.same(q)))
+            }
+            (Err(x), Err(y)) => x == y,
+            _ => false,
+        }
     }
 }

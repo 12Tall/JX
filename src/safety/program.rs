@@ -19,6 +19,7 @@ pub(super) struct Function<'a> {
     pub params: &'a [Param],
     pub names: Vec<String>,
     pub body: &'a [Stmt],
+    pub pos: Pos,
     pub plan: Option<Graph<'a>>,
     pub scalar_result: bool,
     pub mandatory: Vec<u64>,
@@ -34,7 +35,7 @@ pub(super) struct Program<'a> {
     pub functions: Vec<Function<'a>>,
 }
 impl<'a> Program<'a> {
-    pub fn index(modules: &'a [Module], analysis: &mut Analysis) -> ModuleResult<Self> {
+    pub fn index(modules: &'a [Module]) -> ModuleResult<Self> {
         let mut program = Self {
             modules,
             spaces: vec![],
@@ -184,42 +185,15 @@ impl<'a> Program<'a> {
                         space
                             .names
                             .insert(name, Symbol::Function(program.functions.len()));
-                        let graph = cfg::build(params, body)
-                            .map_err(|pos| ModuleError::new(&m.source, limit(pos)))?;
-                        analysis
-                            .charge(graph.nodes.len() + graph.slots.len(), stmt.pos)
-                            .map_err(|e| ModuleError::new(&m.source, e))?;
-                        // Reverse construction makes lower node numbers later in a
-                        // straight-line or branching body. Never unroll a backedge.
-                        let small = graph.nodes.len() <= 64
-                            && graph.slots.len() <= 64
-                            && graph
-                                .nodes
-                                .iter()
-                                .enumerate()
-                                .all(|(pc, node)| node.next.iter().all(|&next| next < pc));
-                        // Postdominators in reverse construction order. A write
-                        // after a join is mandatory even if neither arm is.
-                        let mut mandatory: Vec<u64> = vec![];
-                        if small {
-                            for (pc, node) in graph.nodes.iter().enumerate() {
-                                let common = node
-                                    .next
-                                    .iter()
-                                    .map(|&n| mandatory[n])
-                                    .reduce(|a, b| a & b)
-                                    .unwrap_or(0);
-                                mandatory.push(common | (1u64 << pc));
-                            }
-                        }
                         program.functions.push(Function {
                             module: id,
                             name,
                             params,
                             names: params.iter().map(|p| p.name.clone()).collect(),
                             body,
-                            plan: small.then_some(graph),
-                            mandatory,
+                            pos: stmt.pos,
+                            plan: None,
+                            mandatory: vec![],
                             scalar_result: matches!(
                                 result,
                                 Type::I32 | Type::I64 | Type::Number | Type::Bool | Type::String
@@ -247,6 +221,62 @@ impl<'a> Program<'a> {
             }
         }
         Ok(program)
+    }
+    /// Charge every body's graph in id order and keep small acyclic ones.
+    /// `known` gives the size of a body already found too large to keep.
+    pub fn plan(
+        &mut self,
+        analysis: &mut Analysis,
+        known: impl Fn(usize) -> Option<usize>,
+    ) -> ModuleResult<Vec<Option<usize>>> {
+        let mut sizes = Vec::with_capacity(self.functions.len());
+        for id in 0..self.functions.len() {
+            let f = &self.functions[id];
+            let source = &self.modules[f.module].source;
+            if let Some(size) = known(id) {
+                analysis
+                    .charge(size, f.pos)
+                    .map_err(|e| ModuleError::new(source, e))?;
+                sizes.push(Some(size));
+                continue;
+            }
+            let graph =
+                cfg::build(f.params, f.body).map_err(|pos| ModuleError::new(source, limit(pos)))?;
+            let size = graph.nodes.len() + graph.slots.len();
+            analysis
+                .charge(size, f.pos)
+                .map_err(|e| ModuleError::new(source, e))?;
+            // Reverse construction makes lower node numbers later in a
+            // straight-line or branching body. Never unroll a backedge.
+            let small = graph.nodes.len() <= 64
+                && graph.slots.len() <= 64
+                && graph
+                    .nodes
+                    .iter()
+                    .enumerate()
+                    .all(|(pc, node)| node.next.iter().all(|&next| next < pc));
+            if !small {
+                sizes.push(Some(size));
+                continue;
+            }
+            // Postdominators in reverse construction order. A write
+            // after a join is mandatory even if neither arm is.
+            let mut mandatory: Vec<u64> = vec![];
+            for (pc, node) in graph.nodes.iter().enumerate() {
+                let common = node
+                    .next
+                    .iter()
+                    .map(|&n| mandatory[n])
+                    .reduce(|a, b| a & b)
+                    .unwrap_or(0);
+                mandatory.push(common | (1u64 << pc));
+            }
+            sizes.push(None);
+            let f = &mut self.functions[id];
+            f.plan = Some(graph);
+            f.mandatory = mandatory;
+        }
+        Ok(sizes)
     }
     pub fn symbol(&self, module: usize, name: &str) -> Option<Symbol> {
         self.spaces[module].names.get(name).copied()

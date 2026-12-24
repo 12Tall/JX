@@ -14,6 +14,7 @@
 
 ["v0.6.0 · 语言服务增量检查"]
 "lsp::incremental_diagnostics_match_a_fresh_server" = "复用未改动依赖后，每次编辑（含磁盘上改变的依赖）的诊断都与新启动的服务一致"
+"lsp::reused_functions_follow_edits_to_their_callees" = "复用被编辑文件中未改动的函数，被调函数改变后，调用它的函数和类方法重新分析，诊断与新服务一致"
 
 ["v0.6.0 · REPL 补全、高亮与帮助"]
 "repl_help_lists_topics_looks_up_names_and_preserves_the_session" = "? 与 .help 显示主题目录，.help all 显示完整帮助，.help 名字 显示会话中定义的函数；重定向时不输出颜色"

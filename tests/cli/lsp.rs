@@ -34,6 +34,40 @@ fn incremental_diagnostics_match_a_fresh_server() {
     );
 }
 
+// Reused functions of the edited file must follow edits to what they call,
+// both a free function and a class method that call an edited function.
+#[test]
+fn reused_functions_follow_edits_to_their_callees() {
+    let p = Project::new("lsp-reuse");
+    let base = "fn link(a, b) {\n    a.child = {}\n}\nfn caller() {\n    const a = {}\n    link(a, a)\n    return a\n}\nclass Box(v: i32) {\n    fill() {\n        const a = {}\n        link(a, a)\n    }\n}\nprint(caller() != null)\n";
+    let cycle = base.replace("a.child = {}", "a.child = b");
+    p.write("main.jx", base);
+    p.write("v2.txt", &cycle);
+    p.write("v3.txt", base);
+    p.write(
+        "v4.txt",
+        &cycle.replace("    link(a, a)\n    return a", "    print(1)\n    return a"),
+    );
+    p.write("v5.txt", base);
+    let paths: Vec<_> = ["main.jx", "v2.txt", "v3.txt", "v4.txt", "v5.txt"]
+        .iter()
+        .map(|f| p.0.join(f).display().to_string())
+        .collect();
+    let mut args = vec!["-B", "tools/lsp_latency.py", "--jx", JX, "--replay"];
+    args.extend(paths.iter().map(String::as_str));
+    let out = success(Command::new("python3").args(&args).output().unwrap());
+    let lines: Vec<_> = out.lines().collect();
+    let cycle = |line: &str, at: &str| {
+        line.contains("would create a cycle") && line.contains(&format!("(target at {at})"))
+    };
+    assert_eq!(lines[0], "version 1: []");
+    assert!(cycle(lines[1], "5:15"), "{out}");
+    assert_eq!(lines[2], "version 3: []");
+    assert!(cycle(lines[3], "11:19"), "{out}");
+    assert_eq!(lines[4], "version 5: []");
+    assert_eq!(lines[5], "mismatches: 0");
+}
+
 #[test]
 fn rejects_invalid_frames_and_requires_shutdown_before_exit() {
     failure(jx(&["lsp", "--tcp"]), "usage: jx-lsp");

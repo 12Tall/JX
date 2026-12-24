@@ -24,7 +24,7 @@ pub(super) type Structs = HashMap<String, Layout>;
 #[derive(Default, Clone)]
 pub(crate) struct Scope {
     pub(crate) results: crate::recover::Bindings,
-    nullable: crate::syntax::nullable::Bindings,
+    pub(crate) nullable: crate::syntax::nullable::Bindings,
     helpers: HashMap<String, Rc<Helper>>,
     structs: Structs,
     kernels: HashMap<String, Kernel>,

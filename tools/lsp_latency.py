@@ -3,9 +3,12 @@
 Each edit is timed from didChange to the matching publishDiagnostics. With
 --compare, a fresh server opens the same text after every edit and its
 diagnostics must be identical: caching may change speed, never results.
+--replay opens a file and sends the given texts as its next versions, each
+compared with a fresh server, and prints every version's diagnostics.
 
     python3 -B tools/lsp_latency.py --jx target/x86_64-unknown-linux-musl/release/jx \
         --rounds 20 --compare compiler examples synthetic
+    python3 -B tools/lsp_latency.py --jx JX --replay main.jx v2.txt v3.txt
 """
 import argparse
 import json
@@ -209,6 +212,24 @@ def measure(jx, cwd, path, rounds, compare, report, label, dependency=None, effe
     server.close()
 
 
+def replay(jx, path, versions):
+    """Diagnostics for each version of `path`, and how many differ from fresh."""
+    server = Server(jx, path.parent)
+    mismatches, seen = 0, []
+    try:
+        texts = [path.read_text()] + [v.read_text() for v in versions]
+        uri = server.open(path, texts[0])
+        for version, text in enumerate(texts, 1):
+            if version > 1:
+                server.change(uri, version, text)
+            got = server.diagnostics(uri, version)
+            seen.append([d["message"] for d in got])
+            mismatches += got != cold(jx, path.parent, path, text)
+    finally:
+        server.close()
+    return seen, mismatches
+
+
 def synthetic(root, modules):
     """A layered project: each module imports up to three earlier ones."""
     for i in range(modules):
@@ -240,9 +261,16 @@ def main():
     parser.add_argument("--compare", action="store_true")
     parser.add_argument("--json")
     parser.add_argument("--sizes", default="10,50,200", help="synthetic project sizes")
-    parser.add_argument("workloads", nargs="+", choices=["compiler", "examples", "synthetic"])
+    parser.add_argument("--replay", nargs="+", type=Path, metavar="FILE")
+    parser.add_argument("workloads", nargs="*", choices=["compiler", "examples", "synthetic"])
     args = parser.parse_args()
     jx = str(Path(args.jx).resolve())
+    if args.replay:
+        seen, mismatches = replay(jx, args.replay[0].resolve(), args.replay[1:])
+        for version, messages in enumerate(seen, 1):
+            print(f"version {version}: {json.dumps(messages)}")
+        print(f"mismatches: {mismatches}")
+        sys.exit(1 if mismatches else 0)
     report = []
     if "compiler" in args.workloads:
         compiler = ROOT / "compiler"
