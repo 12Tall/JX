@@ -67,6 +67,7 @@ fn jx_type(ty: &Type, names: &TypeNames<'_>) -> Option<String> {
         Type::Nullable(inner) => format!("?{}", jx_type(inner, names)?),
         Type::I32 => "i32".into(),
         Type::I64 => "i64".into(),
+        Type::U64 => "u64".into(),
         Type::Number => "f64".into(),
         Type::Bool => "bool".into(),
         Type::String => "string".into(),

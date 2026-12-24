@@ -65,3 +65,23 @@ export fn toU32LE(value: i64): i32[] {
     const n = u32(value)
     return [u8(n & 255), u8((n >> 8) & 255), u8((n >> 16) & 255), u8(n >> 24)]
 }
+
+export fn readU64BE(bytes: i32[], offset: i32): u64 {
+    return (u64(readU32BE(bytes, offset)) << 32) | u64(readU32BE(bytes, offset + 4))
+}
+
+export fn readU64LE(bytes: i32[], offset: i32): u64 {
+    return u64(readU32LE(bytes, offset)) | (u64(readU32LE(bytes, offset + 4)) << 32)
+}
+
+export fn toU64BE(value: u64): i32[] {
+    const high = toU32BE(i64(value >> 32))
+    const low = toU32BE(i64(value & 4294967295))
+    return [high[0], high[1], high[2], high[3], low[0], low[1], low[2], low[3]]
+}
+
+export fn toU64LE(value: u64): i32[] {
+    const low = toU32LE(i64(value & 4294967295))
+    const high = toU32LE(i64(value >> 32))
+    return [low[0], low[1], low[2], low[3], high[0], high[1], high[2], high[3]]
+}

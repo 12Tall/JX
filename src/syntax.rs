@@ -1024,6 +1024,7 @@ impl<'a> Parser<'a> {
         Some(match name {
             "i32" | "int32" => Type::I32,
             "i64" | "int64" => Type::I64,
+            "u64" => Type::U64,
             "f64" | "float64" => Type::Number,
             "bool" => Type::Bool,
             "string" => Type::String,
@@ -2758,10 +2759,14 @@ impl<'a> Parser<'a> {
 
     fn decimal_literal(s: &str, pos: Pos) -> Result<Value> {
         if !s.contains(['.', 'e']) {
-            let value = s
-                .parse::<i64>()
-                .map_err(|_| pos.error("integer literal outside i64 range"))?;
-            return Ok(i32::try_from(value).map_or(Value::Long(value), Value::Int));
+            // Beyond i64, a positive decimal literal up to 2^64 - 1 is a u64.
+            // It is accepted only where a u64 can take it (see the VM).
+            let range = || pos.error("integer literal outside i64 range");
+            return match s.parse::<i64>() {
+                Ok(value) => Ok(i32::try_from(value).map_or(Value::Long(value), Value::Int)),
+                Err(_) if s.starts_with('-') => Err(range()),
+                Err(_) => s.parse::<u64>().map(Value::ULong).map_err(|_| range()),
+            };
         }
         s.parse()
             .map(Value::Number)
@@ -3651,7 +3656,7 @@ mod tests {
             "0x1_0000_0000",
             "0o40_000_000_000",
             "0b100000000000000000000000000000000",
-            "9223372036854775808",
+            "18446744073709551616",
             "-9_223_372_036_854_775_809",
             "0x_1",
             "0b_1",

@@ -725,7 +725,7 @@ fn symbolic(f: &program::Function<'_>, omitted: u64) -> Vec<Option<Option<Known>
                 return None;
             }
             let kind = match p.ty {
-                Type::I32 | Type::I64 | Type::Number | Type::Bool | Type::String => {
+                Type::I32 | Type::I64 | Type::U64 | Type::Number | Type::Bool | Type::String => {
                     return Some(None);
                 }
                 Type::Array(..) | Type::DynArray(_) => Kind::Array,

@@ -135,6 +135,8 @@ mod time_random;
 mod trust;
 #[path = "cli/tui.rs"]
 mod tui;
+#[path = "cli/u64.rs"]
+mod u64;
 #[path = "cli/unsigned.rs"]
 mod unsigned;
 #[path = "cli/vm_regression.rs"]

@@ -293,7 +293,9 @@ class Parser(ts: Token[], nodes: Node[], generic: string[], i: i32 = 0, message:
         if !legacy(lit, context) {
             if text.indexOf(".") < 0 {
                 if text.indexOf("e") < 0 {
-                    if tooLarge(text, lit == at ? "9223372036854775807" : "9223372036854775808") {
+                    // A positive literal up to 2^64 - 1 may be a u64; later
+                    // stages decide where it is allowed.
+                    if tooLarge(text, lit == at ? "18446744073709551615" : "9223372036854775808") {
                         return fail(at, "integer literal outside i64 range")
                     }
                 }

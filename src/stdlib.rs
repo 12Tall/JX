@@ -697,7 +697,7 @@ impl Builtin {
         source: &str,
         undo: &ArrayConstraintUndo,
     ) -> Result<Value> {
-        use Value::{Bool, Int, Long, Number, Text};
+        use Value::{Bool, Int, Long, Number, Text, ULong};
         self.check(args.len(), named, pos)?;
         if let Self::Regex(op) = self {
             return op.call(args, pos, undo);
@@ -769,6 +769,7 @@ impl Builtin {
             Int(i) => Ok(f64::from(*i)),
             Number(n) => Ok(*n),
             Long(_) => Err(pos.error("i64 and f64 require an explicit conversion")),
+            ULong(_) => Err(pos.error("u64 and f64 require an explicit conversion")),
             _ => Err(self.wrong_type(pos)),
         };
         Ok(match (self, args) {
@@ -795,6 +796,8 @@ impl Builtin {
             (Self::Max, [Int(a), Long(b)] | [Long(b), Int(a)]) => Long(i64::from(*a).max(*b)),
             (Self::Min, [Long(a), Long(b)]) => Long((*a).min(*b)),
             (Self::Max, [Long(a), Long(b)]) => Long((*a).max(*b)),
+            (Self::Min, [ULong(a), ULong(b)]) => ULong((*a).min(*b)),
+            (Self::Max, [ULong(a), ULong(b)]) => ULong((*a).max(*b)),
             (Self::Min | Self::Max, [a, b]) => {
                 let (a, b) = (number(a)?, number(b)?);
                 // Propagate NaN, and distinguish -0 from +0 on ties.

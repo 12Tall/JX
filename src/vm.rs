@@ -13,7 +13,9 @@ use crate::syntax::{
     CallArgs, CollectionFamily, Expr, Expression, Param, Pattern, PatternKind, PatternRead,
     Program, RecordKind, Statement, Stmt, SwitchArm, TypeRef,
 };
-use crate::value::{ArrayConstraintUndo, BinaryOp, Cursor, StructDef, StructId, Type, Value};
+use crate::value::{
+    ArrayConstraintUndo, BinaryOp, Cursor, Literal, StructDef, StructId, Type, Value,
+};
 use dispatch::MethodSite;
 use named::{NamedArgs, NamedStack};
 use std::cell::Cell;
@@ -151,6 +153,18 @@ fn collect_structs(
 struct Resolver<'a> {
     existing: &'a Structs,
     pending: &'a Structs,
+    // The enclosing function returns u64, so its returns are u64 contexts.
+    returns_u64: std::cell::Cell<bool>,
+}
+
+// A u64 declaration, parameter or element type: its literal initializer
+// may exceed i64.
+fn u64_context(ty: &Type) -> bool {
+    match ty {
+        Type::U64 => true,
+        Type::Nullable(inner) | Type::Array(inner, _) | Type::DynArray(inner) => u64_context(inner),
+        _ => false,
+    }
 }
 
 impl Resolver<'_> {
@@ -163,29 +177,53 @@ impl Resolver<'_> {
     }
 
     fn expr(&self, expr: &mut Expr) -> Result<()> {
+        self.expr_in(expr, false)
+    }
+
+    /// A decimal literal beyond i64 is a u64 only in a u64 context, next to
+    /// an operator or as an argument, where a u64 can take it; anywhere else
+    /// it keeps the old error.
+    fn expr_in(&self, expr: &mut Expr, wide: bool) -> Result<()> {
         match &mut expr.kind {
+            Expression::Literal(Value::ULong(n)) if !wide && *n > i64::MAX as u64 => {
+                return Err(expr.pos.error("integer literal outside i64 range"));
+            }
             Expression::Literal(_) | Expression::Name(_) => {}
             Expression::Unary(_, operand) | Expression::Property(operand, _) => {
                 self.expr(operand)?
             }
-            Expression::ShortCircuit(_, lhs, rhs)
-            | Expression::Binary(_, lhs, rhs)
-            | Expression::Index(lhs, rhs) => {
+            Expression::Binary(_, lhs, rhs) => {
+                self.expr_in(lhs, true)?;
+                self.expr_in(rhs, true)?;
+            }
+            Expression::ShortCircuit(_, lhs, rhs) | Expression::Index(lhs, rhs) => {
                 self.expr(lhs)?;
                 self.expr(rhs)?;
             }
             Expression::Choose(test, yes, no) => {
                 self.expr(test)?;
-                self.expr(yes)?;
-                self.expr(no)?;
+                self.expr_in(yes, wide)?;
+                self.expr_in(no, wide)?;
             }
-            Expression::Call(_, args) => self.exprs(&mut args.values)?,
-            Expression::Spread(_, args) | Expression::Array(args) | Expression::Template(args) => {
-                self.exprs(args)?
+            // A parameter decides: a u64 takes the literal, any other type
+            // rejects it at the call boundary.
+            Expression::Call(_, args) | Expression::MethodCall { args, .. } => {
+                for arg in &mut args.values {
+                    self.expr_in(arg, true)?;
+                }
             }
-            Expression::MethodCall { args, .. } | Expression::Arithmetic(_, args) => {
-                self.exprs(&mut args.values)?
+            Expression::Array(args) => {
+                for arg in args {
+                    self.expr_in(arg, wide)?;
+                }
             }
+            Expression::Spread(_, args) | Expression::Template(args) => self.exprs(args)?,
+            Expression::Arithmetic(_, args) => {
+                for arg in &mut args.values {
+                    self.expr_in(arg, true)?;
+                }
+            }
+
             Expression::Record(kind, fields) => {
                 if let RecordKind::Named(name) = kind {
                     let def = self
@@ -226,8 +264,9 @@ impl Resolver<'_> {
             Statement::StructDecl(..) | Statement::Break | Statement::Continue => {}
             Statement::Define(param, _, expr) => {
                 self.ty(&mut param.ty, stmt.pos)?;
-                self.expr(expr)?;
+                self.expr_in(expr, u64_context(&param.ty))?;
             }
+            Statement::Return(expr) => self.expr_in(expr, self.returns_u64.get())?,
             Statement::DefinePattern(pattern, _, expr) => {
                 self.expr(expr)?;
                 for default in pattern.defaults_mut() {
@@ -235,7 +274,6 @@ impl Resolver<'_> {
                 }
             }
             Statement::Assign(_, expr)
-            | Statement::Return(expr)
             | Statement::Throw(expr)
             | Statement::Defer { call: expr, .. }
             | Statement::Evaluate(expr) => self.expr(expr)?,
@@ -260,11 +298,14 @@ impl Resolver<'_> {
                         }
                     }
                     if let Some(default) = &mut param.default {
-                        self.expr(default)?;
+                        self.expr_in(default, u64_context(&param.ty))?;
                     }
                 }
                 self.ty(result, stmt.pos)?;
-                self.statements(body)?;
+                let outer = self.returns_u64.replace(u64_context(result));
+                let checked = self.statements(body);
+                self.returns_u64.set(outer);
+                checked?;
             }
             Statement::Block(body) => self.statements(body)?,
             Statement::Try(a, b) => {
@@ -288,7 +329,8 @@ impl Resolver<'_> {
                 self.expr(value)?;
                 for arm in arms {
                     if let Some(test) = &mut arm.test {
-                        self.expr(test)?;
+                        // Compared with the discriminant like an operand.
+                        self.expr_in(test, true)?;
                     }
                     self.statements(&mut arm.body)?;
                 }
@@ -366,15 +408,15 @@ enum Op {
     Cast(Type),
     Unary(&'static str),
     LocalUnary(usize, &'static str),
-    Binary(BinaryOp, Option<Box<MethodSite>>),
-    OrderCall(BinaryOp, Box<MethodSite>),
+    Binary(BinaryOp, Literal, Option<Box<MethodSite>>),
+    OrderCall(BinaryOp, Literal, Box<MethodSite>),
     OrderResult(BinaryOp),
     LocalBinaryInt(usize, BinaryOp, i32, Option<Box<MethodSite>>),
     LocalBinaryLocal(usize, BinaryOp, usize, Option<Box<MethodSite>>),
     JumpUnless(usize),
     JumpUnlessLocalInt(usize, BinaryOp, i32, usize),
     JumpUnlessLocalLocal(usize, BinaryOp, usize, usize),
-    JumpCase(usize),
+    JumpCase(usize, Literal),
     // Discard the saved assignment address only on the skipped path.
     SkipStore {
         op: &'static str,
@@ -459,6 +501,42 @@ struct CallSite {
     named: Option<Box<NamedArgs>>,
     tail: bool,
     target: Option<(usize, usize)>, // defining module, function slot
+    // Positional arguments that are non-negative integer literals: they
+    // become u64 for a u64 parameter, even when the callee is found late.
+    literals: u64,
+}
+
+impl CallSite {
+    fn literals(args: &[Expr]) -> u64 {
+        let mut bits = 0;
+        for (i, arg) in args.iter().take(64).enumerate() {
+            if literal_side(None, Some(arg)) == Literal::Right {
+                bits |= 1 << i;
+            }
+        }
+        bits
+    }
+
+    /// Turn literal arguments into u64 where the parameter is a u64.
+    fn adapt<'a>(&self, values: &mut [Value], params: impl Iterator<Item = (usize, &'a Type)>) {
+        if self.literals == 0 {
+            return;
+        }
+        for ((source, ty), value) in params.zip(values) {
+            let wide = matches!(ty, Type::U64)
+                || matches!(ty, Type::Nullable(inner) if **inner == Type::U64);
+            if wide && source < 64 && self.literals & (1 << source) != 0 {
+                let n = match value {
+                    Value::Int(n) => u64::try_from(*n).ok(),
+                    Value::Long(n) => u64::try_from(*n).ok(),
+                    _ => None,
+                };
+                if let Some(n) = n {
+                    *value = Value::ULong(n);
+                }
+            }
+        }
+    }
 }
 
 type Code = Vec<(Pos, Op)>;
@@ -510,6 +588,7 @@ impl Compiler<'_> {
         let mut expr = expr.clone();
         match expected {
             Type::I64 => Self::promote_i64_literals(&mut expr),
+            Type::U64 => Self::promote_u64_literals(&mut expr),
             Type::Array(elem, _) | Type::DynArray(elem) => match &mut expr.kind {
                 Expression::Array(values) => {
                     for value in values {
@@ -549,6 +628,29 @@ impl Compiler<'_> {
         }
     }
 
+    // Non-negative literals of a u64 context are u64. A negative literal
+    // stays signed and fails at the boundary or in the operation.
+    fn promote_u64_literals(expr: &mut Expr) {
+        match &mut expr.kind {
+            Expression::Literal(Value::Int(n)) if *n >= 0 => {
+                expr.kind = Expression::Literal(Value::ULong(*n as u64))
+            }
+            Expression::Literal(Value::Long(n)) if *n >= 0 => {
+                expr.kind = Expression::Literal(Value::ULong(*n as u64))
+            }
+            Expression::Binary(_, left, right) | Expression::Choose(_, left, right) => {
+                Self::promote_u64_literals(left);
+                Self::promote_u64_literals(right);
+            }
+            Expression::Arithmetic(_, args) => {
+                for value in &mut args.values {
+                    Self::promote_u64_literals(value);
+                }
+            }
+            _ => {}
+        }
+    }
+
     fn expr_contextual(&mut self, scope: &Scope, expr: &Expr, expected: &Type, tail: bool) {
         let expr = Self::contextual_expr(expr, expected);
         self.expr(scope, &expr, tail);
@@ -582,7 +684,7 @@ impl Compiler<'_> {
             | Op::JumpUnlessLocalLocal(.., target)
             | Op::SkipStore { target, .. }
             | Op::JumpNullish { target, .. }
-            | Op::JumpCase(target)
+            | Op::JumpCase(target, _)
             | Op::Protect(target)
             | Op::Jump(target) => *target = end,
             _ => unreachable!("not a jump"),
@@ -614,7 +716,8 @@ impl Compiler<'_> {
         }
         self.expr(scope, rhs, false);
         if let Some((op, at)) = update {
-            self.emit(at, Op::Binary(BinaryOp::decode(op), None));
+            let literal = literal_side(None, Some(rhs));
+            self.emit(at, Op::Binary(BinaryOp::decode(op), literal, None));
         }
         self.emit(pos, store);
     }
@@ -712,6 +815,7 @@ impl Compiler<'_> {
                             named: None,
                             tail,
                             target: None,
+                            literals: 0,
                         },
                         None,
                     ))
@@ -725,12 +829,13 @@ impl Compiler<'_> {
                         // Keep fused branches for checked numeric locals. Otherwise
                         // evaluate the pair once and dispatch only for objects.
                         let numeric = matches!(&a.kind, Expression::Name(n) if scope.lookup(n, a.pos).ok().flatten()
-                            .is_some_and(|local| matches!(local.ty, Type::I32 | Type::I64 | Type::Number)));
+                            .is_some_and(|local| matches!(local.ty, Type::I32 | Type::I64 | Type::U64 | Type::Number)));
                         if !numeric {
                             self.expr(scope, a, false);
                             self.expr(scope, b, false);
                             let cmp = BinaryOp::decode(op);
-                            self.emit(pos, Op::OrderCall(cmp, site("compareTo", false)));
+                            let literal = literal_side(Some(a), Some(b));
+                            self.emit(pos, Op::OrderCall(cmp, literal, site("compareTo", false)));
                             self.emit(pos, Op::OrderResult(cmp));
                             return;
                         }
@@ -752,7 +857,8 @@ impl Compiler<'_> {
                         Op::LocalBinaryLocal(*i, op, *j, method)
                     }
                     _ => {
-                        self.emit(pos, Op::Binary(op, method));
+                        let literal = literal_side(Some(a), Some(b));
+                        self.emit(pos, Op::Binary(op, literal, method));
                         return;
                     }
                 };
@@ -930,6 +1036,11 @@ impl Compiler<'_> {
                     named: NamedArgs::new(&args.named),
                     tail,
                     target: None,
+                    literals: if spread {
+                        0
+                    } else {
+                        CallSite::literals(&args.values)
+                    },
                 };
                 if method {
                     Op::MethodCall(Box::new(MethodSite::new(
@@ -1135,7 +1246,8 @@ impl Compiler<'_> {
         for arm in arms {
             entries.push(arm.test.as_ref().map(|test| {
                 self.expr(scope, test, false);
-                self.emit(test.pos, Op::JumpCase(0))
+                let literal = literal_side(None, Some(test));
+                self.emit(test.pos, Op::JumpCase(0, literal))
             }));
         }
         self.emit(pos, Op::Discard);
@@ -1666,12 +1778,43 @@ impl Vm {
 // Borrow both operands in place instead of moving two Values out of the stack.
 // Consume them even on failure, before unwinding runs any pending cleanups.
 #[inline]
-fn binary_on_stack(stack: &mut Vec<Value>, op: BinaryOp, pos: Pos) -> Result<()> {
+fn binary_on_stack(stack: &mut Vec<Value>, op: BinaryOp, literal: Literal, pos: Pos) -> Result<()> {
     let lhs = stack.len() - 2;
-    let result = stack[lhs].binary(op, &stack[lhs + 1], pos);
+    let result = if literal == Literal::Neither {
+        stack[lhs].binary(op, &stack[lhs + 1], pos)
+    } else {
+        stack[lhs].binary_literal(op, &stack[lhs + 1], literal, pos)
+    };
     stack.truncate(lhs);
     stack.push(result?);
     Ok(())
+}
+
+// A fused local-and-integer operation: the integer is always a literal.
+#[inline]
+fn local_int(lhs: &Value, op: BinaryOp, rhs: &Value, pos: Pos) -> Result<Value> {
+    if matches!(lhs, Value::ULong(_)) {
+        lhs.binary_literal(op, rhs, Literal::Right, pos)
+    } else {
+        lhs.binary(op, rhs, pos)
+    }
+}
+
+/// The side holding a non-negative integer literal, which adapts to a u64.
+fn literal_side(left: Option<&Expr>, right: Option<&Expr>) -> Literal {
+    let literal = |e: Option<&Expr>| {
+        matches!(
+            e.map(|e| &e.kind),
+            Some(Expression::Literal(Value::Int(0..) | Value::Long(0..)))
+        )
+    };
+    if literal(right) {
+        Literal::Right
+    } else if literal(left) {
+        Literal::Left
+    } else {
+        Literal::Neither
+    }
 }
 
 // Nested cleanups share mutable globals and the same rollback journal. Code
@@ -1873,7 +2016,8 @@ impl<'vm> Runtime<'vm> {
                 }
                 Op::JumpUnlessLocalInt(i, op, n, ip) => {
                     let lhs = &stack[frame.base + i];
-                    if !lhs.binary(*op, &Value::Int(*n), *pos)?.boolean(*pos)? {
+                    let rhs = Value::Int(*n);
+                    if !local_int(lhs, *op, &rhs, *pos)?.boolean(*pos)? {
                         frame.pc = *ip;
                     }
                 }
@@ -1904,10 +2048,11 @@ impl<'vm> Runtime<'vm> {
                         stack.pop();
                     }
                 }
-                Op::JumpCase(ip) => {
+                Op::JumpCase(ip, literal) => {
                     let test = stack.pop().unwrap();
+                    let subject = stack.last().unwrap();
                     if let Value::Bool(true) =
-                        stack.last().unwrap().binary(BinaryOp::Eq, &test, *pos)?
+                        subject.binary_literal(BinaryOp::Eq, &test, *literal, *pos)?
                     {
                         stack.pop();
                         frame.pc = *ip;
@@ -2209,11 +2354,11 @@ impl<'vm> Runtime<'vm> {
                     // Scalar fast paths never look up a method. A fused load
                     // materializes its pair only when entering a user frame.
                     let method = match op {
-                        Op::Binary(binary, method) => {
+                        Op::Binary(binary, literal, method) => {
                             if method.is_none()
                                 || !matches!(stack[stack.len() - 2], Value::Object(_))
                             {
-                                binary_on_stack(stack, *binary, *pos)?;
+                                binary_on_stack(stack, *binary, *literal, *pos)?;
                                 continue;
                             }
                             method.as_deref()
@@ -2221,7 +2366,7 @@ impl<'vm> Runtime<'vm> {
                         Op::LocalBinaryInt(i, binary, n, method) => {
                             let lhs = &stack[frame.base + i];
                             if method.is_none() || !matches!(lhs, Value::Object(_)) {
-                                stack.push(lhs.binary(*binary, &Value::Int(*n), *pos)?);
+                                stack.push(local_int(lhs, *binary, &Value::Int(*n), *pos)?);
                                 continue;
                             }
                             stack.extend([lhs.clone(), Value::Int(*n)]);
@@ -2237,9 +2382,9 @@ impl<'vm> Runtime<'vm> {
                             stack.extend([lhs.clone(), rhs.clone()]);
                             method.as_deref()
                         }
-                        Op::OrderCall(cmp, method) => {
+                        Op::OrderCall(cmp, literal, method) => {
                             if !matches!(stack[stack.len() - 2], Value::Object(_)) {
-                                binary_on_stack(stack, *cmp, *pos)?;
+                                binary_on_stack(stack, *cmp, *literal, *pos)?;
                                 frame.pc += 1; // skip the paired OrderResult
                                 continue;
                             }
@@ -2436,6 +2581,10 @@ impl<'vm> Runtime<'vm> {
                     let argc = stack.len() - base;
                     let pc = if let Some(labels) = &site.named {
                         let slots = labels.bind(site, f, *pos)?;
+                        site.adapt(
+                            &mut stack[base..],
+                            slots.iter().enumerate().map(|(k, &i)| (k, &f.params[i])),
+                        );
                         if depth > crate::machine::MAX_DEPTH {
                             return Err(pos.error("call depth exceeded"));
                         }
@@ -2452,6 +2601,10 @@ impl<'vm> Runtime<'vm> {
                             return Err(pos.error("call depth exceeded"));
                         }
                         if argc > f.first_typed {
+                            site.adapt(
+                                &mut stack[base + f.first_typed..],
+                                (f.first_typed..argc).map(|i| (i, &f.params[i])),
+                            );
                             Value::cast_many(
                                 &mut stack[base + f.first_typed..],
                                 f.params[f.first_typed..argc].iter(),
@@ -2661,6 +2814,7 @@ impl Vm {
         Resolver {
             existing: &visible_structs,
             pending: &structs,
+            returns_u64: Default::default(),
         }
         .statements(&mut body)
         .map_err(located)?;

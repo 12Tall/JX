@@ -16,6 +16,13 @@
 "lsp::incremental_diagnostics_match_a_fresh_server" = "复用未改动依赖后，每次编辑（含磁盘上改变的依赖）的诊断都与新启动的服务一致"
 "lsp::reused_functions_follow_edits_to_their_callees" = "复用被编辑文件中未改动的函数，被调函数改变后，调用它的函数和类方法重新分析，诊断与新服务一致"
 
+["v0.6.0 · u64"]
+"u64::u64_keeps_the_full_range_through_operations_and_output" = "0、2⁶³−1、2⁶³、2⁶⁴−1 经算术、比较、移位、转换和各种十进制输出保留全部 64 位"
+"u64::u64_fields_arrays_parameters_and_literal_contexts" = "字段、定长与动态数组、形参默认值、命名参数和方法调用中的字面量按 u64 处理"
+"u64::u64_rejects_overflow_narrowing_and_implicit_mixing" = "上溢、下溢、负值、非法收窄、超范围字面量和隐式混用在对应位置报错"
+"u64::u64_byte_order_round_trips_through_std_bytes" = "std.bytes 按大端和小端拆分并还原八字节 u64"
+"u64::backends_without_u64_reject_it_before_output" = "尚不支持 u64 的后端在输出前报错，同模块的其他标准辅助函数照常构建"
+
 ["v0.6.0 · REPL 补全、高亮与帮助"]
 "repl_help_lists_topics_looks_up_names_and_preserves_the_session" = "? 与 .help 显示主题目录，.help all 显示完整帮助，.help 名字 显示会话中定义的函数；重定向时不输出颜色"
 

@@ -28,6 +28,7 @@ mod scope;
 mod stdlib;
 mod syntax;
 mod tty;
+mod unsigned;
 mod update;
 mod value;
 mod vm;
@@ -321,6 +322,8 @@ fn build(args: &[String], json: bool) -> Result<(), CliError> {
     }
     let mut graph = ModuleGraph::from_file(Path::new(path))?;
     inheritance::link_graph(&mut graph)?;
+    // Only the VM runs u64 so far.
+    unsigned::require_none(&mut graph)?;
     if check {
         safety::Analysis::new(false).analyze(&graph)?;
     }

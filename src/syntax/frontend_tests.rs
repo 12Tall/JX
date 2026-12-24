@@ -145,7 +145,7 @@ fn first_error_and_continuation() {
         "defer a.b()",
         "for i in 1.. {",
         "switch(x){default:default:}",
-        "9223372036854775808",
+        "18446744073709551616",
         "-9223372036854775809",
         "let a: [i32; 2.0] = []",
         &nested,
@@ -252,6 +252,8 @@ fn ordered_expression_trees() {
         "1..value",
         "null",
         "-9223372036854775808",
+        "9223372036854775808",
+        "18446744073709551615",
     ];
     let mut expected = String::new();
     for source in sources {
