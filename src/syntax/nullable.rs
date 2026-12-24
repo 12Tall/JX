@@ -144,8 +144,9 @@ impl View {
 struct Slot {
     views: Vec<View>,
     literal_len: Option<usize>,
-    name: String,
-    ty: Type,
+    // Shared: whole slot lists are copied at every branch.
+    name: Rc<str>,
+    ty: Rc<Type>,
     state: State,
     global: bool,
     mutable: bool,
@@ -616,7 +617,7 @@ impl Probe {
         };
         evaluate(initial.clone(), None)?;
         for &(source, slot) in dynamic {
-            if probe.reads.borrow().contains(&initial.slots[slot].name) {
+            if probe.reads.borrow().contains(&*initial.slots[slot].name) {
                 let mut trial = initial.clone();
                 trial.slots[slot].state = Maybe;
                 trial.slots[slot].nullable = true;
@@ -642,7 +643,7 @@ impl Probe {
         }
         if let Some(initial) = initial.filter(|_| self.may_write.get()) {
             for &(source, slot) in dynamic {
-                if !self.reads.borrow().contains(&initial.slots[slot].name) {
+                if !self.reads.borrow().contains(&*initial.slots[slot].name) {
                     continue;
                 }
                 let mut trial = initial.clone();
@@ -697,10 +698,10 @@ fn global_slots(globals: &HashMap<String, Global>) -> Vec<Slot> {
         .map(|(name, g)| Slot {
             views: vec![View::fresh()],
             literal_len: None,
-            name: name.clone(),
+            name: name.as_str().into(),
             state: g.state,
             nullable: g.state == Maybe,
-            ty: g.ty.clone(),
+            ty: Rc::new(g.ty.clone()),
             mutable: g.mutable,
             global: true,
         })
@@ -741,13 +742,13 @@ fn module_writes(
     for slot in top.slots {
         if matches!(slot.state, NullableItems(_))
             && globals
-                .get(&slot.name)
+                .get(&*slot.name)
                 .is_none_or(|g| g.state != slot.state)
         {
             globals.insert(
-                slot.name,
+                slot.name.to_string(),
                 Global {
-                    ty: slot.ty,
+                    ty: Rc::unwrap_or_clone(slot.ty),
                     mutable: slot.mutable,
                     state: slot.state,
                 },
@@ -1024,8 +1025,8 @@ impl Flow<'_> {
         self.slots.push(Slot {
             views: vec![View::fresh()],
             literal_len: None,
-            name: name.to_owned(),
-            ty: ty.clone(),
+            name: name.into(),
+            ty: Rc::new(ty.clone()),
             mutable,
             global: false,
             state: state.stored(ty, self.callbacks),
@@ -1034,7 +1035,7 @@ impl Flow<'_> {
     }
 
     fn slot(&mut self, name: &str) -> Option<&mut Slot> {
-        self.slots.iter_mut().rev().find(|s| s.name == name)
+        self.slots.iter_mut().rev().find(|s| &*s.name == name)
     }
 
     fn forget(&mut self, globals_only: bool) {
@@ -1160,7 +1161,7 @@ impl Flow<'_> {
     fn views(&self, e: &Expr, offset: isize, out: &mut Vec<View>) {
         match &e.kind {
             E::Name(name) => {
-                if let Some(s) = self.slots.iter().rev().find(|s| s.name == *name) {
+                if let Some(s) = self.slots.iter().rev().find(|s| *s.name == **name) {
                     for v in &s.views {
                         v.include(out, offset);
                     }
@@ -1355,7 +1356,7 @@ impl Flow<'_> {
         let state = self.expr(e)?;
         let (width, value) = if spread {
             let width = match &e.kind {
-                E::Name(name) => self.slot(name).and_then(|slot| match &slot.ty {
+                E::Name(name) => self.slot(name).and_then(|slot| match &*slot.ty {
                     Type::Array(_, n) => Some(*n),
                     _ => slot.literal_len,
                 }),
@@ -1673,7 +1674,7 @@ impl Flow<'_> {
             S::Assign(name, e) => {
                 let ty = self
                     .slot(name)
-                    .map(|s| s.ty.clone())
+                    .map(|s| (*s.ty).clone())
                     .unwrap_or(Type::Dynamic);
                 let state = self.boundary(e, &ty)?;
                 let stored = state.stored(&ty, self.callbacks);
