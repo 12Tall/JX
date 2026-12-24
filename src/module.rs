@@ -103,6 +103,8 @@ pub struct Module {
     // Compiler-only bindings for inherited annotations and defaults. These
     // names cannot be spelled by source code and are never re-exported.
     pub hidden: Vec<(String, PathBuf, String)>,
+    // Item fingerprints of a language-server entry, with its module flags.
+    pub(crate) shape: Option<std::rc::Rc<(crate::syntax::Shape, u8)>>,
     pub body: Vec<crate::syntax::Stmt>,
 }
 
@@ -151,6 +153,10 @@ struct Pending {
 
 impl Pending {
     fn new(program: Program, source: String, path: Option<PathBuf>, base: PathBuf) -> Self {
+        // Module-wide syntax flags that change how bodies are lowered.
+        let flags = u8::from(program.nullable_syntax)
+            | u8::from(program.recovery_syntax) << 1
+            | u8::from(program.module_loans) << 2;
         Self {
             nullable_syntax: program.nullable_syntax,
             recovery_syntax: program.recovery_syntax,
@@ -170,6 +176,7 @@ impl Pending {
                 interfaces: program.interfaces,
                 implements: HashMap::new(),
                 hidden: Vec::new(),
+                shape: program.shape.map(|shape| std::rc::Rc::new((shape, flags))),
                 body: program.body,
             },
             base,
@@ -248,11 +255,16 @@ impl FileSource {
     }
 
     fn parse_entry(path: &Path, source: &str, text: &str) -> ModuleResult<Pending> {
+        Self::parse_shaped(path, source, text, false)
+    }
+
+    fn parse_shaped(path: &Path, source: &str, text: &str, shape: bool) -> ModuleResult<Pending> {
         let (program, builtins) = if path.extension().is_some_and(|ext| ext == "proto") {
             crate::proto::compile(text).map_err(|e| ModuleError::new(source, e))?
         } else {
             (
-                parse(text).map_err(|e| ModuleError::new(source, e))?,
+                crate::syntax::parse_unlinked_shaped(text, shape)
+                    .map_err(|e| ModuleError::new(source, e))?,
                 &[][..],
             )
         };
@@ -293,7 +305,7 @@ pub(crate) fn editor_path(path: &Path) -> Option<PathBuf> {
     is_source_path(&actual).then_some(actual)
 }
 
-type Overlay<'a> = dyn FnMut(&Path) -> Option<std::rc::Rc<str>> + 'a;
+pub(crate) type Overlay<'a> = dyn FnMut(&Path) -> Option<std::rc::Rc<str>> + 'a;
 
 fn resolve_path(
     base: &Path,
@@ -427,7 +439,7 @@ impl ModuleGraph {
         cache: &mut Cache,
     ) -> ModuleResult<Self> {
         Self::load_sources(
-            FileSource::parse_entry(path, uri, text)?,
+            FileSource::parse_shaped(path, uri, text, true)?,
             None,
             |_| None,
             Some(lookup),
@@ -611,6 +623,10 @@ pub(crate) struct Cache {
     checked: HashMap<PathBuf, bool>,
     // Dependencies taken from the cache by the latest load.
     restored: HashSet<PathBuf>,
+    // Standalone results of edited files' functions, by key.
+    functions: HashMap<PathBuf, HashMap<u64, crate::safety::Prior>>,
+    // Each stored entry gets a fresh stamp: equal stamps, equal modules.
+    stamps: u64,
 }
 
 struct Cached {
@@ -620,11 +636,13 @@ struct Cached {
     imports: Vec<PathBuf>,
     // Standalone safety results, recorded after a successful check.
     analysis: Option<Vec<crate::safety::Prior>>,
+    stamp: u64,
 }
 
 impl Cache {
     fn store(&mut self, path: &Path, text: Option<std::rc::Rc<str>>, module: &Module) {
         let imports = module.imports.iter().map(|i| i.target.clone()).collect();
+        self.stamps += 1;
         self.entries.insert(
             path.to_path_buf(),
             Cached {
@@ -632,6 +650,7 @@ impl Cache {
                 module: module.clone(),
                 imports,
                 analysis: None,
+                stamp: self.stamps,
             },
         );
     }
@@ -722,27 +741,54 @@ impl Cache {
         true
     }
 
-    /// Recorded standalone results for the restored modules of `graph`.
-    pub(crate) fn prior(&self, graph: &ModuleGraph) -> HashMap<usize, Vec<crate::safety::Prior>> {
-        let mut out = HashMap::new();
-        for (i, module) in graph.modules.iter().enumerate() {
-            if let Some(path) = &module.path
-                && self.restored.contains(path)
-                && let Some(results) = &self.entries[path].analysis
+    /// Recorded standalone results for `graph`: restored modules, and the
+    /// entry's functions while every module before it is a known version.
+    pub(crate) fn prior(&self, graph: &ModuleGraph) -> crate::safety::Reuse {
+        use std::hash::{Hash, Hasher};
+        let mut reuse = crate::safety::Reuse::default();
+        let Some((entry, deps)) = graph.modules.split_last() else {
+            return reuse;
+        };
+        let mut print = std::hash::DefaultHasher::new();
+        let mut known = true;
+        for (i, module) in deps.iter().enumerate() {
+            let entry = module
+                .path
+                .as_ref()
+                .and_then(|p| Some((p, self.entries.get(p)?)));
+            let Some((path, cached)) = entry else {
+                known = false;
+                reuse.ids.push(None);
+                continue;
+            };
+            (path, cached.stamp).hash(&mut print);
+            let mut id = std::hash::DefaultHasher::new();
+            (path, cached.stamp).hash(&mut id);
+            reuse.ids.push(Some(id.finish()));
+            if self.restored.contains(path)
+                && let Some(results) = &cached.analysis
             {
-                out.insert(i, results.clone());
+                reuse.modules.insert(i, results.clone());
             }
         }
-        out
+        if known
+            && let Some(path) = &entry.path
+            && let Some(functions) = self.functions.get(path)
+        {
+            reuse.functions = functions.clone();
+        }
+        reuse.print = known.then(|| print.finish());
+        reuse
     }
 
     /// Keep results of analysed dependencies; each matches its entry, freshly
-    /// stored or validly restored. The entry (last) is excluded: it may be an
-    /// edited version of a cached dependency.
+    /// stored or validly restored. The entry (last) may be an edited version
+    /// of a cached dependency, so only its functions are kept, by key.
     pub(crate) fn record(
         &mut self,
         paths: &[Option<PathBuf>],
         produced: HashMap<usize, Vec<crate::safety::Prior>>,
+        functions: HashMap<u64, crate::safety::Prior>,
     ) {
         for (i, results) in produced {
             if i + 1 < paths.len()
@@ -751,6 +797,11 @@ impl Cache {
             {
                 entry.analysis = Some(results);
             }
+        }
+        if let Some(Some(path)) = paths.last()
+            && !functions.is_empty()
+        {
+            self.functions.insert(path.clone(), functions);
         }
     }
 }
@@ -831,14 +882,19 @@ pub(crate) mod tests {
                 module: cache.entries[&c].module.clone(),
                 imports: vec![],
                 analysis: None,
+                stamp: 0,
             },
         );
+        let sample = crate::safety::Prior::sample;
         cache.record(
             &paths,
-            HashMap::from([(0, vec![(None, true, 1)]), (1, vec![(None, true, 1)])]),
+            HashMap::from([(0, vec![sample()]), (1, vec![sample()])]),
+            HashMap::from([(7, sample())]),
         );
         assert!(cache.entries[&c].analysis.is_some());
         assert!(cache.entries[&main].analysis.is_none());
+        // Its functions are kept by key instead.
+        assert!(cache.functions[&main].contains_key(&7));
     }
 
     #[test]

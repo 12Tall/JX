@@ -33,7 +33,7 @@ impl Pos {
     }
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Debug, PartialEq, Hash)]
 pub enum Kind {
     Word(String),
     Number(String), // Decimal text, with separators removed.

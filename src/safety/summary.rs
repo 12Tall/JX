@@ -13,7 +13,7 @@ use std::fmt::Write as _;
 mod tests;
 
 /// Budget for computing one summary. It never draws on the main budget.
-const SUMMARY_BUDGET: usize = 1_000_000;
+pub(super) const SUMMARY_BUDGET: usize = 1_000_000;
 
 #[derive(Clone)]
 pub(super) enum Effect {

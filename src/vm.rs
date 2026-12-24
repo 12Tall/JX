@@ -1578,6 +1578,14 @@ pub struct Vm {
     next_run: usize,
 }
 
+/// A file VM holding dependencies prepared by earlier checks, with each
+/// one's identity and the struct counter before it.
+#[derive(Default)]
+pub(crate) struct Warm {
+    vm: Vm,
+    ids: Vec<(u64, usize)>,
+}
+
 impl Default for Vm {
     fn default() -> Self {
         Self {
@@ -2570,6 +2578,7 @@ impl Vm {
             interfaces: _,
             implements,
             hidden,
+            shape: _,
             mut body,
         } = module;
         let mut namespace = Namespace::new(source);
@@ -3088,6 +3097,71 @@ impl Vm {
         if let Some((entry, has_imports)) = session {
             self.execute_session(entry, has_imports, out)?;
         }
+        Ok(())
+    }
+
+    /// Check a graph with dependencies kept prepared from earlier checks.
+    /// Preparing depends only on the modules before, so a prefix whose
+    /// identities match is kept and the rest is prepared again. The entry
+    /// (last) is never kept.
+    pub(crate) fn check_warm(
+        warm: &mut Warm,
+        mut graph: ModuleGraph,
+        ids: &[Option<u64>],
+        pass: &mut crate::safety::Analysis,
+    ) -> ModuleResult<()> {
+        let keep = warm
+            .ids
+            .iter()
+            .zip(ids)
+            .take_while(|((id, _), current)| Some(*id) == **current)
+            .count();
+        let classes = inheritance::link_all(&mut graph)?;
+        pass.analyze(&graph)?;
+        // Only now drop what changed: a failed analysis keeps everything.
+        let vm = &mut warm.vm;
+        if let Some(&(_, next)) = warm.ids.get(keep) {
+            vm.next_struct = next;
+        }
+        warm.ids.truncate(keep);
+        vm.truncate_modules(1 + keep);
+        let mut staged = HashMap::new();
+        let count = graph.modules.len();
+        // The struct counter after the last dependency that stays prepared.
+        let mut last = None;
+        for (i, (module, classes)) in graph.modules.into_iter().zip(classes).enumerate() {
+            let path = module.path.clone();
+            if i < keep {
+                staged.insert(path.expect("kept dependencies have paths"), 1 + i);
+                continue;
+            }
+            let next = vm.next_struct;
+            let prepared = match vm.prepare(module, &staged, false, Some(classes)) {
+                Ok(prepared) => prepared,
+                Err(err) => {
+                    vm.next_struct = last.unwrap_or(next);
+                    vm.truncate_modules(1 + warm.ids.len());
+                    return Err(err);
+                }
+            };
+            if let Some(path) = path {
+                staged.insert(path, vm.modules.len());
+            }
+            vm.methods.extend(prepared.methods);
+            vm.modules.push(prepared.namespace);
+            vm.globals.push(prepared.globals);
+            match ids.get(i) {
+                Some(&Some(id)) if last.is_none() && i + 1 < count => warm.ids.push((id, next)),
+                _ => {
+                    last.get_or_insert(next);
+                }
+            }
+        }
+        if let Some(next) = last {
+            vm.next_struct = next;
+        }
+        // Only identified dependencies stay prepared.
+        vm.truncate_modules(1 + warm.ids.len());
         Ok(())
     }
 

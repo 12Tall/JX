@@ -4901,6 +4901,7 @@ mod tests {
                     components: Default::default(),
                     forwards: Default::default(),
                     hidden: Default::default(),
+                    shape: None,
                     body: lib.body,
                 },
                 Module {
@@ -4920,6 +4921,7 @@ mod tests {
                     components: Default::default(),
                     forwards: Default::default(),
                     hidden: Default::default(),
+                    shape: None,
                     body: entry.body,
                 },
             ],

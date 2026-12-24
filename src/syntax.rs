@@ -724,10 +724,65 @@ pub struct Program {
     pub parents: HashMap<String, Parent>, // Keyed by class name for declarations with a base list.
     pub interfaces: HashMap<String, Vec<InterfaceMethod>>,
     pub components: HashMap<String, Composition>,
+    // Token fingerprints of top-level items, requested by the language server.
+    pub(crate) shape: Option<Shape>,
+}
+
+/// Top-level items by their tokens and line layout, never their positions,
+/// so moving code leaves a fingerprint unchanged. A self-contained function
+/// or class method is its own item: it produces no other declarations and
+/// lowers from its own tokens and its class's other items alone.
+#[derive(Default)]
+pub(crate) struct Shape {
+    pub items: Vec<Item>,
+}
+
+pub(crate) struct Item {
+    // A self-contained function or hidden method name.
+    pub name: Option<String>,
+    pub print: u64,
+    // Lowering can inline a callee, so the words of an item count as calls.
+    pub words: Vec<String>,
+    // For other items that declare functions: the names they declare.
+    pub declares: Option<Vec<String>>,
+}
+
+fn fingerprint<'t>(
+    hasher: &mut impl std::hash::Hasher,
+    tokens: &'t [Token],
+    words: &mut HashSet<&'t str>,
+) {
+    use std::hash::Hash;
+    let mut previous: Option<&Token> = None;
+    for token in tokens {
+        token.kind.hash(hasher);
+        if let Kind::Word(word) = &token.kind {
+            words.insert(word);
+        }
+        // Line breaks end statements and adjacency joins operators.
+        let layout = previous.map_or(0u8, |p| {
+            if p.end_line != token.pos.line {
+                1
+            } else if p.end_col == token.pos.col {
+                2
+            } else {
+                3
+            }
+        });
+        layout.hash(hasher);
+        previous = Some(token);
+    }
 }
 
 pub(crate) fn parse_unlinked(source: &str) -> Result<Program> {
-    Parser::new(&lex(source)?).program()
+    parse_unlinked_shaped(source, false)
+}
+
+pub(crate) fn parse_unlinked_shaped(source: &str, shape: bool) -> Result<Program> {
+    let tokens = lex(source)?;
+    let mut parser = Parser::new(&tokens);
+    parser.shape = shape.then(Shape::default);
+    parser.program()
 }
 
 // Standalone consumers (including untitled editor buffers) have no module
@@ -809,6 +864,10 @@ struct Parser<'a> {
     loan_syntax: Option<Pos>,
     nullable_syntax: bool,
     recovery_syntax: bool,
+    shape: Option<Shape>,
+    // Methods of the current item that are items of their own: hidden name
+    // and the remaining token counts at their start and end.
+    methods: Vec<(String, usize, usize)>,
 }
 
 enum ExprStmtContext {
@@ -847,6 +906,8 @@ impl<'a> Parser<'a> {
             nullable_syntax: false,
             recovery_syntax: false,
             marks: None,
+            shape: None,
+            methods: Vec::new(),
         }
     }
 
@@ -1172,6 +1233,7 @@ impl<'a> Parser<'a> {
                 continue;
             }
             let pos = self.peek().pos;
+            let start = self.tokens;
             if self.take("import") {
                 let mut decl = self.import(pos)?;
                 for item in &decl.names {
@@ -1192,6 +1254,7 @@ impl<'a> Parser<'a> {
                     self.register_collections(&mut decl, &mut program)?;
                 }
                 program.imports.push(decl);
+                self.record_item(start, None, None);
                 continue;
             }
             let exported = self.take("export");
@@ -1255,6 +1318,44 @@ impl<'a> Parser<'a> {
                     return Err(stmt.kind.duplicate_name(name, stmt.pos));
                 }
             }
+            let own = match &stmt.kind {
+                Statement::Function(name, ..)
+                    if !is_class
+                        && generated.is_empty()
+                        && self.closures.len() == closures
+                        && !name.starts_with('#') =>
+                {
+                    Some(name.clone())
+                }
+                _ => None,
+            };
+            // Plain definitions and statements run only at initialization;
+            // a standalone function never sees the values they bind.
+            let declares = is_class
+                || !generated.is_empty()
+                || self.closures.len() != closures
+                || !matches!(
+                    stmt.kind,
+                    Statement::Define(..)
+                        | Statement::DefinePattern(..)
+                        | Statement::Assign(..)
+                        | Statement::AssignIndex { .. }
+                        | Statement::AssignProperty { .. }
+                        | Statement::StructDecl(_, _, RecordDecl::Struct)
+                        | Statement::Print(..)
+                        | Statement::Evaluate(..)
+                );
+            let declares = (own.is_none() && declares).then(|| {
+                let mut names: Vec<_> = stmt.kind.declared_names().map(str::to_owned).collect();
+                names.extend(
+                    generated
+                        .iter()
+                        .flat_map(|g| g.kind.declared_names())
+                        .map(str::to_owned),
+                );
+                names
+            });
+            self.record_item(start, own, declares);
             if is_class && self.generics.binding.is_some() {
                 if exported {
                     return Err(pos.error("generic classes cannot be exported"));
@@ -1280,7 +1381,56 @@ impl<'a> Parser<'a> {
             self.check_generic_scopes(&program)?;
         }
         program.recovery_syntax = self.recovery_syntax;
+        program.shape = self.shape.take();
         Ok(program)
+    }
+
+    fn record_item(
+        &mut self,
+        start: &'a [Token],
+        function: Option<String>,
+        declares: Option<Vec<String>>,
+    ) {
+        use std::hash::{Hash, Hasher};
+        let methods = std::mem::take(&mut self.methods);
+        let Some(shape) = &mut self.shape else {
+            return;
+        };
+        let mut declares = declares;
+        if let Some(names) = &mut declares {
+            names.retain(|n| !methods.iter().any(|m| &m.0 == n));
+        }
+        let tokens = &start[..start.len() - self.tokens.len()];
+        let owned = |words: HashSet<&str>| words.into_iter().map(str::to_owned).collect();
+        // Methods recorded while parsing this item, as offsets into it.
+        let span = |(_, from, to): &(String, usize, usize)| start.len() - from..start.len() - to;
+        let mut hasher = std::hash::DefaultHasher::new();
+        let mut words = HashSet::new();
+        let mut at = 0;
+        for method in &methods {
+            let range = span(method);
+            fingerprint(&mut hasher, &tokens[at..range.start], &mut words);
+            method.0.hash(&mut hasher);
+            at = range.end;
+        }
+        fingerprint(&mut hasher, &tokens[at..], &mut words);
+        shape.items.push(Item {
+            name: function,
+            print: hasher.finish(),
+            words: owned(words),
+            declares,
+        });
+        for method in &methods {
+            let mut hasher = std::hash::DefaultHasher::new();
+            let mut words = HashSet::new();
+            fingerprint(&mut hasher, &tokens[span(method)], &mut words);
+            shape.items.push(Item {
+                name: Some(method.0.clone()),
+                print: hasher.finish(),
+                words: owned(words),
+                declares: None,
+            });
+        }
     }
 
     fn class(

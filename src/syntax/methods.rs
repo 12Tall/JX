@@ -156,6 +156,7 @@ impl Parser<'_> {
             if self.skip_empty() {
                 continue;
             }
+            let (from, closures) = (self.tokens.len(), self.closures.len());
             let modifier = if self.starts_declaration("override") {
                 let pos = self.bump().pos;
                 if overrides.is_none() {
@@ -220,6 +221,14 @@ impl Parser<'_> {
                     pattern: None,
                 },
             );
+            // A method with closures or of a generic class stays part of
+            // its class item: other declarations come from its tokens.
+            if self.shape.is_some()
+                && self.closures.len() == closures
+                && self.generics.binding.is_none()
+            {
+                self.methods.push((hidden.clone(), from, self.tokens.len()));
+            }
             methods.push(Stmt {
                 pos,
                 kind: Statement::Function(hidden, params, result, body),
