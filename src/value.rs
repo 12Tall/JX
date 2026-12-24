@@ -16,6 +16,8 @@ pub enum Type {
     Dynamic,
     I32,
     I64,
+    // Unsigned 64-bit integer: the full range, never carried by i64 or f64.
+    U64,
     Number,
     Bool,
     String,
@@ -96,8 +98,8 @@ impl Unsigned {
 }
 
 impl Type {
-    pub(crate) const NUMERIC_CONVERSIONS: [&'static str; 6] =
-        ["i32", "i64", "f64", "u8", "u16", "u32"];
+    pub(crate) const NUMERIC_CONVERSIONS: [&'static str; 7] =
+        ["i32", "i64", "f64", "u8", "u16", "u32", "u64"];
 
     pub(crate) fn numeric_target(name: &str) -> Option<Self> {
         // Inherited defaults retain the builtin from their defining module.
@@ -106,6 +108,7 @@ impl Type {
             "i32" => Some(Self::I32),
             "i64" => Some(Self::I64),
             "f64" => Some(Self::Number),
+            "u64" => Some(Self::U64),
             _ => Unsigned::parse(name).map(Unsigned::carrier),
         }
     }
@@ -244,6 +247,10 @@ pub enum BinaryOp {
     Ushr,
 }
 
+pub(crate) const U64_EXPECTED: &str = "expected an in-range u64 integer";
+pub(crate) const U64_BACKEND: &str =
+    "u64 is supported by the VM only; this backend cannot build it";
+
 pub const RESTRICTED_ARITHMETIC: &str =
     "operator overloads are not allowed in updates or restricted borrow expressions";
 
@@ -326,6 +333,49 @@ impl BinaryOp {
         };
         checked.map(Long).ok_or_else(|| pos.error("i64 overflow"))
     }
+
+    #[inline]
+    fn unsigned(self, x: u64, y: u64, pos: Pos) -> Result<Value> {
+        use Value::{Bool, ULong};
+        let checked = match self {
+            Self::Add => x.checked_add(y),
+            Self::Sub => {
+                return x
+                    .checked_sub(y)
+                    .map(ULong)
+                    .ok_or_else(|| pos.error("u64 underflow"));
+            }
+            Self::Mul => x.checked_mul(y),
+            Self::Div => return Err(pos.error("u64 and f64 require an explicit conversion")),
+            Self::Rem if y == 0 => return Err(pos.error("remainder by zero")),
+            Self::Rem => return Ok(ULong(x % y)),
+            Self::Eq => return Ok(Bool(x == y)),
+            Self::Ne => return Ok(Bool(x != y)),
+            Self::Lt => return Ok(Bool(x < y)),
+            Self::Le => return Ok(Bool(x <= y)),
+            Self::Gt => return Ok(Bool(x > y)),
+            Self::Ge => return Ok(Bool(x >= y)),
+            Self::And => return Ok(ULong(x & y)),
+            Self::Or => return Ok(ULong(x | y)),
+            Self::Xor => return Ok(ULong(x ^ y)),
+            _ if y >= u64::from(u64::BITS) => {
+                return Err(pos.error("shift count must be in 0..63"));
+            }
+            Self::Shl => return Ok(ULong(x << y)),
+            // Both right shifts fill with zeros: there is no sign bit.
+            Self::Shr | Self::Ushr => return Ok(ULong(x >> y)),
+        };
+        checked.map(ULong).ok_or_else(|| pos.error("u64 overflow"))
+    }
+}
+
+/// Which operand of a binary operation is a non-negative integer literal.
+/// Next to a u64 such a literal is a u64; any other mix needs a conversion.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Literal {
+    Neither,
+    Left,
+    Right,
 }
 
 #[derive(Clone, Debug)]
@@ -334,6 +384,7 @@ pub enum Value {
     JsonNamespace,
     Int(i32),
     Long(i64),
+    ULong(u64),
     Number(f64),
     Bool(bool),
     Text(Rc<str>),
@@ -520,6 +571,7 @@ impl PartialEq for Value {
             (Self::Null, Self::Null) | (Self::JsonNamespace, Self::JsonNamespace) => true,
             (Self::Int(a), Self::Int(b)) => a == b,
             (Self::Long(a), Self::Long(b)) => a == b,
+            (Self::ULong(a), Self::ULong(b)) => a == b,
             (Self::Number(a), Self::Number(b)) => a == b,
             (Self::Bool(a), Self::Bool(b)) => a == b,
             (Self::Text(a), Self::Text(b)) => a == b,
@@ -545,6 +597,7 @@ impl fmt::Display for Value {
             Self::JsonNamespace => f.write_str("JSON"),
             Self::Int(n) => write!(f, "{n}"),
             Self::Long(n) => write!(f, "{n}"),
+            Self::ULong(n) => write!(f, "{n}"),
             Self::Number(n) if n.is_infinite() => {
                 f.write_str(if *n > 0.0 { "Infinity" } else { "-Infinity" })
             }
@@ -756,6 +809,7 @@ impl CastPlan {
             (Type::Dynamic, v)
             | (Type::I32, v @ Value::Int(_))
             | (Type::I64, v @ Value::Long(_))
+            | (Type::U64, v @ Value::ULong(_))
             | (Type::Bool, v @ Value::Bool(_))
             | (Type::Buffer, v @ Value::Buffer(_))
             | (Type::Lease, v @ Value::Lease(_))
@@ -786,6 +840,7 @@ impl CastPlan {
             (Type::Array(..) | Type::DynArray(_), _) => Err(pos.error("expected array")),
             (Type::I32, _) => Err(pos.error("expected an in-range i32 integer")),
             (Type::I64, _) => Err(pos.error("expected an in-range i64 integer")),
+            (Type::U64, _) => Err(pos.error(U64_EXPECTED)),
             (Type::Bool, _) => Err(pos.error("expected bool")),
             (Type::String, _) => Err(pos.error("expected string")),
             (Type::Buffer, _) => Err(pos.error("expected buffer")),
@@ -1043,6 +1098,7 @@ impl Value {
             (_, Type::Dynamic)
             | (Self::Int(_), Type::I32)
             | (Self::Long(_), Type::I64)
+            | (Self::ULong(_), Type::U64)
             | (Self::Number(_), Type::Number)
             | (Self::Bool(_), Type::Bool)
             | (Self::Buffer(_), Type::Buffer)
@@ -1111,6 +1167,7 @@ impl Value {
             Self::Int(n) => Ok(f64::from(*n)),
             Self::Number(n) => Ok(*n),
             Self::Long(_) => Err(pos.error("i64 and f64 require an explicit conversion")),
+            Self::ULong(_) => Err(pos.error("u64 and f64 require an explicit conversion")),
             _ => Err(pos.error("expected a number")),
         }
     }
@@ -1122,8 +1179,27 @@ impl Value {
                 .map(Self::Int)
                 .map_err(|_| pos.error("expected an in-range i32 integer")),
             (Type::I32, Self::Number(n)) if *n == f64::from(*n as i32) => Ok(Self::Int(*n as i32)),
+            (Type::I32, Self::ULong(n)) => i32::try_from(*n)
+                .map(Self::Int)
+                .map_err(|_| pos.error("expected an in-range i32 integer")),
             (Type::I64, Self::Int(n)) => Ok(Self::Long(i64::from(*n))),
             (Type::I64, Self::Long(n)) => Ok(Self::Long(*n)),
+            (Type::I64, Self::ULong(n)) => i64::try_from(*n)
+                .map(Self::Long)
+                .map_err(|_| pos.error("expected an in-range i64 integer")),
+            (Type::U64, Self::Int(n)) => u64::try_from(*n)
+                .map(Self::ULong)
+                .map_err(|_| pos.error(U64_EXPECTED)),
+            (Type::U64, Self::Long(n)) => u64::try_from(*n)
+                .map(Self::ULong)
+                .map_err(|_| pos.error(U64_EXPECTED)),
+            (Type::U64, Self::ULong(n)) => Ok(Self::ULong(*n)),
+            // Exact: every integer in [0, 2^64) that f64 holds converts.
+            (Type::U64, Self::Number(n))
+                if n.is_finite() && n.fract() == 0.0 && *n >= 0.0 && *n < 2.0_f64.powi(64) =>
+            {
+                Ok(Self::ULong(*n as u64))
+            }
             (Type::I64, Self::Number(n))
                 if n.is_finite()
                     && n.fract() == 0.0
@@ -1134,9 +1210,11 @@ impl Value {
             }
             (Type::Number, Self::Int(n)) => Ok(Self::Number(f64::from(*n))),
             (Type::Number, Self::Long(n)) => Ok(Self::Number(*n as f64)),
+            (Type::Number, Self::ULong(n)) => Ok(Self::Number(*n as f64)),
             (Type::Number, Self::Number(n)) => Ok(Self::Number(*n)),
             (Type::I32, _) => Err(pos.error("expected an in-range i32 integer")),
             (Type::I64, _) => Err(pos.error("expected an in-range i64 integer")),
+            (Type::U64, _) => Err(pos.error(U64_EXPECTED)),
             (Type::Number, _) => Err(pos.error("expected a number")),
             _ => unreachable!("numeric conversion target"),
         }
@@ -1530,6 +1608,7 @@ impl Value {
             ("!", v) => Ok(Self::Bool(!v.boolean(pos)?)),
             ("~", Self::Int(n)) => Ok(Self::Int(!n)),
             ("~", Self::Long(n)) => Ok(Self::Long(!n)),
+            ("~", Self::ULong(n)) => Ok(Self::ULong(!n)),
             ("~", _) => Err(pos.error("bitwise operators require integer operands")),
             ("-", Self::Int(n)) => n
                 .checked_neg()
@@ -1539,6 +1618,8 @@ impl Value {
                 .checked_neg()
                 .map(Self::Long)
                 .ok_or_else(|| pos.error("i64 overflow")),
+            ("-", Self::ULong(0)) => Ok(Self::ULong(0)),
+            ("-", Self::ULong(_)) => Err(pos.error("u64 underflow")),
             ("-", v) => Ok(Self::Number(-v.number(pos)?)),
             _ => Err(pos.error("unsupported unary operation")),
         }
@@ -1561,8 +1642,39 @@ impl Value {
             (Self::Long(x), Self::Long(y)) => op.long_integers(*x, *y, pos),
             (Self::Int(x), Self::Long(y)) => op.long_integers(i64::from(*x), *y, pos),
             (Self::Long(x), Self::Int(y)) => op.long_integers(*x, i64::from(*y), pos),
+            (Self::ULong(x), Self::ULong(y)) => op.unsigned(*x, *y, pos),
             _ => self.dynamic_binary(op, rhs, pos),
         }
+    }
+
+    /// A binary operation where one operand may be a non-negative integer
+    /// literal, which becomes a u64 next to a u64.
+    pub(crate) fn binary_literal(
+        &self,
+        op: BinaryOp,
+        rhs: &Self,
+        literal: Literal,
+        pos: Pos,
+    ) -> Result<Self> {
+        let adapt = |v: &Self| match v {
+            Self::Int(n) => u64::try_from(*n).ok().map(Self::ULong),
+            Self::Long(n) => u64::try_from(*n).ok().map(Self::ULong),
+            _ => None,
+        };
+        match (literal, self, rhs) {
+            (Literal::Right, Self::ULong(_), v) => {
+                if let Some(v) = adapt(v) {
+                    return self.binary(op, &v, pos);
+                }
+            }
+            (Literal::Left, v, Self::ULong(_)) => {
+                if let Some(v) = adapt(v) {
+                    return v.binary(op, rhs, pos);
+                }
+            }
+            _ => {}
+        }
+        self.binary(op, rhs, pos)
     }
 
     fn dynamic_binary(&self, op: BinaryOp, rhs: &Self, pos: Pos) -> Result<Self> {
@@ -1570,6 +1682,23 @@ impl Value {
         use Value::*;
         if matches!((self, rhs), (Long(_), Number(_)) | (Number(_), Long(_))) {
             return Err(pos.error("i64 and f64 require an explicit conversion"));
+        }
+        // A u64 mixes only with another u64 or an adjacent literal.
+        let other = match (self, rhs) {
+            (ULong(_), ULong(_)) => None,
+            (ULong(_), v) | (v, ULong(_)) => Some(v),
+            _ => None,
+        };
+        if let Some(v) = other {
+            let name = match v {
+                Int(_) => Some("i32"),
+                Long(_) => Some("i64"),
+                Number(_) => Some("f64"),
+                _ => None,
+            };
+            if let Some(name) = name {
+                return Err(pos.error(format!("u64 and {name} require an explicit conversion")));
+            }
         }
         if matches!(op, Eq | Ne) {
             return Ok(Bool(self.strict_eq(rhs) == (op == Eq)));

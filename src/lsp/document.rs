@@ -143,7 +143,7 @@ pub(super) fn formatting(source: &str) -> String {
 }
 
 const KEYWORDS: &str = "let const fn return try catch throw defer errdefer if else while do for switch case default break continue import from as export class struct interface true false null print";
-const TYPES: &str = "bool string i32 int32 i64 int64 f64 float64";
+const TYPES: &str = "bool string i32 int32 i64 int64 u64 f64 float64";
 
 fn spelling(token: &Token) -> &str {
     match &token.kind {

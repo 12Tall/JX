@@ -388,7 +388,13 @@ fn summarize(params: &[Param], result: &Type, body: &mut [Stmt]) -> Result<Optio
     }
     if !matches!(
         result,
-        Type::Dynamic | Type::I32 | Type::I64 | Type::Bool | Type::Number | Type::String
+        Type::Dynamic
+            | Type::I32
+            | Type::I64
+            | Type::U64
+            | Type::Bool
+            | Type::Number
+            | Type::String
     ) {
         return Err(stmt.pos.error("borrow formulas require a scalar result"));
     }
@@ -400,7 +406,13 @@ fn summarize(params: &[Param], result: &Type, body: &mut [Stmt]) -> Result<Optio
         }
         if !matches!(
             p.ty,
-            Type::Dynamic | Type::I32 | Type::I64 | Type::Bool | Type::String | Type::Number
+            Type::Dynamic
+                | Type::I32
+                | Type::I64
+                | Type::U64
+                | Type::Bool
+                | Type::String
+                | Type::Number
         ) {
             return Err(p.pos.error("borrow formulas require scalar arguments"));
         }

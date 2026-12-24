@@ -484,6 +484,7 @@ fn type_label(ty: &Type) -> String {
     match ty {
         Type::I32 => "I32".into(),
         Type::I64 => "I64".into(),
+        Type::U64 => "U64".into(),
         Type::Number => "Number".into(),
         Type::Bool => "Bool".into(),
         Type::String => "String".into(),
@@ -1305,6 +1306,7 @@ fn lower_with_context(
                 return Err(pos.error("dynamic JSON values require the VM"));
             }
             Value::Null => return Err(pos.error("strict AOT does not support null")),
+            Value::ULong(_) => return Err(pos.error(crate::value::U64_BACKEND)),
             Value::Buffer(_)
             | Value::Lease(_)
             | Value::TaskSlot(_)

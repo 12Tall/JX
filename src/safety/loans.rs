@@ -22,7 +22,9 @@ enum Storage {
 impl Storage {
     fn typed(ty: &Type) -> Self {
         match ty {
-            Type::I32 | Type::I64 | Type::Bool | Type::String | Type::Number => Self::Scalar,
+            Type::I32 | Type::I64 | Type::U64 | Type::Bool | Type::String | Type::Number => {
+                Self::Scalar
+            }
             Type::Array(t, _) | Type::DynArray(t) if **t == Type::I32 => Self::Array,
             _ => Self::Unknown,
         }

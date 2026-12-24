@@ -213,6 +213,7 @@ fn entry_calls(graph: &ModuleGraph, names: &[String]) -> ModuleResult<Vec<Code>>
             named: None,
             tail: false,
             target: None,
+            literals: 0,
         };
         entries.push(vec![
             (stmt.pos, Op::Call(Box::new(call))),

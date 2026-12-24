@@ -11,7 +11,7 @@ macro_rules! syntax {
     () => {
         concat!(
             "  let n: i32 = 21;  const label = 'answer';\n",
-            "  Types: i32 (int32), i64 (int64), f64 (float64), bool, string; annotations are optional.\n",
+            "  Types: i32 (int32), i64 (int64), u64, f64 (float64), bool, string; annotations are optional.\n",
             "  Arrays: [1, 2], i32[] (dynamic), [i32; 2] (fixed), a[0], a.length.\n",
             "  Only arrays constrained as T[] support push(value) and pop().\n",
             "  Strings support .length, .slice(start, end), and .indexOf(text).\n",

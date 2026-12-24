@@ -202,6 +202,7 @@ impl Writer {
             Value::Bool(b) => write!(self, "{b}"),
             Value::Int(n) => write!(self, "{n}"),
             Value::Long(n) => write!(self, "{n}"),
+            Value::ULong(n) => write!(self, "{n}"),
             // Debug keeps a decimal point or exponent, even for integral
             // floats outside i64, and preserves the sign of negative zero.
             Value::Number(n) if n.is_finite() => write!(self, "{n:?}"),
