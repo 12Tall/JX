@@ -47,6 +47,8 @@ struct Document {
 struct Server {
     state: State,
     docs: BTreeMap<Rc<str>, Document>,
+    // Prepared dependencies reused across checks while unchanged.
+    modules: crate::module::Cache,
 }
 
 fn serve() -> io::Result<()> {
@@ -203,17 +205,29 @@ impl Server {
     }
 
     fn check(&mut self, uri: &str, out: &mut impl Write) -> io::Result<()> {
-        let doc = &self.docs[uri];
+        let Self { docs, modules, .. } = self;
+        let doc = &docs[uri];
         let mut imports = HashSet::new();
         let result = if let Some(path) = &doc.path {
-            ModuleGraph::from_buffer(path, uri, &doc.source, &mut |dep| {
-                imports.insert(dep.to_owned());
-                self.docs
-                    .values()
-                    .find(|d| d.path.as_deref() == Some(dep))
-                    .map(|d| d.source.clone())
+            ModuleGraph::from_buffer_cached(
+                path,
+                uri,
+                &doc.source,
+                &mut |dep| {
+                    imports.insert(dep.to_owned());
+                    docs.values()
+                        .find(|d| d.path.as_deref() == Some(dep))
+                        .map(|d| d.source.clone())
+                },
+                modules,
+            )
+            .and_then(|graph| {
+                let paths: Vec<_> = graph.modules.iter().map(|m| m.path.clone()).collect();
+                let prior = modules.prior(&graph);
+                let pass = crate::safety::check_graph_reusing(graph, false, prior)?;
+                modules.record(&paths, pass.produced);
+                Ok(())
             })
-            .and_then(|graph| crate::safety::check_graph(graph, false).map(|_| ()))
         } else {
             // An untitled buffer has no base directory for relative imports.
             crate::syntax::parse(&doc.source)

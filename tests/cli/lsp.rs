@@ -10,6 +10,30 @@ fn stdio_checks_unsaved_imports_completions_highlights_and_utf16_edits() {
     );
 }
 
+// Cached dependencies may change speed, never results: every edit, including
+// a dependency changed on disk behind the server, must match a fresh server.
+#[test]
+fn incremental_diagnostics_match_a_fresh_server() {
+    success(
+        Command::new("python3")
+            .args([
+                "-B",
+                "tools/lsp_latency.py",
+                "--jx",
+                JX,
+                "--rounds",
+                "2",
+                "--compare",
+                "--sizes",
+                "10",
+                "examples",
+                "synthetic",
+            ])
+            .output()
+            .unwrap(),
+    );
+}
+
 #[test]
 fn rejects_invalid_frames_and_requires_shutdown_before_exit() {
     failure(jx(&["lsp", "--tcp"]), "usage: jx-lsp");

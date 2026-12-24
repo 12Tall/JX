@@ -175,11 +175,13 @@ pub enum RecordKind {
     Struct(Rc<StructDef>),
 }
 
+#[derive(Clone)]
 pub struct Stmt {
     pub pos: Pos,
     pub kind: Statement,
 }
 
+#[derive(Clone)]
 pub struct IndexUpdate {
     pub op: &'static str,
     pub op_pos: Pos,
@@ -291,11 +293,13 @@ impl Pattern {
     }
 }
 
+#[derive(Clone)]
 pub struct SwitchArm {
     pub test: Option<Expr>, // None denotes default.
     pub body: Vec<Stmt>,
 }
 
+#[derive(Clone)]
 pub enum Statement {
     Define(Param, bool, Expr), // binding, mutable, initializer
     DefinePattern(Pattern, bool, Expr),
@@ -635,6 +639,7 @@ pub(crate) fn infix_method(op: &str) -> Option<&'static str> {
     }
 }
 
+#[derive(Clone)]
 pub struct ImportName {
     pub exported: String,
     pub name: String, // Local binding; may differ from the exported name.
