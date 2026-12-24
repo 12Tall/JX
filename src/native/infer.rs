@@ -1787,9 +1787,28 @@ impl Probe<'_, '_> {
                 let inferred = self.solver.defs.machine && elem.is_none();
                 let mut ty = Type::Dynamic;
                 let mut lambdas = Vec::new();
+                let mut items = Vec::new();
+                if inferred {
+                    for value in values {
+                        items.push(self.inferred_item(value, vars)?);
+                    }
+                    // A non-negative literal next to a u64 is a u64.
+                    let site = (self.owner, e as *const Expr);
+                    if items.contains(&Type::U64) {
+                        for (item, value) in items.iter_mut().zip(values) {
+                            if matches!(value.kind, Literal(Value::Int(0..) | Value::Long(0..))) {
+                                *item = Type::U64;
+                            }
+                        }
+                        self.solver.defs.u64_arrays.insert(site);
+                    } else {
+                        self.solver.defs.u64_arrays.remove(&site);
+                    }
+                }
+                let mut items = items.into_iter();
                 for value in values {
                     ty = if inferred {
-                        let other = self.inferred_item(value, vars)?;
+                        let other = items.next().unwrap();
                         if let Some(id) = self.solver.lambda_layout(&other) {
                             lambdas.push(id);
                         }

@@ -389,6 +389,8 @@ enum Op {
         optional: bool,
         target: usize,
     },
+    // Choose between two readings of a literal RHS before evaluating it.
+    JumpUnlessU64(Box<Place>, usize),
     Jump(usize),
     Protect(usize),
     Throw,
@@ -414,6 +416,9 @@ enum Op {
     ToText,
     JoinText(usize),
     MakeArray(usize),
+    // Elements written as non-negative literals become u64 when a sibling
+    // of the new array is a u64.
+    AdaptArray(Box<[usize]>),
     ArrayPart(bool),
     ObjectPart(Option<String>),
     MakeStruct(Rc<StructDef>, Vec<(usize, Pos)>),
@@ -450,6 +455,16 @@ enum Op {
     Default(usize, usize),         // parameter slot, jump past its initializer
     Source(usize),                 // diagnostic module of an inherited default expression
     Return(usize),
+}
+
+// A write target whose declared type is only known when it runs.
+enum Place {
+    Global(String),
+    GlobalSlot(usize),
+    Index,            // [array, index] on the stack
+    Push,             // [array] on the stack
+    Property(String), // [object] on the stack
+    Known(bool),      // resolved while compiling: is it a u64?
 }
 
 // Keep the alias for diagnostics even when the defining function is known.
@@ -611,6 +626,46 @@ impl Compiler<'_> {
         }
     }
 
+    fn u64_expr(expr: &Expr) -> Expr {
+        let mut expr = expr.clone();
+        match &mut expr.kind {
+            Expression::Array(values) => {
+                for value in values {
+                    *value = Self::u64_expr(value);
+                }
+            }
+            Expression::Spread(crate::syntax::SpreadKind::Array(flags), values) => {
+                for (&spread, value) in flags.iter().zip(values) {
+                    if !spread {
+                        *value = Self::u64_expr(value);
+                    }
+                }
+            }
+            _ => Self::promote_u64_literals(&mut expr),
+        }
+        expr
+    }
+
+    // The value of a write. Literals become u64 when the target is one.
+    fn stored(&mut self, scope: &Scope, rhs: &Expr, place: Option<Place>) {
+        let Some(place) = place.filter(|_| crate::unsigned::adapts(rhs)) else {
+            return self.expr(scope, rhs, false);
+        };
+        if let Place::Known(wide) = place {
+            return if wide {
+                self.expr(scope, &Self::u64_expr(rhs), false);
+            } else {
+                self.expr(scope, rhs, false);
+            };
+        }
+        let other = self.emit(rhs.pos, Op::JumpUnlessU64(Box::new(place), 0));
+        self.expr(scope, &Self::u64_expr(rhs), false);
+        let end = self.emit(rhs.pos, Op::Jump(0));
+        self.patch(other);
+        self.expr(scope, rhs, false);
+        self.patch(end);
+    }
+
     fn expr_contextual(&mut self, scope: &Scope, expr: &Expr, expected: &Type, tail: bool) {
         let expr = Self::contextual_expr(expr, expected);
         self.expr(scope, &expr, tail);
@@ -645,6 +700,7 @@ impl Compiler<'_> {
             | Op::SkipStore { target, .. }
             | Op::JumpNullish { target, .. }
             | Op::JumpCase(target, _)
+            | Op::JumpUnlessU64(_, target)
             | Op::Protect(target)
             | Op::Jump(target) => *target = end,
             _ => unreachable!("not a jump"),
@@ -658,7 +714,7 @@ impl Compiler<'_> {
         update: Option<(&'static str, Pos)>,
         saved: usize,
         pos: Pos,
-        store: Op,
+        (store, place): (Op, Place),
     ) {
         if let Some((op @ ("??" | "&&" | "||"), at)) = update {
             let end = self.emit(
@@ -669,15 +725,17 @@ impl Compiler<'_> {
                     target: 0,
                 },
             );
-            self.expr(scope, rhs, false);
+            self.stored(scope, rhs, Some(place));
             self.emit(pos, store);
             self.patch(end);
             return;
         }
-        self.expr(scope, rhs, false);
         if let Some((op, at)) = update {
+            self.expr(scope, rhs, false);
             let literal = literal_side(None, Some(rhs));
             self.emit(at, Op::Binary(BinaryOp::decode(op), literal, None));
+        } else {
+            self.stored(scope, rhs, Some(place));
         }
         self.emit(pos, store);
     }
@@ -720,6 +778,18 @@ impl Compiler<'_> {
             _ => None,
         };
         Some((local.index, slot))
+    }
+
+    // The declared type of a slot found by `local_property`.
+    fn u64_field(&self, scope: &Scope, target: &Expr, slot: usize) -> bool {
+        let Expression::Name(name) = &target.kind else {
+            return false;
+        };
+        matches!(scope.lookup(name, target.pos), Ok(Some(local))
+            if matches!(local.ty, Type::Struct(id) if self
+                .layouts
+                .get(&id)
+                .is_some_and(|def| crate::unsigned::u64_context(&def.field_types()[slot]))))
     }
 
     fn expr(&mut self, scope: &Scope, expr: &Expr, tail: bool) {
@@ -902,7 +972,15 @@ impl Compiler<'_> {
                 for elem in elements {
                     self.expr(scope, elem, false);
                 }
-                Op::MakeArray(elements.len())
+                let literals: Box<[usize]> = (0..elements.len())
+                    .filter(|&i| literal_side(None, Some(&elements[i])) == Literal::Right)
+                    .collect();
+                if !literals.is_empty() && literals.len() < elements.len() {
+                    self.emit(pos, Op::MakeArray(elements.len()));
+                    Op::AdaptArray(literals)
+                } else {
+                    Op::MakeArray(elements.len())
+                }
             }
             Expression::Record(kind, fields) => match kind {
                 RecordKind::Struct(def) => {
@@ -983,6 +1061,9 @@ impl Compiler<'_> {
                         });
                         if let Some(expected) = expected {
                             self.expr_contextual(scope, arg, expected, false);
+                        } else if method && name == "push" && index == 1 && args.values.len() == 2 {
+                            // An array takes the value like an element write.
+                            self.stored(scope, arg, Some(Place::Push));
                         } else {
                             self.expr(scope, arg, false);
                         }
@@ -1258,7 +1339,7 @@ impl Compiler<'_> {
                 if let Ok(Some(v)) = &local {
                     self.expr_contextual(scope, expr, &v.ty, false);
                 } else {
-                    self.expr(scope, expr, false);
+                    self.stored(scope, expr, Some(Place::Global(name.clone())));
                 }
                 let op = match local {
                     Ok(Some(v)) if v.mutable => Op::SetLocal(v.index, v.ty),
@@ -1288,7 +1369,7 @@ impl Compiler<'_> {
                     update.as_ref().map(|u| (u.op, u.op_pos)),
                     2,
                     pos,
-                    Op::AssignIndex,
+                    (Op::AssignIndex, Place::Index),
                 );
             }
             Statement::AssignProperty {
@@ -1300,21 +1381,25 @@ impl Compiler<'_> {
             } => {
                 // The RHS may mutate this object but cannot rebind a local
                 // in its caller. Read the original field before any RHS code.
-                let store = if let Some((i, Some(slot))) = self.local_property(scope, target, name)
-                {
-                    if update.is_some() {
-                        self.emit(*access_pos, Op::LocalField(i, slot));
-                    }
-                    Op::AssignLocalField(i, slot)
-                } else {
-                    self.expr(scope, target, false);
-                    if update.is_some() {
-                        self.emit(*access_pos, Op::ReadPropertyForUpdate(name.clone()));
-                    }
-                    Op::AssignProperty(name.clone())
-                };
+                let (store, place) =
+                    if let Some((i, Some(slot))) = self.local_property(scope, target, name) {
+                        if update.is_some() {
+                            self.emit(*access_pos, Op::LocalField(i, slot));
+                        }
+                        let wide = self.u64_field(scope, target, slot);
+                        (Op::AssignLocalField(i, slot), Place::Known(wide))
+                    } else {
+                        self.expr(scope, target, false);
+                        if update.is_some() {
+                            self.emit(*access_pos, Op::ReadPropertyForUpdate(name.clone()));
+                        }
+                        (
+                            Op::AssignProperty(name.clone()),
+                            Place::Property(name.clone()),
+                        )
+                    };
                 let saved = usize::from(matches!(store, Op::AssignProperty(_)));
-                self.update_store(scope, rhs, *update, saved, *access_pos, store);
+                self.update_store(scope, rhs, *update, saved, *access_pos, (store, place));
             }
             Statement::Block(body) => self.block(pos, scope, body)?,
             Statement::Try(body, handler) => {
@@ -2001,6 +2086,24 @@ impl<'vm> Runtime<'vm> {
                         frame.pc = *target;
                     }
                 }
+                Op::JumpUnlessU64(place, target) => {
+                    let wide = |ty: &Type| crate::unsigned::u64_context(ty);
+                    let binding = |slot: usize| wide(&self.globals[frame.module][slot].ty);
+                    let yes = match &**place {
+                        Place::GlobalSlot(slot) => binding(*slot),
+                        Place::Global(name) => self.modules[frame.module]
+                            .global_slots
+                            .get(name)
+                            .is_some_and(|&slot| binding(slot)),
+                        Place::Known(wide) => *wide,
+                        Place::Push => stack.last().unwrap().element_type_is(wide),
+                        Place::Index => stack[stack.len() - 2].element_type_is(wide),
+                        Place::Property(name) => stack.last().unwrap().field_type_is(name, wide),
+                    };
+                    if !yes {
+                        frame.pc = *target;
+                    }
+                }
                 Op::JumpNullish { optional, target } => {
                     if matches!(stack.last(), Some(Value::Null)) == *optional {
                         frame.pc = *target;
@@ -2058,6 +2161,7 @@ impl<'vm> Runtime<'vm> {
                     }
                     stack.push(Value::Text(text.into()));
                 }
+                Op::AdaptArray(literals) => stack.last().unwrap().adapt_literals(literals),
                 Op::ArrayPart(spread) => {
                     let value = stack.pop().unwrap();
                     stack.last().unwrap().array_part(value, *spread, *pos)?;
@@ -3129,6 +3233,13 @@ impl Vm {
                 Op::SetGlobal(name) => {
                     if let Some(&slot) = stable_slots.get(name) {
                         *op = Op::SetGlobalSlot(slot);
+                    }
+                }
+                Op::JumpUnlessU64(place, _) => {
+                    if let Place::Global(name) = &**place
+                        && let Some(&slot) = stable_slots.get(name)
+                    {
+                        **place = Place::GlobalSlot(slot);
                     }
                 }
                 _ => {}

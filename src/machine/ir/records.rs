@@ -186,7 +186,7 @@ impl<'a> Lower<'a> {
                 let old = self.slot(ty, access)?;
                 self.emit(access, Op::Field(old, base, i));
                 return self.conditional_store(old, op, at, |s| {
-                    let value = s.store_expr(rhs, ty)?;
+                    let value = s.store_expr(rhs, ty, access)?;
                     s.emit(access, Op::SetField(base, i, value));
                     Ok(())
                 });
@@ -200,17 +200,22 @@ impl<'a> Lower<'a> {
             }
             let old = self.slot(ty, access)?;
             self.emit(access, Op::Field(old, base, i));
-            let value = self.store_expr(rhs, ty)?;
-            let dst = self.slot(ty, at)?;
-            self.emit(at, Op::Binary(dst, op, old, value));
-            dst
+            if ty == Kind::ULong {
+                let value = self.unsigned_operand(rhs)?;
+                self.ulong_binary(at, op, old, value)?
+            } else {
+                let value = self.store_expr(rhs, ty, access)?;
+                let dst = self.slot(ty, at)?;
+                self.emit(at, Op::Binary(dst, op, old, value));
+                dst
+            }
         } else if let (Kind::Record(id), Some((prepared, _))) = (base.1, self.module)
             && prepared.inferred_field(id, i)
         {
             self.expr(rhs)?.expect(ty, rhs.pos)?
         } else {
             let value = if ty.array() || ty == Kind::ULong || ty.record_choice(rhs) {
-                self.store_expr(rhs, ty)?
+                self.store_expr(rhs, ty, access)?
             } else {
                 self.expr(rhs)?
             };

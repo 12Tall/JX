@@ -235,6 +235,24 @@ pub(crate) fn u64_context(ty: &Type) -> bool {
     ty_use(ty)
 }
 
+/// Whether a write to a u64 target reads this value differently: it is a
+/// literal, or a branch, an element or an operation made of literals. The
+/// VM and the u64 backends share this rule.
+pub(crate) fn adapts(e: &Expr) -> bool {
+    match &e.kind {
+        E::Literal(Value::Int(0..) | Value::Long(0..)) => true,
+        E::Binary(_, a, b) => adapts(a) && adapts(b),
+        E::Arithmetic(_, args) => args.values.iter().all(adapts),
+        E::Choose(_, a, b) => adapts(a) || adapts(b),
+        E::Array(values) => values.iter().any(adapts),
+        E::Spread(crate::syntax::SpreadKind::Array(flags), values) => flags
+            .iter()
+            .zip(values)
+            .any(|(&spread, value)| !spread && adapts(value)),
+        _ => false,
+    }
+}
+
 struct Context {
     returns: bool,
 }

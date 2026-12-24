@@ -80,8 +80,10 @@ impl<'a> Lower<'a> {
         }
         let mark = self.pending;
         let expected = kind(g.ty, pos)?;
-        let value = if g.annotated && (expected.array() || expected.record_choice(expr)) {
-            self.store_expr(expr, expected)?
+        let value = if g.annotated
+            && (expected.array() || expected == Kind::ULong || expected.record_choice(expr))
+        {
+            self.store_expr(expr, expected, pos)?
         } else {
             self.expr(expr)?
         };
@@ -353,7 +355,7 @@ impl<'a> Lower<'a> {
         // A rest element and a saved callback can have different concrete
         // layouts. Join the arms at the pattern's inferred interface.
         let value = if layout.record_choice(default) {
-            self.store_expr(default, layout)?
+            self.store_expr(default, layout, default.pos)?
         } else {
             let fallback = self.expr(default)?;
             self.convert_operand(fallback, layout, default.pos)?
