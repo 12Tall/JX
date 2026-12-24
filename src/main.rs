@@ -1,3 +1,9 @@
+// Static musl builds replace musl's allocator for small objects.
+#[cfg_attr(not(target_env = "musl"), allow(dead_code))]
+mod alloc;
+#[cfg(target_env = "musl")]
+#[global_allocator]
+static ALLOC: alloc::Cache = alloc::Cache;
 mod call_graph;
 mod cli_error;
 mod diagnostic;
