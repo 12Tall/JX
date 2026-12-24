@@ -189,6 +189,9 @@ impl Body<'_, '_> {
     fn bind(&mut self, s: &mut State, name: &str, pos: Pos, value: Option<Known>) -> Result<()> {
         let (bindings, slot) = if let Some(id) = self.global(name) {
             self.dirty = true;
+            if self.summarize {
+                self.log_global(id, value, pos);
+            }
             if self.name.is_some()
                 && let Some(Known::Ref(v)) = value
             {
@@ -205,6 +208,9 @@ impl Body<'_, '_> {
             (&mut s.vars, slot)
         } else {
             self.dirty = true;
+            if self.summarize {
+                self.unavailable("writes an unresolved binding");
+            }
             return Ok(());
         };
         if let Some(v) = value {
@@ -230,6 +236,9 @@ impl Body<'_, '_> {
     }
     pub(super) fn unknown_call(&mut self, s: &mut State, pos: Pos) -> Result<Option<Known>> {
         self.dirty = true;
+        if self.summarize {
+            self.log_forget(pos);
+        }
         s.clear_heap();
         s.globals.retain(|id, _| !self.program.mutable.contains(id));
         self.note(
@@ -307,6 +316,9 @@ impl Body<'_, '_> {
     ) -> Result<()> {
         self.dirty = true;
         let Some(to) = owner else {
+            if self.summarize {
+                self.log_forget(pos);
+            }
             s.clear_heap();
             return self.note(
                 pos,
@@ -320,6 +332,13 @@ impl Body<'_, '_> {
         };
         self.conflict(s, to, value, pos, action)?;
         match to.id {
+            Id::Arg(_)
+                if self.summarize
+                    && self.log(
+                        to,
+                        |i| summary::Effect::Store(i, part.clone(), value, action),
+                        pos,
+                    ) => {}
             Id::Arg(_) => {
                 // Different parameters do not imply disjoint storage.
                 s.clear_heap();
@@ -335,6 +354,9 @@ impl Body<'_, '_> {
                 }
             }
             Id::Selection(i) => {
+                if self.summarize {
+                    self.log_forget(pos);
+                }
                 // Forget a possibly overwritten edge on every candidate,
                 // without asserting that they were all actually written.
                 self.analysis.charge(s.fields.len(), pos)?;
@@ -366,6 +388,9 @@ impl Body<'_, '_> {
         };
         self.dirty = true;
         self.conflict(s, to, value, pos, "array push")?;
+        if self.summarize {
+            self.log(to, |i| summary::Effect::Push(i, value), pos);
+        }
         if let Some(&n) = s.lengths.get(&to.id) {
             s.set(to.id, Part::Index(n), value);
             s.lengths.insert(to.id, n + 1);
