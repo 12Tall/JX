@@ -242,6 +242,10 @@ impl Lower<'_> {
             }
             let first_id = self.f.slots.len();
             let value = match element {
+                // A literal next to a u64 element is a u64, like an operand.
+                Some(Kind::ULong) if super::unsigned_literal(item).is_some() => {
+                    self.unsigned_operand(item)?
+                }
                 // An inferred sibling is not a declaration. Promoting a
                 // later element could hide an i32 overflow on a future read.
                 Some(k) if expected.is_none() && k.fixed_leaf().wide() => {

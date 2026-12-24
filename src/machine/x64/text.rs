@@ -154,6 +154,8 @@ impl Code {
         let at = self.offset(&[0xe8]);
         if matches!(kind, Kind::Int | Kind::Long) {
             self.prints.push(at);
+        } else if kind == Kind::ULong {
+            self.unsigned_prints.push(at);
         } else {
             self.text_prints.push(at);
         }

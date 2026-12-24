@@ -258,11 +258,15 @@ impl Op {
                 (One(*s, Read), Some(Borrowed(*d)))
             }
             Self::Cast(d, s) => {
-                e.may_fail = s.1 == Kind::Float || d.1 == Kind::Int;
+                // Only i32 to i64 and u64 to f64 always succeed.
+                e.may_fail = s.1 == Kind::Float
+                    || d.1 == Kind::Int
+                    || d.1 == Kind::ULong
+                    || (s.1, d.1) == (Kind::ULong, Kind::Long);
                 (One(*s, Read), Some(Value(*d)))
             }
             Self::Negate(d, s) => {
-                e.may_fail = s.1 == Kind::Long;
+                e.may_fail = matches!(s.1, Kind::Long | Kind::ULong);
                 (One(*s, Read), Some(Value(*d)))
             }
             Self::Widen(d, s) | Self::Length(d, s) | Self::ByteLength(d, s) => {
@@ -287,7 +291,7 @@ impl Op {
                 e.needs_heap = d.1 == Kind::Text && *op == "+";
                 e.may_fail = a.1 == Kind::Variant
                     || e.needs_heap
-                    || (matches!(a.1, Kind::Int | Kind::Long)
+                    || (matches!(a.1, Kind::Int | Kind::Long | Kind::ULong)
                         && matches!(
                             *op,
                             "+" | "-" | "*" | "%" | "<<" | ">>" | ">>>" | "#range_index"

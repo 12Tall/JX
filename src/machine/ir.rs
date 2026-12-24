@@ -39,6 +39,7 @@ const MAX_FUNCTIONS: usize = 65_536;
 pub(super) enum Kind {
     Int,
     Long,
+    ULong, // u64: the same register and storage as i64, unsigned operations
     Float,
     Bool,
     Buffer,
@@ -63,7 +64,7 @@ pub(super) enum Kind {
 
 impl Kind {
     pub(super) fn wide(self) -> bool {
-        matches!(self, Self::Long | Self::Float)
+        matches!(self, Self::Long | Self::ULong | Self::Float)
     }
 
     // Join a conditional at the requested nominal type before either
@@ -89,6 +90,7 @@ impl Kind {
             self,
             Self::Int
                 | Self::Long
+                | Self::ULong
                 | Self::Bool
                 | Self::Float
                 | Self::Text
@@ -147,7 +149,10 @@ impl Kind {
     }
     pub(super) fn fixed_numeric_array(self) -> bool {
         self.fixed_len().is_some()
-            && matches!(self.fixed_leaf(), Self::Int | Self::Long | Self::Float)
+            && matches!(
+                self.fixed_leaf(),
+                Self::Int | Self::Long | Self::ULong | Self::Float
+            )
     }
     fn record_leaf(mut self) -> Option<crate::value::StructId> {
         while let Some(element) = self.element() {
@@ -197,6 +202,7 @@ impl Kind {
                 self,
                 Self::Int
                     | Self::Long
+                    | Self::ULong
                     | Self::Float
                     | Self::Text
                     | Self::Bool
@@ -246,11 +252,26 @@ fn long_kind(op: &str) -> Option<Kind> {
     }
 }
 
+// A non-negative integer literal: next to a u64 it becomes a u64.
+fn unsigned_literal(e: &Expr) -> Option<u64> {
+    match e.kind {
+        E::Literal(Value::Int(n @ 0..)) => Some(n as u64),
+        E::Literal(Value::Long(n @ 0..)) => Some(n as u64),
+        _ => None,
+    }
+}
+
+// u64 has no division: `/` produces an f64 and needs a conversion.
+fn unsigned_kind(op: &str) -> Option<Kind> {
+    long_kind(op).map(|k| if k == Kind::Long { Kind::ULong } else { k })
+}
+
 fn kind(t: &Type, pos: Pos) -> Result<Kind> {
     match t {
         Type::Nullable(_) => Ok(Kind::Variant),
         Type::I32 => Ok(Kind::Int),
         Type::I64 => Ok(Kind::Long),
+        Type::U64 => Ok(Kind::ULong),
         Type::Number => Ok(Kind::Float),
         Type::Bool => Ok(Kind::Bool),
         Type::String => Ok(Kind::Text),
@@ -270,6 +291,26 @@ fn kind(t: &Type, pos: Pos) -> Result<Kind> {
         Type::DynArray(elem) => arrays::container(kind(elem, pos)?, None, pos),
         Type::Array(elem, n) => arrays::container(kind(elem, pos)?, Some(*n), pos),
         _ => Err(pos.error("JX backend requires i32, f64, bool, string or i32[]")),
+    }
+}
+
+/// Which literals an expression's context widens: an i64 context widens
+/// every integer literal; a u64 context only the non-negative ones, and only
+/// through operators and conditionals, like the VM.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Wide {
+    No,
+    Long,
+    Unsigned,
+}
+
+impl Wide {
+    fn of(ty: Kind, declared: bool) -> Self {
+        match ty {
+            Kind::Long if declared => Self::Long,
+            Kind::ULong if declared => Self::Unsigned,
+            _ => Self::No,
+        }
     }
 }
 
@@ -295,6 +336,7 @@ impl Slot {
             let name = |k: Kind| match k {
                 Kind::Int => "i32",
                 Kind::Long => "i64",
+                Kind::ULong => "u64",
                 Kind::Float => "f64",
                 Kind::Bool => "bool",
                 Kind::Text => "string",
@@ -322,6 +364,8 @@ impl Slot {
                     (Kind::Float, true) => "fixed f64 array",
                     (Kind::Long, false) => "i64[]",
                     (Kind::Long, true) => "fixed i64 array",
+                    (Kind::ULong, false) => "u64[]",
+                    (Kind::ULong, true) => "fixed u64 array",
                     (Kind::Array, false) => "i32[][]",
                     (Kind::Array, true) => "fixed array of i32[]",
                     (Kind::Fixed(_), false) => "dynamic array of fixed i32 rows",
@@ -777,7 +821,7 @@ impl Function {
             Op::Imm(Slot(_, Kind::Unit | Kind::Variant), 0)
             | Op::Imm(Slot(_, Kind::Bool | Kind::Int), _)
             | Op::Text(Slot(_, Kind::Text), _)
-            | Op::Long(Slot(_, Kind::Long), _)
+            | Op::Long(Slot(_, Kind::Long | Kind::ULong), _)
             | Op::Float(Slot(_, Kind::Float), _) => (),
             Op::Imm(..) | Op::Long(..) | Op::Float(..) | Op::Text(..) => {
                 return Err("invalid IR literal");
@@ -785,7 +829,10 @@ impl Function {
             Op::Cast(dst, src) => {
                 if !matches!(
                     (src.1, dst.1),
-                    (Kind::Long, Kind::Int | Kind::Float) | (Kind::Int | Kind::Float, Kind::Long)
+                    (Kind::Long, Kind::Int | Kind::Float)
+                        | (Kind::Int | Kind::Float, Kind::Long)
+                        | (Kind::ULong, Kind::Int | Kind::Long | Kind::Float)
+                        | (Kind::Int | Kind::Long | Kind::Float, Kind::ULong)
                 ) {
                     return Err("invalid IR i64 conversion");
                 }
@@ -796,7 +843,7 @@ impl Function {
                 }
             }
             Op::Unsigned(dst, src, width) => {
-                if !matches!(src.1, Kind::Int | Kind::Long | Kind::Float)
+                if !matches!(src.1, Kind::Int | Kind::Long | Kind::ULong | Kind::Float)
                     || kind(&width.carrier(), pos).ok() != Some(dst.1)
                 {
                     return Err("invalid IR unsigned conversion");
@@ -979,6 +1026,8 @@ impl Function {
                     float_kind(op)
                 } else if a.1 == Kind::Long {
                     long_kind(op)
+                } else if a.1 == Kind::ULong {
+                    unsigned_kind(op)
                 } else {
                     binary_kind(op)
                 }
@@ -986,7 +1035,7 @@ impl Function {
                 let identity = matches!((a.1, b.1), (Kind::Record(_), Kind::Record(_)))
                     && matches!(*op, "==" | "!=");
                 if (a.1 != b.1 && !identity)
-                    || (!matches!(a.1, Kind::Int | Kind::Long | Kind::Float)
+                    || (!matches!(a.1, Kind::Int | Kind::Long | Kind::ULong | Kind::Float)
                         && !matches!(*op, "==" | "!=")
                         && result != Kind::Text)
                     || dst.1 != result
@@ -1523,6 +1572,10 @@ impl<'a> Lower<'a> {
         }
     }
     fn slot(&mut self, ty: Kind, pos: Pos) -> Result<Slot> {
+        // The scalar JIT leaves u64 to the VM: the function stays interpreted.
+        if self.module.is_none() && ty.fixed_leaf() == Kind::ULong {
+            return Err(pos.error(crate::value::U64_BACKEND));
+        }
         let fresh = Slot(self.f.slots.len(), ty);
         if self.module.is_none() && fresh.0 >= JIT_MAX_SLOTS {
             return Err(pos.error(format!(
@@ -1566,6 +1619,12 @@ impl<'a> Lower<'a> {
         self.emit(pos, Op::Long(dst, n));
         Ok(dst)
     }
+    // A u64 constant keeps its 64 bits in the i64 payload.
+    fn ulong(&mut self, pos: Pos, n: u64) -> Result<Slot> {
+        let dst = self.slot(Kind::ULong, pos)?;
+        self.emit(pos, Op::Long(dst, n as i64));
+        Ok(dst)
+    }
     fn cast_long(&mut self, value: Slot, ty: Kind, pos: Pos) -> Result<Slot> {
         let dst = self.slot(ty, pos)?;
         self.emit(pos, Op::Cast(dst, value));
@@ -1598,9 +1657,10 @@ impl<'a> Lower<'a> {
     }
     fn cast_number(&mut self, src: Slot, ty: Kind, pos: Pos) -> Result<Slot> {
         match (src.1, ty) {
-            (Kind::Long, Kind::Int | Kind::Float) | (Kind::Float, Kind::Long) => {
-                self.cast_long(src, ty, pos)
-            }
+            (Kind::Long, Kind::Int | Kind::Float)
+            | (Kind::Float, Kind::Long)
+            | (Kind::ULong, Kind::Int | Kind::Long | Kind::Float)
+            | (Kind::Int | Kind::Long | Kind::Float, Kind::ULong) => self.cast_long(src, ty, pos),
             (Kind::Int | Kind::Long | Kind::Float, _) => self.convert(src, ty, pos),
             _ => Err(pos.error("numeric conversion expects a number")),
         }
@@ -1635,6 +1695,9 @@ impl<'a> Lower<'a> {
 
     fn convert(&mut self, value: Slot, ty: Kind, pos: Pos) -> Result<Slot> {
         match (value.1, ty) {
+            (Kind::ULong, Kind::Variant) | (Kind::Variant, Kind::ULong) => {
+                Err(pos.error(crate::value::U64_DYNAMIC))
+            }
             (_, Kind::Variant) => self.box_value(value, pos),
             (Kind::LeaseChoice, Kind::Lease) => {
                 let lease = self.unbox(value, Kind::Lease, pos)?;
@@ -1659,6 +1722,16 @@ impl<'a> Lower<'a> {
                 Ok(value)
             }
             (Kind::Int, Kind::Long) => self.cast_long(value, ty, pos),
+            // Only an explicit conversion crosses between u64 and another
+            // numeric type. Literals were adapted before they got here.
+            (Kind::Int | Kind::Long | Kind::Float, Kind::ULong) => {
+                Err(pos.error(crate::value::U64_EXPECTED))
+            }
+            (Kind::ULong, Kind::Int) => Err(pos.error("expected an in-range i32 integer")),
+            (Kind::ULong, Kind::Long) => Err(pos.error("expected an in-range i64 integer")),
+            (Kind::ULong, Kind::Float) => {
+                Err(pos.error("u64 and f64 require an explicit conversion"))
+            }
             (Kind::Long, Kind::Int) => Err(pos.error("expected an in-range i32 integer")),
             (Kind::Long, Kind::Float) | (Kind::Float, Kind::Long) => {
                 Err(pos.error("i64 and f64 require an explicit conversion"))
@@ -1737,7 +1810,7 @@ impl<'a> Lower<'a> {
     }
     fn result_value(&mut self, e: &Expr, sig: &Signature, pos: Pos) -> Result<Slot> {
         if sig.result == Kind::LeaseChoice {
-            let value = self.expr_with_tail(e, None, false)?;
+            let value = self.expr_with_tail(e, None, Wide::No)?;
             if value.1 == Kind::LeaseChoice {
                 return Ok(value);
             }
@@ -1750,7 +1823,7 @@ impl<'a> Lower<'a> {
         }
         if sig.result == Kind::Variant {
             let tail = (self.pending == self.drops.len()).then_some(sig.result);
-            let value = self.expr_with_tail(e, tail, false)?;
+            let value = self.expr_with_tail(e, tail, Wide::No)?;
             return self.box_value(value, pos);
         }
         let value = if (matches!(sig.result, Kind::Record(_)) || sig.result.array())
@@ -1768,7 +1841,7 @@ impl<'a> Lower<'a> {
             self.expr_with_tail(
                 e,
                 (self.pending == self.drops.len()).then_some(sig.result),
-                sig.result == Kind::Long && !sig.inferred_result,
+                Wide::of(sig.result, !sig.inferred_result),
             )?
         };
         // A declared array return from the same declared contract already
@@ -1924,9 +1997,15 @@ impl<'a> Lower<'a> {
             }
             return Ok(v);
         }
-        let value =
-            self.contextual_expr(e, ty == Kind::Long && literals == LiteralContext::Declared)?;
-        if value.1 == Kind::Variant || matches!(ty, Kind::Record(_) | Kind::Long | Kind::Variant) {
+        // A write to a u64 adapts literals too: no other value could fit.
+        let declared = literals == LiteralContext::Declared || ty == Kind::ULong;
+        let value = self.contextual_expr(e, Wide::of(ty, declared))?;
+        if value.1 == Kind::Variant
+            || matches!(
+                ty,
+                Kind::Record(_) | Kind::Long | Kind::ULong | Kind::Variant
+            )
+        {
             if literals == LiteralContext::Write {
                 self.convert_operand(value, ty, e.pos)
             } else {
@@ -1937,6 +2016,56 @@ impl<'a> Lower<'a> {
         } else {
             value.expect(ty, e.pos)
         }
+    }
+    // A non-negative integer literal next to a u64 becomes a u64, like the
+    // VM. Its constant was already materialized, without any effect.
+    fn adapt_literals(
+        &mut self,
+        pos: Pos,
+        (a, left): (&Expr, Slot),
+        (b, right): (&Expr, Slot),
+    ) -> Result<(Slot, Slot)> {
+        if left.1 == Kind::ULong
+            && right.1 != Kind::ULong
+            && let Some(n) = unsigned_literal(b)
+        {
+            return Ok((left, self.ulong(pos, n)?));
+        }
+        if right.1 == Kind::ULong
+            && left.1 != Kind::ULong
+            && let Some(n) = unsigned_literal(a)
+        {
+            return Ok((self.ulong(pos, n)?, right));
+        }
+        Ok((left, right))
+    }
+    // A non-negative integer literal where a u64 is expected.
+    fn unsigned_operand(&mut self, e: &Expr) -> Result<Slot> {
+        match unsigned_literal(e) {
+            Some(n) => self.ulong(e.pos, n),
+            None => self.expr(e),
+        }
+    }
+    // Every operand is a u64 by now, or the program needs a conversion.
+    fn ulong_binary(&mut self, pos: Pos, op: &'static str, a: Slot, b: Slot) -> Result<Slot> {
+        for side in [a, b] {
+            let name = match side.1 {
+                Kind::ULong => continue,
+                Kind::Int => "i32",
+                Kind::Long => "i64",
+                Kind::Float => "f64",
+                _ => return Err(pos.error("JX backend: unsupported u64 operand")),
+            };
+            return Err(pos.error(format!("u64 and {name} require an explicit conversion")));
+        }
+        if op == "/" {
+            return Err(pos.error("u64 and f64 require an explicit conversion"));
+        }
+        let kind =
+            unsigned_kind(op).ok_or_else(|| pos.error("unsupported JX backend u64 operation"))?;
+        let dst = self.slot(kind, pos)?;
+        self.emit(pos, Op::Binary(dst, op, a, b));
+        Ok(dst)
     }
     fn long_binary(&mut self, pos: Pos, op: &'static str, a: Slot, b: Slot) -> Result<Slot> {
         if op == "/" {
@@ -2002,12 +2131,12 @@ impl<'a> Lower<'a> {
         Ok(dst)
     }
     fn expr(&mut self, e: &Expr) -> Result<Slot> {
-        self.contextual_expr(e, false)
+        self.contextual_expr(e, Wide::No)
     }
     // Preserve the original expression addresses used by specialization.
     // The i64 context reaches operands, never a nested call's arguments.
-    fn contextual_expr(&mut self, e: &Expr, long_literals: bool) -> Result<Slot> {
-        let v = self.expr_with_tail(e, None, long_literals)?;
+    fn contextual_expr(&mut self, e: &Expr, wide: Wide) -> Result<Slot> {
+        let v = self.expr_with_tail(e, None, wide)?;
         if self.scoped(v.1) && !matches!(&e.kind, E::Name(name) if self.locals.contains_key(name)) {
             self.scope_drop(v, e.pos, true);
         }
@@ -2041,14 +2170,9 @@ impl<'a> Lower<'a> {
     // Keep child operands alive together, but release their temporary permits
     // before evaluating a sibling of this expression. The result itself is
     // owned by the caller (binding, return, capture, or another expression).
-    fn expr_with_tail(
-        &mut self,
-        e: &Expr,
-        tail: Option<Kind>,
-        long_literals: bool,
-    ) -> Result<Slot> {
+    fn expr_with_tail(&mut self, e: &Expr, tail: Option<Kind>, wide: Wide) -> Result<Slot> {
         let mark = self.pending;
-        let value = self.expression(e, tail, long_literals)?;
+        let value = self.expression(e, tail, wide)?;
         self.leave(e.pos, mark, true);
         // Keep the statement-only calling convention. Materialize null only
         // when a caller actually consumes the result of a method.
@@ -2057,7 +2181,7 @@ impl<'a> Lower<'a> {
         }
         Ok(value)
     }
-    fn expression(&mut self, e: &Expr, tail: Option<Kind>, long_literals: bool) -> Result<Slot> {
+    fn expression(&mut self, e: &Expr, tail: Option<Kind>, wide: Wide) -> Result<Slot> {
         let p = e.pos;
         match &e.kind {
             E::Name(name) | E::Call(name, _)
@@ -2073,9 +2197,12 @@ impl<'a> Lower<'a> {
                 self.imm(p, Kind::Variant, 0)
             }
             E::Literal(Value::Null) if self.module.is_some() => self.imm(p, Kind::Variant, 0),
-            E::Literal(Value::Int(i)) if long_literals => self.long(p, i64::from(*i)),
+            E::Literal(Value::Int(i)) if wide == Wide::Long => self.long(p, i64::from(*i)),
+            E::Literal(Value::Int(i @ 0..)) if wide == Wide::Unsigned => self.ulong(p, *i as u64),
             E::Literal(Value::Int(i)) => self.imm(p, Kind::Int, *i),
+            E::Literal(Value::Long(i @ 0..)) if wide == Wide::Unsigned => self.ulong(p, *i as u64),
             E::Literal(Value::Long(i)) => self.long(p, *i),
+            E::Literal(Value::ULong(n)) => self.ulong(p, *n),
             E::Literal(Value::Kernel(kernel)) if self.module.is_some() => {
                 let dst = self.slot(Kind::Kernel, p)?;
                 self.emit(p, Op::Kernel(dst, kernel.clone()));
@@ -2265,7 +2392,13 @@ impl<'a> Lower<'a> {
             E::Unary(op, arg) if crate::syntax::nullable::cast(op).is_some() => {
                 let (scalar, optional) = crate::syntax::nullable::cast(op).unwrap();
                 let ty = kind(&scalar, p)?;
-                let value = self.contextual_expr(arg, ty == Kind::Long)?;
+                // Only an i64 cast widens its literals; u64 converts after.
+                let wide = if ty == Kind::Long {
+                    Wide::Long
+                } else {
+                    Wide::No
+                };
+                let value = self.contextual_expr(arg, wide)?;
                 if optional {
                     self.nullable(value, ty, p)
                 } else {
@@ -2278,7 +2411,9 @@ impl<'a> Lower<'a> {
                 self.snapshot(value, p)
             }
             E::Unary(op @ ("!" | "~" | "-"), arg) => {
-                let input = self.contextual_expr(arg, long_literals)?;
+                // A u64 context does not reach through a unary operator.
+                let wide = if wide == Wide::Long { wide } else { Wide::No };
+                let input = self.contextual_expr(arg, wide)?;
                 self.unary(op, input, arg.pos, p)
             }
             E::Name(n) if n == "#receiver" => Ok(self.receiver.expect("optional suffix")),
@@ -2287,7 +2422,7 @@ impl<'a> Lower<'a> {
                 let (a, b) = e.kind.operands();
                 // Only fold successful closed operations. An overflow or a bad
                 // shift must still fail at runtime, and only on the selected path.
-                if !long_literals
+                if wide == Wide::No
                     && let (E::Literal(x @ Value::Int(_)), E::Literal(y @ Value::Int(_))) =
                         (&a.kind, &b.kind)
                     && let Ok(v) = x.binary(crate::value::BinaryOp::decode(op), y, p)
@@ -2299,14 +2434,15 @@ impl<'a> Lower<'a> {
                         _ => unreachable!(),
                     }
                 }
-                let left = self.contextual_expr(a, long_literals)?;
+                let left = self.contextual_expr(a, wide)?;
                 if matches!(left.1, Kind::Record(_))
                     && let E::Arithmetic(op, _) = e.kind
                     && let Some(method) = crate::syntax::infix_method(op)
                 {
                     return Err(p.error(format!("unknown method '{method}'")));
                 }
-                let right = self.contextual_expr(b, long_literals)?;
+                let right = self.contextual_expr(b, wide)?;
+                let (left, right) = self.adapt_literals(p, (a, left), (b, right))?;
                 if matches!(*op, "==" | "!=") {
                     return self.equality(p, op, left, right);
                 }
@@ -2315,6 +2451,9 @@ impl<'a> Lower<'a> {
                 }
                 if *op == "+" && left.1 == Kind::Text {
                     return self.concat(p, left, right);
+                }
+                if left.1 == Kind::ULong || right.1 == Kind::ULong {
+                    return self.ulong_binary(p, op, left, right);
                 }
                 if left.1 == Kind::Long || right.1 == Kind::Long {
                     return self.long_binary(p, op, left, right);
@@ -2374,7 +2513,8 @@ impl<'a> Lower<'a> {
                 self.bind(end);
                 Ok(result)
             }
-            E::Choose(..) if long_literals => self.typed_expr(e, Kind::Long),
+            E::Choose(..) if wide == Wide::Long => self.typed_expr(e, Kind::Long),
+            E::Choose(..) if wide == Wide::Unsigned => self.typed_expr(e, Kind::ULong),
             E::Choose(c, a, b) => {
                 let test = self.typed_expr(c, Kind::Bool)?;
                 let no = self.emit(p, Op::Unless(test, 0));
@@ -2392,12 +2532,17 @@ impl<'a> Lower<'a> {
                     Kind::Variant
                 } else if yes.1 != other.1 && yes.1.lease_result() && other.1.lease_result() {
                     Kind::LeaseChoice
+                } else if other.1 == Kind::ULong && unsigned_literal(a).is_some() {
+                    Kind::ULong
                 } else {
                     yes.1
                 };
                 let dst = self.slot(ty, p)?;
-                let store = |value: Slot, pos| -> Result<Op> {
-                    if value.1 != ty
+                let store = |value: Slot, pos, e: &Expr| -> Result<Op> {
+                    // A literal branch next to a u64 branch is a u64.
+                    if let Some(n) = unsigned_literal(e).filter(|_| ty == Kind::ULong) {
+                        Ok(Op::Long(dst, n as i64))
+                    } else if value.1 != ty
                         && (ty == Kind::LeaseChoice
                             || ty == Kind::Variant && value.1.reusable() && !self.scoped(value.1))
                     {
@@ -2406,8 +2551,8 @@ impl<'a> Lower<'a> {
                         Ok(Op::Copy(dst, value.expect(ty, pos)?))
                     }
                 };
-                let yes_op = store(yes, a.pos)?;
-                let no_op = store(other, b.pos)?;
+                let yes_op = store(yes, a.pos, a)?;
+                let no_op = store(other, b.pos, b)?;
                 self.f.ops[store_yes].1 = yes_op;
                 self.emit(p, no_op);
                 self.leave(p, mark, true);
@@ -2437,6 +2582,16 @@ impl<'a> Lower<'a> {
                         let values = if matches!(b, Builtin::Min | Builtin::Max) {
                             let a = self.expr(&args.values[0])?;
                             let b_arg = self.expr(&args.values[1])?;
+                            if a.1 == Kind::ULong || b_arg.1 == Kind::ULong {
+                                // Like the VM, no literal adapts in a call to min or max.
+                                if a.1 != b_arg.1 {
+                                    return Err(
+                                        p.error("u64 and f64 require an explicit conversion")
+                                    );
+                                }
+                                let op = if b == Builtin::Min { "min" } else { "max" };
+                                return self.ulong_binary(p, op, a, b_arg);
+                            }
                             if a.1 == Kind::Long || b_arg.1 == Kind::Long {
                                 let op = if b == Builtin::Min { "min" } else { "max" };
                                 return self.long_binary(p, op, a, b_arg);
@@ -2485,6 +2640,18 @@ impl<'a> Lower<'a> {
         }
     }
     fn equality(&mut self, pos: Pos, op: &'static str, left: Slot, right: Slot) -> Result<Slot> {
+        if (left.1 == Kind::ULong) != (right.1 == Kind::ULong) {
+            match (left.1, right.1) {
+                (Kind::Variant, _) | (_, Kind::Variant) => {
+                    return Err(pos.error(crate::value::U64_DYNAMIC));
+                }
+                (Kind::Int | Kind::Long | Kind::Float, _)
+                | (_, Kind::Int | Kind::Long | Kind::Float) => {
+                    return self.ulong_binary(pos, op, left, right);
+                }
+                _ => (),
+            }
+        }
         if left.1 == Kind::Variant || right.1 == Kind::Variant {
             let left = self.box_value(left, pos)?;
             let right = self.box_value(right, pos)?;
@@ -2787,7 +2954,8 @@ impl<'a> Lower<'a> {
         for arm in arms {
             entries.push(if let Some(test) = &arm.test {
                 let rhs = self.expr(test)?;
-                let different = self.equality(test.pos, "!=", value, rhs)?;
+                let (lhs, rhs) = self.adapt_literals(test.pos, (expr, value), (test, rhs))?;
+                let different = self.equality(test.pos, "!=", lhs, rhs)?;
                 Some(self.emit(test.pos, Op::Unless(different, 0)))
             } else {
                 None
@@ -3080,7 +3248,12 @@ impl<'a> Lower<'a> {
                         let expected = self.declared_kind(&param.ty, p)?;
                         self.literal(Some(expected), items, expr.pos, LiteralContext::Declared)?
                     } else {
-                        self.expr_with_tail(expr, None, param.ty == Type::I64)?
+                        let wide = match param.ty {
+                            Type::I64 => Wide::Long,
+                            Type::U64 => Wide::Unsigned,
+                            _ => Wide::No,
+                        };
+                        self.expr_with_tail(expr, None, wide)?
                     };
                     if matches!(param.ty, Type::Array(..) | Type::DynArray(_)) {
                         slot = self.convert(slot, self.declared_kind(&param.ty, p)?, p)?;
@@ -3225,6 +3398,7 @@ impl<'a> Lower<'a> {
                             let valid = match element {
                                 Kind::Float => float_kind(update.op) == Some(Kind::Float),
                                 Kind::Int | Kind::Long => binary_kind(update.op) == Some(Kind::Int),
+                                Kind::ULong => unsigned_kind(update.op) == Some(Kind::ULong),
                                 Kind::Text => update.op == "+",
                                 _ => false,
                             };
@@ -3263,7 +3437,7 @@ impl<'a> Lower<'a> {
                     let mark = self.pending;
                     // This is the only context that can discard Unit. Nested
                     // arguments still pass through the ordinary value check.
-                    let v = self.expression(expr, None, false)?;
+                    let v = self.expression(expr, None, Wide::No)?;
                     self.leave(p, mark, true);
                     if self.scoped(v.1) && !matches!(expr.kind, E::Name(_)) {
                         self.scope_drop(v, p, true);

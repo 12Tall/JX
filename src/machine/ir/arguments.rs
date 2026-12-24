@@ -77,6 +77,9 @@ impl Lower<'_> {
                 || sig.annotated[index] && sig.args[index] == Kind::Long
             {
                 self.typed_expr(arg, sig.args[index])?
+            } else if sig.args[index] == Kind::ULong {
+                // Like the VM, only a literal argument itself adapts.
+                self.unsigned_operand(arg)?
             } else {
                 self.expr(arg)?
             };
@@ -117,6 +120,8 @@ impl Lower<'_> {
                 // Deferred casts belong to execution, not registration. Reject
                 // conversions we cannot yet put in the cleanup landing pad.
                 value.expect(expected, at)?
+            } else if value.1 == Kind::ULong || expected == Kind::ULong {
+                self.convert(value, expected, pos)?
             } else if matches!(
                 (value.1, expected),
                 (Kind::Float, Kind::Int) | (Kind::Int, Kind::Float)
@@ -153,7 +158,7 @@ impl Lower<'_> {
             let slot = self.slot(ty, pos)?;
             let op = match ty {
                 Kind::Int | Kind::Bool => Op::Imm(slot, 0),
-                Kind::Long => Op::Long(slot, 0),
+                Kind::Long | Kind::ULong => Op::Long(slot, 0),
                 Kind::Float => Op::Float(slot, 0.0),
                 Kind::Text => Op::Text(slot, "".into()),
                 k if self.module.is_some() && k.managed() => Op::Omitted(slot),
@@ -266,7 +271,7 @@ impl Lower<'_> {
                 self.emit(pos, Op::Binary(missing[word], "|", missing[word], bit));
                 let zero = match ty {
                     Kind::Int | Kind::Bool => Op::Imm(dst, 0),
-                    Kind::Long => Op::Long(dst, 0),
+                    Kind::Long | Kind::ULong => Op::Long(dst, 0),
                     Kind::Float => Op::Float(dst, 0.0),
                     _ => Op::Omitted(dst),
                 };
@@ -328,7 +333,7 @@ impl Lower<'_> {
             return Ok(());
         }
         let mark = self.pending;
-        let value = if annotated && (slot.1.array() || slot.1 == Kind::Long) {
+        let value = if annotated && (slot.1.array() || matches!(slot.1, Kind::Long | Kind::ULong)) {
             self.typed_expr(e, slot.1)?
         } else {
             self.expr(e)?

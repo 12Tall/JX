@@ -322,8 +322,13 @@ fn build(args: &[String], json: bool) -> Result<(), CliError> {
     }
     let mut graph = ModuleGraph::from_file(Path::new(path))?;
     inheritance::link_graph(&mut graph)?;
-    // Only the VM runs u64 so far.
-    unsigned::require_none(&mut graph)?;
+    // The VM and the JX backend for x86-64 Linux run u64. Every other
+    // backend rejects it before any output.
+    if matches!(target, Some(machine::Target::LinuxX86_64)) {
+        unsigned::check_literals(&graph)?;
+    } else {
+        unsigned::require_none(&mut graph)?;
+    }
     if check {
         safety::Analysis::new(false).analyze(&graph)?;
     }

@@ -210,3 +210,131 @@ impl Scan {
         }
     }
 }
+
+/// A decimal literal beyond i64 is a u64 only in a u64 context, next to an
+/// operator or as an argument, where a u64 can take it. Anywhere else it
+/// keeps the old error. The VM and the u64 backends share this rule.
+pub(crate) fn wide_literal(body: &[Stmt]) -> Option<Pos> {
+    Context { returns: false }.block(body)
+}
+
+pub(crate) fn check_literals(graph: &ModuleGraph) -> ModuleResult<()> {
+    for m in &graph.modules {
+        if let Some(pos) = wide_literal(&m.body) {
+            return Err(ModuleError::new(
+                &m.source,
+                pos.error("integer literal outside i64 range"),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Whether a declared type gives its initializer a u64 context.
+pub(crate) fn u64_context(ty: &Type) -> bool {
+    ty_use(ty)
+}
+
+struct Context {
+    returns: bool,
+}
+
+impl Context {
+    fn block(&self, body: &[Stmt]) -> Option<Pos> {
+        body.iter().find_map(|s| self.stmt(s))
+    }
+
+    fn stmt(&self, s: &Stmt) -> Option<Pos> {
+        let narrow = |e: &Expr| self.expr(e, false);
+        match &s.kind {
+            S::StructDecl(..) | S::Break | S::Continue => None,
+            S::Define(p, _, e) => self.expr(e, u64_context(&p.ty)),
+            S::Return(e) => self.expr(e, self.returns),
+            S::DefinePattern(pattern, _, e) => {
+                narrow(e).or_else(|| pattern.defaults().find_map(narrow))
+            }
+            S::Assign(_, e) | S::Throw(e) | S::Defer { call: e, .. } | S::Evaluate(e) => narrow(e),
+            S::Print(values) => values.iter().find_map(narrow),
+            S::AssignIndex {
+                target, index, rhs, ..
+            } => narrow(target)
+                .or_else(|| narrow(index))
+                .or_else(|| narrow(rhs)),
+            S::AssignProperty { target, rhs, .. } => narrow(target).or_else(|| narrow(rhs)),
+            S::Function(_, params, result, body) => params
+                .iter()
+                .find_map(|p| {
+                    p.pattern
+                        .iter()
+                        .flat_map(|pattern| pattern.defaults())
+                        .find_map(narrow)
+                        .or_else(|| {
+                            p.default
+                                .as_deref()
+                                .and_then(|e| self.expr(e, u64_context(&p.ty)))
+                        })
+                })
+                .or_else(|| {
+                    Context {
+                        returns: u64_context(result),
+                    }
+                    .block(body)
+                }),
+            S::Block(body) => self.block(body),
+            S::Try(a, b) => self.block(a).or_else(|| self.block(b)),
+            S::If(e, a, b) => narrow(e)
+                .or_else(|| self.block(a))
+                .or_else(|| self.block(b)),
+            S::While(e, body) => narrow(e).or_else(|| self.block(body)),
+            S::DoWhile(e, body) => self.block(body).or_else(|| narrow(e)),
+            // A case test is compared with the discriminant like an operand.
+            S::Switch(e, arms) => narrow(e).or_else(|| {
+                arms.iter().find_map(|arm| {
+                    arm.test
+                        .as_ref()
+                        .and_then(|t| self.expr(t, true))
+                        .or_else(|| self.block(&arm.body))
+                })
+            }),
+            S::ForIn {
+                source, end, body, ..
+            } => narrow(source)
+                .or_else(|| end.as_ref().and_then(narrow))
+                .or_else(|| self.block(body)),
+            S::For {
+                init,
+                test,
+                step,
+                body,
+            } => init
+                .as_deref()
+                .and_then(|s| self.stmt(s))
+                .or_else(|| narrow(test))
+                .or_else(|| step.as_deref().and_then(|s| self.stmt(s)))
+                .or_else(|| self.block(body)),
+        }
+    }
+
+    fn expr(&self, e: &Expr, wide: bool) -> Option<Pos> {
+        let narrow = |e: &Expr| self.expr(e, false);
+        let operand = |e: &Expr| self.expr(e, true);
+        match &e.kind {
+            E::Literal(Value::ULong(n)) if !wide && *n > i64::MAX as u64 => Some(e.pos),
+            E::Literal(_) | E::Name(_) => None,
+            E::Unary(_, x) | E::Property(x, _) => narrow(x),
+            E::Binary(_, a, b) => operand(a).or_else(|| operand(b)),
+            E::ShortCircuit(_, a, b) | E::Index(a, b) => narrow(a).or_else(|| narrow(b)),
+            E::Choose(test, yes, no) => narrow(test)
+                .or_else(|| self.expr(yes, wide))
+                .or_else(|| self.expr(no, wide)),
+            // A parameter decides: a u64 takes the literal, any other type
+            // rejects it at the call boundary.
+            E::Call(_, args) | E::MethodCall { args, .. } | E::Arithmetic(_, args) => {
+                args.values.iter().find_map(operand)
+            }
+            E::Array(values) => values.iter().find_map(|v| self.expr(v, wide)),
+            E::Spread(_, values) | E::Template(values) => values.iter().find_map(narrow),
+            E::Record(_, fields) => fields.iter().find_map(|f| narrow(&f.value)),
+        }
+    }
+}

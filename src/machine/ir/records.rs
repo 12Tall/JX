@@ -21,6 +21,7 @@ pub(super) fn field_kind(def: &StructDef, i: usize, pos: Pos) -> Result<Kind> {
         }
         Some(Type::I32) => Ok(Kind::Int),
         Some(Type::I64) => Ok(Kind::Long),
+        Some(Type::U64) => Ok(Kind::ULong),
         Some(Type::Number) if !def.is_class && !def.is_interface => Ok(Kind::Float),
         Some(Type::Bool) => Ok(Kind::Bool),
         Some(Type::String) => Ok(Kind::Text),
@@ -113,12 +114,14 @@ impl<'a> Lower<'a> {
                 ordered[i] = Some(self.expr(&f.value)?.expect(expected, f.pos)?);
                 continue;
             }
-            let value =
-                if expected.array() || expected == Kind::Long || expected.record_choice(&f.value) {
-                    self.typed_expr(&f.value, expected)?
-                } else {
-                    self.expr(&f.value)?
-                };
+            let value = if expected.array()
+                || matches!(expected, Kind::Long | Kind::ULong)
+                || expected.record_choice(&f.value)
+            {
+                self.typed_expr(&f.value, expected)?
+            } else {
+                self.expr(&f.value)?
+            };
             let value = self.convert(value, expected, f.pos)?;
             if ordered[i].replace(value).is_some() {
                 return Err(f.pos.error(format!("duplicate field '{}'", f.name)));
@@ -190,7 +193,8 @@ impl<'a> Lower<'a> {
             }
             if !(ty == Kind::Text && op == "+"
                 || matches!(ty, Kind::Int | Kind::Long)
-                    && super::binary_kind(op) == Some(Kind::Int))
+                    && super::binary_kind(op) == Some(Kind::Int)
+                || ty == Kind::ULong && super::unsigned_kind(op) == Some(Kind::ULong))
             {
                 return Err(at.error("unsupported JX backend field update"));
             }
@@ -205,7 +209,7 @@ impl<'a> Lower<'a> {
         {
             self.expr(rhs)?.expect(ty, rhs.pos)?
         } else {
-            let value = if ty.array() || ty.record_choice(rhs) {
+            let value = if ty.array() || ty == Kind::ULong || ty.record_choice(rhs) {
                 self.store_expr(rhs, ty)?
             } else {
                 self.expr(rhs)?
@@ -427,7 +431,7 @@ pub(super) fn verify(
                     .iter()
                     .map(|t| {
                         let start = word;
-                        word += if matches!(t, Type::I64 | Type::Number) {
+                        word += if matches!(t, Type::I64 | Type::U64 | Type::Number) {
                             2
                         } else {
                             1

@@ -43,7 +43,7 @@ impl Walk {
                 self.descend(c)?;
                 c.print_byte(separator)?;
             }
-            Kind::Text | Kind::Bool | Kind::Int | Kind::Long | Kind::Float => {
+            Kind::Text | Kind::Bool | Kind::Int | Kind::Long | Kind::ULong | Kind::Float => {
                 if kind == Kind::Bool {
                     c.bool_text()?;
                     c.emit(&[0x89, 0xc7]);

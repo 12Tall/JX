@@ -146,3 +146,21 @@
     call .Ljs_copy
     add rsp, 24
     ret
+
+// A u64: every bit is magnitude, and there is no sign.
+.Ljs_unsigned_integer:
+    mov rax, rdi
+    sub rsp, 24
+    lea rsi, [rsp+24]
+    mov r9d, 10
+    xor ecx, ecx
+.Ljs_unsigned_digits:
+    xor edx, edx
+    div r9
+    add dl, 48
+    dec rsi
+    mov [rsi], dl
+    inc ecx
+    test rax, rax
+    jnz .Ljs_unsigned_digits
+    jmp .Ljs_integer_copy
