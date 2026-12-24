@@ -123,6 +123,12 @@ impl<'a> Body<'a, '_> {
                 && self.analysis.nesting < 32
                 && !self.analysis.stack.contains(&id)
         }) else {
+            if self.summarize
+                && self.analysis.apply_general
+                && let Some(result) = self.use_general(s, id, &actual, e.pos)
+            {
+                return Ok(result);
+            }
             if !f.pure || actual.iter().any(Option::is_none) {
                 self.unknown_call(s, e.pos)?;
             }
@@ -177,27 +183,22 @@ impl<'a> Body<'a, '_> {
         Ok(result)
     }
 
-    pub(super) fn expand(
+    /// Bind supplied values and evaluated defaults to the callee's slots.
+    pub(super) fn bind_params(
         &mut self,
-        caller: &mut State,
+        state: &mut State,
         f: &program::Function<'a>,
         values: &[Option<Option<Known>>],
-    ) -> Result<Option<Known>> {
-        // Isolate bindings, not the heap. Caller temporaries (including an
-        // earlier argument) are roots even if the callee cannot name them.
-        let mut state = std::mem::take(caller);
-        let locals = std::mem::take(&mut state.vars);
-        let cursors = std::mem::take(&mut state.cursors);
-        let item = state.item.take();
+    ) -> Result<()> {
         let mut slot = 0;
         self.defaults = Some(f.params);
         for (param, &supplied) in f.params.iter().zip(values) {
             let value = match supplied {
                 Some(v) => v,
-                None => self.value(&mut state, param.default.as_ref().expect("arity checked"))?,
+                None => self.value(state, param.default.as_ref().expect("arity checked"))?,
             };
             if let Some(pattern) = &param.pattern {
-                self.pattern_effects(&mut state, pattern)?;
+                self.pattern_effects(state, pattern)?;
                 for v in state.pattern_values(value.and_then(Known::reference), pattern)? {
                     if let Some(v) = v {
                         state.vars.insert(slot, v);
@@ -212,6 +213,22 @@ impl<'a> Body<'a, '_> {
             }
         }
         self.defaults = None;
+        Ok(())
+    }
+
+    pub(super) fn expand(
+        &mut self,
+        caller: &mut State,
+        f: &program::Function<'a>,
+        values: &[Option<Option<Known>>],
+    ) -> Result<Option<Known>> {
+        // Isolate bindings, not the heap. Caller temporaries (including an
+        // earlier argument) are roots even if the callee cannot name them.
+        let mut state = std::mem::take(caller);
+        let locals = std::mem::take(&mut state.vars);
+        let cursors = std::mem::take(&mut state.cursors);
+        let item = state.item.take();
+        self.bind_params(&mut state, f, values)?;
         let graph = self.graph;
         let mut states = vec![None; graph.nodes.len()];
         states[graph.entry] = Some(state);

@@ -1,5 +1,5 @@
 use super::*;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub(super) enum Id {
@@ -60,6 +60,9 @@ pub(super) struct State {
     pub item: Fact,
     pub fields: BTreeMap<(Id, Part), Known>,
     pub lengths: BTreeMap<Id, usize>,
+    // Extra roots: a summary keeps parameter contents after their last use,
+    // because the caller can still reach them. Empty in ordinary analysis.
+    pub roots: BTreeSet<Id>,
 }
 impl State {
     pub fn cost(&self) -> usize {
@@ -88,6 +91,7 @@ impl State {
             .chain(self.cursors.values().copied())
             .chain(self.item)
             .map(|r| r.id)
+            .chain(self.roots.iter().copied())
             .collect();
         let mut keep = HashSet::new();
         while let Some(id) = pending.pop() {

@@ -41,7 +41,11 @@ pub(crate) fn check(args: &[String]) -> std::result::Result<(), crate::CliError>
     if let Some(boundary) = boundary {
         println!("Direct reads are per binding and control-flow path, not storage release points.");
         print!("{}", pass.details);
-        println!("{}", pass.totals.line());
+        println!("{}", pass.totals.line("Summaries (observe only)"));
+        println!(
+            "{}",
+            pass.general_totals.line("General summaries (observe only)")
+        );
         println!(
             "Trust boundary lists source sites only; jx build --trust-report records what is linked."
         );
@@ -109,6 +113,15 @@ pub(crate) struct Analysis {
     frames: Vec<(usize, Pos)>,
     summaries: HashMap<summary::Key, Rc<std::result::Result<summary::Summary, &'static str>>>,
     pub(crate) totals: summary::Totals,
+    // General summaries for any function, computed with the fixpoint solver.
+    general: HashMap<summary::Key, Rc<std::result::Result<summary::Summary, &'static str>>>,
+    computing: HashSet<usize>,
+    // Shared budget for all summary computations; exhaustion means unknown.
+    pool: usize,
+    pub(crate) general_totals: summary::Totals,
+    // Calls that cannot be expanded use general summaries. Off until the
+    // main analysis uses them too, so summaries and expansions stay comparable.
+    apply_general: bool,
 }
 fn boolean(expr: &Expr) -> Option<bool> {
     match &expr.kind {
@@ -151,6 +164,11 @@ impl Analysis {
             frames: vec![],
             summaries: HashMap::new(),
             totals: summary::Totals::default(),
+            general: HashMap::new(),
+            computing: HashSet::new(),
+            pool: 8_000_000,
+            general_totals: summary::Totals::default(),
+            apply_general: false,
         }
     }
     fn charge(&mut self, n: usize, pos: Pos) -> Result<()> {
