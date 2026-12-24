@@ -209,6 +209,7 @@ fn explain_compares_function_summaries_with_expansions() {
         "main.jx:3:1: <module>: summary of 'store' agrees with expansion",
         "main.jx:4:1: <module>: summary of 'mark' does not apply: arguments may alias",
         "Summaries (observe only): 2 expanded calls compared; 1 agree, 0 less precise, 1 not applicable, 0 disagree",
+        "General summaries (observe only): 2 expanded calls compared; 1 agree, 0 less precise, 1 not applicable, 0 disagree",
     ] {
         assert!(info.contains(line), "missing {line}\n{info}");
     }

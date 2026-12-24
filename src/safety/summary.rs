@@ -63,9 +63,9 @@ pub(crate) struct Totals {
 }
 
 impl Totals {
-    pub(crate) fn line(&self) -> String {
+    pub(crate) fn line(&self, label: &str) -> String {
         format!(
-            "Summaries (observe only): {} expanded {} compared; {} agree, {} less precise, {} not applicable, {} disagree",
+            "{label}: {} expanded {} compared; {} agree, {} less precise, {} not applicable, {} disagree",
             self.compared,
             if self.compared == 1 { "call" } else { "calls" },
             self.agree,
@@ -150,29 +150,7 @@ impl<'a> Body<'a, '_> {
             return Err("destructured or rest parameter");
         }
         // Omitted parameters evaluate their defaults inside the callee.
-        let actual: Vec<_> = f
-            .params
-            .iter()
-            .enumerate()
-            .map(|(i, p)| {
-                if omitted & (1 << i.min(63)) != 0 {
-                    return None;
-                }
-                let kind = match p.ty {
-                    Type::I32 | Type::I64 | Type::Number | Type::Bool | Type::String => {
-                        return Some(None);
-                    }
-                    Type::Array(..) | Type::DynArray(_) => Kind::Array,
-                    _ => Kind::Parameter,
-                };
-                Some(Some(Known::Ref(Origin {
-                    id: Id::Arg(i),
-                    module: f.module,
-                    pos: p.pos,
-                    kind,
-                })))
-            })
-            .collect();
+        let actual = symbolic(f, omitted);
         // Context-free: own budget, stack and nesting, no diagnostics or notes.
         let a = &mut *self.analysis;
         let budget = std::mem::replace(&mut a.budget, SUMMARY_BUDGET);
@@ -340,7 +318,8 @@ impl<'a> Body<'a, '_> {
                         error = Some(self.wrap(base, w, callee));
                     }
                     // As in the expansion: a caller parameter may alias anything.
-                    if arg(owner.id).is_some() {
+                    // A summary being computed assumes distinct parameters.
+                    if arg(owner.id).is_some() && !self.summarize {
                         s.clear_heap();
                     }
                     match part {
@@ -371,7 +350,7 @@ impl<'a> Body<'a, '_> {
                 Effect::Pop(i) => {
                     let owner = owner(*i);
                     match s.lengths.get(&owner.id).copied() {
-                        _ if arg(owner.id).is_some() => s.clear_heap(),
+                        _ if arg(owner.id).is_some() && !self.summarize => s.clear_heap(),
                         Some(n) if w.mandatory && n > 0 => {
                             s.lengths.insert(owner.id, n - 1);
                             s.fields.remove(&(owner.id, Part::Index(n - 1)));
@@ -414,7 +393,7 @@ impl<'a> Body<'a, '_> {
         Ok((summary.result.and_then(|i| actual[i]), error))
     }
 
-    /// Compare the summary of `id` with the expansion that just ran.
+    /// Compare the summaries of `id` with the expansion that just ran.
     pub(super) fn observe(
         &mut self,
         before: State,
@@ -426,47 +405,288 @@ impl<'a> Body<'a, '_> {
     ) -> Result<()> {
         let program = self.program;
         let callee = &program.functions[id];
-        let omitted = supplied
-            .iter()
-            .enumerate()
-            .filter(|(_, v)| v.is_none())
-            .fold(0u64, |m, (i, _)| m | 1 << i.min(63));
-        let summary = self.summary((id, omitted));
-        let outcome = match &*summary {
-            Err(reason) => Outcome::Unavailable(reason),
-            Ok(summary) => {
-                let mut state = before;
-                let diagnose = self.record && self.diagnose;
-                match self.apply(&mut state, summary, id, supplied, diagnose) {
-                    Err(reason) => Outcome::Unavailable(reason),
-                    Ok((result, error)) => compare(&state, after, result, expanded, error, pos),
+        let key = (id, omitted(supplied));
+        let diagnose = self.record && self.diagnose;
+        let check = |body: &Self,
+                     summary: &std::result::Result<Summary, &'static str>,
+                     diagnose| {
+            match summary {
+                Err(reason) => Outcome::Unavailable(reason),
+                Ok(summary) => {
+                    let mut state = before.clone();
+                    match body.apply(&mut state, summary, id, supplied, diagnose) {
+                        Err(reason) => Outcome::Unavailable(reason),
+                        Ok((result, error)) => compare(&state, after, result, expanded, error, pos),
+                    }
                 }
             }
         };
-        let totals = &mut self.analysis.totals;
-        totals.compared += 1;
-        let text = match outcome {
-            Outcome::Agree => {
-                totals.agree += 1;
-                "agrees with expansion".to_string()
-            }
-            Outcome::Weaker => {
-                totals.weaker += 1;
-                "is less precise than expansion".to_string()
-            }
-            Outcome::Unavailable(reason) => {
-                totals.unavailable += 1;
-                format!("does not apply: {reason}")
-            }
-            Outcome::Disagree(detail) => {
-                totals.disagree += 1;
-                // Every test run doubles as a soundness check of the summaries.
-                debug_assert!(false, "summary of '{}' disagrees: {detail}", callee.name);
-                format!("disagrees with expansion: {detail}")
+        let small = self.summary(key);
+        let outcome = check(self, &small, diagnose);
+        // A general summary never diagnoses: its effects are all possible ones.
+        let general = self.general(key);
+        let wide = check(self, &general, false);
+        let name = callee.name.trim_end_matches("#borrow");
+        let text = tally(&mut self.analysis.totals, outcome, name);
+        let wide = tally(&mut self.analysis.general_totals, wide, name);
+        self.note(pos, format_args!("summary of '{name}' {text}"))?;
+        if wide.starts_with("disagrees") {
+            self.note(pos, format_args!("general summary of '{name}' {wide}"))?;
+        }
+        Ok(())
+    }
+
+    fn general(&mut self, key: Key) -> Rc<std::result::Result<Summary, &'static str>> {
+        if let Some(s) = self.analysis.general.get(&key) {
+            return Rc::clone(s);
+        }
+        let computed = self.compute_general(key);
+        // A recursive call seen while its own summary is computed is not final.
+        if computed.as_ref().err() == Some(&"recursive call") {
+            return Rc::new(computed);
+        }
+        let computed = Rc::new(computed);
+        self.analysis.general.insert(key, Rc::clone(&computed));
+        computed
+    }
+
+    /// A summary for any function: the fixpoint solver runs the whole body
+    /// with symbolic parameters. Every effect is a possible one, so applying
+    /// it forgets what the callee may write, then restores what holds at
+    /// every return. It can never report a cycle by itself.
+    fn compute_general(
+        &mut self,
+        (id, omitted): Key,
+    ) -> std::result::Result<Summary, &'static str> {
+        let program = self.program;
+        let f = &program.functions[id];
+        if self.analysis.computing.contains(&id) {
+            return Err("recursive call");
+        }
+        if f.params.iter().any(|p| p.rest) {
+            return Err("rest parameter");
+        }
+        if self.analysis.pool == 0 {
+            return Err("summary budget exhausted");
+        }
+        let rebuilt;
+        let graph = match &f.plan {
+            Some(g) => g,
+            None => {
+                rebuilt = cfg::build(f.params, f.body).map_err(|_| "body too large")?;
+                &rebuilt
             }
         };
-        let name = callee.name.trim_end_matches("#borrow");
-        self.note(pos, format_args!("summary of '{name}' {text}"))
+        let actual = symbolic(f, omitted);
+        let a = &mut *self.analysis;
+        let allowed = a.pool.min(SUMMARY_BUDGET);
+        let budget = std::mem::replace(&mut a.budget, allowed);
+        let stack = std::mem::replace(&mut a.stack, vec![id]);
+        let nesting = std::mem::replace(&mut a.nesting, 0);
+        let frames = std::mem::take(&mut a.frames);
+        let log = a.log.replace(Log::default());
+        a.computing.insert(id);
+        let mut nested = Body::new(a, program, graph, f.module, Some(f.name));
+        nested.expanded = true;
+        nested.summarize = true;
+        nested.record = false;
+        nested.scalar_result = f.scalar_result;
+        let result = nested.solve_exit(f, &actual);
+        let a = &mut *self.analysis;
+        a.computing.remove(&id);
+        let produced = std::mem::replace(&mut a.log, log).unwrap_or_default();
+        a.pool = a.pool.saturating_sub(allowed - a.budget);
+        a.budget = budget;
+        a.stack = stack;
+        a.nesting = nesting;
+        a.frames = frames;
+        let (state, result) = result.map_err(|_| "summary budget exceeded")?;
+        if let Some(reason) = produced.unavailable {
+            return Err(reason);
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        let mut effects = vec![];
+        let mut fields = BTreeMap::new();
+        let mut globals = BTreeMap::new();
+        for mut w in produced.effects {
+            let key = match &w.effect {
+                Effect::Store(i, part, ..) => (0, *i, part.clone()),
+                Effect::Push(i, _) => (1, *i, None),
+                Effect::Pop(i) => (2, *i, None),
+                Effect::Global(cell, _) => (3, *cell, None),
+                Effect::Forget => (4, 0, None),
+            };
+            if !seen.insert(key) {
+                continue;
+            }
+            match &w.effect {
+                Effect::Store(i, Some(part), ..) => {
+                    let value = state.fields.get(&(Id::Arg(*i), part.clone())).copied();
+                    fields.insert((*i, part.clone()), value);
+                }
+                Effect::Global(cell, _) => {
+                    globals.insert(*cell, state.globals.get(cell).copied());
+                }
+                _ => {}
+            }
+            w.mandatory = false;
+            effects.push(w);
+        }
+        Ok(Summary {
+            effects,
+            fields,
+            globals,
+            result: result.and_then(Known::reference).and_then(|r| arg(r.id)),
+        })
+    }
+
+    // The meet of the states after every exit and the common returned value.
+    fn solve_exit(
+        &mut self,
+        f: &program::Function<'a>,
+        actual: &[Option<Option<Known>>],
+    ) -> Result<(State, Option<Known>)> {
+        let mut state = State {
+            roots: (0..f.params.len()).map(Id::Arg).collect(),
+            ..State::default()
+        };
+        self.bind_params(&mut state, f, actual)?;
+        let states = self.solve(state)?;
+        let graph = self.graph;
+        let mut exit: Option<State> = None;
+        let mut returned: Option<Option<Known>> = None;
+        for (pc, input) in states.iter().enumerate() {
+            let Some(input) = input else { continue };
+            let node = &graph.nodes[pc];
+            let returns = matches!(
+                node.op,
+                Op::Simple(Stmt {
+                    kind: Statement::Return(..),
+                    ..
+                })
+            );
+            if !node.next.is_empty() && !returns {
+                continue;
+            }
+            let mut out = input.clone();
+            self.pc = pc;
+            let value = self.step(&mut out)?;
+            match &mut exit {
+                Some(e) => {
+                    e.meet(&out);
+                }
+                None => exit = Some(out),
+            }
+            returned = match returned {
+                None => Some(value),
+                Some(old) if old == value => Some(old),
+                Some(_) => Some(None),
+            };
+        }
+        Ok((exit.unwrap_or_default(), returned.flatten()))
+    }
+
+    /// While a summary is computed, a call that cannot be expanded uses the
+    /// callee's general summary. Returns None when it does not apply.
+    pub(super) fn use_general(
+        &mut self,
+        s: &mut State,
+        id: usize,
+        supplied: &[Option<Option<Known>>],
+        pos: Pos,
+    ) -> Option<Option<Known>> {
+        let summary = self.general((id, omitted(supplied)));
+        let Ok(summary) = &*summary else {
+            return None;
+        };
+        let (result, _) = self.apply(s, summary, id, supplied, false).ok()?;
+        // Pass the callee's effects on in terms of this function's parameters.
+        let actual: Vec<Option<Known>> = supplied.iter().map(|v| v.flatten()).collect();
+        let through = |i: usize| match actual[i] {
+            Some(Known::Ref(o)) => arg(o.id),
+            _ => None,
+        };
+        for w in &summary.effects {
+            let effect = match &w.effect {
+                Effect::Store(j, part, _, op) => {
+                    through(*j).map(|i| Effect::Store(i, part.clone(), None, op))
+                }
+                Effect::Push(j, _) => through(*j).map(|i| Effect::Push(i, None)),
+                Effect::Pop(j) => through(*j).map(Effect::Pop),
+                Effect::Global(cell, _) => Some(Effect::Global(*cell, None)),
+                Effect::Forget => Some(Effect::Forget),
+            };
+            if let Some(effect) = effect {
+                let frames = self.analysis.frames.clone();
+                if let Some(log) = &mut self.analysis.log {
+                    log.effects.push(Logged {
+                        effect,
+                        pos,
+                        mandatory: false,
+                        frames,
+                    });
+                }
+            }
+        }
+        Some(result)
+    }
+}
+
+fn omitted(supplied: &[Option<Option<Known>>]) -> u64 {
+    supplied
+        .iter()
+        .enumerate()
+        .filter(|(_, v)| v.is_none())
+        .fold(0u64, |m, (i, _)| m | 1 << i.min(63))
+}
+
+// Symbolic arguments: one parameter origin per supplied, non-scalar parameter.
+fn symbolic(f: &program::Function<'_>, omitted: u64) -> Vec<Option<Option<Known>>> {
+    f.params
+        .iter()
+        .enumerate()
+        .map(|(i, p)| {
+            if omitted & (1 << i.min(63)) != 0 {
+                return None;
+            }
+            let kind = match p.ty {
+                Type::I32 | Type::I64 | Type::Number | Type::Bool | Type::String => {
+                    return Some(None);
+                }
+                Type::Array(..) | Type::DynArray(_) => Kind::Array,
+                _ => Kind::Parameter,
+            };
+            Some(Some(Known::Ref(Origin {
+                id: Id::Arg(i),
+                module: f.module,
+                pos: p.pos,
+                kind,
+            })))
+        })
+        .collect()
+}
+
+fn tally(totals: &mut Totals, outcome: Outcome, name: &str) -> String {
+    totals.compared += 1;
+    match outcome {
+        Outcome::Agree => {
+            totals.agree += 1;
+            "agrees with expansion".to_string()
+        }
+        Outcome::Weaker => {
+            totals.weaker += 1;
+            "is less precise than expansion".to_string()
+        }
+        Outcome::Unavailable(reason) => {
+            totals.unavailable += 1;
+            format!("does not apply: {reason}")
+        }
+        Outcome::Disagree(detail) => {
+            totals.disagree += 1;
+            // Every test run doubles as a soundness check of the summaries.
+            debug_assert!(false, "summary of '{name}' disagrees: {detail}");
+            format!("disagrees with expansion: {detail}")
+        }
     }
 }
 
