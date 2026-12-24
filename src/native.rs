@@ -249,6 +249,8 @@ struct Definitions {
     boxed_slots: HashSet<(Owner, *const str)>,
     // A conditional or an array literal can need tags in just one specialization.
     boxed_exprs: HashSet<(Owner, *const Expr)>,
+    // Array literals with a u64 element, whose literal elements are u64 too.
+    u64_arrays: HashSet<(Owner, *const Expr)>,
     // Literals, pattern reads and mutable bindings can see different
     // closure classes in each specialization.
     lambda_views: HashMap<(Owner, LambdaSite), StructId>,
@@ -2676,6 +2678,11 @@ impl Prepared<'_> {
     pub(crate) fn boxed_expr(&self, module: usize, caller: Option<usize>, e: &Expr) -> bool {
         let owner = caller.map_or(Owner::Module(module), Owner::Function);
         self.defs.boxed_exprs.contains(&(owner, e))
+    }
+
+    pub(crate) fn u64_array(&self, module: usize, caller: Option<usize>, e: &Expr) -> bool {
+        let owner = caller.map_or(Owner::Module(module), Owner::Function);
+        self.defs.u64_arrays.contains(&(owner, e))
     }
 
     pub(crate) fn fresh_slot(

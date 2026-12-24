@@ -23,6 +23,7 @@
 "u64::u64_byte_order_round_trips_through_std_bytes" = "std.bytes 按大端和小端拆分并还原八字节 u64"
 "u64::backends_without_u64_reject_it_before_output" = "Rust、Windows 和 AArch64 后端在输出前报错，同模块的其他标准辅助函数照常构建"
 "u64::u64_composite_shapes_on_the_vm" = "嵌套数组、含 u64 字段和数组的结构体、JSON、深比较、闭包、复合赋值和带字面量分支的条件表达式"
+"u64::u64_writes_and_mixed_arrays_adapt_literals" = "变量、字段、元素赋值和 push 按声明类型处理字面量，混合数组中的字面量随 u64 元素取类型"
 "u64::jx_backend_matches_the_vm_for_u64" = "默认 JX 后端构建以上全部程序和错误用例，输出、退出状态、错误信息和位置与 VM 一致"
 "u64::jit_leaves_u64_functions_to_the_vm" = "--jit 把用到 u64 的函数留给 VM，仍编译同一程序中的其他函数"
 

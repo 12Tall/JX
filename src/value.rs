@@ -251,7 +251,7 @@ pub enum BinaryOp {
 pub(crate) const U64_EXPECTED: &str = "expected an in-range u64 integer";
 pub(crate) const U64_DYNAMIC: &str = "JX backend: a u64 in a dynamic value requires the VM";
 pub(crate) const U64_BACKEND: &str =
-    "u64 is supported by the VM only; this backend cannot build it";
+    "u64 requires the VM or the JX backend for x86-64 Linux; this backend cannot build it";
 
 pub const RESTRICTED_ARITHMETIC: &str =
     "operator overloads are not allowed in updates or restricted borrow expressions";
@@ -980,6 +980,42 @@ impl Value {
 
     // Only used while the result is still private to the literal. Its
     // operands cannot refer back to it, so copying an edge cannot cycle.
+    /// Literal elements next to a u64 become u64, like operands.
+    pub(crate) fn adapt_literals(&self, literals: &[usize]) {
+        let Self::Array(array) = self else {
+            unreachable!()
+        };
+        let items = &mut array.borrow_mut().elements;
+        if !items.iter().any(|v| matches!(v, Self::ULong(_))) {
+            return;
+        }
+        for &i in literals {
+            items[i] = match items[i] {
+                Self::Int(n @ 0..) => Self::ULong(n as u64),
+                Self::Long(n @ 0..) => Self::ULong(n as u64),
+                _ => continue,
+            };
+        }
+    }
+
+    /// Test the declared element type of an array, if it has one.
+    pub(crate) fn element_type_is(&self, test: impl Fn(&Type) -> bool) -> bool {
+        matches!(self, Self::Array(array) if array
+            .borrow()
+            .constraint
+            .as_ref()
+            .is_some_and(|c| test(&c.element_type)))
+    }
+
+    /// Test the declared type of a struct field, if there is one.
+    pub(crate) fn field_type_is(&self, name: &str, test: impl Fn(&Type) -> bool) -> bool {
+        let Self::Object(object) = self else {
+            return false;
+        };
+        matches!(&object.borrow().layout, ObjectLayout::Struct(def)
+            if def.slot(name).is_some_and(|slot| test(&def.types[slot])))
+    }
+
     pub(crate) fn array_part(&self, value: Self, spread: bool, pos: Pos) -> Result<()> {
         let Self::Array(dst) = self else {
             unreachable!()

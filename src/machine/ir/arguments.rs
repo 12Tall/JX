@@ -78,8 +78,17 @@ impl Lower<'_> {
             {
                 self.typed_expr(arg, sig.args[index])?
             } else if sig.args[index] == Kind::ULong {
-                // Like the VM, only a literal argument itself adapts.
-                self.unsigned_operand(arg)?
+                // Like the VM: a named function gives its arguments a u64
+                // context. A closure or a method, found when the call runs,
+                // adapts only an argument that is itself a literal.
+                let named = sig.names.first().is_none_or(|n| n != "#this")
+                    && !self.locals.contains_key(name)
+                    && self.capture(name).is_none();
+                if named && sig.annotated[index] {
+                    self.contextual_expr(arg, super::Wide::Unsigned)?
+                } else {
+                    self.unsigned_operand(arg)?
+                }
             } else {
                 self.expr(arg)?
             };

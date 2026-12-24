@@ -118,6 +118,39 @@ const ERRORS: &[(&str, &str)] = &[
         "const n: u64 = 18446744073709551616",
         "integer literal outside i64 range",
     ),
+    // Failed writes point at the assignment, not at the value.
+    (
+        "let a: u64[] = [1]\na[0] = -5",
+        "2:1: expected an in-range u64 integer",
+    ),
+    (
+        "let a: u64[] = [1]\na.push(-5)",
+        "2:3: expected an in-range u64 integer",
+    ),
+    (
+        "let a: u64[] = [1]\nconst i = 1\na[0] = i + 1",
+        "3:1: expected an in-range u64 integer",
+    ),
+    (
+        "let n: u64 = 1\nconst i = 2\nn = i",
+        "3:1: expected an in-range u64 integer",
+    ),
+    (
+        "fn f() { let n: u64 = 1; const i = 2; n = i }\nf()",
+        "1:39: expected an in-range u64 integer",
+    ),
+    (
+        "struct P { id: u64 }\nconst p = P { id: 1 }\nconst i = 2\np.id = i",
+        "4:3: expected an in-range u64 integer",
+    ),
+    (
+        "let a: u64[] = [1]\nconst i = 1\na[0] += i",
+        "3:6: u64 and i32 require an explicit conversion",
+    ),
+    (
+        "let a: u64[] = [1]\na[0] = 18446744073709551615",
+        "2:8: integer literal outside i64 range",
+    ),
 ];
 
 // Errors name the operation and point at it. Values never wrap or truncate,
@@ -160,7 +193,8 @@ fn u64_byte_order_round_trips_through_std_bytes() {
 #[test]
 fn backends_without_u64_reject_it_before_output() {
     let p = Project::new("u64-backends");
-    let message = "u64 is supported by the VM only; this backend cannot build it";
+    let message =
+        "u64 requires the VM or the JX backend for x86-64 Linux; this backend cannot build it";
     for (source, at) in [
         ("const a: u64 = 5\nprint(a + 1)", "main.jx:1:1: "),
         ("print(u64(3))", "main.jx:1:7: "),
@@ -221,6 +255,65 @@ n |= 1
 print(n, n > 12 ? n : u64(0), true ? 5 : n, f64(big), u64(1e19), u32(n))
 "#;
 
+// Writes after the declaration: variables, fields, elements and push read
+// literals by the declared type. A literal next to a u64 element is a u64.
+const WRITES: &str = r#"struct P { id: u64, xs: u64[] }
+const top = u64(18446744073709551614)
+const mixed = [1, 2, u64(3), 4]
+print(mixed, mixed[0] + top, mixed[3] - u64(4))
+fn around(x: u64) { const a = [1, x]; return a[0] + a[1] }
+print(around(5), around(2 + 3), around(true ? 6 : 7))
+let n: u64 = 1
+fn set(c: bool) { n = 5; n = c ? 6 : n; n = 2147483647 + 1 }
+set(true)
+print(n + u64(1))
+fn locals(p: P, c: bool) {
+  let k: u64 = 1
+  k = 5
+  p.id = c ? 6 : p.id
+  p.xs = [1, 2]
+  p.xs[1] = 9
+  return k + p.id + p.xs[0] + p.xs[1]
+}
+const p = P { id: 1, xs: [] }
+print(locals(p, true), locals(p, false))
+const held = [p]
+held[0].id = 8
+print(p.id + u64(1))
+const rows: u64[][] = [[1]]
+rows[0][0] = 7
+rows.push([1, 2 + 3])
+rows[0] = [...rows[1], 7]
+rows[0].push(8)
+print(rows, rows[0][3] + u64(1))
+const wide: i64[] = [1]
+wide[0] = 5
+wide.push(6)
+const small = [1, 2]
+small[0] = 5
+print(wide, small[0] + 1)
+"#;
+
+#[test]
+fn u64_writes_and_mixed_arrays_adapt_literals() {
+    let p = Project::new("u64-writes");
+    assert_eq!(
+        success(p.run(WRITES)),
+        "[1, 2, 3, 4] 18446744073709551615 0\n6 6 7\n2147483649\n21 21\n\
+         9\n[[1, 5, 7, 8], [1, 5]] 9\n[5, 6] 6\n"
+    );
+    // A closure adapts only an argument that is itself a literal, and an
+    // array without a declared type keeps the value it is given.
+    failure(
+        p.run("const f = (a: u64) => a\nprint(f(3), f(1 + 2))"),
+        "main.jx:2:13: expected an in-range u64 integer",
+    );
+    assert_eq!(
+        success(p.run("const a = [u64(1), -2]\na[0] = 5\nprint(a, a[0] + 2147483642)")),
+        "[5, -2] 2147483647\n"
+    );
+}
+
 #[test]
 fn u64_composite_shapes_on_the_vm() {
     let p = Project::new("u64-composite");
@@ -244,7 +337,7 @@ fn u64_composite_shapes_on_the_vm() {
 #[test]
 fn jx_backend_matches_the_vm_for_u64() {
     let p = Project::new("u64-aot");
-    let programs = [RANGE, SHAPES, BYTES, COMPOSITE];
+    let programs = [RANGE, SHAPES, BYTES, COMPOSITE, WRITES];
     let errors = ERRORS.iter().map(|&(source, _)| source);
     for source in programs.into_iter().chain(errors) {
         let vm = p.run(source);

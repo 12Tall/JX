@@ -2081,7 +2081,13 @@ impl<'a> Lower<'a> {
     }
     // An element or field write evaluates the RHS first. Unlike a typed
     // initializer it widens only the result, not intermediate literals.
-    fn store_expr(&mut self, e: &Expr, ty: Kind) -> Result<Slot> {
+    // A value that does not fit a u64 fails at the write itself, like the VM.
+    fn store_expr(&mut self, e: &Expr, ty: Kind, at: Pos) -> Result<Slot> {
+        if ty == Kind::ULong {
+            let wide = Wide::of(ty, crate::unsigned::adapts(e));
+            let value = self.contextual_expr(e, wide)?;
+            return self.convert_operand(value, ty, at);
+        }
         self.expected_expr(e, ty, LiteralContext::Write)
     }
     fn float_binary(&mut self, pos: Pos, op: &'static str, a: Slot, b: Slot) -> Result<Slot> {
@@ -2246,7 +2252,14 @@ impl<'a> Lower<'a> {
                 } else {
                     None
                 };
-                self.literal(expected, items, p, LiteralContext::Declared)
+                // Literals before the first u64 element are u64 as well.
+                let element = self
+                    .module
+                    .is_some_and(|(prepared, module)| {
+                        prepared.u64_array(module, self.current.and_then(|s| s.instance), e)
+                    })
+                    .then_some(Kind::ULong);
+                self.literal_from(expected, element, items, p, LiteralContext::Declared)
             }
             E::Record(kind, fields) => self.record(kind, fields, p),
             E::Property(base, name) => {
@@ -2366,7 +2379,7 @@ impl<'a> Lower<'a> {
                         if !array.1.dynamic() {
                             return Err(p.error("JX backend: push requires a dynamic array"));
                         }
-                        let value = self.store_expr(value, array.1.element().unwrap())?;
+                        let value = self.store_expr(value, array.1.element().unwrap(), p)?;
                         Op::Push(dst, array, value)
                     }
                     _ if self.receiver.is_some_and(|v| v.1 == Kind::Variant)
@@ -3190,7 +3203,7 @@ impl<'a> Lower<'a> {
                                 && let Some(ty) = self.assignment_layout(name, binding.pos)?
                                 && (ty.record_choice(item) || ty.array())
                             {
-                                self.store_expr(item, ty)?
+                                self.store_expr(item, ty, item.pos)?
                             } else {
                                 self.expr(item)?
                             };
@@ -3309,10 +3322,13 @@ impl<'a> Lower<'a> {
                     let value = if target.constrained
                         && (target.slot.1.array()
                             || target.slot.1.record_choice(expr)
+                            || target.slot.1 == Kind::ULong
                             || !target.module_scope && target.slot.1 == Kind::Long)
                     {
                         if target.module_scope {
-                            self.store_expr(expr, target.slot.1)?
+                            self.store_expr(expr, target.slot.1, p)?
+                        } else if target.slot.1 == Kind::ULong {
+                            self.contextual_expr(expr, Wide::Unsigned)?
                         } else {
                             self.typed_expr(expr, target.slot.1)?
                         }
@@ -3383,7 +3399,7 @@ impl<'a> Lower<'a> {
                         self.emit(update.index_pos, Op::Index(old, array, index));
                         if matches!(update.op, "??" | "&&" | "||") {
                             self.conditional_store(old, update.op, update.op_pos, |s| {
-                                let value = s.store_expr(rhs, element)?;
+                                let value = s.store_expr(rhs, element, p)?;
                                 s.emit(p, Op::Store(array, index, value));
                                 Ok(())
                             })?;
@@ -3393,12 +3409,14 @@ impl<'a> Lower<'a> {
                         if element == Kind::Variant {
                             let right = self.expr(rhs)?;
                             self.dynamic_binary(update.op_pos, update.op, old, right)?
+                        } else if element == Kind::ULong {
+                            let right = self.unsigned_operand(rhs)?;
+                            self.ulong_binary(update.op_pos, update.op, old, right)?
                         } else {
-                            let right = self.store_expr(rhs, element)?;
+                            let right = self.store_expr(rhs, element, p)?;
                             let valid = match element {
                                 Kind::Float => float_kind(update.op) == Some(Kind::Float),
                                 Kind::Int | Kind::Long => binary_kind(update.op) == Some(Kind::Int),
-                                Kind::ULong => unsigned_kind(update.op) == Some(Kind::ULong),
                                 Kind::Text => update.op == "+",
                                 _ => false,
                             };
@@ -3428,7 +3446,7 @@ impl<'a> Lower<'a> {
                         }
                         value
                     } else {
-                        self.store_expr(rhs, element)?
+                        self.store_expr(rhs, element, p)?
                     };
                     self.emit(p, Op::Store(array, index, value));
                     self.leave(p, mark, true);

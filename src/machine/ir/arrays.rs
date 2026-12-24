@@ -212,7 +212,18 @@ impl Lower<'_> {
         pos: Pos,
         literals: super::LiteralContext,
     ) -> Result<Slot> {
-        let mut element = None;
+        self.literal_from(expected, None, items, pos, literals)
+    }
+
+    // `element` is an inferred kind. Unlike `expected` it converts nothing.
+    pub(super) fn literal_from(
+        &mut self,
+        expected: Option<Kind>,
+        mut element: Option<Kind>,
+        items: &[Expr],
+        pos: Pos,
+        literals: super::LiteralContext,
+    ) -> Result<Slot> {
         if let Some(array) = expected {
             element = Some(
                 array
@@ -249,7 +260,11 @@ impl Lower<'_> {
                 // An inferred sibling is not a declaration. Promoting a
                 // later element could hide an i32 overflow on a future read.
                 Some(k) if expected.is_none() && k.fixed_leaf().wide() => {
-                    self.expr(item)?.expect(k, item.pos)?
+                    let value = self.expr(item)?;
+                    if (value.1 == Kind::ULong) != (k == Kind::ULong) {
+                        return Err(item.pos.error(crate::value::U64_DYNAMIC));
+                    }
+                    value.expect(k, item.pos)?
                 }
                 Some(Kind::Variant) => {
                     let raw = self.expr(item)?;
