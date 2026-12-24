@@ -599,7 +599,12 @@ impl Builtin {
     }
 
     pub(crate) fn wrong_type(self, pos: Pos) -> crate::lexer::Error {
-        let expected = match self {
+        pos.error(format!("{} expects {}", self.name(), self.expects()))
+    }
+
+    /// The arguments this builtin accepts, in words, for errors and help.
+    pub(crate) fn expects(self) -> &'static str {
+        match self {
             Self::Net(_) => "valid std.net arguments",
             Self::Industrial(_) => "valid industrial module arguments",
             Self::Tui(_) => "valid std.tui arguments",
@@ -681,8 +686,7 @@ impl Builtin {
             Self::Release => "a buffer lease",
             Self::Read => "a buffer lease and an i32 index",
             Self::Write => "a buffer lease, an i32 index and an i32 value",
-        };
-        pos.error(format!("{} expects {expected}", self.name()))
+        }
     }
 
     pub(crate) fn call(

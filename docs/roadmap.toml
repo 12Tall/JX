@@ -11,6 +11,9 @@
 ["v0.6.0 · 函数摘要"]
 "safety::explain_compares_function_summaries_with_expansions" = "jx check --explain 对照每次展开调用的函数摘要，报告一致、较弱或不适用的原因，摘要不改变检查结果"
 
+["v0.6.0 · REPL 补全、高亮与帮助"]
+"repl_help_lists_topics_looks_up_names_and_preserves_the_session" = "? 与 .help 显示主题目录，.help all 显示完整帮助，.help 名字 显示会话中定义的函数；重定向时不输出颜色"
+
 ["v0.5.0 · Linux AArch64 和 Windows x64"]
 "machine::cross_targets_allocate_only_for_aggregates_and_import_pid_on_demand" = "无外部工具链交叉生成数组和对象程序，检查零填充段、进程编号导入和可重复构建"
 "machine::cross_targets_reject_unsupported_layouts_without_publication" = "拒绝嵌套数组、浮点数组、动态对象和直接打印容器，保留已有文件"

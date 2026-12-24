@@ -4,112 +4,7 @@ use crate::tty::{self, Size};
 use crate::vm::Vm;
 use std::io::{self, BufRead, IsTerminal, Write};
 
-const HELP: &str = concat!(
-    "JX ",
-    env!("CARGO_PKG_VERSION"),
-    " REPL help\n",
-    "\nSyntax\n",
-    "  let n: i32 = 21;  const label = 'answer';\n",
-    "  Types: i32 (int32), i64 (int64), f64 (float64), bool, string; annotations are optional.\n",
-    "  Arrays: [1, 2], i32[] (dynamic), [i32; 2] (fixed), a[0], a.length.\n",
-    "  Only arrays constrained as T[] support push(value) and pop().\n",
-    "  Strings support .length, .slice(start, end), and .indexOf(text).\n",
-    "  Use String(n) or `answer: ${n}`; string + needs two strings.\n",
-    "  Operators: + - * / %, < <= > >=, == != (strict), !, and test ? yes : no.\n",
-    "  Conditions and ! require bool. Updates: += -= *= /= %= and postfix ++ --.\n",
-    "  Integers: 0b1010, 0o755, 0xFF_FF, 1_000. Bitwise (i32): & | ^ ~ << >> >>>.\n",
-    "  Shifts: 0 to 31; >> sign-extends, >>> zero-fills. Updates: &= |= ^= <<= >>= >>>=.\n",
-    "  fn twice(x: i32): i32 => x + x   (one expression, returned automatically)\n",
-    "  function twice(x: i32): i32 { return x + x; }   (equivalent block form)\n",
-    "  class User(name, age = 18, active = true)   User('Li', active: false)\n",
-    "  class Counter(n = 0) { add(x = 1) { n += x; return this } get() => n }\n",
-    "  Counter().add(2).get()   Use this.n when a parameter or local shadows n.\n",
-    "  Functions, constructors and instance methods: positional first, then name: value.\n",
-    "  class Double : Counter { override get() => 2 * super.get() }   Double(3).get()\n",
-    "  : Base inherits constructor parameters; : Base(x, age: 1) passes arguments explicitly.\n",
-    "  interface Speaker { speak(): string }   class Dog : Speaker { speak() => 'woof' }\n",
-    "  class Cat : Speaker { speak() => 'meow' }   const group: Speaker[] = [Dog(), Cat()]\n",
-    "  for member in group { print(member.speak()) }   Dispatch on the actual object.\n",
-    "  class Engine(power: i32) { start() => power }\n",
-    "  class Car(power: i32, ...Engine(power))   Car(200).start()  // 200\n",
-    "  ...Engine(200) as front   Private component; resolve method conflicts explicitly.\n",
-    "  fn add(a, b) => a + b   add(2, 3) or add('J', 'X')\n",
-    "  The VM stays dynamic. Strict AOT infers supported function types per call.\n",
-    "  struct Point { x: i32 }  fn point(x: i32 = 0): Point { return Point { x }; }\n",
-    "  Dynamic objects: const obj = { label, n };  obj.extra = point();\n",
-    "  const { x: value } = point();  let [a, b] = [1, 2];  [a, b] = [b, a];\n",
-    "  Objects: const obj = { n }; obj.extra = 1; a missing property is null.\n",
-    "  import { name } from \"./module\"; loads .jx relative to the starting directory.\n",
-    "  import { min, max, isEven, isOdd } from \"std.math\"  // isOdd(-3) is true\n",
-    "  import { abs, clamp, floor, ceil, trunc, round, sqrt } from \"std.math\"\n",
-    "  import { sin, cos, tan, asin, acos, atan, atan2 } from \"std.math\"\n",
-    "  import { exp, exp2, expm1, log, ln, log2, log10, log1p } from \"std.math\"\n",
-    "  import { isNaN, isFinite, isInfinite, isNormal, isSubnormal, isNegativeZero } from \"std.math\"\n",
-    "  import { sum, dot, mean, variance, stddev, matmul, solve } from \"std.numeric\"  // VM\n",
-    "  import { panel, beside, menu, gauge, chart, wireframe } from \"std.tui\"\n",
-    "  import { terminalInfo, openScreen, drawFrame, drawStyled, readEvent, closeScreen } from \"std.tui\"\n",
-    "  import { fft, ifft, trapezoid, interpolate } from \"std.numeric\"\n",
-    "  import { isAscii, toUpper, toLower, codeAt, fromCode } from \"std.ascii\"\n",
-    "  isAscii('JX') is true. ASCII codes: 0..127 inclusive. codeAt('JX', 0) is 74.\n",
-    "  JSON.parse(text), JSON.has(obj, key), JSON.stringify(value)  // dynamic JSON in the VM\n",
-    "  import { find, split, replaceAll } from \"std.string\"  // find('甲乙', '乙') is 1\n",
-    "  import { compile, test, find, findAll, replace, replaceAll } from \"std.regex\"  // VM, scalar offsets\n",
-    "  import { registerBank, readRegisters, bankInfo, exchange } from \"std.device\"  // VM, local only\n",
-    "  import { readHoldingRequest, decodeHoldingResponse } from \"std.modbus\"\n",
-    "  import { logLine } from \"std.log\"\n",
-    "  import { sqliteSnapshot, openSnapshot } from \"std.db\"  // optional Python 3.11+ provider\n",
-    "  import { gzip, gunzip } from \"std.compress\"\n",
-    "  import { sha256 } from \"std.crypto\"\n",
-    "  import { Map, Set, Queue, Stack, Vector } from \"std.collections\"  // const v = Vector<i32>()\n",
-    "  HashMap and HashSet are aliases for Map and Set. Both preserve insertion order.\n",
-    "  import { isValidUtf8, readU16BE, toU32LE } from \"std.bytes\"  // readU16BE([1, 2], 0) is 258\n",
-    "  import { buffer, borrowRead, borrowWrite, read, write, release, close, tryClose, state } from \"std.resource\"\n",
-    "  close(b) stops new leases. tryClose(b) leaves a busy buffer unchanged.\n",
-    "  import { transfer, tryTransfer } from \"std.resource\"\n",
-    "  transfer(b) moves an idle buffer. tryTransfer(b) returns b unchanged on rejection.\n",
-    "  import { slot, submit, pending, receive, cancel, status, shutdown } from \"std.task\"\n",
-    "  const q = slot(); const t = submit(q, b); print(status(t)); // synchronous, one pending buffer\n",
-    "  import { startScan, startMap, requestStop, join, joined, resultBuffer } from \"std.task\"\n",
-    "  parallel all { const w = startScan(q); print(join(w)); } // checked prefix sums on a worker\n",
-    "  fn twice(x:i32):i32 => x*2; parallel { const w = startMap(q, twice); print(join(w)); }\n",
-    "  startMap/planMap: closed i32 helpers, const locals and if/return; 64 expanded nodes, 8 call levels.\n",
-    "  import { planScan, planReadScan, planMap, after, afterBoth, afterEither, runPlan } from \"std.task\"\n",
-    "  planReadScan(buffer) borrows until confirmed join; the result uses separate storage.\n",
-    "  import { planRangeScan, planWriteMap } from \"std.task\"\n",
-    "  planRangeScan(buffer, lo, hi) scans [lo, hi); only reads may overlap.\n",
-    "  planWriteMap(buffer, lo, hi, fn) stages [lo, hi); last range join applies successful writes.\n",
-    "  parallel { const a = planScan(q); const b = planScan(r); after(b, a); runPlan(); }\n",
-    "  import { joinFor, setDeadline, cancelGroup } from \"std.task\" // milliseconds; timeout does not cancel\n",
-    "  Rename a live import with { name as alias }. Export fn, function, class, interface, struct, const or let.\n",
-    "  A newline can end an import or a simple statement. Keep ; between statements on one line.\n",
-    "  Control flow: if/else, while, do { ... } while (test); for, break, continue.\n",
-    "  With braces you can omit parentheses: if ok { ... }  while n > 0 { ... }\n",
-    "  for item in items { ... }  for n, i in 10..13 { print(i, n) }  (10, 11, 12)\n",
-    "  Arrays, strings (Unicode scalars), i32 ranges: value first, optional index from 0.\n",
-    "  for {x, y: height}, i in points { ... }  fn sum([a, b]) => a + b\n",
-    "  switch (x) { case 1: print(x); break; default: print(0); } (falls through without break)\n",
-    "  Comments: // to end of line or /* block comment */.\n",
-    "  In your shell: jx check FILE.jx --explain inspects aliases without running.\n",
-    "  Scoped borrow: { let x=1; const p=&x; raw p[0]++; print(x) }\n",
-    "  In your shell: jx fmt FILE.jx previews changes; --write applies them.\n",
-    "  Use jx fmt --help for --interactive, --fix, --types, --migrate and --all.\n",
-    "  print(label, twice(n)) or console.log(label, twice(n)).\n",
-    "  A bare expression displays its value. Bindings persist in this session.\n",
-    "\nREPL manual\n",
-    "  Enter submits a line. The ... prompt asks for more lines to finish it.\n",
-    "  At the > prompt, ? or .help opens this manual; .exit quits.\n",
-    "  Redirected input has no interactive editor; redirected output is not paged.\n",
-    "\nKeyboard shortcuts\n",
-    "  Left/Right move the cursor; Home/End jump to the start/end of the line.\n",
-    "  Backspace/Delete remove the previous/next character.\n",
-    "  Up/Down browse submitted lines, then return to your draft.\n",
-    "  PageUp/PageDown move through history one screenful at a time.\n",
-    "  Ctrl+C cancels input, including unfinished multiline input.\n",
-    "  Ctrl+D exits input on an empty line, or deletes the next character.\n",
-    "\nPager (help and long results)\n",
-    "  PageUp/PageDown move a page; Space moves forward a page.\n",
-    "  Up/Down scroll one row; q (or Ctrl+C) returns to the prompt.\n",
-);
+mod help;
 
 impl Size {
     fn page_height(self) -> usize {
@@ -131,6 +26,7 @@ enum Key {
     PageUp,
     PageDown,
     Enter,
+    Tab,
     Cancel,
     CtrlD,
     Eof,
@@ -196,7 +92,8 @@ fn read_key(input: &mut impl BufRead) -> io::Result<Key> {
         0x01 => Key::Home,
         0x05 => Key::End,
         0x08 | 0x7f => Key::Backspace,
-        b'\t' | b' '..=b'~' => Key::Char(char::from(first)),
+        b'\t' => Key::Tab,
+        b' '..=b'~' => Key::Char(char::from(first)),
         0xc2..=0xf4 => {
             let len = match first {
                 0xc2..=0xdf => 2,
@@ -256,6 +153,33 @@ struct LineEditor {
     // Some only while browsing; `draft` holds the original text and cursor.
     index: Option<usize>,
     draft: Edit,
+    // The previous key was a Tab that completed nothing: a second one lists.
+    tabbed: bool,
+    color: bool,
+    // A parameter hint is shown on the line under the prompt.
+    hinted: bool,
+}
+
+/// What a Tab press did to the line.
+#[derive(Debug, PartialEq, Eq)]
+enum Tab {
+    Inserted,
+    Ambiguous,
+    List(Vec<String>),
+    None,
+}
+
+// jx-lsp token types to SGR colours: keyword, type, function, variable,
+// property, string, number, comment, operator.
+const COLORS: [&str; 9] = ["35", "36", "34", "", "", "32", "33", "90", ""];
+
+fn identifier(ch: char) -> bool {
+    ch.is_alphanumeric() || ch == '_' || ch == '$'
+}
+
+/// NO_COLOR (https://no-color.org) disables colour when set and not empty.
+fn color_enabled() -> bool {
+    std::env::var_os("NO_COLOR").is_none_or(|v| v.is_empty())
 }
 
 impl LineEditor {
@@ -328,7 +252,110 @@ impl LineEditor {
         }
     }
 
+    /// Complete the word before the cursor. `context` is the session and any
+    /// unfinished multiline input that precedes this line.
+    fn tab(&mut self, context: &str) -> Tab {
+        let Edit { text, cursor } = &self.edit;
+        let before = &text[..*cursor];
+        if before.trim().is_empty() {
+            self.tabbed = false;
+            self.apply(Key::Char('\t'), 1);
+            return Tab::Inserted;
+        }
+        let start = before
+            .char_indices()
+            .rev()
+            .take_while(|&(_, ch)| identifier(ch))
+            .last()
+            .map_or(*cursor, |(i, _)| i);
+        let prefix = &before[start..];
+        let source = format!("{context}{text}");
+        let at = context.len() + *cursor;
+        // No names inside a string or comment, including one left open here.
+        if crate::lsp::assist::in_literal(&source, at) {
+            self.tabbed = false;
+            return Tab::None;
+        }
+        let names: Vec<String> = crate::lsp::assist::complete(&source, at)
+            .into_iter()
+            .filter(|n| n.starts_with(prefix))
+            .collect();
+        let Some(first) = names.first() else {
+            self.tabbed = false;
+            return Tab::None;
+        };
+        let common = names.iter().fold(first.as_str(), |common, name| {
+            let n = common
+                .char_indices()
+                .zip(name.chars())
+                .find(|((_, a), b)| a != b)
+                .map_or(common.len().min(name.len()), |((i, _), _)| i);
+            &common[..n]
+        });
+        if common.len() > prefix.len() {
+            let rest = common[prefix.len()..].to_string();
+            for ch in rest.chars() {
+                self.apply(Key::Char(ch), 1);
+            }
+            self.tabbed = false;
+            return Tab::Inserted;
+        }
+        if names.len() == 1 {
+            self.tabbed = false;
+            return Tab::None;
+        }
+        if std::mem::replace(&mut self.tabbed, true) {
+            self.tabbed = false;
+            return Tab::List(names);
+        }
+        Tab::Ambiguous
+    }
+
+    /// The visible part of the line, coloured when enabled. `pending` is the
+    /// unfinished multiline input, so strings and comments span lines.
+    fn render(&self, pending: &str, width: usize) -> (String, usize) {
+        let (start, end, before) = self.view_range(width);
+        let text = &self.edit.text;
+        let spans = if self.color {
+            crate::lsp::assist::colors(&format!("{pending}{text}"))
+        } else {
+            vec![]
+        };
+        let mut out = String::new();
+        let mut current = "";
+        for (i, ch) in text[start..end].char_indices() {
+            let at = pending.len() + start + i;
+            let code = spans
+                .iter()
+                .find(|&&(s, e, _)| s <= at && at < e)
+                .map_or("", |&(_, _, c)| COLORS[usize::from(c)]);
+            if code != current {
+                out.push_str(if code.is_empty() { "\x1b[0m" } else { "\x1b[" });
+                if !code.is_empty() {
+                    out.push_str(code);
+                    out.push('m');
+                }
+                current = code;
+            }
+            if ch == '\t' {
+                out.push_str("    ");
+            } else {
+                out.push(ch);
+            }
+        }
+        if !current.is_empty() {
+            out.push_str("\x1b[0m");
+        }
+        (out, before)
+    }
+
+    #[cfg(test)]
     fn view(&self, width: usize) -> (&str, usize) {
+        let (start, end, before) = self.view_range(width);
+        (&self.edit.text[start..end], before)
+    }
+
+    fn view_range(&self, width: usize) -> (usize, usize, usize) {
         let Edit { text, cursor } = &self.edit;
         let width_of = |ch| if ch == '\t' { 4 } else { cell_width(ch) };
         let mut start = *cursor;
@@ -349,20 +376,44 @@ impl LineEditor {
             cells += width_of(ch);
             end += ch.len_utf8();
         }
-        (&text[start..end], before)
+        (start, end, before)
     }
 
-    fn redraw(&self, prompt: &str, cols: usize, output: &mut impl Write) -> io::Result<()> {
+    fn redraw(
+        &mut self,
+        prompt: &str,
+        pending: &str,
+        hint: Option<&str>,
+        cols: usize,
+        output: &mut impl Write,
+    ) -> io::Result<()> {
         // Use a horizontal viewport rather than letting a long line wrap. The
         // final column stays unused, avoiding the terminal's pending autowrap.
         let width = cols.saturating_sub(1);
         let prompt = &prompt[..prompt.len().min(width)];
-        let (visible, before) = self.view(width - prompt.len());
-        write!(
-            output,
-            "\r\x1b[2K{prompt}{}\r",
-            visible.replace('\t', "    ")
-        )?;
+        let (visible, before) = self.render(pending, width - prompt.len());
+        write!(output, "\r\x1b[2K{prompt}{visible}")?;
+        // The hint occupies the next row; clear it once there is none.
+        if let Some(hint) = hint {
+            let mut cells = 0;
+            let shown: String = hint
+                .chars()
+                .take_while(|&ch| {
+                    cells += cell_width(ch);
+                    cells <= width
+                })
+                .collect();
+            let (dim, reset) = if self.color {
+                ("\x1b[90m", "\x1b[0m")
+            } else {
+                ("", "")
+            };
+            write!(output, "\r\n\x1b[2K{dim}{shown}{reset}\x1b[1A")?;
+            self.hinted = true;
+        } else if std::mem::take(&mut self.hinted) {
+            write!(output, "\r\n\x1b[2K\x1b[1A")?;
+        }
+        write!(output, "\r")?;
         let cursor = prompt.len() + before;
         if cursor != 0 {
             write!(output, "\x1b[{cursor}C")?;
@@ -374,27 +425,47 @@ impl LineEditor {
         &mut self,
         term: &tty::Terminal,
         prompt: &str,
+        (session, pending): (&str, &str),
         input: &mut impl BufRead,
         output: &mut impl Write,
     ) -> io::Result<Line> {
         let _raw = term.raw()?;
         loop {
             let size = term.size();
-            self.redraw(prompt, size.cols, output)?;
-            match read_key(input)? {
+            let context = format!("{session}{pending}");
+            let hint = help::hint(&context, &self.edit.text, self.edit.cursor);
+            self.redraw(prompt, pending, hint.as_deref(), size.cols, output)?;
+            let key = read_key(input)?;
+            if key != Key::Tab {
+                self.tabbed = false;
+            }
+            match key {
+                Key::Tab => match self.tab(&context) {
+                    Tab::List(names) => {
+                        output.write_all(b"\r\n\x1b[2K")?;
+                        self.hinted = false;
+                        output.write_all(columns(&names, size.cols).as_bytes())?;
+                    }
+                    Tab::None | Tab::Ambiguous => output.write_all(b"\x07")?,
+                    Tab::Inserted => {}
+                },
+                // Moving down also clears a parameter hint on the next row.
                 Key::Enter => {
-                    output.write_all(b"\r\n")?;
+                    self.hinted = false;
+                    output.write_all(b"\r\n\x1b[2K")?;
                     output.flush()?;
                     return Ok(Line::Submit(self.submit()));
                 }
                 Key::Cancel => {
                     self.clear();
-                    output.write_all(b"\r\x1b[2K^C\r\n")?;
+                    self.hinted = false;
+                    output.write_all(b"\r\x1b[2K^C\r\n\x1b[2K")?;
                     output.flush()?;
                     return Ok(Line::Cancel);
                 }
                 Key::Eof | Key::CtrlD if self.edit.text.is_empty() => {
-                    output.write_all(b"\r\n")?;
+                    self.hinted = false;
+                    output.write_all(b"\r\n\x1b[2K")?;
                     output.flush()?;
                     return Ok(Line::Eof);
                 }
@@ -409,6 +480,22 @@ enum Line {
     Submit(String),
     Cancel,
     Eof,
+}
+
+/// Candidates in columns, row by row, each line ending in CR LF for raw mode.
+fn columns(names: &[String], cols: usize) -> String {
+    let width = names.iter().map(|n| n.chars().count()).max().unwrap_or(0) + 2;
+    let per_row = (cols.saturating_sub(1) / width).max(1);
+    let mut out = String::new();
+    for row in names.chunks(per_row) {
+        for name in row {
+            out.push_str(&format!("{name:width$}"));
+        }
+        let trimmed = out.trim_end_matches(' ').len();
+        out.truncate(trimmed);
+        out.push_str("\r\n");
+    }
+    out
 }
 
 fn display_rows(text: &str, cols: usize) -> Vec<String> {
@@ -547,13 +634,19 @@ pub(crate) fn run() -> io::Result<()> {
     let mut output = io::stdout().lock();
     let interactive = input.is_terminal();
     let terminal = tty::Terminal::detect(&input, &output);
-    let mut editor = LineEditor::default();
+    let color = color_enabled();
+    let mut editor = LineEditor {
+        color,
+        ..LineEditor::default()
+    };
     let mut vm = Vm::default();
     let mut source = String::new();
+    // Successful submissions, for completion of names defined earlier.
+    let mut session = String::new();
     loop {
         let prompt = if source.is_empty() { "> " } else { "... " };
         let line = if let Some(term) = &terminal {
-            editor.read_line(term, prompt, &mut input, &mut output)?
+            editor.read_line(term, prompt, (&session, &source), &mut input, &mut output)?
         } else {
             if interactive {
                 write!(output, "{prompt}")?;
@@ -577,8 +670,17 @@ pub(crate) fn run() -> io::Result<()> {
                 if source.is_empty() {
                     match line.trim() {
                         ".exit" => break,
-                        "?" | ".help" => {
-                            Pager::show(HELP, terminal.as_ref(), &mut input, &mut output)?;
+                        "?" => {
+                            Pager::show(help::INDEX, terminal.as_ref(), &mut input, &mut output)?;
+                            continue;
+                        }
+                        command
+                            if command == ".help"
+                                || command.starts_with(".help ")
+                                || command.starts_with(".help\t") =>
+                        {
+                            let text = help::lookup(command[5..].trim(), &session);
+                            Pager::show(&text, terminal.as_ref(), &mut input, &mut output)?;
                             continue;
                         }
                         _ => {}
@@ -603,8 +705,10 @@ pub(crate) fn run() -> io::Result<()> {
             }
             Ok(program) => vm.execute_submission(program, "<repl>", &base, true, &mut output),
         };
-        if let Err(e) = result {
-            eprintln!("{e}");
+        match result {
+            Err(e) if color && io::stderr().is_terminal() => eprintln!("\x1b[31m{e}\x1b[0m"),
+            Err(e) => eprintln!("{e}"),
+            Ok(()) => session.push_str(&source),
         }
         if eof {
             break;
@@ -622,6 +726,78 @@ mod tests {
         for ch in text.chars() {
             editor.apply(Key::Char(ch), 3);
         }
+    }
+
+    #[test]
+    fn tab_completes_keywords_session_names_and_members() {
+        let mut editor = LineEditor::default();
+        type_text(&mut editor, "pri");
+        assert_eq!(editor.tab(""), Tab::Inserted);
+        assert_eq!(editor.edit.text, "print");
+
+        // The common prefix first, then a list on the second Tab.
+        let session = "const total = 1\nconst totem = 2\n";
+        let mut editor = LineEditor::default();
+        type_text(&mut editor, "to");
+        assert_eq!(editor.tab(session), Tab::Inserted);
+        assert_eq!(editor.edit.text, "tot");
+        assert_eq!(editor.tab(session), Tab::Ambiguous);
+        assert_eq!(
+            editor.tab(session),
+            Tab::List(vec!["total".into(), "totem".into()])
+        );
+
+        let session = "class Counter(n = 0) { add(x) { n += x; return this } get() => n }\nconst c = Counter()\n";
+        let mut editor = LineEditor::default();
+        type_text(&mut editor, "c.ad");
+        assert_eq!(editor.tab(session), Tab::Inserted);
+        assert_eq!(editor.edit.text, "c.add");
+
+        // Nothing matches inside a string, and only whitespace indents.
+        let mut editor = LineEditor::default();
+        type_text(&mut editor, "'pri");
+        assert_eq!(editor.tab(""), Tab::None);
+        let mut editor = LineEditor::default();
+        type_text(&mut editor, "pri // x");
+        editor.apply(Key::Home, 1);
+        for _ in 0..3 {
+            editor.apply(Key::Right, 1);
+        }
+        assert_eq!(editor.tab(""), Tab::Inserted);
+        assert_eq!(editor.edit.text, "print // x");
+        let mut editor = LineEditor::default();
+        type_text(&mut editor, "  ");
+        assert_eq!(editor.tab(""), Tab::Inserted);
+        assert_eq!(editor.edit.text, "  \t");
+    }
+
+    #[test]
+    fn render_colours_tokens_only_when_enabled() {
+        let mut editor = LineEditor::default();
+        type_text(&mut editor, "let s = 'a' // n");
+        assert_eq!(editor.render("", 80), ("let s = 'a' // n".into(), 16));
+        editor.color = true;
+        let (text, before) = editor.render("", 80);
+        assert_eq!(before, 16);
+        assert_eq!(
+            text,
+            "\x1b[35mlet\x1b[0m s = \x1b[32m'a'\x1b[0m \x1b[90m// n\x1b[0m"
+        );
+        // A string opened on an earlier line continues on this one.
+        let mut editor = LineEditor {
+            color: true,
+            ..LineEditor::default()
+        };
+        type_text(&mut editor, "b`");
+        let (text, _) = editor.render("const t = `a\n", 80);
+        assert_eq!(text, "\x1b[32mb`\x1b[0m");
+    }
+
+    #[test]
+    fn candidate_columns_fit_the_terminal_width() {
+        let names: Vec<String> = ["alpha", "beta", "gamma", "delta"].map(String::from).into();
+        assert_eq!(columns(&names, 16), "alpha  beta\r\ngamma  delta\r\n");
+        assert_eq!(columns(&names, 4), "alpha\r\nbeta\r\ngamma\r\ndelta\r\n");
     }
 
     #[test]

@@ -1,9 +1,9 @@
 mod completion;
 mod highlight;
 mod navigation;
-pub(super) use completion::complete;
-pub(super) use highlight::{LEGEND, highlight};
-pub(super) use navigation::{members, query};
+pub(super) use completion::{call_at, complete, names_at};
+pub(super) use highlight::{LEGEND, highlight, lexed_end, spans};
+pub(super) use navigation::{describe, members, query};
 
 use crate::diagnostic::{classify, quote};
 use crate::lexer::{Kind, Pos, Token, editor_tokens};
