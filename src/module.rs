@@ -76,11 +76,13 @@ impl fmt::Display for ModuleError {
 
 pub type ModuleResult<T> = Result<T, ModuleError>;
 
+#[derive(Clone)]
 pub struct Import {
     pub target: PathBuf,
     pub names: Vec<ImportName>,
 }
 
+#[derive(Clone)]
 pub struct Module {
     pub path: Option<PathBuf>, // None for a virtual entry.
     pub source: String,
@@ -173,10 +175,6 @@ impl Pending {
             base,
             imports: program.imports.into_iter(),
         }
-    }
-
-    fn file(path: PathBuf, source: String) -> ModuleResult<Self> {
-        FileSource::read(path, source)?.entry()
     }
 
     fn standard(
@@ -419,17 +417,21 @@ impl ModuleGraph {
         Self::load(FileSource::parse_entry(path, source, text)?, None, |_| None)
     }
 
-    pub(crate) fn from_buffer(
+    /// Load an editor buffer, reusing dependencies prepared by an earlier graph
+    /// while their text and everything they import are unchanged (jx-lsp).
+    pub(crate) fn from_buffer_cached(
         path: &Path,
         uri: &str,
         text: &str,
         lookup: &mut Overlay<'_>,
+        cache: &mut Cache,
     ) -> ModuleResult<Self> {
         Self::load_sources(
             FileSource::parse_entry(path, uri, text)?,
             None,
             |_| None,
             Some(lookup),
+            Some(cache),
         )
     }
 
@@ -452,7 +454,7 @@ impl ModuleGraph {
         session: Option<&Scope>,
         cached: impl Fn(&Path) -> Option<&'a Scope>,
     ) -> ModuleResult<Self> {
-        Self::load_sources(entry, session, cached, None)
+        Self::load_sources(entry, session, cached, None, None)
     }
 
     fn load_sources<'a>(
@@ -460,7 +462,14 @@ impl ModuleGraph {
         session: Option<&Scope>,
         cached: impl Fn(&Path) -> Option<&'a Scope>,
         mut overlay: Option<&mut Overlay<'_>>,
+        mut reuse: Option<&mut Cache>,
     ) -> ModuleResult<Self> {
+        // Texts of freshly parsed dependencies, recorded in the cache on success.
+        let mut parsed: HashMap<PathBuf, Option<std::rc::Rc<str>>> = HashMap::new();
+        if let Some(cache) = &mut reuse {
+            cache.checked.clear();
+            cache.restored.clear();
+        }
         let mut states = HashMap::new();
         if let Some(path) = &entry.module.path {
             states.insert(path.clone(), State::Visiting(0));
@@ -556,21 +565,193 @@ impl ModuleGraph {
                     states.insert(target, State::Cached);
                 }
                 None => {
+                    if let Some(cache) = &mut reuse
+                        && cache.restore(&target, &mut overlay, &mut states, &mut modules)
+                    {
+                        continue;
+                    }
                     let pending = if let Some(module) = standard {
+                        parsed.insert(target.clone(), None);
                         Pending::standard(target.clone(), import.path, module, import.collection)?
                     } else if let Some(lookup) = &mut overlay
                         && let Some(text) = lookup(&target)
                     {
+                        parsed.insert(target.clone(), Some(text.clone()));
                         FileSource::parse_entry(&target, &target.display().to_string(), &text)?
                     } else {
-                        Pending::file(target.clone(), target.display().to_string())?
+                        let file = FileSource::read(target.clone(), target.display().to_string())?;
+                        parsed.insert(target.clone(), Some(std::rc::Rc::from(file.contents())));
+                        file.entry()?
                     };
                     states.insert(target, State::Visiting(stack.len()));
                     stack.push(pending);
                 }
             }
         }
+        if let Some(cache) = reuse {
+            for module in &modules {
+                if let Some(path) = &module.path
+                    && let Some(text) = parsed.remove(path)
+                {
+                    cache.store(path, text, module);
+                }
+            }
+        }
         Ok(Self { modules })
+    }
+}
+
+/// Prepared dependencies from earlier graphs. An entry is reused only while
+/// its text is unchanged and every module it imports is itself reusable.
+/// Standard modules are part of the binary and never change.
+#[derive(Default)]
+pub(crate) struct Cache {
+    entries: HashMap<PathBuf, Cached>,
+    // Validity of entries during one load: each file is read at most once.
+    checked: HashMap<PathBuf, bool>,
+    // Dependencies taken from the cache by the latest load.
+    restored: HashSet<PathBuf>,
+}
+
+struct Cached {
+    // None for a standard module.
+    text: Option<std::rc::Rc<str>>,
+    module: Module,
+    imports: Vec<PathBuf>,
+    // Standalone safety results, recorded after a successful check.
+    analysis: Option<Vec<crate::safety::Prior>>,
+}
+
+impl Cache {
+    fn store(&mut self, path: &Path, text: Option<std::rc::Rc<str>>, module: &Module) {
+        let imports = module.imports.iter().map(|i| i.target.clone()).collect();
+        self.entries.insert(
+            path.to_path_buf(),
+            Cached {
+                text,
+                module: module.clone(),
+                imports,
+                analysis: None,
+            },
+        );
+    }
+
+    fn current(path: &Path, overlay: &mut Option<&mut Overlay<'_>>) -> Option<std::rc::Rc<str>> {
+        if let Some(lookup) = overlay
+            && let Some(text) = lookup(path)
+        {
+            return Some(text);
+        }
+        fs::read_to_string(path).ok().map(std::rc::Rc::from)
+    }
+
+    fn valid(&mut self, path: &Path, overlay: &mut Option<&mut Overlay<'_>>) -> bool {
+        if let Some(&known) = self.checked.get(path) {
+            return known;
+        }
+        // Mark first: a cycle cannot be cached, but stop rather than recurse.
+        self.checked.insert(path.to_path_buf(), false);
+        let Some(entry) = self.entries.get(path) else {
+            return false;
+        };
+        let same = match &entry.text {
+            None => true,
+            Some(text) => Self::current(path, overlay).as_deref() == Some(&**text),
+        };
+        let imports = entry.imports.clone();
+        let ok = same && imports.iter().all(|dep| self.valid(dep, overlay));
+        self.checked.insert(path.to_path_buf(), ok);
+        ok
+    }
+
+    /// Push `target` and its unloaded imports in postorder, when all reusable.
+    fn restore(
+        &mut self,
+        target: &Path,
+        overlay: &mut Option<&mut Overlay<'_>>,
+        states: &mut HashMap<PathBuf, State>,
+        modules: &mut Vec<Module>,
+    ) -> bool {
+        if !self.valid(target, overlay) {
+            return false;
+        }
+        // A reusable module never imports one still being visited. Shared
+        // imports are visited once, or layered graphs explode.
+        fn blocked<'c>(
+            cache: &'c Cache,
+            path: &'c Path,
+            states: &HashMap<PathBuf, State>,
+            seen: &mut HashSet<&'c Path>,
+        ) -> bool {
+            if !seen.insert(path) {
+                return false;
+            }
+            match states.get(path) {
+                Some(State::Visiting(_)) => true,
+                Some(_) => false,
+                None => cache.entries[path]
+                    .imports
+                    .iter()
+                    .any(|dep| blocked(cache, dep, states, seen)),
+            }
+        }
+        if blocked(self, target, states, &mut HashSet::new()) {
+            return false;
+        }
+        fn push(
+            cache: &Cache,
+            path: &Path,
+            states: &mut HashMap<PathBuf, State>,
+            modules: &mut Vec<Module>,
+            restored: &mut Vec<PathBuf>,
+        ) {
+            if states.contains_key(path) {
+                return;
+            }
+            let entry = &cache.entries[path];
+            for dep in &entry.imports {
+                push(cache, dep, states, modules, restored);
+            }
+            states.insert(path.to_path_buf(), State::Loaded(modules.len()));
+            modules.push(entry.module.clone());
+            restored.push(path.to_path_buf());
+        }
+        let mut restored = vec![];
+        push(self, target, states, modules, &mut restored);
+        self.restored.extend(restored);
+        true
+    }
+
+    /// Recorded standalone results for the restored modules of `graph`.
+    pub(crate) fn prior(&self, graph: &ModuleGraph) -> HashMap<usize, Vec<crate::safety::Prior>> {
+        let mut out = HashMap::new();
+        for (i, module) in graph.modules.iter().enumerate() {
+            if let Some(path) = &module.path
+                && self.restored.contains(path)
+                && let Some(results) = &self.entries[path].analysis
+            {
+                out.insert(i, results.clone());
+            }
+        }
+        out
+    }
+
+    /// Keep results of analysed dependencies; each matches its entry, freshly
+    /// stored or validly restored. The entry (last) is excluded: it may be an
+    /// edited version of a cached dependency.
+    pub(crate) fn record(
+        &mut self,
+        paths: &[Option<PathBuf>],
+        produced: HashMap<usize, Vec<crate::safety::Prior>>,
+    ) {
+        for (i, results) in produced {
+            if i + 1 < paths.len()
+                && let Some(Some(path)) = paths.get(i)
+                && let Some(entry) = self.entries.get_mut(path)
+            {
+                entry.analysis = Some(results);
+            }
+        }
     }
 }
 
@@ -610,6 +791,54 @@ pub(crate) mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    // Reuse needs the module's text and everything it imports unchanged.
+    #[test]
+    fn cached_dependencies_are_reused_only_while_their_imports_are_unchanged() {
+        let fx = Fixture::new();
+        let c = fx.write("c.jx", "export fn deep() => 1\n");
+        let b = fx.write(
+            "b.jx",
+            "import { deep } from './c'\nexport fn mid() => deep()\n",
+        );
+        let side = fx.write("side.jx", "export fn other() => 2\n");
+        let main = fx.write("main.jx", "");
+        let text =
+            "import { mid } from './b'\nimport { other } from './side'\nprint(mid(), other())\n";
+        let mut cache = Cache::default();
+        let load = |cache: &mut Cache| {
+            let graph =
+                ModuleGraph::from_buffer_cached(&main, "main.jx", text, &mut |_| None, cache)
+                    .unwrap();
+            let mut restored: Vec<_> = cache.restored.iter().cloned().collect();
+            restored.sort();
+            (graph.modules.len(), restored)
+        };
+        assert_eq!(load(&mut cache), (4, vec![]));
+        let mut all = vec![b.clone(), c.clone(), side.clone()];
+        all.sort();
+        assert_eq!(load(&mut cache), (4, all));
+        // A change two imports deep invalidates the chain, not the side module.
+        fx.write("c.jx", "export fn deep() => 3\n");
+        assert_eq!(load(&mut cache), (4, vec![side.clone()]));
+        // Results are never recorded for the entry, which may be an edited copy.
+        let paths = vec![Some(c.clone()), Some(main.clone())];
+        cache.entries.insert(
+            main.clone(),
+            Cached {
+                text: None,
+                module: cache.entries[&c].module.clone(),
+                imports: vec![],
+                analysis: None,
+            },
+        );
+        cache.record(
+            &paths,
+            HashMap::from([(0, vec![(None, true, 1)]), (1, vec![(None, true, 1)])]),
+        );
+        assert!(cache.entries[&c].analysis.is_some());
+        assert!(cache.entries[&main].analysis.is_none());
     }
 
     #[test]
