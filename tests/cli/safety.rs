@@ -192,3 +192,27 @@ fn check_is_read_only_requires_jx_and_reports_analysis_limits() {
     assert!(success(p.jx(&["main.jx"])).is_empty());
     assert_eq!(fs::read_to_string(p.0.join("main.jx")).unwrap(), big);
 }
+
+#[test]
+fn explain_compares_function_summaries_with_expansions() {
+    let p = Project::new("check-summaries");
+    p.write(
+        "lib.jx",
+        "export fn store(box, value) { box.child = value }\nexport fn mark(x, y) { x.v = 1; y.v = 2 }\n",
+    );
+    p.write(
+        "main.jx",
+        "import { store, mark } from './lib'\nconst a = {}; const b = {}\nstore(a, b)\nmark(a, a)\n",
+    );
+    let info = explain(&p);
+    for line in [
+        "main.jx:3:1: <module>: summary of 'store' agrees with expansion",
+        "main.jx:4:1: <module>: summary of 'mark' does not apply: arguments may alias",
+        "Summaries (observe only): 2 expanded calls compared; 1 agree, 0 less precise, 1 not applicable, 0 disagree",
+    ] {
+        assert!(info.contains(line), "missing {line}\n{info}");
+    }
+    // Summaries only observe: the plain check and its summary line are unchanged.
+    let plain = success(p.jx(&["check", "main.jx"]));
+    assert!(!plain.contains("ummar"), "{plain}");
+}

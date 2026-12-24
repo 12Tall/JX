@@ -8,6 +8,9 @@
 "trust::build_report_lists_linked_services_and_reads_dependencies_from_the_image" = "构建记录列出实际调用的服务，从 ELF 与 PE 读回依赖，Windows 导入与 objdump 一致"
 "trust::trust_report_failures_publish_nothing" = "非 JX 后端、缺少路径、重复选项或已有文件时不发布程序与记录"
 
+["v0.6.0 · 函数摘要"]
+"safety::explain_compares_function_summaries_with_expansions" = "jx check --explain 对照每次展开调用的函数摘要，报告一致、较弱或不适用的原因，摘要不改变检查结果"
+
 ["v0.5.0 · Linux AArch64 和 Windows x64"]
 "machine::cross_targets_allocate_only_for_aggregates_and_import_pid_on_demand" = "无外部工具链交叉生成数组和对象程序，检查零填充段、进程编号导入和可重复构建"
 "machine::cross_targets_reject_unsupported_layouts_without_publication" = "拒绝嵌套数组、浮点数组、动态对象和直接打印容器，保留已有文件"

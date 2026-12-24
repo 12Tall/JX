@@ -50,6 +50,14 @@ impl<'a> Body<'a, '_> {
                     ("pop", 1) => {
                         self.dirty = true;
                         let id = array.id;
+                        if self.summarize && self.log(array, summary::Effect::Pop, e.pos) {
+                            // The length is unknown, so no element fact survives.
+                            s.lengths.remove(&id);
+                            s.fields.retain(|(owner, p), _| {
+                                *owner != id || matches!(p, Part::Field(_))
+                            });
+                            return Ok(None);
+                        }
                         if matches!(id, Id::Arg(_)) {
                             s.clear_heap();
                             return Ok(None);
@@ -120,21 +128,35 @@ impl<'a> Body<'a, '_> {
             }
             return Ok(f.forwards.and_then(|i| actual[i].flatten()));
         };
+        // Compare a summary only while diagnostics are recorded, never
+        // while another summary is being computed.
+        let before = (self.record && !self.summarize).then(|| s.clone());
         self.analysis.stack.push(id);
+        if self.summarize {
+            self.analysis.frames.push((id, e.pos));
+        }
         let mut nested = Body::new(self.analysis, self.program, graph, f.module, Some(f.name));
         nested.expanded = true;
+        nested.summarize = self.summarize;
         nested.scalar_result = f.scalar_result;
         nested.record = self.record;
         nested.diagnose = self.diagnose;
         let result = nested.expand(s, f, &actual);
         self.dirty |= nested.dirty;
+        if self.summarize {
+            self.analysis.frames.pop();
+        }
         self.analysis.stack.pop();
         let result = result.map_err(|err| {
             e.pos.error(format!(
                 "{}; in '{}' at {}:{}",
                 err.message, f.name, self.program.modules[f.module].source, err.pos
             ))
-        })?;
+        });
+        if let Some(before) = before {
+            self.observe(before, s, &result, id, &actual, e.pos)?;
+        }
+        let result = result?;
         if self.analysis.explain
             && let Some(Known::Ref(v)) = result
         {
@@ -155,7 +177,7 @@ impl<'a> Body<'a, '_> {
         Ok(result)
     }
 
-    fn expand(
+    pub(super) fn expand(
         &mut self,
         caller: &mut State,
         f: &program::Function<'a>,

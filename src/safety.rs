@@ -7,6 +7,7 @@ pub(crate) mod functions;
 pub(crate) mod loans;
 mod program;
 mod routes;
+mod summary;
 mod transfer;
 pub(crate) mod trust;
 
@@ -40,6 +41,7 @@ pub(crate) fn check(args: &[String]) -> std::result::Result<(), crate::CliError>
     if let Some(boundary) = boundary {
         println!("Direct reads are per binding and control-flow path, not storage release points.");
         print!("{}", pass.details);
+        println!("{}", pass.totals.line());
         println!(
             "Trust boundary lists source sites only; jx build --trust-report records what is linked."
         );
@@ -101,6 +103,12 @@ pub(crate) struct Analysis {
     selections: Vec<Vec<Id>>,
     stack: Vec<usize>,
     nesting: usize,
+    // Observe-only function summaries and their comparison totals.
+    log: Option<summary::Log>,
+    // Function ids and call positions of nested expansions, outermost first.
+    frames: Vec<(usize, Pos)>,
+    summaries: HashMap<summary::Key, Rc<std::result::Result<summary::Summary, &'static str>>>,
+    pub(crate) totals: summary::Totals,
 }
 fn boolean(expr: &Expr) -> Option<bool> {
     match &expr.kind {
@@ -139,6 +147,10 @@ impl Analysis {
             selections: vec![],
             stack: vec![],
             nesting: 0,
+            log: None,
+            frames: vec![],
+            summaries: HashMap::new(),
+            totals: summary::Totals::default(),
         }
     }
     fn charge(&mut self, n: usize, pos: Pos) -> Result<()> {
@@ -219,6 +231,8 @@ struct Body<'a, 's> {
     pc: usize,
     record: bool,
     expanded: bool,
+    // Computing a summary: log parameter writes instead of forgetting the heap.
+    summarize: bool,
     dirty: bool,
     scalar_result: bool,
     diagnose: bool,
@@ -243,6 +257,7 @@ impl<'a, 's> Body<'a, 's> {
             pc: graph.entry,
             record: false,
             expanded: false,
+            summarize: false,
             dirty: false,
             scalar_result: false,
             diagnose: true,
