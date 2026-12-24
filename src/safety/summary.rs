@@ -42,12 +42,29 @@ pub(super) struct Log {
     pub unavailable: Option<&'static str>,
 }
 
+#[derive(Clone, Default)]
 pub(super) struct Summary {
     effects: Vec<Logged>,
     // Must facts for written parameter fields and bindings at the return.
     fields: BTreeMap<(usize, Part), Option<Known>>,
     globals: BTreeMap<usize, Option<Known>>,
     result: Option<usize>,
+}
+
+impl Summary {
+    // What the effects may touch, regardless of values and positions.
+    fn effect_keys(&self) -> std::collections::BTreeSet<(u8, usize, Option<Part>)> {
+        self.effects
+            .iter()
+            .map(|w| match &w.effect {
+                Effect::Store(i, part, ..) => (0, *i, part.clone()),
+                Effect::Push(i, _) => (1, *i, None),
+                Effect::Pop(i) => (2, *i, None),
+                Effect::Global(cell, _) => (3, *cell, None),
+                Effect::Forget => (4, 0, None),
+            })
+            .collect()
+    }
 }
 
 // One summary per callee and set of omitted (defaulted) parameters.
@@ -440,13 +457,53 @@ impl<'a> Body<'a, '_> {
         if let Some(s) = self.analysis.general.get(&key) {
             return Rc::clone(s);
         }
-        let computed = self.compute_general(key);
-        // A recursive call seen while its own summary is computed is not final.
-        if computed.as_ref().err() == Some(&"recursive call") {
-            return Rc::new(computed);
+        let id = key.0;
+        if self.analysis.computing.contains(&id) {
+            // A call back into a summary being computed uses its provisional
+            // summary, and whatever consults it cannot be cached yet.
+            self.analysis.consulted.push(id);
+            return self
+                .analysis
+                .provisional
+                .get(&key)
+                .cloned()
+                .unwrap_or_else(|| Rc::new(Err("recursive call")));
         }
+        // Recursive groups: start with no effects at the recursive calls and
+        // repeat until the effects found are already assumed. Effects only
+        // grow, so this settles; a provisional summary claims no facts.
+        let outer = std::mem::take(&mut self.analysis.consulted);
+        let mut assumed = Summary::default();
+        let mut computed = Err("recursion did not settle");
+        for _ in 0..8 {
+            self.analysis.consulted.clear();
+            self.analysis
+                .provisional
+                .insert(key, Rc::new(Ok(assumed.clone())));
+            let result = self.compute_general(key);
+            let recursive = self.analysis.consulted.contains(&id);
+            let Ok(found) = result else {
+                computed = result;
+                break;
+            };
+            if !recursive || found.effect_keys().is_subset(&assumed.effect_keys()) {
+                computed = Ok(found);
+                break;
+            }
+            assumed = Summary {
+                effects: found.effects,
+                ..Summary::default()
+            };
+        }
+        self.analysis.provisional.remove(&key);
+        let consulted = std::mem::replace(&mut self.analysis.consulted, outer);
+        let others: Vec<_> = consulted.into_iter().filter(|&c| c != id).collect();
         let computed = Rc::new(computed);
-        self.analysis.general.insert(key, Rc::clone(&computed));
+        if others.is_empty() {
+            self.analysis.general.insert(key, Rc::clone(&computed));
+        } else {
+            self.analysis.consulted.extend(others);
+        }
         computed
     }
 
@@ -460,9 +517,6 @@ impl<'a> Body<'a, '_> {
     ) -> std::result::Result<Summary, &'static str> {
         let program = self.program;
         let f = &program.functions[id];
-        if self.analysis.computing.contains(&id) {
-            return Err("recursive call");
-        }
         if f.params.iter().any(|p| p.rest) {
             return Err("rest parameter");
         }
@@ -594,12 +648,33 @@ impl<'a> Body<'a, '_> {
         id: usize,
         supplied: &[Option<Option<Known>>],
         pos: Pos,
-    ) -> Option<Option<Known>> {
+    ) -> Result<Option<Option<Known>>> {
         let summary = self.general((id, omitted(supplied)));
         let Ok(summary) = &*summary else {
-            return None;
+            return Ok(None);
         };
-        let (result, _) = self.apply(s, summary, id, supplied, false).ok()?;
+        let Ok((result, _)) = self.apply(s, summary, id, supplied, false) else {
+            return Ok(None);
+        };
+        self.dirty = true;
+        let name = self.program.functions[id].name.trim_end_matches("#borrow");
+        if summary
+            .effects
+            .iter()
+            .any(|w| matches!(w.effect, Effect::Forget))
+        {
+            self.note(
+                pos,
+                format_args!(
+                    "summary of '{name}' contains unresolved call effects; runtime checks retained"
+                ),
+            )?;
+        } else {
+            self.note(
+                pos,
+                format_args!("call effects taken from the summary of '{name}'"),
+            )?;
+        }
         // Pass the callee's effects on in terms of this function's parameters.
         let actual: Vec<Option<Known>> = supplied.iter().map(|v| v.flatten()).collect();
         let through = |i: usize| match actual[i] {
@@ -628,7 +703,7 @@ impl<'a> Body<'a, '_> {
                 }
             }
         }
-        Some(result)
+        Ok(Some(result))
     }
 }
 

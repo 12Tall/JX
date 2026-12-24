@@ -119,9 +119,12 @@ pub(crate) struct Analysis {
     // Shared budget for all summary computations; exhaustion means unknown.
     pool: usize,
     pub(crate) general_totals: summary::Totals,
-    // Calls that cannot be expanded use general summaries. Off until the
-    // main analysis uses them too, so summaries and expansions stay comparable.
+    // Calls that cannot be expanded use general summaries, in the main
+    // analysis and in summaries alike, so both stay comparable.
     apply_general: bool,
+    // Provisional summaries of recursive groups, and which were consulted.
+    provisional: HashMap<summary::Key, Rc<std::result::Result<summary::Summary, &'static str>>>,
+    consulted: Vec<usize>,
 }
 fn boolean(expr: &Expr) -> Option<bool> {
     match &expr.kind {
@@ -168,7 +171,9 @@ impl Analysis {
             computing: HashSet::new(),
             pool: 8_000_000,
             general_totals: summary::Totals::default(),
-            apply_general: false,
+            apply_general: true,
+            provisional: HashMap::new(),
+            consulted: vec![],
         }
     }
     fn charge(&mut self, n: usize, pos: Pos) -> Result<()> {
