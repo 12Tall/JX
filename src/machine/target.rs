@@ -233,12 +233,18 @@ impl X64<'_> {
                 .any(|f| f.has_calls() || f.has_fixed_params() || f.batch_count() != 0);
         // A deferred function gets a fresh depth budget even while unwinding
         // the deepest ordinary frame. Unused demand-zero pages cost no file bytes.
+        // Only debug builds prove bounds checks, see `Frame::proved`.
+        let shrinks = if cfg!(debug_assertions) {
+            ir::bounds::shrinks(&program.functions)
+        } else {
+            Vec::new()
+        };
         let layouts = program
             .functions
             .iter()
             .enumerate()
             .map(|(id, f)| {
-                x64::Frame::standalone(f, arena).map_err(|message| {
+                x64::Frame::standalone(f, arena, &shrinks).map_err(|message| {
                     let pos = f
                         .ops
                         .first()
