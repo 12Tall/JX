@@ -1,4 +1,4 @@
-use super::super::{PackItem, Program, proof};
+use super::super::{PackItem, Program, confirm, proof};
 use super::*;
 use crate::module::{ModuleGraph, tests::Fixture};
 use std::cell::RefCell;
@@ -31,7 +31,7 @@ fn expect(source: &str) {
         judge(source, "proof", |line| {
             let mut found = Vec::new();
             for f in &p.functions {
-                let proved = proof::prove(f, &shrinks, &liveness::analyze(f).uses);
+                let proved = proof::propose(f, &shrinks, &liveness::analyze(f).uses).checks;
                 for (pc, (pos, op)) in f.ops.iter().enumerate() {
                     if pos.line == line && access(op).is_some() {
                         found.push(proved.contains(&pc));
@@ -40,6 +40,62 @@ fn expect(source: &str) {
             }
             found
         });
+        // The checker must refuse on its own, whatever it is asked about and
+        // whatever it is told.
+        let truth = |h: confirm::Hint| Some(h);
+        let nothing = |_| None;
+        let zero = |h| {
+            Some(confirm::Hint {
+                a: (0, 0),
+                b: (0, 0),
+                ..h
+            })
+        };
+        let narrow = |h: confirm::Hint| {
+            let (a, b) = ((h.a.0, h.a.0), (h.b.1, h.b.1));
+            Some(confirm::Hint { a, b, ..h })
+        };
+        let empty = |h| {
+            Some(confirm::Hint {
+                a: (9, -9),
+                b: (9, -9),
+                ..h
+            })
+        };
+        let ask = |edit: &dyn Fn(confirm::Hint) -> Option<confirm::Hint>, line: usize| {
+            let mut found = Vec::new();
+            for f in &p.functions {
+                let hints = proof::propose(f, &shrinks, &liveness::analyze(f).uses).hints;
+                let hints: Vec<_> = hints.into_iter().filter_map(edit).collect();
+                let mut checker = confirm::Checker::new(f, &shrinks, &hints);
+                for (pc, (pos, _)) in f.ops.iter().enumerate() {
+                    // Ask about all, so that earlier answers are in reach.
+                    let ok = checker.confirm(pc);
+                    if pos.line == line && access(&f.ops[pc].1).is_some() {
+                        found.push(ok);
+                    }
+                }
+            }
+            found
+        };
+        judge(source, "confirm", |line| ask(&truth, line));
+        for lie in [
+            &nothing as &dyn Fn(confirm::Hint) -> Option<confirm::Hint>,
+            &zero,
+            &narrow,
+            &empty,
+        ] {
+            for (line, text) in source.lines().enumerate() {
+                if text.ends_with("// kept") {
+                    let found = ask(lie, line + 1);
+                    assert!(
+                        !found.contains(&true),
+                        "misled on line {}: {text}",
+                        line + 1
+                    );
+                }
+            }
+        }
     });
 }
 
@@ -293,10 +349,10 @@ enum Word {
 // redundant is confirmed whenever it executes.
 struct Machine<'a> {
     functions: &'a [Function],
-    // By the analysis, and by the prover.
-    redundant: Vec<BTreeMap<usize, [bool; 2]>>,
+    // By the analysis, by the prover, and with the checker's consent.
+    redundant: Vec<BTreeMap<usize, [bool; 3]>>,
     executed: u64,
-    proved: [u64; 2],
+    proved: [u64; 3],
 }
 
 impl Machine<'_> {
@@ -431,37 +487,101 @@ fn benchmark_shares_are_as_documented() {
                     .functions
                     .iter()
                     .map(|f| {
-                        let fast = proof::prove(f, &shrinks, &liveness::analyze(f).uses);
+                        let uses = liveness::analyze(f).uses;
+                        let fast = proof::propose(f, &shrinks, &uses).checks;
+                        let sure = proof::prove(f, &shrinks, &uses);
                         let all = analyze(f, &shrinks).into_iter();
-                        all.map(|(pc, v)| (pc, [v.redundant(), fast.contains(&pc)]))
-                            .collect()
+                        all.map(|(pc, v)| {
+                            (pc, [v.redundant(), fast.contains(&pc), sure.contains(&pc)])
+                        })
+                        .collect()
                     })
                     .collect(),
                 executed: 0,
-                proved: [0; 2],
+                proved: [0; 3],
             };
             for id in 0..p.initializers {
                 machine.call(id, Vec::new());
             }
             seen.push(format!(
-                "{name} {redundant}/{} {}/{} proof {}",
+                "{name} {redundant}/{} {}/{} proof {} sure {}",
                 sites.len(),
                 machine.proved[0],
                 machine.executed,
-                machine.proved[1]
+                machine.proved[1],
+                machine.proved[2]
             ));
         });
     }
     assert_eq!(
         seen,
         [
-            "sieve 4/4 313688/313688 proof 313688",
-            "matmul 2/2 221184/221184 proof 221184",
-            "heapsort 11/15 235176/529039 proof 235176",
-            "knapsack 7/7 303729/303729 proof 303729",
-            "bisect 2/2 229371/229371 proof 229371",
-            "stencil 3/14 131328/235014 proof 131328",
-            "scalar_control 0/0 0/0 proof 0",
+            "sieve 4/4 313688/313688 proof 313688 sure 313688",
+            "matmul 2/2 221184/221184 proof 221184 sure 221184",
+            "heapsort 11/15 235176/529039 proof 235176 sure 235176",
+            "knapsack 7/7 303729/303729 proof 303729 sure 303729",
+            "bisect 2/2 229371/229371 proof 229371 sure 229371",
+            "stencil 3/14 131328/235014 proof 131328 sure 131328",
+            "scalar_control 0/0 0/0 proof 0 sure 0",
         ]
+    );
+}
+
+// One case for each rule that a mistake could bend without any other test
+// noticing.
+#[test]
+fn near_misses_keep_their_checks() {
+    expect(
+        "import { min, max } from 'std.math'
+fn pushed(a: i32[], b: i32[], i: i32): i32 {
+    if i < 0 || i > a.length { return 0 }
+    b.push(1)
+    return a[i] // kept
+}
+fn last(a: i32[], i: i32): i32 {
+    a.push(1)
+    if i >= 0 && i < a.length { return a[i + 1] } // kept
+    return 0
+}
+fn equal(a: i32[], i: i32): i32 {
+    if a.length < i || i < 0 { return 0 }
+    return a[i] // kept
+}
+fn after(a: i32[], i: i32): i32 {
+    let s = 0
+    if i >= 0 && i < a.length { s += a[i] } // proved
+    s += a[i] // kept
+    return s
+}
+fn before(a: i32[], i: i32): i32 {
+    const k = i
+    i = 0
+    if a.length > 0 { return a[k] } // kept
+    return a[i] // kept
+}
+fn signs(i: i32, j: i32): i32 {
+    const t: [i32; 30] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
+    if i < -5 || i > 1 || j < -5 || j > 1 { return 0 }
+    return t[i * j] // kept
+}
+fn parts(i: i32): i32 {
+    const t: [i32; 3] = [1, 2, 3]
+    let s = t[(i & 1023) % 3] // proved
+    s += t[(i & 1023) % 4] // kept
+    s += t[i & 2] // proved
+    s += t[i & 3] // kept
+    s += t[i & -2] // kept
+    return s
+}
+fn ends(i: i32): i32 {
+    const t: [i32; 3] = [1, 2, 3]
+    let s = t[max(min(i, 2), 0)] // proved
+    s += t[min(i, 2)] // kept
+    s += t[max(i, 0)] // kept
+    return s
+}
+const v: i32[] = [1, 2, 3]
+print(pushed(v, [1], 1), last(v, 0), equal(v, 0), after(v, 0), before(v, 0))
+print(signs(1, 1), parts(1), ends(1))",
     );
 }
