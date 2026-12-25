@@ -115,6 +115,9 @@ pub(super) struct Code {
     catch_jumps: Vec<(usize, usize)>,
     exceptions: bool,
     error_literals: Vec<(usize, usize)>,
+    // Failed checks of the current function: branch to patch, error index.
+    // None outside a function body, where nothing would place their code.
+    cold: Option<Vec<(usize, usize)>>,
     throws: std::collections::HashSet<usize>,
     secondary: Option<Vec<usize>>,
     grows: Vec<usize>,
@@ -228,15 +231,43 @@ impl Code {
             return;
         }
         self.errors.push((pos, message.into()));
-        self.emit(&[success, 10 + self.failure_len(), 0x48, 0xb8]); // jcc ok; movabs rax,error<<32
+        self.emit(&[success, 10 + self.failure_len()]); // jcc ok
+        self.fail(self.errors.len());
+    }
+    // Leave the frame with error `id`, one-based.
+    fn fail(&mut self, id: usize) {
+        self.emit(&[0x48, 0xb8]); // movabs rax,error<<32
         // In programs with handlers, the low half of a failure owns
         // the message. Patch pool offsets after linking all callees.
         if self.exceptions {
-            self.error_literals
-                .push((self.bytes.len(), self.errors.len() - 1));
+            self.error_literals.push((self.bytes.len(), id - 1));
         }
-        self.emit(&((self.errors.len() as u64) << 32).to_le_bytes());
+        self.emit(&((id as u64) << 32).to_le_bytes());
         self.failure();
+    }
+    // A guard on a hot path: arithmetic and array bounds. Success falls
+    // through; the failure code goes after the function body. An open
+    // cleanup scope, a deferred builtin and a worker keep their own exits.
+    fn check(&mut self, success: u8, pos: Pos, message: &'static str) {
+        if !self.handlers.is_empty() || self.secondary.is_some() || self.worker_scalar {
+            return self.guard(success, pos, message);
+        }
+        let Some(mut cold) = self.cold.take() else {
+            return self.guard(success, pos, message);
+        };
+        self.errors.push((pos, message.into()));
+        let at = self.offset(&[0x0f, (success ^ 1) + 0x10]); // jcc failure
+        cold.push((at, self.errors.len()));
+        self.cold = Some(cold);
+    }
+    fn place_failures(&mut self, reachable: bool) -> Result<(), String> {
+        let cold = self.cold.take().unwrap_or_default();
+        let over = (reachable && !cold.is_empty()).then(|| self.offset(&[0xe9]));
+        for (at, id) in cold {
+            self.here(at)?;
+            self.fail(id);
+        }
+        over.map_or(Ok(()), |at| self.here(at))
     }
     // Signed remainder truncates toward zero. Bias negative inputs before
     // masking, then undo the bias. Only a positive divisor is eligible.
@@ -334,29 +365,29 @@ impl Code {
         match op {
             "+" => {
                 self.emit(&[0x48, 0x01, 0xc8]);
-                self.guard(0x73, pos, "u64 overflow"); // jnc
+                self.check(0x73, pos, "u64 overflow"); // jnc
             }
             "-" => {
                 self.emit(&[0x48, 0x29, 0xc8]);
-                self.guard(0x73, pos, "u64 underflow"); // jnc
+                self.check(0x73, pos, "u64 underflow"); // jnc
             }
             "*" => {
                 self.emit(&[0x48, 0xf7, 0xe1]); // mul rcx: RDX:RAX
-                self.guard(0x71, pos, "u64 overflow"); // jno: RDX is zero
+                self.check(0x71, pos, "u64 overflow"); // jno: RDX is zero
             }
             "&" => self.emit(&[0x48, 0x21, 0xc8]),
             "|" => self.emit(&[0x48, 0x09, 0xc8]),
             "^" => self.emit(&[0x48, 0x31, 0xc8]),
             "<<" | ">>" | ">>>" => {
                 self.emit(&[0x48, 0x83, 0xf9, 64]); // cmp rcx,64
-                self.guard(0x72, pos, "shift count must be in 0..63"); // jb
+                self.check(0x72, pos, "shift count must be in 0..63"); // jb
                 // Both right shifts fill with zeros: there is no sign bit.
                 let shift = if op == "<<" { 0xe0 } else { 0xe8 };
                 self.emit(&[0x48, 0xd3, shift]);
             }
             "%" => {
                 self.emit(&[0x48, 0x85, 0xc9]); // test rcx,rcx
-                self.guard(0x75, pos, "remainder by zero");
+                self.check(0x75, pos, "remainder by zero");
                 self.emit(&[0x31, 0xd2, 0x48, 0xf7, 0xf1, 0x48, 0x89, 0xd0]); // div rcx; mov rax,rdx
             }
             "min" | "max" => {
@@ -396,7 +427,7 @@ impl Code {
                     "-" => self.emit(&[0x29, 0xc8]),
                     _ => self.emit(&[0x0f, 0xaf, 0xc1]),
                 }
-                self.guard(
+                self.check(
                     0x71,
                     pos,
                     if long { "i64 overflow" } else { "i32 overflow" },
@@ -404,7 +435,7 @@ impl Code {
             }
             "#range_index" => {
                 self.emit(&[0x29, 0xc8]);
-                self.guard(0x71, pos, "iteration index exceeds i32");
+                self.check(0x71, pos, "iteration index exceeds i32");
             }
             "&" => self.emit(&[0x21, 0xc8]),
             "|" => self.emit(&[0x09, 0xc8]),
@@ -412,7 +443,7 @@ impl Code {
             "<<" | ">>" | ">>>" => {
                 // Reject negative counts too, before the CPU masks CL.
                 self.emit(&[0x83, 0xf9, if long { 64 } else { 32 }]);
-                self.guard(
+                self.check(
                     0x72,
                     pos,
                     if long {
@@ -433,7 +464,7 @@ impl Code {
             }
             "%" if long => {
                 self.emit(&[0x85, 0xc9]); // test rcx,rcx
-                self.guard(0x75, pos, "remainder by zero");
+                self.check(0x75, pos, "remainder by zero");
                 // i64::MIN % -1 is zero. Skip IDIV for every -1 divisor.
                 self.emit(&[0x31, 0xd2, 0x48, 0x83, 0xf9, 0xff]); // xor edx,edx; cmp rcx,-1
                 self.emit(&[0x74, 5, 0x48, 0x99, 0x48, 0xf7, 0xf9]); // je done; cqo; idiv rcx
@@ -442,11 +473,11 @@ impl Code {
             "%" => {
                 // Neither hardware division exception may escape the JX frame.
                 self.emit(&[0x85, 0xc9]); // test ecx,ecx
-                self.guard(0x75, pos, "remainder by zero");
+                self.check(0x75, pos, "remainder by zero");
                 self.emit(&[0x83, 0xf9, 0xff]); // cmp ecx,-1
                 let safe = self.offset(&[0x0f, 0x85]);
                 self.emit(&[0x3d, 0, 0, 0, 0x80]); // cmp eax,INT_MIN
-                self.guard(0x75, pos, "i32 overflow");
+                self.check(0x75, pos, "i32 overflow");
                 self.here(safe)?;
                 self.emit(&[0x99, 0xf7, 0xf9, 0x89, 0xd0]); // cdq; idiv ecx; mov eax,edx
             }
@@ -653,6 +684,7 @@ impl Code {
         let definition = self.workers.function;
         let mut labels = Vec::new();
         let mut jumps = Vec::new();
+        self.cold = Some(Vec::new());
         for (index, (pos, op)) in f.ops.iter().enumerate() {
             labels.push(self.bytes.len());
             let errors_before = self.errors.len();
@@ -728,11 +760,11 @@ impl Code {
                     self.load(0, *src);
                     if src.1 == Kind::Long {
                         self.emit(&[0x48, 0xf7, 0xd8]); // neg rax
-                        self.guard(0x71, *pos, "i64 overflow");
+                        self.check(0x71, *pos, "i64 overflow");
                     } else if src.1 == Kind::ULong {
                         // Only zero has a u64 negation, itself.
                         self.emit(&[0x48, 0x85, 0xc0]);
-                        self.guard(0x74, *pos, "u64 underflow");
+                        self.check(0x74, *pos, "u64 underflow");
                     } else {
                         self.emit(&[0x48, 0x0f, 0xba, 0xf8, 63]); // btc rax,63 (preserve signed zero)
                     }
@@ -1075,6 +1107,11 @@ impl Code {
         if !self.handlers.is_empty() {
             return Err("unterminated cleanup scope".into());
         }
+        let ends = matches!(
+            f.ops.last(),
+            Some((_, Op::Return(_) | Op::Throw(_) | Op::Jump(_)))
+        );
+        self.place_failures(!ends)?;
         labels.push(self.bytes.len());
         self.emit(&[0x31, 0xc0]); // successful initializer
         self.finish_frame()?;

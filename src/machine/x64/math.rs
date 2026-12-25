@@ -15,10 +15,10 @@ impl Code {
                 // (x ^ sign) - sign. Only the minimum signed value overflows.
                 if op == AbsI64 {
                     self.emit(&[0x48, 0x99, 0x48, 0x31, 0xd0, 0x48, 0x29, 0xd0]);
-                    self.guard(0x71, pos, "i64 overflow");
+                    self.check(0x71, pos, "i64 overflow");
                 } else {
                     self.emit(&[0x99, 0x31, 0xd0, 0x29, 0xd0]);
-                    self.guard(0x71, pos, "i32 overflow");
+                    self.check(0x71, pos, "i32 overflow");
                 }
             }
             AbsF64 => self.emit(&[0x48, 0x0f, 0xba, 0xf0, 63]), // btr rax,63
