@@ -179,6 +179,28 @@ mod tests {
     }
 
     #[test]
+    fn successful_checks_fall_through_to_the_return() {
+        let code = Code::jit(&Candidate {
+            args: vec![Kind::Int],
+            result: Kind::Int,
+            group: vec![(
+                0,
+                Rc::new(function(vec![Op::Binary(Y, "+", X, X), Op::Return(Y)])),
+            )],
+        })
+        .unwrap();
+        let id = code.errors.iter().position(|e| e.1 == "i32 overflow");
+        let mut fail = vec![0x48, 0xb8]; // movabs rax, error << 32
+        fail.extend(((id.unwrap() as u64 + 1) << 32).to_le_bytes());
+        let find = |b: &[u8]| code.bytes.windows(b.len()).position(|w| w == b).unwrap();
+        let add = find(&[0x01, 0xc8, 0x0f, 0x80]); // add eax,ecx; jo
+        let delta = i32::from_le_bytes(code.bytes[add + 4..add + 8].try_into().unwrap());
+        assert_eq!(add + 8 + delta as usize, find(&fail));
+        // The return lies between the check and its failure code.
+        assert!(code.bytes[add + 8..find(&fail)].contains(&0xc3));
+    }
+
+    #[test]
     fn only_positive_powers_of_two_bypass_division_guards() {
         let mut code = Code::default();
         for d in [i32::MIN, -8, -1, 0, 3, 127, i32::MAX] {

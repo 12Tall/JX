@@ -248,7 +248,7 @@ impl Code {
         if self.array_base == 0 && base.1.element() == Some(Kind::Float) {
             self.inline_float_header(base);
             self.emit(&[0x3b, 0x0f]); // cmp ecx,[rdi]
-            self.guard(0x72, pos, "index out of bounds");
+            self.check(0x72, pos, "index out of bounds");
             self.emit(&[0x48, 0xf7, 0xd9, 0x48, 0x8d, 0x57, 0xf8]); // neg rcx; lea rdx,[rdi-8]
             return;
         }
@@ -258,14 +258,14 @@ impl Code {
             self.load(7, base);
             self.emit(&[0x81, 0xf9]); // cmp ecx,n
             self.emit(&(n as u32).to_le_bytes());
-            self.guard(0x72, pos, "index out of bounds");
+            self.check(0x72, pos, "index out of bounds");
             // rcx = -(first + index), rdx = frame end
             self.emit(&[0x01, 0xf9, 0x48, 0xf7, 0xd9, 0x48, 0x89, 0xea]);
             return;
         }
         self.descriptor(base);
         self.emit(&[0x3b, 0x4f, 8]); // cmp ecx,[rdi+8]; unsigned rejects negatives
-        self.guard(0x72, pos, "index out of bounds");
+        self.check(0x72, pos, "index out of bounds");
         self.emit(&[0x48, 0x8b, 0x17]); // mov rdx,[rdi]
     }
     pub(super) fn array_index(&mut self, base: Slot, index: Slot, pos: Pos) {
