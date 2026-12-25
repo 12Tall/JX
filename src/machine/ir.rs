@@ -13,6 +13,7 @@ use std::rc::Rc;
 mod arguments;
 mod arrays;
 mod bindings;
+pub(super) mod bounds;
 pub(super) mod cfg;
 mod dynamic_numbers;
 mod dynamic_reads;

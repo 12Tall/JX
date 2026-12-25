@@ -3,6 +3,7 @@
 mod aarch64;
 mod abi;
 mod aggregate;
+mod checks;
 mod elf;
 mod host;
 mod ir;
@@ -40,13 +41,13 @@ pub fn build(
     header: Option<&str>,
     target: Target,
     link: Option<&str>,
-    report: Option<(&str, &Path)>,
+    reports: Reports<'_>,
 ) -> Result<(), crate::CliError> {
     #[cfg(not(feature = "c-abi-probe"))]
     if link.is_some() {
         return Err("external linking requires the c-abi-probe feature".into());
     }
-    let Some((source, path)) = report else {
+    if reports.trust.is_none() && reports.checks.is_none() {
         let image = match link {
             None => target.image(graph, header)?,
             #[cfg(feature = "c-abi-probe")]
@@ -56,26 +57,52 @@ pub fn build(
         };
         host::publish(output, &image).map_err(|e| format!("{}: {e}", output.display()))?;
         return Ok(());
+    }
+    let built = target.recorded_image(graph, header, link, reports.checks.is_some())?;
+    let mut texts = Vec::new();
+    if let Some(path) = reports.trust {
+        let text = report::render(
+            reports.source,
+            built.platform,
+            &built.services,
+            built.link.as_ref(),
+            &built.image,
+        )?;
+        texts.push((path, text));
+    }
+    if let Some(path) = reports.checks {
+        let text = checks::render(reports.source, built.platform, &built.checks);
+        texts.push((path, text));
+    }
+    // Keep an existing report and publish nothing when one cannot be written.
+    let mut written = Vec::new();
+    let undo = |written: &[&Path]| {
+        for path in written {
+            let _ = std::fs::remove_file(path);
+        }
     };
-    let built = target.recorded_image(graph, header, link)?;
-    let text = report::render(
-        source,
-        built.platform,
-        &built.services,
-        built.link.as_ref(),
-        &built.image,
-    )?;
-    // Keep an existing report and publish nothing when it cannot be written.
-    let shown = path.display().to_string();
-    let [_, error] = crate::stdlib::fs::write_text_new(&shown, &text.into());
-    if !error.is_empty() {
-        return Err(format!("{shown}: {error}").into());
+    for (path, text) in texts {
+        let shown = path.display().to_string();
+        let [_, error] = crate::stdlib::fs::write_text_new(&shown, &text.into());
+        if !error.is_empty() {
+            undo(&written);
+            return Err(format!("{shown}: {error}").into());
+        }
+        written.push(path);
     }
     if let Err(e) = host::publish(output, &built.image) {
-        let _ = std::fs::remove_file(path);
+        undo(&written);
         return Err(format!("{}: {e}", output.display()).into());
     }
     Ok(())
+}
+
+/// Files to write next to the program, and the entry name they show.
+#[derive(Clone, Copy, Default)]
+pub struct Reports<'a> {
+    pub source: &'a str,
+    pub trust: Option<&'a Path>,
+    pub checks: Option<&'a Path>,
 }
 
 /// A finished image with what the build record states about it.
@@ -84,6 +111,7 @@ pub(crate) struct Recorded {
     platform: &'static str,
     services: std::collections::BTreeMap<&'static str, &'static str>,
     link: Option<report::LinkRecord>,
+    checks: Vec<checks::Check>,
 }
 
 const PAGE_SIZE: usize = 4096;

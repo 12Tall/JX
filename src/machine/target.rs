@@ -47,13 +47,15 @@ impl Target {
         target.image(graph, header)
     }
 
-    /// The image plus what --trust-report needs: the target name, the
-    /// builtins that leave the runtime and any C ABI link record.
+    /// The image plus what the reports need: the target name, the builtins
+    /// that leave the runtime, any C ABI link record and, on request, a
+    /// verdict on each array bounds check.
     pub(super) fn recorded_image(
         self,
         graph: &ModuleGraph,
         header: Option<&str>,
         #[cfg_attr(not(feature = "c-abi-probe"), allow(unused_variables))] link: Option<&str>,
+        checks: bool,
     ) -> Result<super::Recorded, CliError> {
         let (image, record) = match self {
             Self::LinuxX86_64 => {
@@ -80,6 +82,11 @@ impl Target {
             platform: self.name(),
             services: super::report::services(&program),
             link: record,
+            checks: if checks {
+                super::checks::collect(graph, &program)
+            } else {
+                Vec::new()
+            },
         })
     }
 

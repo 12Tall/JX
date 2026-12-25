@@ -57,6 +57,7 @@ const USAGE: &str = "JX — Linux x86-64 MVP
   jx build FILE -o OUT --backend=jx [--target=x86_64-linux|x86_64-windows|aarch64-linux|aarch64-none-virt]
                                   --target requires explicit --backend=jx (AArch64: scalar subset)
   jx build FILE -o OUT --trust-report=REPORT  JX backend: also write services and linked inputs as JSON
+  jx build FILE -o OUT --check-report=REPORT  JX backend: also write which array bounds checks are redundant as JSON
   jx run FILE --jit [--jit-stats]      compile supported scalar call graphs in memory
   jx run FILE --jit-hot=N [--jit-stats]  compile each eligible function on call N
   jx run FILE --coroutines FN...       schedule named zero-argument VM functions
@@ -95,7 +96,7 @@ _jx() {
                     esac
                     cur=${cur#=}
                 else
-                    words='--aot=strict --backend=jx --backend=rust --backend=llvm --emit=llvm-ir -O3 --target=x86_64-linux --target=x86_64-windows --target=aarch64-linux --target=aarch64-none-virt --check-safety --trust-report= -o'
+                    words='--aot=strict --backend=jx --backend=rust --backend=llvm --emit=llvm-ir -O3 --target=x86_64-linux --target=x86_64-windows --target=aarch64-linux --target=aarch64-none-virt --check-safety --trust-report= --check-report= -o'
                     if (( COMP_CWORD == 2 )); then files=source; fi
                 fi
                 ;;
@@ -174,6 +175,7 @@ struct BuildOptions<'a> {
     target_name: Option<&'a str>,
     link: Option<&'a str>,
     report: Option<&'a str>,
+    checks: Option<&'a str>,
     check: bool,
     error: Option<String>,
 }
@@ -191,6 +193,7 @@ impl<'a> BuildOptions<'a> {
         let mut target_name = None;
         let mut link = None;
         let mut report = None;
+        let mut checks = None;
         let mut check = false;
         let mut error = None;
         while let Some(arg) = args.next() {
@@ -239,6 +242,14 @@ impl<'a> BuildOptions<'a> {
                         error.get_or_insert_with(|| "duplicate --trust-report".into());
                     }
                 }
+                "--check-report" | "--check-report=" => {
+                    error.get_or_insert_with(|| "--check-report requires a file path".into());
+                }
+                option if option.starts_with("--check-report=") => {
+                    if checks.replace(&option["--check-report=".len()..]).is_some() {
+                        error.get_or_insert_with(|| "duplicate --check-report".into());
+                    }
+                }
                 "--target" | "--target=" => {
                     error.get_or_insert_with(|| "--target requires a target name".into());
                 }
@@ -276,6 +287,9 @@ impl<'a> BuildOptions<'a> {
         if report.is_some() && explicit.unwrap_or(fallback) != Backend::Jx {
             error.get_or_insert_with(|| "--trust-report requires the JX backend".into());
         }
+        if checks.is_some() && explicit.unwrap_or(fallback) != Backend::Jx {
+            error.get_or_insert_with(|| "--check-report requires the JX backend".into());
+        }
         if emit_ir && optimize {
             error.get_or_insert_with(|| "textual LLVM IR is emitted before optimization".into());
         }
@@ -286,6 +300,7 @@ impl<'a> BuildOptions<'a> {
             target_name,
             link,
             report,
+            checks,
             check,
             error,
         }
@@ -301,6 +316,7 @@ fn build(args: &[String], json: bool) -> Result<(), CliError> {
         target_name,
         link,
         report,
+        checks,
         check,
         error,
     } = BuildOptions::parse(args);
@@ -337,14 +353,18 @@ fn build(args: &[String], json: bool) -> Result<(), CliError> {
         return machine::llvm::build(&graph, output, header.as_deref(), emit_ir);
     }
     if let Some(target) = target {
-        let report = report.map(|r| (path.as_str(), Path::new(r)));
+        let reports = machine::Reports {
+            source: path,
+            trust: report.map(Path::new),
+            checks: checks.map(Path::new),
+        };
         return machine::build(
             &graph,
             Path::new(output),
             header.as_deref(),
             target,
             link,
-            report,
+            reports,
         );
     }
     let code = native::generate_with_diagnostics(&graph, header.as_deref())?;

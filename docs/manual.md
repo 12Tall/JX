@@ -53,6 +53,7 @@
 | `jx build 文件.jx --backend=jx --target=aarch64-linux -o 输出路径` | 在 Linux x86-64 上交叉生成实验性 Linux AArch64 静态 ELF，支持下述整数、数组和具名对象。 |
 | `jx build 文件.jx --backend=jx --target=aarch64-none-virt -o 固件.elf` | 从 Linux x86-64 生成带符号的 QEMU virt 裸机 ELF。使用下述工具提取复位镜像。 |
 | `jx build 文件.jx -o 输出路径 --trust-report=记录.json` | 自研后端另写[构建记录](#构建记录开发版)：实际调用的系统服务、链接输入和从产物读回的动态依赖。记录文件不能已存在。 |
+| `jx build 文件.jx -o 输出路径 --check-report=报告.json` | 自研后端另写[越界检查报告](#越界检查报告开发版)：哪些数组越界检查多余，其余为何保留。不改变生成的程序。 |
 | `jx run 文件.jx --jit [--jit-stats]` | 在准备模块时为可处理的函数生成本机代码，可将编译和实际调用次数写入标准错误。 |
 | `jx run 文件.jx --jit-hot=N [--jit-stats]` | 按函数定义计数，第 N 次合格调用时尝试生成并执行机器码。N 为正整数。 |
 | `jx run 文件.jx --isolated=N [--task-stats] 入口...` | 在 N 个隔离的 VM 工作线程上运行零参数入口，允许取走未启动任务。 |
@@ -451,6 +452,44 @@ jx build main.jx -o app --trust-report=app.trust.json
 - 写入前核对：`dynamic` 必须与链接步骤的记录一致，静态链接的代码节必须出现在产物中。不一致时构建失败，两个文件都不发布。
 - 记录文件已存在时保留原文件，也不发布程序。程序路径已存在时保留原程序，并删除刚写的记录。
 - 记录只描述构建结果。共享库由系统加载器在启动时装入，替换同一路径的库后，运行时装入的内容可能不同。
+
+#### 越界检查报告（开发版）
+
+默认 JX 后端的 `jx build` 可加 `--check-report=REPORT`，逐条列出数组越界检查能否省略。程序仍保留全部检查，加不加此选项，产物都相同。
+
+```sh
+jx build main.jx -o app --check-report=app.checks.json
+```
+
+```json
+{
+  "version": 1,
+  "source": "main.jx",
+  "platform": "x86_64-linux",
+  "redundant": 1,
+  "kept": 1,
+  "checks": [
+    {"file": "main.jx", "line": 3, "column": 36, "access": "read", "redundant": true, "reason": "index is compared with this length"},
+    {"file": "main.jx", "line": 7, "column": 12, "access": "read", "redundant": false, "reason": "index range is unknown"}
+  ]
+}
+```
+
+| `reason` | 含义 |
+| --- | --- |
+| `index range is below the minimum length` | 下标上界小于已知的最小长度 |
+| `index is compared with this length` | 条件或先前通过的检查表明下标小于该数组的长度 |
+| `never reached` | 分析认为执行不到 |
+| `index may be negative` | 保留：不能证明下标非负 |
+| `index may reach the length` | 保留：不能证明下标小于长度 |
+| `index range is unknown` | 保留：两者都不能证明 |
+| `analysis budget exceeded` | 保留：函数过大，分析中止 |
+
+- `line`、`column` 与越界时的运行错误位置相同。只列源文件，不列标准模块。
+- 同一位置因泛型等原因生成多份代码时，每一份都能省略才算多余。
+- `pop`、可能执行 `pop` 的调用和清理动作会使已知长度失效。
+- 字符串下标、缓冲区和动态值的下标检查不在报告中。
+- 报告文件已存在时保留原文件，也不发布程序。
 
 检查器可以跟踪跨模块的实时绑定、部分函数对参数及全局变量的修改、返回的嵌套引用和默认值。具体接收者已知时，还能跟踪重写、接口调用、`super` 和组合转发。比如：
 
