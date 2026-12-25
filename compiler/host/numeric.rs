@@ -31,16 +31,6 @@ fn sqrt(x: f64) -> f64 {
     unsafe { _mm_cvtsd_f64(_mm_sqrt_sd(_mm_setzero_pd(), _mm_set_sd(x))) }
 }
 
-// The transform reduces all phases to [-pi, pi] before this call.
-fn sin_cos(x: f64) -> (f64, f64) {
-    let mut sc = [0.0; 2];
-    unsafe {
-        core::arch::asm!("fld qword ptr [{x}]", "fsincos", "fstp qword ptr [{out}+8]", "fstp qword ptr [{out}]",
-            x=in(reg)&x, out=in(reg)sc.as_mut_ptr(),options(nostack));
-    }
-    (sc[0], sc[1])
-}
-
 #[allow(unused_unsafe)] // CPUID intrinsics are unsafe on the seed toolchain.
 fn avx2() -> bool {
     use core::arch::x86_64::*;

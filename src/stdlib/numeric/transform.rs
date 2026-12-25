@@ -4,6 +4,32 @@ extern crate alloc;
 use self::alloc::{vec, vec::Vec};
 use core::f64::consts::TAU;
 
+// The VM and generated programs must round every root alike, so neither may
+// use the host math library. Callers reduce the phase to [-pi, pi].
+#[cfg(target_arch = "x86_64")]
+fn sin_cos(x: f64) -> (f64, f64) {
+    let mut sc = [0.0; 2];
+    // SAFETY: reads one f64, writes two, and leaves the x87 stack empty.
+    unsafe {
+        core::arch::asm!(
+            "fld qword ptr [{x}]",
+            "fsincos",
+            "fstp qword ptr [{out} + 8]",
+            "fstp qword ptr [{out}]",
+            x = in(reg) &x,
+            out = in(reg) sc.as_mut_ptr(),
+            out("st(0)") _, out("st(1)") _, out("st(2)") _, out("st(3)") _,
+            out("st(4)") _, out("st(5)") _, out("st(6)") _, out("st(7)") _,
+            options(nostack),
+        );
+    }
+    (sc[0], sc[1])
+}
+#[cfg(not(target_arch = "x86_64"))]
+fn sin_cos(x: f64) -> (f64, f64) {
+    x.sin_cos()
+}
+
 #[derive(Clone, Copy, Default)]
 struct Complex {
     re: f64,
@@ -43,7 +69,7 @@ impl Complex {
             } else {
                 (period - k) as f64
             };
-            let (sin, cos) = super::sin_cos(TAU * angle / period as f64);
+            let (sin, cos) = sin_cos(TAU * angle / period as f64);
             (cos, sin)
         };
         Self { re, im }
