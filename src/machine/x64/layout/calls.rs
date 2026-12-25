@@ -131,7 +131,7 @@ mod tests {
         }
         f.ops.push((P, Op::Return(x)));
         for frame in [
-            Frame::standalone(&f, true, &[]).unwrap(),
+            Frame::standalone(&f, true, None).unwrap(),
             Frame::jit(&f, true).unwrap(),
         ] {
             assert_eq!(frame.spills.len(), 1);
@@ -147,7 +147,7 @@ mod tests {
             assert!(!spill.live_across(spill.last, result));
         }
         f.ops.insert(1, (P, Op::Print(vec![x])));
-        let fallback = Frame::standalone(&f, true, &[]).unwrap();
+        let fallback = Frame::standalone(&f, true, None).unwrap();
         assert_eq!(fallback.homes[x.0], Home::Stack(-4));
         assert!(fallback.spills.is_empty());
     }

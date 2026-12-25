@@ -1,5 +1,5 @@
-//! `jx build --check-report`: verdicts on array bounds checks. The program
-//! keeps every check, so its behaviour never depends on the report.
+//! Array bounds checks that are proven redundant: removed by default, kept by
+//! `--keep-checks`, listed by `--check-report`. Behaviour never depends on it.
 use super::*;
 
 const SOURCE: &str = "import { pick } from './lib.jx'
@@ -15,7 +15,7 @@ print(pick(v, 2))
 ";
 
 #[test]
-fn check_report_lists_each_position_and_changes_no_code() {
+fn removed_checks_are_reported_and_change_no_behaviour() {
     let p = Project::new("check-report");
     p.write("main.jx", SOURCE);
     p.write("lib.jx", "export fn pick(a: i32[], i: i32): i32 => a[i]\n");
@@ -35,12 +35,13 @@ fn check_report_lists_each_position_and_changes_no_code() {
   "version": 1,
   "source": "main.jx",
   "platform": "x86_64-linux",
-  "redundant": 2,
+  "removed": 2,
   "kept": 1,
+  "redundant": 2,
   "checks": [
-    {{"file": "{}", "line": 1, "column": 45, "access": "read", "redundant": false, "reason": "index range is unknown"}},
-    {{"file": "main.jx", "line": 4, "column": 36, "access": "read", "redundant": true, "reason": "index is compared with this length"}},
-    {{"file": "main.jx", "line": 8, "column": 1, "access": "write", "redundant": true, "reason": "index range is below the minimum length"}}
+    {{"file": "{}", "line": 1, "column": 45, "access": "read", "removed": false, "redundant": false, "reason": "index range is unknown"}},
+    {{"file": "main.jx", "line": 4, "column": 36, "access": "read", "removed": true, "redundant": true, "reason": "index is compared with this length"}},
+    {{"file": "main.jx", "line": 8, "column": 1, "access": "write", "removed": true, "redundant": true, "reason": "index range is below the minimum length"}}
   ]
 }}
 "#,
@@ -56,8 +57,34 @@ fn check_report_lists_each_position_and_changes_no_code() {
     assert_eq!(out.stdout, b"9 6\n");
     assert!(String::from_utf8_lossy(&out.stderr).contains("1:45: index out of bounds"));
 
-    // The analysis runs on shared IR, so other targets report the same.
-    p.write("main.jx", "print(6 * 7)\n");
+    // The same program with every check, and the same behaviour.
+    success(p.jx(&[
+        "build",
+        "main.jx",
+        "-o",
+        "kept",
+        "--keep-checks",
+        "--check-report=kept.json",
+    ]));
+    let kept = fs::read_to_string(p.0.join("kept.json")).unwrap();
+    assert!(
+        kept.contains("\"removed\": 0,\n  \"kept\": 3,\n  \"redundant\": 2,")
+            && !kept.contains("\"removed\": true"),
+        "{kept}"
+    );
+    let all = Command::new(p.0.join("kept")).output().unwrap();
+    assert_eq!(
+        (all.status.code(), all.stdout, all.stderr),
+        (out.status.code(), out.stdout, out.stderr)
+    );
+    // Debug builds of jx keep all checks, to test the proofs.
+    if !cfg!(debug_assertions) {
+        let size = |name| fs::metadata(p.0.join(name)).unwrap().len();
+        assert!(size("app") < size("kept"), "nothing was removed");
+    }
+
+    // Other targets keep their checks, and say so.
+    p.write("main.jx", "for x in [1, 2] { print(x) }\n");
     success(p.jx(&[
         "build",
         "main.jx",
@@ -70,7 +97,8 @@ fn check_report_lists_each_position_and_changes_no_code() {
     ]));
     let arm = fs::read_to_string(p.0.join("arm.json")).unwrap();
     assert!(
-        arm.contains("\"platform\": \"aarch64-linux\"") && arm.contains("\"checks\": []"),
+        arm.contains("\"platform\": \"aarch64-linux\"")
+            && arm.contains("\"removed\": 0,\n  \"kept\": 1,\n  \"redundant\": 1,"),
         "{arm}"
     );
     assert!(p.0.join("trust.json").exists());
@@ -84,6 +112,10 @@ fn check_report_failures_publish_nothing() {
         (
             &["--backend=rust", "--check-report=a.json"][..],
             "--check-report requires the JX backend",
+        ),
+        (
+            &["--backend=rust", "--keep-checks"],
+            "--keep-checks requires the JX backend",
         ),
         (&["--check-report="], "--check-report requires a file path"),
         (&["--check-report"], "--check-report requires a file path"),

@@ -123,7 +123,7 @@ pub(super) struct Code {
     // expects. Per function, the instructions concerned.
     #[cfg(debug_assertions)]
     redundant: HashMap<usize, std::collections::HashSet<usize>>,
-    #[cfg(debug_assertions)]
+    // The bounds check of the current instruction always succeeds.
     proved: bool,
     throws: std::collections::HashSet<usize>,
     secondary: Option<Vec<usize>>,
@@ -695,11 +695,10 @@ impl Code {
         for (index, (pos, op)) in f.ops.iter().enumerate() {
             labels.push(self.bytes.len());
             let errors_before = self.errors.len();
+            self.proved = frame.proved.binary_search(&index).is_ok();
             #[cfg(debug_assertions)]
-            {
-                let known = self.redundant.get(&definition);
-                self.proved = known.is_some_and(|set| set.contains(&index))
-                    || frame.proved.binary_search(&index).is_ok();
+            if let Some(known) = self.redundant.get(&definition) {
+                self.proved |= known.contains(&index);
             }
             if self.windows.is_some() && self.windows_aggregate(op, *pos)? {
                 debug_assert!(self.errors.len() == errors_before || op.effects().may_fail);

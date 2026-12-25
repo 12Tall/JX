@@ -123,7 +123,7 @@ fn file_service_and_helper_are_checked_separately_in_imported_initializers() {
     assert_eq!(image(&target, &graph), baseline);
 
     let error = Target::WindowsX86_64
-        .image(&graph, None)
+        .image(&graph, None, false)
         .unwrap_err()
         .to_string();
     assert!(
@@ -184,7 +184,7 @@ fn file_tools_check_only_the_services_their_calls_use() {
         image(&LinuxX64::new(), &graph);
         target.runtime.write = reason != "output";
         rejects(&target, &graph, &format!("x86_64-linux requires {reason}"));
-        assert!(Target::WindowsX86_64.image(&graph, None).is_err());
+        assert!(Target::WindowsX86_64.image(&graph, None, false).is_err());
     }
 }
 

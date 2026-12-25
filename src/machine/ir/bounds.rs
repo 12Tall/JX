@@ -1,5 +1,5 @@
-//! Which array bounds checks can never fail? Observation only: every backend
-//! still emits every check. Facts are integer ranges plus differences of the
+//! Which array bounds checks can never fail? For reports and tests only: what
+//! may be removed is decided by `proof` and `confirm`. Facts are integer ranges plus differences of the
 //! form `x + c <= y`, where an array slot stands for its current length.
 //!
 //! Lengths shrink only through Pop. A call, or a cleanup that can run user
@@ -7,7 +7,7 @@
 //! lower bounds survive it, upper bounds on any possibly aliased length do
 //! not. A handler can be entered from any point of its region and starts
 //! with no facts at all.
-use super::{Function, Kind, Op, Slot, cfg, effects::Flow, liveness};
+use super::{Function, Kind, Op, Slot, cfg, effects::Flow, liveness, proof};
 use crate::lexer::Pos;
 use crate::stdlib::Builtin;
 use map::Map;
@@ -33,6 +33,8 @@ pub(in crate::machine) enum Verdict {
     /// The index is related to this array's length by a test or a check.
     Relation,
     Unreachable,
+    /// Not seen here, but proven and confirmed when building.
+    Proven,
     /// Reasons to keep the check.
     Negative,
     Length,
@@ -42,13 +44,17 @@ pub(in crate::machine) enum Verdict {
 
 impl Verdict {
     pub(in crate::machine) fn redundant(self) -> bool {
-        matches!(self, Self::Range | Self::Relation | Self::Unreachable)
+        matches!(
+            self,
+            Self::Range | Self::Relation | Self::Unreachable | Self::Proven
+        )
     }
     pub(in crate::machine) fn text(self) -> &'static str {
         match self {
             Self::Range => "index range is below the minimum length",
             Self::Relation => "index is compared with this length",
             Self::Unreachable => "never reached",
+            Self::Proven => "proven when building",
             Self::Negative => "index may be negative",
             Self::Length => "index may reach the length",
             Self::Unknown => "index range is unknown",
@@ -1011,9 +1017,14 @@ pub(in crate::machine) struct Site<'a> {
     pub pos: Pos,
     pub write: bool,
     pub verdict: Verdict,
+    pub removed: bool,
 }
 
-pub(in crate::machine) fn program<'a>(program: &super::Program<'a>) -> Vec<Site<'a>> {
+/// `removes`: whether this build leaves out the checks it can prove.
+pub(in crate::machine) fn program<'a>(
+    program: &super::Program<'a>,
+    removes: bool,
+) -> Vec<Site<'a>> {
     let shrinks = shrinks(&program.functions);
     // Functions of one module share its text; a specialization repeats a
     // position. It is redundant only if every copy is.
@@ -1021,13 +1032,22 @@ pub(in crate::machine) fn program<'a>(program: &super::Program<'a>) -> Vec<Site<
     for (id, f) in program.functions.iter().enumerate() {
         let mut source = id;
         let mut verdicts = analyze(f, &shrinks).into_iter().peekable();
+        let proven = if removes {
+            proof::prove(f, &shrinks, &liveness::analyze(f).uses)
+        } else {
+            Vec::new()
+        };
         for (pc, (pos, op)) in f.ops.iter().enumerate() {
             if let Op::Source(module) = op {
                 source = module.unwrap_or(id);
             }
-            let Some((_, verdict)) = verdicts.next_if(|v| v.0 == pc) else {
+            let Some((_, mut verdict)) = verdicts.next_if(|v| v.0 == pc) else {
                 continue;
             };
+            let gone = proven.binary_search(&pc).is_ok();
+            if gone && !verdict.redundant() {
+                verdict = Verdict::Proven;
+            }
             let write = access(op).unwrap().2;
             let text = program.sources[source];
             let known = out
@@ -1037,7 +1057,9 @@ pub(in crate::machine) fn program<'a>(program: &super::Program<'a>) -> Vec<Site<
                     pos: *pos,
                     write,
                     verdict,
+                    removed: gone,
                 });
+            known.removed &= gone;
             if known.verdict.redundant() && verdict != Verdict::Unreachable {
                 known.verdict = verdict;
             }

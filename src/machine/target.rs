@@ -38,11 +38,13 @@ impl Target {
         graph: &ModuleGraph,
         header: Option<&str>,
         option: &str,
+        keep_checks: bool,
     ) -> Result<Vec<u8>, CliError> {
         if !matches!(self, Self::LinuxX86_64) {
             return Err("external linking requires x86_64-linux".into());
         }
         let mut target = LinuxX64::new();
+        target.keep_checks = keep_checks;
         target.link = Some(option.to_owned());
         target.image(graph, header)
     }
@@ -55,12 +57,13 @@ impl Target {
         graph: &ModuleGraph,
         header: Option<&str>,
         #[cfg_attr(not(feature = "c-abi-probe"), allow(unused_variables))] link: Option<&str>,
+        keep_checks: bool,
         checks: bool,
     ) -> Result<super::Recorded, CliError> {
         let (image, record) = match self {
             Self::LinuxX86_64 => {
-                #[cfg_attr(not(feature = "c-abi-probe"), allow(unused_mut))]
                 let mut target = LinuxX64::new();
+                target.keep_checks = keep_checks;
                 #[cfg(feature = "c-abi-probe")]
                 {
                     target.link = link.map(str::to_owned);
@@ -68,7 +71,7 @@ impl Target {
                 let image = target.image(graph, header)?;
                 (image, target.record.take())
             }
-            _ => (self.image(graph, header)?, None),
+            _ => (self.image(graph, header, keep_checks)?, None),
         };
         // Lower again with this target's convention: a loaded standard module
         // does not mean every export is called.
@@ -83,7 +86,11 @@ impl Target {
             services: super::report::services(&program),
             link: record,
             checks: if checks {
-                super::checks::collect(graph, &program)
+                super::checks::collect(
+                    graph,
+                    &program,
+                    matches!(self, Self::LinuxX86_64) && !keep_checks,
+                )
             } else {
                 Vec::new()
             },
@@ -103,12 +110,17 @@ impl Target {
         self,
         graph: &ModuleGraph,
         header: Option<&str>,
+        keep_checks: bool,
     ) -> Result<Vec<u8>, CliError> {
         match self {
             Self::VirtAarch64 => super::aarch64::virt_image(graph),
             Self::LinuxAarch64 => super::aarch64::linux_image(graph, header),
             Self::WindowsX86_64 => X64::Windows.image(graph, header),
-            Self::LinuxX86_64 => LinuxX64::new().image(graph, header),
+            Self::LinuxX86_64 => {
+                let mut target = LinuxX64::new();
+                target.keep_checks = keep_checks;
+                target.image(graph, header)
+            }
         }
     }
 }
@@ -153,6 +165,7 @@ pub(super) fn check_platform(program: &ir::Program<'_>, target: &str) -> Result<
 }
 
 struct LinuxX64 {
+    keep_checks: bool,
     #[cfg(feature = "c-abi-probe")]
     link: Option<String>,
     // What the C ABI link step used, for --trust-report.
@@ -172,6 +185,7 @@ pub(super) struct FrameArea {
 impl LinuxX64 {
     fn new() -> Self {
         Self {
+            keep_checks: false,
             #[cfg(feature = "c-abi-probe")]
             link: None,
             record: Default::default(),
@@ -233,18 +247,20 @@ impl X64<'_> {
                 .any(|f| f.has_calls() || f.has_fixed_params() || f.batch_count() != 0);
         // A deferred function gets a fresh depth budget even while unwinding
         // the deepest ordinary frame. Unused demand-zero pages cost no file bytes.
-        // Only debug builds prove bounds checks, see `Frame::proved`.
-        let shrinks = if cfg!(debug_assertions) {
-            ir::bounds::shrinks(&program.functions)
-        } else {
-            Vec::new()
+        // Checks go only where they were measured and tested: Windows keeps
+        // all of them.
+        let shrinks = match self {
+            Self::Linux(target) if !target.keep_checks => {
+                Some(ir::bounds::shrinks(&program.functions))
+            }
+            _ => None,
         };
         let layouts = program
             .functions
             .iter()
             .enumerate()
             .map(|(id, f)| {
-                x64::Frame::standalone(f, arena, &shrinks).map_err(|message| {
+                x64::Frame::standalone(f, arena, shrinks.as_deref()).map_err(|message| {
                     let pos = f
                         .ops
                         .first()
