@@ -2,6 +2,13 @@
 # 键为 tests/cli.rs 中的验收测试名。发布时只计入本次 musl 测试通过的项；
 # 尚未实现的测试名是预留的验收目标。首个未完成阶段的剩余项成为下一步计划。
 
+["v0.7.0 · 删除多余的越界检查"]
+"checks::removed_checks_are_reported_and_change_no_behaviour" = "删除已证明多余的数组越界检查，并逐条报告；默认构建与 --keep-checks 的输出、退出状态、错误和位置一致"
+"checks::check_report_failures_publish_nothing" = "非 JX 后端、缺少路径、重复选项或已有文件时不发布程序与报告"
+
+["v0.7.0 · 频谱一致性"]
+"numeric::standalone_spectra_match_the_vm_in_every_digit" = "三种变换算法的 fft 和 ifft 结果在 VM 与独立程序中逐位相同"
+
 ["v0.6.0 · 信任边界"]
 "trust::check_lists_raw_borrows_and_service_calls_and_marks_pure_modules" = "jx check 按源文件列出 raw 借用与系统服务调用，标准模块不单列，无越界的文件标为纯 JX"
 "trust::trust_boundary_names_element_and_field_borrows" = "raw 访问注明所借的元素或字段及借用位置，读写分别记录"
