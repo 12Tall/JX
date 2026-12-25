@@ -1,5 +1,5 @@
-//! `jx build --check-report=FILE`: which array bounds checks the analysis can
-//! prove redundant, and why the others stay. The program keeps all of them.
+//! `jx build --check-report=FILE`: which array bounds checks were removed from
+//! the program, which others are redundant, and why the rest stay.
 use super::ir::{self, bounds};
 use crate::diagnostic::write_quoted;
 use crate::module::ModuleGraph;
@@ -10,12 +10,13 @@ pub(super) struct Check {
     pos: crate::lexer::Pos,
     write: bool,
     verdict: bounds::Verdict,
+    removed: bool,
 }
 
 /// Source files only, as in the trust boundary: a standard module is part of
 /// the runtime.
-pub(super) fn collect(graph: &ModuleGraph, program: &ir::Program<'_>) -> Vec<Check> {
-    let sites = bounds::program(program);
+pub(super) fn collect(graph: &ModuleGraph, program: &ir::Program<'_>, removes: bool) -> Vec<Check> {
+    let sites = bounds::program(program, removes);
     let mut out = Vec::new();
     for m in &graph.modules {
         if m.path.as_ref().is_some_and(|p| !p.is_absolute()) {
@@ -27,12 +28,14 @@ pub(super) fn collect(graph: &ModuleGraph, program: &ir::Program<'_>) -> Vec<Che
             pos: s.pos,
             write: s.write,
             verdict: s.verdict,
+            removed: s.removed,
         }));
     }
     out
 }
 
 pub(super) fn render(source: &str, platform: &str, checks: &[Check]) -> String {
+    let removed = checks.iter().filter(|c| c.removed).count();
     let redundant = checks.iter().filter(|c| c.verdict.redundant()).count();
     let mut out = String::from("{\n  \"version\": 1,\n  \"source\": ");
     write_quoted(&mut out, source).unwrap();
@@ -40,8 +43,8 @@ pub(super) fn render(source: &str, platform: &str, checks: &[Check]) -> String {
     write_quoted(&mut out, platform).unwrap();
     write!(
         out,
-        ",\n  \"redundant\": {redundant},\n  \"kept\": {},\n  \"checks\": [",
-        checks.len() - redundant
+        ",\n  \"removed\": {removed},\n  \"kept\": {},\n  \"redundant\": {redundant},\n  \"checks\": [",
+        checks.len() - removed
     )
     .unwrap();
     for (i, c) in checks.iter().enumerate() {
@@ -50,10 +53,11 @@ pub(super) fn render(source: &str, platform: &str, checks: &[Check]) -> String {
         write_quoted(&mut out, &c.source).unwrap();
         write!(
             out,
-            ", \"line\": {}, \"column\": {}, \"access\": \"{}\", \"redundant\": {}, \"reason\": \"{}\"}}",
+            ", \"line\": {}, \"column\": {}, \"access\": \"{}\", \"removed\": {}, \"redundant\": {}, \"reason\": \"{}\"}}",
             c.pos.line,
             c.pos.col,
             if c.write { "write" } else { "read" },
+            c.removed,
             c.verdict.redundant(),
             c.verdict.text()
         )

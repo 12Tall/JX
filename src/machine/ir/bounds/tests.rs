@@ -1,4 +1,4 @@
-use super::super::{PackItem, Program, confirm, proof};
+use super::super::{PackItem, Program, confirm};
 use super::*;
 use crate::module::{ModuleGraph, tests::Fixture};
 use std::cell::RefCell;
@@ -21,7 +21,7 @@ pub(in crate::machine::ir) fn with_program<T>(
 fn expect(source: &str) {
     with_program(source, |p| {
         judge(source, "bounds", |line| {
-            let sites = super::program(p).into_iter();
+            let sites = super::program(p, false).into_iter();
             sites
                 .filter(|s| s.pos.line == line)
                 .map(|s| s.verdict.redundant())
@@ -478,7 +478,7 @@ fn benchmark_shares_are_as_documented() {
     ] {
         let source = std::fs::read_to_string(root.join(format!("{name}.jx"))).unwrap();
         with_program(&source, |p| {
-            let sites = super::program(p);
+            let sites = super::program(p, false);
             let redundant = sites.iter().filter(|s| s.verdict.redundant()).count();
             let shrinks = shrinks(&p.functions);
             let mut machine = Machine {

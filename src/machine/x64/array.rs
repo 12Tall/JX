@@ -271,12 +271,22 @@ impl Code {
             return;
         }
         self.descriptor(base);
-        self.emit(&[0x3b, 0x4f, 8]); // cmp ecx,[rdi+8]; unsigned rejects negatives
-        self.check(0x72, pos, self.bounds_message());
+        // The index is loaded with a zero upper half, so it needs no test here.
+        if !self.proved || cfg!(debug_assertions) {
+            self.emit(&[0x3b, 0x4f, 8]); // cmp ecx,[rdi+8]; unsigned rejects negatives
+            self.check(0x72, pos, self.bounds_message());
+        }
         self.emit(&[0x48, 0x8b, 0x17]); // mov rdx,[rdi]
     }
     pub(super) fn array_index(&mut self, base: Slot, index: Slot, pos: Pos) {
-        self.element(base, index, pos);
+        if self.proved && !cfg!(debug_assertions) && self.array_base != 0 {
+            // A read needs the length for its check alone.
+            self.load(1, index);
+            self.load(7, base);
+            self.emit(&[0xf7, 0xdf, 0x48, 0x8b, 0x57, 24]); // neg edi; mov rdx,[rdi+24]
+        } else {
+            self.element(base, index, pos);
+        }
         self.load_element(base);
     }
     pub(super) fn constrain_array(&mut self, base: Slot) -> Result<(), String> {

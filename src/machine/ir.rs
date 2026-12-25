@@ -15,15 +15,12 @@ mod arrays;
 mod bindings;
 pub(super) mod bounds;
 pub(super) mod cfg;
+mod confirm;
 mod dynamic_numbers;
 mod dynamic_reads;
 mod dynamic_writes;
 mod effects;
 mod objects;
-// Only debug builds use these so far, to test the proofs.
-#[cfg_attr(not(debug_assertions), allow(dead_code))]
-mod confirm;
-#[cfg_attr(not(debug_assertions), allow(dead_code))]
 pub(super) mod proof;
 pub(super) use effects::Write;
 pub(super) mod liveness;

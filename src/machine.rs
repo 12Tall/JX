@@ -41,6 +41,7 @@ pub fn build(
     header: Option<&str>,
     target: Target,
     link: Option<&str>,
+    keep_checks: bool,
     reports: Reports<'_>,
 ) -> Result<(), crate::CliError> {
     #[cfg(not(feature = "c-abi-probe"))]
@@ -49,16 +50,17 @@ pub fn build(
     }
     if reports.trust.is_none() && reports.checks.is_none() {
         let image = match link {
-            None => target.image(graph, header)?,
+            None => target.image(graph, header, keep_checks)?,
             #[cfg(feature = "c-abi-probe")]
-            Some(option) => target.linked_image(graph, header, option)?,
+            Some(option) => target.linked_image(graph, header, option, keep_checks)?,
             #[cfg(not(feature = "c-abi-probe"))]
             Some(_) => unreachable!(),
         };
         host::publish(output, &image).map_err(|e| format!("{}: {e}", output.display()))?;
         return Ok(());
     }
-    let built = target.recorded_image(graph, header, link, reports.checks.is_some())?;
+    let built =
+        target.recorded_image(graph, header, link, keep_checks, reports.checks.is_some())?;
     let mut texts = Vec::new();
     if let Some(path) = reports.trust {
         let text = report::render(

@@ -57,7 +57,8 @@ const USAGE: &str = "JX — Linux x86-64 MVP
   jx build FILE -o OUT --backend=jx [--target=x86_64-linux|x86_64-windows|aarch64-linux|aarch64-none-virt]
                                   --target requires explicit --backend=jx (AArch64: scalar subset)
   jx build FILE -o OUT --trust-report=REPORT  JX backend: also write services and linked inputs as JSON
-  jx build FILE -o OUT --check-report=REPORT  JX backend: also write which array bounds checks are redundant as JSON
+  jx build FILE -o OUT --check-report=REPORT  JX backend: also write which array bounds checks were removed, and why others stay, as JSON
+  jx build FILE -o OUT --keep-checks  keep array bounds checks that are proven redundant (Linux x86-64)
   jx run FILE --jit [--jit-stats]      compile supported scalar call graphs in memory
   jx run FILE --jit-hot=N [--jit-stats]  compile each eligible function on call N
   jx run FILE --coroutines FN...       schedule named zero-argument VM functions
@@ -96,7 +97,7 @@ _jx() {
                     esac
                     cur=${cur#=}
                 else
-                    words='--aot=strict --backend=jx --backend=rust --backend=llvm --emit=llvm-ir -O3 --target=x86_64-linux --target=x86_64-windows --target=aarch64-linux --target=aarch64-none-virt --check-safety --trust-report= --check-report= -o'
+                    words='--aot=strict --backend=jx --backend=rust --backend=llvm --emit=llvm-ir -O3 --target=x86_64-linux --target=x86_64-windows --target=aarch64-linux --target=aarch64-none-virt --check-safety --trust-report= --check-report= --keep-checks -o'
                     if (( COMP_CWORD == 2 )); then files=source; fi
                 fi
                 ;;
@@ -176,6 +177,7 @@ struct BuildOptions<'a> {
     link: Option<&'a str>,
     report: Option<&'a str>,
     checks: Option<&'a str>,
+    keep_checks: bool,
     check: bool,
     error: Option<String>,
 }
@@ -194,6 +196,7 @@ impl<'a> BuildOptions<'a> {
         let mut link = None;
         let mut report = None;
         let mut checks = None;
+        let mut keep_checks = false;
         let mut check = false;
         let mut error = None;
         while let Some(arg) = args.next() {
@@ -260,6 +263,7 @@ impl<'a> BuildOptions<'a> {
                     target_name = option.strip_prefix("--target=");
                 }
                 "--check-safety" if !check => check = true,
+                "--keep-checks" if !keep_checks => keep_checks = true,
                 "-o" => {
                     let path = args.next();
                     if output.is_some() {
@@ -290,6 +294,9 @@ impl<'a> BuildOptions<'a> {
         if checks.is_some() && explicit.unwrap_or(fallback) != Backend::Jx {
             error.get_or_insert_with(|| "--check-report requires the JX backend".into());
         }
+        if keep_checks && explicit.unwrap_or(fallback) != Backend::Jx {
+            error.get_or_insert_with(|| "--keep-checks requires the JX backend".into());
+        }
         if emit_ir && optimize {
             error.get_or_insert_with(|| "textual LLVM IR is emitted before optimization".into());
         }
@@ -301,6 +308,7 @@ impl<'a> BuildOptions<'a> {
             link,
             report,
             checks,
+            keep_checks,
             check,
             error,
         }
@@ -317,6 +325,7 @@ fn build(args: &[String], json: bool) -> Result<(), CliError> {
         link,
         report,
         checks,
+        keep_checks,
         check,
         error,
     } = BuildOptions::parse(args);
@@ -364,6 +373,7 @@ fn build(args: &[String], json: bool) -> Result<(), CliError> {
             header.as_deref(),
             target,
             link,
+            keep_checks,
             reports,
         );
     }
