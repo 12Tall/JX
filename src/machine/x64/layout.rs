@@ -6,6 +6,7 @@ use crate::machine::abi::Convention;
 use crate::machine::ir::{
     Kind, Slot, cfg,
     liveness::{self, Usage},
+    proof,
 };
 pub(super) use calls::Spill;
 use std::cmp::Reverse;
@@ -32,6 +33,9 @@ pub(in crate::machine) struct Frame {
     pub(super) transfer_bytes: u32,
     pub(super) roots: Vec<Slot>,
     pub(super) spills: Vec<Spill>,
+    // Instructions whose bounds check always succeeds. Debug builds only,
+    // which test the proofs: no check is removed.
+    pub(super) proved: Vec<usize>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -50,15 +54,19 @@ impl Mode {
 }
 
 impl Frame {
-    pub(in crate::machine) fn standalone(f: &Function, arena: bool) -> Result<Self, String> {
-        Self::plan(f, arena, Mode::Standalone)
+    pub(in crate::machine) fn standalone(
+        f: &Function,
+        arena: bool,
+        shrinks: &[bool],
+    ) -> Result<Self, String> {
+        Self::plan(f, arena, Mode::Standalone, shrinks)
     }
 
     pub(super) fn jit(f: &Function, arena: bool) -> Result<Self, String> {
-        Self::plan(f, arena, Mode::Jit)
+        Self::plan(f, arena, Mode::Jit, &[])
     }
 
-    fn plan(f: &Function, arena: bool, mode: Mode) -> Result<Self, String> {
+    fn plan(f: &Function, arena: bool, mode: Mode, shrinks: &[bool]) -> Result<Self, String> {
         let incoming = f.verify_for(mode.convention())?;
         if mode == Mode::Jit {
             f.verify_inline_arrays()?;
@@ -69,6 +77,9 @@ impl Frame {
         let mut frame = Self::allocate(f, homes, &analysis.uses, incoming.transfer_bytes, mode)?;
         if arena && !analysis.leaf {
             frame.promote_locals(f, &analysis.uses, INTERNAL);
+        }
+        if cfg!(debug_assertions) && mode == Mode::Standalone {
+            frame.proved = proof::prove(f, shrinks, &analysis.uses);
         }
         Ok(frame)
     }
@@ -235,6 +246,7 @@ impl Frame {
             homes,
             roots,
             spills: Vec::new(),
+            proved: Vec::new(),
         };
         frame.verify_storage(uses, &order)?;
         Ok(frame)
@@ -321,7 +333,7 @@ mod tests {
     use crate::lexer::Pos;
 
     fn plan(f: &Function) -> Vec<Home> {
-        Frame::standalone(f, false).unwrap().homes
+        Frame::standalone(f, false, &[]).unwrap().homes
     }
 
     #[test]
@@ -344,6 +356,7 @@ mod tests {
             homes: vec![Home::Double(-8), Home::Stack(-12)],
             roots: vec![],
             spills: Vec::new(),
+            proved: Vec::new(),
         };
         frame.verify_storage(&uses, &[0, 1]).unwrap();
         for offset in [-4, -8] {
@@ -386,7 +399,7 @@ mod tests {
                 Home::Inline { first: 5, words: 4 },
             ]
         );
-        assert!(Frame::standalone(&f, true).is_err());
+        assert!(Frame::standalone(&f, true, &[]).is_err());
         // A second definition cannot silently change an inline handle.
         f.ops.push((
             p,
@@ -410,6 +423,7 @@ mod tests {
             transfer_bytes: 0,
             roots: vec![],
             spills: Vec::new(),
+            proved: Vec::new(),
             homes: vec![Home::Inline { first: 1, words: 2 }, Home::Double(-16)],
         };
         frame.verify_storage(&uses, &[0, 1]).unwrap();
@@ -451,7 +465,7 @@ mod tests {
         };
         // The next visit to instruction 1 can still lead to Return(x).
         // The write to y must not reuse x's two words.
-        let frame = Frame::standalone(&f, false).unwrap();
+        let frame = Frame::standalone(&f, false, &[]).unwrap();
         assert_eq!(frame.bytes, 16);
         assert_ne!(frame.homes[x.0], frame.homes[y.0]);
     }
@@ -483,11 +497,11 @@ mod tests {
             jit_limit * 8
         );
         assert!(Frame::jit(&make(jit_limit + 1, true), true).is_err());
-        let frame = Frame::standalone(&make(standalone_wide * 3, false), false).unwrap();
+        let frame = Frame::standalone(&make(standalone_wide * 3, false), false, &[]).unwrap();
         assert_eq!(frame.bytes, 8);
         assert!(frame.homes.iter().all(|h| *h == Home::Double(-8)));
         assert_eq!(
-            Frame::standalone(&make(standalone_wide, true), true)
+            Frame::standalone(&make(standalone_wide, true), true, &[])
                 .unwrap()
                 .bytes,
             standalone_wide * 8
@@ -525,7 +539,7 @@ mod tests {
             ],
             ..Function::default()
         };
-        let frame = Frame::standalone(&f, false).unwrap();
+        let frame = Frame::standalone(&f, false, &[]).unwrap();
         assert_eq!(frame.roots.len(), 3);
         assert_eq!(frame.bytes, 12);
         assert_ne!(frame.homes[0], frame.homes[2]);

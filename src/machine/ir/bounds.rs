@@ -16,7 +16,7 @@ use std::collections::{BTreeMap, BTreeSet};
 mod map;
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;
 
 const MIN: i64 = i32::MIN as i64;
 const MAX: i64 = i32::MAX as i64;

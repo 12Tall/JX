@@ -698,7 +698,8 @@ impl Code {
             #[cfg(debug_assertions)]
             {
                 let known = self.redundant.get(&definition);
-                self.proved = known.is_some_and(|set| set.contains(&index));
+                self.proved = known.is_some_and(|set| set.contains(&index))
+                    || frame.proved.binary_search(&index).is_ok();
             }
             if self.windows.is_some() && self.windows_aggregate(op, *pos)? {
                 debug_assert!(self.errors.len() == errors_before || op.effects().may_fail);

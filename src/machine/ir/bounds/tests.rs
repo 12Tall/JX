@@ -1,10 +1,13 @@
-use super::super::{PackItem, Program};
+use super::super::{PackItem, Program, proof};
 use super::*;
 use crate::module::{ModuleGraph, tests::Fixture};
 use std::cell::RefCell;
 use std::rc::Rc;
 
-fn with_program<T>(source: &str, run: impl FnOnce(&Program<'_>) -> T) -> T {
+pub(in crate::machine::ir) fn with_program<T>(
+    source: &str,
+    run: impl FnOnce(&Program<'_>) -> T,
+) -> T {
     let dir = Fixture::new();
     let path = dir.write("main.jx", source);
     let mut graph = ModuleGraph::from_file(&path).unwrap();
@@ -17,26 +20,44 @@ fn with_program<T>(source: &str, run: impl FnOnce(&Program<'_>) -> T) -> T {
 // that verdict, all of them. Every other line is free.
 fn expect(source: &str) {
     with_program(source, |p| {
-        let sites = super::program(p);
-        for (line, text) in source.lines().enumerate() {
-            let proved = match text.rsplit_once("// ").map(|(_, mark)| mark) {
-                Some("kept") => false,
-                Some("proved") => true,
-                _ => continue,
-            };
-            let found: Vec<_> = sites.iter().filter(|s| s.pos.line == line + 1).collect();
-            assert!(!found.is_empty(), "no check on line {}: {text}", line + 1);
-            for s in found {
-                assert_eq!(
-                    s.verdict.redundant(),
-                    proved,
-                    "line {}: {text}: {}",
-                    line + 1,
-                    s.verdict.text()
-                );
+        judge(source, "bounds", |line| {
+            let sites = super::program(p).into_iter();
+            sites
+                .filter(|s| s.pos.line == line)
+                .map(|s| s.verdict.redundant())
+                .collect()
+        });
+        let shrinks = shrinks(&p.functions);
+        judge(source, "proof", |line| {
+            let mut found = Vec::new();
+            for f in &p.functions {
+                let proved = proof::prove(f, &shrinks, &liveness::analyze(f).uses);
+                for (pc, (pos, op)) in f.ops.iter().enumerate() {
+                    if pos.line == line && access(op).is_some() {
+                        found.push(proved.contains(&pc));
+                    }
+                }
             }
-        }
+            found
+        });
     });
+}
+
+fn judge(source: &str, name: &str, verdicts: impl Fn(usize) -> Vec<bool>) {
+    for (line, text) in source.lines().enumerate() {
+        let proved = match text.rsplit_once("// ").map(|(_, mark)| mark) {
+            Some("kept") => false,
+            Some("proved") => true,
+            _ => continue,
+        };
+        let found = verdicts(line + 1);
+        assert!(!found.is_empty(), "no check on line {}: {text}", line + 1);
+        assert!(
+            found.iter().all(|&v| v == proved),
+            "{name}: line {}: {text}: {found:?}",
+            line + 1
+        );
+    }
 }
 
 #[test]
@@ -123,6 +144,14 @@ fn cleanup(a: i32[], b: i32[], i: i32): i32 {
     }
     return a[i] // kept
 }
+fn deferred(a: i32[], b: i32[], i: i32): i32 {
+    const x = a[i]
+    {
+        defer drain(b)
+        b.push(1)
+    }
+    return x + a[i] // kept
+}
 fn known(): i32 {
     const a: i32[] = [1, 2, 3]
     const b = a
@@ -130,7 +159,7 @@ fn known(): i32 {
     return a[2] // kept
 }
 const v: i32[] = [1, 2, 3, 4, 5, 6, 7, 8]
-print(alias(v, [1, 2, 3, 4, 5, 6, 7, 8, 9]), callee(v, v, 1), cleanup(v, v, 1))
+print(alias(v, [1, 2, 3, 4, 5, 6, 7, 8, 9]), callee(v, v, 1), cleanup(v, v, 1), deferred(v, v, 1))
 late(v, v, 1)
 print(own([1]))",
     );
@@ -151,6 +180,15 @@ fn inclusive(a: i32[]): i32 {
     let s = 0
     for (let i = 0; i <= a.length; i++) { s += a[i] } // kept
     return s
+}
+fn midpoint(a: i32[]): i32 {
+    let lo = 0
+    let hi = a.length
+    while lo <= hi {
+        const mid = (lo + hi) >> 1
+        if a[mid] < 1 { lo = mid + 1 } else { hi = mid - 1 } // kept
+    }
+    return lo
 }
 fn other(a: i32[], b: i32[]): i32 {
     let s = 0
@@ -223,7 +261,7 @@ fn stale(i: i32): i32 {
     return t[j] // proved
 }
 const v: i32[] = [0, 1, 0]
-print(next(v, 0), below(v, 0), other(v, v), moved(v, 0), rebound(v, v, 0), data(v, v))
+print(midpoint(v), next(v, 0), below(v, 0), other(v, v), moved(v, 0), rebound(v, v, 0), data(v, v))
 print(either(v, 0), short(0), negative(1), wide(v, [1]), caught(v, 0), stale(1), inclusive([]))",
     );
 }
@@ -255,9 +293,10 @@ enum Word {
 // redundant is confirmed whenever it executes.
 struct Machine<'a> {
     functions: &'a [Function],
-    redundant: Vec<BTreeMap<usize, bool>>,
+    // By the analysis, and by the prover.
+    redundant: Vec<BTreeMap<usize, [bool; 2]>>,
     executed: u64,
-    proved: u64,
+    proved: [u64; 2],
 }
 
 impl Machine<'_> {
@@ -283,7 +322,9 @@ impl Machine<'_> {
                 let n = array(&slots, &base).borrow().len();
                 assert!(i >= 0 && (i as usize) < n, "benchmark out of bounds");
                 self.executed += 1;
-                self.proved += u64::from(self.redundant[id][&pc]);
+                for (count, proved) in self.proved.iter_mut().zip(self.redundant[id][&pc]) {
+                    *count += u64::from(proved);
+                }
             }
             pc += 1;
             match op {
@@ -390,34 +431,37 @@ fn benchmark_shares_are_as_documented() {
                     .functions
                     .iter()
                     .map(|f| {
+                        let fast = proof::prove(f, &shrinks, &liveness::analyze(f).uses);
                         let all = analyze(f, &shrinks).into_iter();
-                        all.map(|(pc, v)| (pc, v.redundant())).collect()
+                        all.map(|(pc, v)| (pc, [v.redundant(), fast.contains(&pc)]))
+                            .collect()
                     })
                     .collect(),
                 executed: 0,
-                proved: 0,
+                proved: [0; 2],
             };
             for id in 0..p.initializers {
                 machine.call(id, Vec::new());
             }
             seen.push(format!(
-                "{name} {redundant}/{} {}/{}",
+                "{name} {redundant}/{} {}/{} proof {}",
                 sites.len(),
-                machine.proved,
-                machine.executed
+                machine.proved[0],
+                machine.executed,
+                machine.proved[1]
             ));
         });
     }
     assert_eq!(
         seen,
         [
-            "sieve 4/4 313688/313688",
-            "matmul 2/2 221184/221184",
-            "heapsort 11/15 235176/529039",
-            "knapsack 7/7 303729/303729",
-            "bisect 2/2 229371/229371",
-            "stencil 3/14 131328/235014",
-            "scalar_control 0/0 0/0",
+            "sieve 4/4 313688/313688 proof 313688",
+            "matmul 2/2 221184/221184 proof 221184",
+            "heapsort 11/15 235176/529039 proof 235176",
+            "knapsack 7/7 303729/303729 proof 303729",
+            "bisect 2/2 229371/229371 proof 229371",
+            "stencil 3/14 131328/235014 proof 131328",
+            "scalar_control 0/0 0/0 proof 0",
         ]
     );
 }
