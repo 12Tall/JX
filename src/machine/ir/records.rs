@@ -22,7 +22,7 @@ pub(super) fn field_kind(def: &StructDef, i: usize, pos: Pos) -> Result<Kind> {
         Some(Type::I32) => Ok(Kind::Int),
         Some(Type::I64) => Ok(Kind::Long),
         Some(Type::U64) => Ok(Kind::ULong),
-        Some(Type::Number) if !def.is_class && !def.is_interface => Ok(Kind::Float),
+        Some(Type::Number) => Ok(Kind::Float),
         Some(Type::Bool) => Ok(Kind::Bool),
         Some(Type::String) => Ok(Kind::Text),
         Some(ty @ (Type::DynArray(_) | Type::Array(..) | Type::Struct(_))) => super::kind(ty, pos),
@@ -194,7 +194,8 @@ impl<'a> Lower<'a> {
             if !(ty == Kind::Text && op == "+"
                 || matches!(ty, Kind::Int | Kind::Long)
                     && super::binary_kind(op) == Some(Kind::Int)
-                || ty == Kind::ULong && super::unsigned_kind(op) == Some(Kind::ULong))
+                || ty == Kind::ULong && super::unsigned_kind(op) == Some(Kind::ULong)
+                || ty == Kind::Float && super::float_kind(op) == Some(Kind::Float))
             {
                 return Err(at.error("unsupported JX backend field update"));
             }
@@ -203,6 +204,16 @@ impl<'a> Lower<'a> {
             if ty == Kind::ULong {
                 let value = self.unsigned_operand(rhs)?;
                 self.ulong_binary(at, op, old, value)?
+            } else if ty == Kind::Float {
+                // Mix widths as the operator does, not as a plain store.
+                let value = self.expr(rhs)?;
+                let value = match value.1 {
+                    Kind::Variant => self.dynamic_binary(at, op, old, value)?,
+                    Kind::ULong => self.ulong_binary(at, op, old, value)?,
+                    Kind::Long => self.long_binary(at, op, old, value)?,
+                    _ => self.float_binary(at, op, old, value)?,
+                };
+                self.convert(value, ty, access)?
             } else {
                 let value = self.store_expr(rhs, ty, access)?;
                 let dst = self.slot(ty, at)?;

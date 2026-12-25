@@ -83,13 +83,7 @@ print(x.get(), x.get() + y.get())"#;
         "main.jx:1:14: strict AOT requires an i32, i64, bool, string, array or struct signature",
     );
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-    {
-        failure(
-            machine::compile(&p),
-            "main.jx:1:14: unsupported JX backend record field layout",
-        );
-        assert!(!p.0.join("app").exists());
-    }
+    check_float_elf(&p.0, "1.25 2.25\n");
 
     let array = r#"class Stack<T>(items: T[]) { take(): T => items.pop() }
 const s: Stack<f64> = Stack([1.25, 2.5])

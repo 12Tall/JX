@@ -27,7 +27,8 @@ pub(super) fn math(b: Builtin) -> bool {
     matches!(b, Min | Max | Abs | Clamp | IsEven | IsOdd)
 }
 
-// Each array element and record field is one word. Record references can
+// Each array element is one word. Record fields take one word, or two for
+// f64, which only Windows accepts. Record references can
 // only be installed at construction, so later writes cannot create cycles.
 pub(super) fn check(op: &Op) -> Result<(), &'static str> {
     match op {
@@ -71,7 +72,8 @@ pub(super) trait Storage {
                 let Kind::Record(id) = dst.1 else {
                     return Err("invalid record layout".into());
                 };
-                self.allocate(size(fields.len(), 4)?, pos);
+                let words = fields.iter().map(|v| 1 + usize::from(v.1.wide())).sum();
+                self.allocate(size(words, 4)?, pos);
                 self.append(Word::Literal(
                     u32::try_from(id.0).map_err(|_| "record ID too large")?,
                 ));

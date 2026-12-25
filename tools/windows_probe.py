@@ -12,7 +12,7 @@ import tempfile
 PROGRAMS = frozenset(name + '.exe' for name in (
     'arithmetic branch calls remainder overflow globals output loop tail depth '
     'samples methods borrow dispatch growth index store empty clamp absolute '
-    'multiply shift decimal utf8 wide large_frame mixed_frames cleanup cells'
+    'multiply shift decimal utf8 wide large_frame mixed_frames cleanup cells fields'
 ).split())
 CLIENTS = ('abi-static.exe', 'abi-dynamic.exe')
 
@@ -115,6 +115,14 @@ def cases():
     yield Case('cells', ''.join(f'let n{i}:i32={i}\n' for i in range(300)) +
                'fn inc(x:i32):i32 {\n' + ''.join(f'n{i}=n{i}+x\n' for i in range(300)) +
                'return n299}\nprint(inc(1),n0,n147,n299)\n', b'300 1 148 300\n')
+    # Fields of both widths: a wrong offset or a half-stored f64 is visible.
+    yield Case('fields', 'class P(a:i32, x:f64, b:bool, y:f64) {\n'
+               'sum():f64 => this.x+this.y}\nstruct S {v:f64, n:i32}\n'
+               'const p=P(7,1.1,true,-2.3)\nconst s=S {v:0.1, n:9}\n'
+               'print(p.a,p.x,p.b,p.y,p.sum(),s.v,s.n)\np.x=p.y*3.0\np.y+=s.v\n'
+               'p.a=8\ns.v/=3\nprint(p.a,p.x,p.b,p.y,p.sum(),s.v,s.n)\n',
+               b'7 1.1 true -2.3 -1.1999999999999997 0.1 9\n'
+               b'8 -6.8999999999999995 true -2.1999999999999997 -9.1 0.03333333333333333 9\n')
 
 
 def outcome(result):
