@@ -6,7 +6,6 @@ use crate::machine::abi::Convention;
 use crate::machine::ir::{
     Kind, Slot, cfg,
     liveness::{self, Usage},
-    proof,
 };
 pub(super) use calls::Spill;
 use std::cmp::Reverse;
@@ -35,6 +34,7 @@ pub(in crate::machine) struct Frame {
     pub(super) spills: Vec<Spill>,
     // Instructions whose bounds check always succeeds. Debug builds only,
     // which test the proofs: no check is removed.
+    #[cfg(debug_assertions)]
     pub(super) proved: Vec<usize>,
 }
 
@@ -78,9 +78,18 @@ impl Frame {
         if arena && !analysis.leaf {
             frame.promote_locals(f, &analysis.uses, INTERNAL);
         }
-        if cfg!(debug_assertions) && mode == Mode::Standalone {
-            frame.proved = proof::prove(f, shrinks, &analysis.uses);
+        #[cfg(debug_assertions)]
+        if mode == Mode::Standalone {
+            frame.proved = crate::machine::ir::proof::prove(f, shrinks, &analysis.uses);
+            frame.proved.extend(crate::machine::ir::proof::confirmed(
+                f,
+                shrinks,
+                &analysis.uses,
+            ));
+            frame.proved.sort_unstable();
         }
+        #[cfg(not(debug_assertions))]
+        let _ = shrinks;
         Ok(frame)
     }
 
@@ -246,6 +255,7 @@ impl Frame {
             homes,
             roots,
             spills: Vec::new(),
+            #[cfg(debug_assertions)]
             proved: Vec::new(),
         };
         frame.verify_storage(uses, &order)?;
@@ -356,6 +366,7 @@ mod tests {
             homes: vec![Home::Double(-8), Home::Stack(-12)],
             roots: vec![],
             spills: Vec::new(),
+            #[cfg(debug_assertions)]
             proved: Vec::new(),
         };
         frame.verify_storage(&uses, &[0, 1]).unwrap();
@@ -423,6 +434,7 @@ mod tests {
             transfer_bytes: 0,
             roots: vec![],
             spills: Vec::new(),
+            #[cfg(debug_assertions)]
             proved: Vec::new(),
             homes: vec![Home::Inline { first: 1, words: 2 }, Home::Double(-16)],
         };

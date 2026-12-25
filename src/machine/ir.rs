@@ -20,7 +20,9 @@ mod dynamic_reads;
 mod dynamic_writes;
 mod effects;
 mod objects;
-// Only debug builds use it so far, to test the proofs.
+// Only debug builds use these so far, to test the proofs.
+#[cfg_attr(not(debug_assertions), allow(dead_code))]
+mod confirm;
 #[cfg_attr(not(debug_assertions), allow(dead_code))]
 pub(super) mod proof;
 pub(super) use effects::Write;

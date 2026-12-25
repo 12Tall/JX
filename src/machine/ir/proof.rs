@@ -6,14 +6,15 @@
 //! guess that fails is dropped and the loop is walked once more, so a wrong
 //! guess costs time or precision, never soundness.
 //!
-//! The rules for single instructions are trusted. `bounds` answers the same
-//! question by a slower fixed point and shares no code with this module;
+//! Nothing found here is final: `confirm` must reach the same answer by its
+//! own rules. `bounds` answers the question once more by a slower fixed point;
 //! tests hold both to the same programs, and debug builds label every check
 //! that either one calls redundant, so that a wrong proof shows when it runs.
 //!
 //! A register holds an integer slot, or the current length of an array slot,
 //! while the slot is live. Lengths only have lower bounds: Push keeps them
 //! valid for every alias, and anything that may Pop clears them all.
+use super::confirm::{Checker, Hint};
 use super::{Function, Kind, Op, Slot, liveness::Usage};
 use crate::lexer::Pos;
 use crate::stdlib::Builtin;
@@ -1196,7 +1197,7 @@ impl<'a> Walk<'a> {
         s.1.fixed_len().map_or(MAX, |n| n as i64)
     }
 
-    fn run(&self) -> Option<Vec<usize>> {
+    fn run(&self) -> Option<Proof> {
         let ops = &self.f.ops;
         let registers = self.last.iter().map(|l| usize::from(l.1) + 1).max();
         let registers = registers.unwrap_or(0);
@@ -1215,6 +1216,7 @@ impl<'a> Walk<'a> {
         let mut nearest = usize::MAX;
         let mut open: Vec<(usize, State, usize)> = Vec::new(); // loop, guess, retries
         let mut proved: Vec<usize> = Vec::new();
+        let mut hints: Vec<Hint> = Vec::new();
         let mut budget = 16 * ops.len() + 1024;
         let mut ended = 0; // slots in `last` whose life is over
         let mut loops = 0; // next loop head
@@ -1307,6 +1309,7 @@ impl<'a> Walk<'a> {
                         // The first instruction again, without a new guess.
                         at = self.active.partition_point(|&pc| pc < *to);
                         proved.retain(|pc| pc < to);
+                        hints.truncate(hints.partition_point(|h| h.pc < *to));
                         nearest = waiting.iter().map(|w| w.0).min().unwrap_or(usize::MAX);
                         continue;
                     }
@@ -1320,6 +1323,18 @@ impl<'a> Walk<'a> {
                 | Op::TailView(..)
                 | Op::Route(_) => alive = false,
                 _ => {
+                    if let Op::Binary(d, _, a, b) = op
+                        && d.1 == Kind::Int
+                        && self.reg(*d) != NONE
+                        && let (x, y) = (self.reg(*a), self.reg(*b))
+                        && x != NONE
+                        && y != NONE
+                    {
+                        let range =
+                            |r: u8| (state.facts[r as usize].lo, state.facts[r as usize].hi);
+                        let (a, b) = (range(x), range(y));
+                        hints.push(Hint { pc, a, b });
+                    }
                     let mut fits = false;
                     alive = self.step(&mut state, op, &mut fits);
                     if fits {
@@ -1344,15 +1359,45 @@ impl<'a> Walk<'a> {
             }
         }
         proved.sort_unstable();
-        Some(proved)
+        Some(Proof {
+            checks: proved,
+            hints,
+        })
     }
 }
 
-/// The instructions of `f` whose array bounds check always succeeds.
-pub(in crate::machine) fn prove(f: &Function, shrinks: &[bool], uses: &[Usage]) -> Vec<usize> {
+/// Checks that look redundant, with the ranges that led there. Nothing here
+/// may be relied on before `confirm` agrees.
+#[derive(Default)]
+pub(super) struct Proof {
+    pub(super) checks: Vec<usize>,
+    pub(super) hints: Vec<Hint>, // by instruction
+}
+
+pub(super) fn propose(f: &Function, shrinks: &[bool], uses: &[Usage]) -> Proof {
     let checked = |op: &Op| matches!(op, Op::Index(..) | Op::Store(..) | Op::CheckStore(..));
     if !f.ops.iter().any(|(_, op)| checked(op)) {
-        return Vec::new();
+        return Proof::default();
     }
     Walk::new(f, shrinks, uses).run().unwrap_or_default()
+}
+
+/// The instructions of `f` whose array bounds check always succeeds, each
+/// one confirmed independently.
+pub(in crate::machine) fn prove(f: &Function, shrinks: &[bool], uses: &[Usage]) -> Vec<usize> {
+    let Proof { mut checks, hints } = propose(f, shrinks, uses);
+    if !checks.is_empty() {
+        let mut checker = Checker::new(f, shrinks, &hints);
+        checks.retain(|&pc| checker.confirm(pc));
+    }
+    checks
+}
+
+/// Every check that `confirm` accepts, asked about all of them. A stricter
+/// test than `prove`, for debug builds: no other pass has a say in it.
+#[cfg(debug_assertions)]
+pub(in crate::machine) fn confirmed(f: &Function, shrinks: &[bool], uses: &[Usage]) -> Vec<usize> {
+    let hints = propose(f, shrinks, uses).hints;
+    let mut checker = Checker::new(f, shrinks, &hints);
+    (0..f.ops.len()).filter(|&pc| checker.confirm(pc)).collect()
 }
