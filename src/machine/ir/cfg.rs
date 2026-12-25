@@ -57,9 +57,9 @@ impl Slots {
 }
 
 #[derive(Default)]
-struct Block {
-    start: usize,
-    end: usize, // exclusive
+pub(super) struct Block {
+    pub(super) start: usize,
+    pub(super) end: usize, // exclusive
     successors: Vec<usize>,
     definitions: Slots,
     live_in: Slots,
@@ -74,7 +74,7 @@ impl Block {
     }
 }
 
-fn partition(f: &Function) -> Vec<Block> {
+pub(super) fn partition(f: &Function) -> Vec<Block> {
     let n = f.ops.len();
     let mut leaders = vec![false; n + 1];
     leaders[0] = true;

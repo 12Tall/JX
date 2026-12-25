@@ -17,6 +17,9 @@ mod bootstrap;
 mod build_backend;
 #[path = "cli/c_abi.rs"]
 mod c_abi;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[path = "cli/checks.rs"]
+mod checks;
 #[path = "cli/classes.rs"]
 mod classes;
 #[path = "cli/cleanup.rs"]
@@ -404,7 +407,8 @@ check source.jx run sour
 check source.jx check sour
 check --explain check source.jx --ex
 check --check-safety run source.jx --ch
-check --check-safety build source.jx --ch
+check --check-safety build source.jx --check-s
+check --check-report= build source.jx --check-r
 check source.jx build s
 check fmt fm
 check lsp ls

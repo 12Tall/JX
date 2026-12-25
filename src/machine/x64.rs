@@ -118,6 +118,13 @@ pub(super) struct Code {
     // Failed checks of the current function: branch to patch, error index.
     // None outside a function body, where nothing would place their code.
     cold: Option<Vec<(usize, usize)>>,
+    // Debug builds test the bounds analysis on every program they compile:
+    // a check judged redundant is still emitted, under a message no program
+    // expects. Per function, the instructions concerned.
+    #[cfg(debug_assertions)]
+    redundant: HashMap<usize, std::collections::HashSet<usize>>,
+    #[cfg(debug_assertions)]
+    proved: bool,
     throws: std::collections::HashSet<usize>,
     secondary: Option<Vec<usize>>,
     grows: Vec<usize>,
@@ -688,6 +695,11 @@ impl Code {
         for (index, (pos, op)) in f.ops.iter().enumerate() {
             labels.push(self.bytes.len());
             let errors_before = self.errors.len();
+            #[cfg(debug_assertions)]
+            {
+                let known = self.redundant.get(&definition);
+                self.proved = known.is_some_and(|set| set.contains(&index));
+            }
             if self.windows.is_some() && self.windows_aggregate(op, *pos)? {
                 debug_assert!(self.errors.len() == errors_before || op.effects().may_fail);
                 continue;
@@ -1455,6 +1467,15 @@ impl Code {
             c.emit(&[0x8b, 0x78, 8, 0xb8, 60, 0, 0, 0, 0x0f, 0x05]); // exit([rax+8])
         } else {
             c.exit(0);
+        }
+        #[cfg(debug_assertions)]
+        {
+            let shrinks = super::ir::bounds::shrinks(&program.functions);
+            for (id, f) in program.functions.iter().enumerate() {
+                let sites = super::ir::bounds::analyze(f, &shrinks);
+                let sites = sites.into_iter().filter(|(_, v)| v.redundant());
+                c.redundant.insert(id, sites.map(|(pc, _)| pc).collect());
+            }
         }
         c.link(
             program.functions.iter().enumerate(),
