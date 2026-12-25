@@ -36,9 +36,6 @@ fn avx2() -> bool {
 fn sqrt(x: f64) -> f64 {
     x.sqrt()
 }
-fn sin_cos(x: f64) -> (f64, f64) {
-    x.sin_cos()
-}
 
 fn number(value: &Value) -> Result<f64> {
     match value {

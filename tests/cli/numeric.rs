@@ -168,6 +168,38 @@ for n in [3,31,64,97,127] {
     assert!(lines.next().is_none());
 }
 
+// Direct sums, radix two and the chirp convolution share one table of roots.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn standalone_spectra_match_the_vm_in_every_digit() {
+    let p = Project::new("numeric-spectrum-parity");
+    let source = r#"
+for n in [3,5,31,64,97,127,360,1024,4097,5000] {
+    const a: f64[] = []
+    const b: f64[] = []
+    for i in 0..n { a.push(f64(i*7%29)/29-0.5); b.push(f64(i*5%23)/23-0.5) }
+    const f = fft(a,b)
+    const y = ifft(f.real,f.imag)
+    print(n,f.real,f.imag,y.real,y.imag)
+}
+"#;
+    let vm = success(p.run(&format!("{IMPORT}{source}")));
+    success(machine::compile(&p));
+    let app = success(p.app());
+    assert_eq!(vm.lines().count(), 10);
+    for (vm, app) in vm.lines().zip(app.lines()) {
+        // The full spectra are too long for a useful failure message.
+        let differ = vm.split(' ').zip(app.split(' ')).filter(|(v, a)| v != a);
+        assert_eq!(
+            differ.count(),
+            0,
+            "length {}",
+            vm.split(' ').next().unwrap()
+        );
+    }
+    assert!(vm == app);
+}
+
 #[test]
 fn nonuniform_samples_support_endpoints_and_large_intervals() {
     let p = Project::new("numeric-grid");

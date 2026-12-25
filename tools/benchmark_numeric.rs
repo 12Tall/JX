@@ -7,6 +7,11 @@ mod transform;
 
 use std::{hint::black_box, time::Instant};
 
+// The matrix kernel asks its parent module for CPU support.
+fn avx2() -> bool {
+    is_x86_feature_detected!("avx2")
+}
+
 fn median<T>(reps: usize, mut f: impl FnMut() -> T) -> f64 {
     black_box(f());
     let mut samples = [0.0; 9];
