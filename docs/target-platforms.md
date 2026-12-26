@@ -164,7 +164,7 @@ python3 -B tools/aarch64_probe.py --jx ./jx --qemu qemu-aarch64 --out arm-report
 
 #### 复验步骤
 
-1. 在 Linux 仓库根目录构建编译器并运行[探针](../tools/windows_probe.py)。完整验收需要 MinGW-w64 编译两个独立的 C 客户端。只验证 JX 生成的 29 个 PE 时可省略 `--cc` 和运行阶段的 `--require-abi`。
+1. 在 Linux 仓库根目录构建编译器并运行[探针](../tools/windows_probe.py)。完整验收需要 MinGW-w64 编译两个独立的 C 客户端。只验证 JX 生成的 30 个 PE 时可省略 `--cc` 和运行阶段的 `--require-abi`。
 2. 将整个 `target/windows` 目录及 `tools/windows_probe.py` 复制到 Windows x64，保留相对路径。在 Windows 上只需 Python 3 标准库。每次使用新的输出目录和报告名。
 
 ```sh

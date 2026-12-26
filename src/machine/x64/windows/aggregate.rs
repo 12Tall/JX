@@ -20,7 +20,12 @@ impl Storage for Code {
                 self.emit(&[0xb8]);
                 self.emit(&v.to_le_bytes());
             }
-            Word::Local(s) => self.load(0, s),
+            Word::Local(s) => {
+                self.load(0, s);
+                if s.1.wide() {
+                    self.emit(&[0x48]); // stosq
+                }
+            }
             Word::DataOffset => self.emit(&[0x8d, 0x42, HEADER as u8]),
         }
         self.emit(&[0xab]); // stosd
@@ -77,6 +82,9 @@ impl Code {
             Op::Pack(..) | Op::Record(..) => self.construct(op, pos)?,
             Op::Field(dst, base, word) => {
                 self.windows_address(*base);
+                if dst.1.wide() {
+                    self.emit(&[0x48]);
+                }
                 self.emit(&[0x8b, 0x87]);
                 self.emit(&(4 + *word as u32 * 4).to_le_bytes());
                 self.save(0, *dst);
@@ -84,6 +92,9 @@ impl Code {
             Op::SetField(base, word, value) => {
                 self.windows_address(*base);
                 self.load(0, *value);
+                if value.1.wide() {
+                    self.emit(&[0x48]);
+                }
                 self.emit(&[0x89, 0x87]);
                 self.emit(&(4 + *word as u32 * 4).to_le_bytes());
             }

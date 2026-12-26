@@ -49,6 +49,8 @@ mod elementary;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #[path = "cli/file_tools.rs"]
 mod file_tools;
+#[path = "cli/float_fields.rs"]
+mod float_fields;
 #[path = "cli/formatter.rs"]
 mod formatter;
 #[path = "cli/frontend.rs"]

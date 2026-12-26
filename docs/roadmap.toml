@@ -2,6 +2,11 @@
 # 键为 tests/cli.rs 中的验收测试名。发布时只计入本次 musl 测试通过的项；
 # 尚未实现的测试名是预留的验收目标。首个未完成阶段的剩余项成为下一步计划。
 
+["v0.8.0 · 类的 f64 字段"]
+"float_fields::float_fields_match_the_vm_in_standalone_programs" = "默认后端编译含 f64 字段的类和结构体，覆盖继承、接口、运算符、泛型、数组与 JSON，输出与 VM 一致"
+"float_fields::float_field_errors_keep_the_vm_message_and_position" = "f64 字段与 i64、u64、字符串混用时，错误信息和位置与 VM 一致"
+"float_fields::cross_targets_store_whole_float_fields_or_reject_them" = "Windows 后端完整读写 f64 字段，不再截断；AArch64 后端在输出前拒绝"
+
 ["v0.7.0 · 删除多余的越界检查"]
 "checks::removed_checks_are_reported_and_change_no_behaviour" = "删除已证明多余的数组越界检查，并逐条报告；默认构建与 --keep-checks 的输出、退出状态、错误和位置一致"
 "checks::check_report_failures_publish_nothing" = "非 JX 后端、缺少路径、重复选项或已有文件时不发布程序与报告"
