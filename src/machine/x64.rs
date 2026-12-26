@@ -90,6 +90,7 @@ pub(super) struct Code {
     text_prints: Vec<usize>,
     record_prints: Vec<usize>,
     box_kinds: Vec<Kind>,
+    boxed_u64: bool, // some dynamic value holds a u64
     comparisons: Vec<usize>,
     json_writers: Vec<usize>,
     json_readers: Vec<usize>,
@@ -941,6 +942,7 @@ impl Code {
                     self.save_result(op);
                 }
                 Op::ConstrainArray(base) => self.constrain_array(*base)?,
+                Op::Constrained(dst, base) => self.constrained(*dst, *base),
                 Op::CheckStore(base, index, value) => {
                     self.check_store(*base, *index, *value, *pos)?
                 }
@@ -1409,6 +1411,11 @@ impl Code {
             c.data_address(0, state);
             c.emit(&[0x48, 0x89, 0x20]); // [rax] = rsp
         }
+        c.boxed_u64 = program
+            .functions
+            .iter()
+            .flat_map(|f| &f.ops)
+            .any(|(_, op)| matches!(op, Op::BoxValue(_, value) if value.1 == Kind::ULong));
         c.exceptions = program.functions.iter().any(|f| {
             f.ops
                 .iter()

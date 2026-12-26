@@ -1989,6 +1989,13 @@ impl Probe<'_, '_> {
                         && values.contains(&Type::I64)
                     {
                         Type::I64
+                    } else if matches!(f, crate::stdlib::Builtin::Min | crate::stdlib::Builtin::Max)
+                        && self.solver.defs.u64s
+                        && values.iter().all(is_variant)
+                    {
+                        // Two u64 values keep their type. Next to an i32 only
+                        // another i32 is accepted.
+                        variant()
                     } else {
                         f.signature().1
                     }
@@ -2460,7 +2467,13 @@ fn boxable(mut ty: &Type) -> bool {
     }
     matches!(
         ty,
-        Type::I32 | Type::I64 | Type::Number | Type::Bool | Type::String | Type::Struct(_)
+        Type::I32
+            | Type::I64
+            | Type::U64
+            | Type::Number
+            | Type::Bool
+            | Type::String
+            | Type::Struct(_)
     ) || matches!(ty, Type::Named(name) if name == "#object" || name == "#variant")
 }
 

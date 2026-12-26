@@ -249,7 +249,6 @@ pub enum BinaryOp {
 }
 
 pub(crate) const U64_EXPECTED: &str = "expected an in-range u64 integer";
-pub(crate) const U64_DYNAMIC: &str = "JX backend: a u64 in a dynamic value requires the VM";
 pub(crate) const U64_BACKEND: &str =
     "u64 requires the VM or the JX backend for x86-64 Linux; this backend cannot build it";
 

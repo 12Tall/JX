@@ -314,6 +314,151 @@ fn u64_writes_and_mixed_arrays_adapt_literals() {
     );
 }
 
+// Dynamic values keep a u64 as a u64: object properties, variables that
+// change type, mixed arrays and conditionals. Literals adapt next to it.
+const DYNAMIC: &str = r#"import { min, max } from "std.math"
+import { deepEqual } from "std.compare"
+struct P { id: u64, k: i32 }
+const big = u64(18446744073709551615)
+const o = {n: big, m: 1, s: "a", l: i64(5), f: 1.5}
+print(o, JSON.stringify(o), String(o.n), `${o.n}`)
+print(o.n - 1, o.n == big, o.n == 18446744073709551615, 5 < o.n, o.n % 10, o.n >> 60, ~o.n)
+o.m = u64(7)
+o.m += 1
+print(o.m == 8, o.m * u64(2), f64(o.m), i64(o.m), u32(o.m), u64(o.l), min(o.m, u64(9)), max(o.m, o.n))
+switch (o.m) { case 8: print("eight"); break; default: print("other") }
+const mixed = [o.m, -2, "x", 3, null]
+print(mixed, mixed[3] + u64(1), deepEqual(o.n, big), deepEqual(o.m, 8))
+const list: u64[] = [1, 2]
+const pair: [u64; 2] = [3, 4]
+const held = {list: list, pair: pair, ints: [1, 2], p: P { id: 6, k: 7 }}
+let c = true
+held.list[0] = c ? 9 : 1
+held.list[1] = 2 + 3
+held.list.push(8)
+held.pair[1] = 5
+held.ints[0] = c ? 9 : 1
+held.p.id = 4
+held.p.id += o.m
+held.p.k = 4
+print(held, held.list[0] + held.pair[1] + held.p.id, held.ints[0] + held.p.k)
+let d = null
+d = big
+print(d, d == null, d != 3)
+d = 3
+print(d + 1)
+fn take(v: u64) => v + 1
+fn pick(c: bool, u: u64) => c ? 0 : u
+print(take(o.m), pick(true, big), pick(false, big), pick(true, big) + 1, pick(false, big) - 1)
+const { m, ...rest } = o
+print(m + 1, rest.n - 1, o?.n, o.gone ?? u64(2))
+"#;
+
+const DYNAMIC_OUTPUT: &str = "\
+{n: 18446744073709551615, m: 1, s: a, l: 5, f: 1.5} {\"n\":18446744073709551615,\"m\":1,\"s\":\"a\",\"l\":5,\"f\":1.5} 18446744073709551615 18446744073709551615
+18446744073709551614 true true true 5 15 0
+true 16 8 8 8 5 8 18446744073709551615
+eight
+[8, -2, x, 3, null] 4 true false
+{list: [9, 5, 8], pair: [3, 5], ints: [9, 2], p: P {id: 12, k: 4}} 26 13
+18446744073709551615 false true
+4
+9 0 18446744073709551615 1 18446744073709551614
+9 18446744073709551614 18446744073709551615 2
+";
+
+const DYNAMIC_ERRORS: &[(&str, &str)] = &[
+    // The selected branch keeps its own type.
+    (
+        "const u = u64(7)\nconst c = true\nprint((c ? 0 : u) + u64(1))",
+        "main.jx:3:19: u64 and i32 require an explicit conversion",
+    ),
+    (
+        "const u = u64(7)\nconst c = true\nconst z = c ? 0 : u\nprint(z == u)",
+        "main.jx:4:9: u64 and i32 require an explicit conversion",
+    ),
+    (
+        "const o = {n: u64(7), i: 3}\nprint(o.n + o.i)",
+        "main.jx:2:11: u64 and i32 require an explicit conversion",
+    ),
+    (
+        "const o = {n: u64(7), i: i64(3)}\nprint(o.i == o.n)",
+        "main.jx:2:11: u64 and i64 require an explicit conversion",
+    ),
+    (
+        "const o = {n: u64(7)}\nprint(o.n / 2)",
+        "main.jx:2:11: u64 and f64 require an explicit conversion",
+    ),
+    (
+        "const o = {n: u64(18446744073709551615)}\no.n += 1",
+        "main.jx:2:5: u64 overflow",
+    ),
+    (
+        "const o = {n: u64(0)}\nprint(-o.n, o.n - 1)",
+        "main.jx:2:17: u64 underflow",
+    ),
+    (
+        "const o = {n: u64(7)}\nprint(true + o.n)",
+        "main.jx:2:12: expected a number",
+    ),
+    (
+        "const o = {i: 5, u: u64(1)}\nfn g(x: u64) => x\nprint(g(o.i))",
+        "main.jx:3:7: expected an in-range u64 integer",
+    ),
+    (
+        "const o = {u: u64(1)}\nlet x: f64 = o.u",
+        "main.jx:2:1: u64 and f64 require an explicit conversion",
+    ),
+    (
+        "const list: u64[] = [1]\nconst o = {list: list, i: 3}\no.list[0] = o.i",
+        "main.jx:3:1: expected an in-range u64 integer",
+    ),
+    (
+        "struct P { l: i64 }\nconst p = P { l: 1 }\nconst o = {u: u64(4)}\np.l += o.u",
+        "main.jx:4:5: u64 and i64 require an explicit conversion",
+    ),
+    (
+        "const a = [1, 2]\nconst o = {u: u64(1)}\nprint(a[o.u])",
+        "array index must be an integer",
+    ),
+    (
+        "import { min } from \"std.math\"\nconst o = {u: u64(1)}\nprint(min(o.u, 2))",
+        "main.jx:3:7: u64 and f64 require an explicit conversion",
+    ),
+];
+
+#[test]
+fn u64_in_dynamic_values_keeps_its_type() {
+    let p = Project::new("u64-dynamic");
+    assert_eq!(success(p.run(DYNAMIC)), DYNAMIC_OUTPUT);
+    for &(source, message) in DYNAMIC_ERRORS {
+        failure(p.run(source), message);
+    }
+}
+
+// The compiled program cannot change the layout of an array without a
+// declared type, or take the f64 minimum of dynamic values. It must say so.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn jx_backend_limits_for_dynamic_u64_fail_loudly() {
+    let p = Project::new("u64-dynamic-limits");
+    for (source, message) in [
+        (
+            "const o = {a: [u64(1), 2]}\no.a[0] = 9\nprint(o.a)",
+            "main.jx:2:1: JX backend: cannot change the element type of an inferred fixed array",
+        ),
+        (
+            "import { min } from \"std.math\"\nconst o = {u: u64(1), f: 1.5}\nprint(min(o.f, 2))",
+            "main.jx:3:7: min expects two numbers",
+        ),
+    ] {
+        success(p.run(source));
+        let _ = std::fs::remove_file(p.0.join("app"));
+        success(super::machine::compile(&p));
+        failure(p.app(), message);
+    }
+}
+
 #[test]
 fn u64_composite_shapes_on_the_vm() {
     let p = Project::new("u64-composite");
@@ -337,8 +482,11 @@ fn u64_composite_shapes_on_the_vm() {
 #[test]
 fn jx_backend_matches_the_vm_for_u64() {
     let p = Project::new("u64-aot");
-    let programs = [RANGE, SHAPES, BYTES, COMPOSITE, WRITES];
-    let errors = ERRORS.iter().map(|&(source, _)| source);
+    let programs = [RANGE, SHAPES, BYTES, COMPOSITE, WRITES, DYNAMIC];
+    let errors = ERRORS
+        .iter()
+        .chain(DYNAMIC_ERRORS)
+        .map(|&(source, _)| source);
     for source in programs.into_iter().chain(errors) {
         let vm = p.run(source);
         let _ = std::fs::remove_file(p.0.join("app"));

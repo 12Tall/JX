@@ -60,9 +60,9 @@ impl Arg {
         let len = array.get(32) as usize;
         Some((len, move |j| {
             assert!(j < len);
-            // Only a flat i64 or f64 array uses wide slots.
+            // Only a flat i64, f64 or u64 array uses wide slots.
             let bits = unsafe {
-                if matches!(element, 9 | 10) {
+                if matches!(element, 9 | 10 | 14) {
                     *(data as *const u64).add(j)
                 } else {
                     *(data as *const u32).add(j) as u64

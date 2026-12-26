@@ -1,10 +1,119 @@
 //! A dynamic assignment captures the receiver and (for updates) the old
 //! value before any RHS effects. Dispatch only the final store by layout.
-use super::{Expr, Kind, Lower, Op, Slot};
+use super::{E, Expr, Kind, Lower, Op, Slot, unsigned_literal};
 use crate::lexer::{Pos, Result};
 use crate::syntax::IndexUpdate;
 
+/// The target of a dynamic store. Its receiver is already evaluated.
+pub(super) enum Place<'a> {
+    Index,
+    Push,
+    Field(&'a str),
+}
+
 impl Lower<'_> {
+    // The boxed value of a dynamic store. Literals become u64 when the
+    // target declares one, which only the receiver's tag can tell. Like the
+    // VM, test the target before evaluating the value.
+    pub(super) fn dynamic_store(
+        &mut self,
+        rhs: &Expr,
+        base: Slot,
+        place: Place<'_>,
+        pos: Pos,
+    ) -> Result<Slot> {
+        let layouts = if self.u64s()
+            && crate::unsigned::adapts(rhs)
+            && !matches!(rhs.kind, E::Array(_) | E::Spread(..))
+        {
+            self.u64_targets(&place, pos)?
+        } else {
+            Vec::new()
+        };
+        if layouts.is_empty() {
+            let value = self.expr(rhs)?;
+            return self.box_value(value, pos);
+        }
+        let wide = self.imm(pos, Kind::Bool, 0)?;
+        for layout in layouts {
+            let test = self.is_kind(base, layout, pos)?;
+            let next = self.emit(pos, Op::Unless(test, 0));
+            if layout.fixed_len().is_some() {
+                let array = self.unbox(base, layout, pos)?;
+                self.emit(pos, Op::Constrained(wide, array));
+            } else {
+                self.emit(pos, Op::Imm(wide, 1));
+            }
+            self.bind(next);
+        }
+        let dst = self.slot(Kind::Variant, pos)?;
+        let other = self.emit(pos, Op::Unless(wide, 0));
+        let mark = self.pending;
+        let value = self.adapted(rhs, pos)?;
+        self.emit(pos, Op::Copy(dst, value));
+        self.leave(pos, mark, true);
+        let end = self.emit(pos, Op::Jump(0));
+        self.bind(other);
+        let value = self.expr(rhs)?;
+        let value = self.box_value(value, pos)?;
+        self.emit(pos, Op::Copy(dst, value));
+        self.leave(pos, mark, true);
+        self.bind(end);
+        Ok(dst)
+    }
+
+    // Receiver layouts whose element or field is declared u64.
+    fn u64_targets(&self, place: &Place<'_>, pos: Pos) -> Result<Vec<Kind>> {
+        let mut layouts = self.dynamic_layouts(pos)?;
+        layouts.retain(|&layout| match place {
+            Place::Index => layout.element() == Some(Kind::ULong),
+            Place::Push => layout.dynamic() && layout.element() == Some(Kind::ULong),
+            Place::Field(name) => {
+                matches!((layout, self.module), (Kind::Record(id), Some((prepared, _)))
+                if prepared.record_fields(id).and_then(|def| def.slot(name)).is_some_and(|i| {
+                    !prepared.inferred_field(id, i)
+                        && self.field(Slot(0, layout), name, pos).is_ok_and(|f| f.1 == Kind::ULong)
+                }))
+            }
+        });
+        Ok(layouts)
+    }
+
+    // Lower a value for which `unsigned::adapts` holds with its literals as
+    // u64. Errors stay at runtime: the program may never take this path.
+    fn adapted(&mut self, e: &Expr, at: Pos) -> Result<Slot> {
+        let value = match &e.kind {
+            _ if let Some(n) = unsigned_literal(e) => self.ulong(e.pos, n)?,
+            E::Choose(test, yes, no) => {
+                let dst = self.slot(Kind::Variant, e.pos)?;
+                let other = self.condition(test)?;
+                let mark = self.pending;
+                let value = self.adapted(yes, at)?;
+                self.emit(e.pos, Op::Copy(dst, value));
+                self.leave(e.pos, mark, true);
+                let end = self.emit(e.pos, Op::Jump(0));
+                self.bind(other);
+                let value = self.adapted(no, at)?;
+                self.emit(e.pos, Op::Copy(dst, value));
+                self.leave(e.pos, mark, true);
+                self.bind(end);
+                dst
+            }
+            E::Binary(op, ..) | E::Arithmetic(op, _) if crate::unsigned::adapts(e) => {
+                let (a, b) = e.kind.operands();
+                let left = self.adapted(a, at)?;
+                let right = self.adapted(b, at)?;
+                if matches!(*op, "==" | "!=") {
+                    self.equality(e.pos, op, left, right)?
+                } else {
+                    self.dynamic_binary(e.pos, op, left, right, None)?
+                }
+            }
+            _ => self.expr(e)?,
+        };
+        self.box_value(value, at)
+    }
+
     // The address and old value are already captured. Even the store and
     // its cleanup must be skipped when the condition fails.
     pub(super) fn conditional_store(
@@ -68,11 +177,11 @@ impl Lower<'_> {
                 });
             }
             let right = self.expr(rhs)?;
-            self.dynamic_binary(u.op_pos, u.op, old, right)?
+            self.dynamic_binary(u.op_pos, u.op, old, right, unsigned_literal(rhs))?
         } else {
-            let right = self.expr(rhs)?;
+            let right = self.dynamic_store(rhs, base, Place::Index, pos)?;
             self.reject_layout(base, Kind::Text, pos, "cannot assign to string index")?;
-            self.box_value(right, pos)?
+            right
         };
         let arrays = self.dynamic_layouts(pos)?.into_iter().filter(|k| {
             k.array() || (*k == Kind::Object && matches!(index.1, Kind::Variant | Kind::Text))
@@ -136,11 +245,11 @@ impl Lower<'_> {
                 });
             }
             let right = self.expr(rhs)?;
-            self.dynamic_binary(at, op, old, right)?
+            self.dynamic_binary(at, op, old, right, unsigned_literal(rhs))?
         } else {
-            let right = self.expr(rhs)?;
+            let right = self.dynamic_store(rhs, base, Place::Field(name), pos)?;
             check_target(self)?;
-            self.box_value(right, pos)?
+            right
         };
         let objects = layouts
             .into_iter()

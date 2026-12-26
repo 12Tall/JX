@@ -338,6 +338,25 @@ impl Code {
             }
             self.here(skip)?;
         }
+        if self.boxed_u64 {
+            // Without a conversion a u64 compares only with a u64.
+            let ulong = self.box_tag(Kind::ULong)?;
+            for (other, reason) in [
+                (int, "u64 and i32 require an explicit conversion"),
+                (long, "u64 and i64 require an explicit conversion"),
+                (float, "u64 and f64 require an explicit conversion"),
+            ] {
+                for (left, right) in [(ulong, other), (other, ulong)] {
+                    self.emit(&[0x3d]);
+                    self.emit(&left.to_le_bytes());
+                    let skip = self.offset(&[0x0f, 0x85]);
+                    self.emit(&[0x81, 0xf9]);
+                    self.emit(&right.to_le_bytes());
+                    self.guard(0x75, pos, reason);
+                    self.here(skip)?;
+                }
+            }
+        }
         // Compare equal integer widths after normalising the two tags.
         self.emit(&[0xba]);
         self.emit(&long.to_le_bytes());
