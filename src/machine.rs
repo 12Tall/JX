@@ -3,6 +3,7 @@
 mod aarch64;
 mod abi;
 mod aggregate;
+pub(crate) mod c;
 mod checks;
 mod elf;
 mod host;

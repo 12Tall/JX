@@ -67,6 +67,7 @@ pub fn artifact_header(
             Backend::Jx => "--backend=jx",
             Backend::Rust => "--aot=strict",
             Backend::Llvm => "--backend=llvm",
+            Backend::C => "--backend=c",
         }
         .into(),
     ];
@@ -116,7 +117,8 @@ impl CliError {
             Self::Driver(msg) => ("driver", None, None, msg),
         };
         let replay = if mode == "driver"
-            || (phase == "driver" && !matches!(mode, "rust-aot" | "jx-aot" | "llvm-aot"))
+            || (phase == "driver"
+                && !matches!(mode, "rust-aot" | "jx-aot" | "llvm-aot" | "c-export"))
         {
             &[][..]
         } else {

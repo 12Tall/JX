@@ -1019,6 +1019,13 @@ import_aliases_preserve_live_bindings_types_and_read_only_access = "具名导入
 "regex::compilation_and_output_budgets_fail_before_publication" = "限制模式规模、编译工作、输入、搜索和结果总量"
 "regex::long_overlapping_failures_terminate_and_leave_the_program_reusable" = "长输入的重叠分支失败后可继续复用模式"
 
+["v0.8.0 · 导出 C11"]
+"c_export::c_export_matches_the_vm" = "数值、字符串、数组和尾调用的导出结果与 VM 和默认后端一致"
+"c_export::c_export_reports_errors_like_the_vm" = "13 类运行时错误的输出、位置和退出码一致"
+"c_export::c_export_keeps_json_diagnostics_exit_codes_and_write_errors" = "保留 JSON 诊断、退出码和写入失败原因"
+"c_export::c_programs_call_exported_functions_through_the_header" = "C 程序通过头文件调用导出函数，覆盖 0、1、1023、1024、1025 个元素"
+"c_export::c_export_rejects_what_it_cannot_translate_and_never_overwrites" = "不支持的写法在输出前报错，不覆盖已有文件"
+
 ["专业计算 · 数值数组"]
 "numeric::example_solves_and_reconstructs_data" = "示例验证 VM、JIT 回退和原生构建的支持范围"
 "numeric::compensated_statistics_preserve_small_residuals_and_degrees_of_freedom" = "对照补偿求和、点积、均值、自由度和极端尺度的标准差"
