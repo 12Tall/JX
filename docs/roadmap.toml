@@ -2,6 +2,13 @@
 # 键为 tests/cli.rs 中的验收测试名。发布时只计入本次 musl 测试通过的项；
 # 尚未实现的测试名是预留的验收目标。首个未完成阶段的剩余项成为下一步计划。
 
+["v0.8.0 · 导出 C11"]
+"c_export::c_export_matches_the_vm" = "数值、字符串、数组和尾调用的导出结果与 VM 和默认后端一致"
+"c_export::c_export_reports_errors_like_the_vm" = "13 类运行时错误的输出、位置和退出码一致"
+"c_export::c_export_keeps_json_diagnostics_exit_codes_and_write_errors" = "保留 JSON 诊断、退出码和写入失败原因"
+"c_export::c_programs_call_exported_functions_through_the_header" = "C 程序通过头文件调用导出函数，覆盖 0、1、1023、1024、1025 个元素"
+"c_export::c_export_rejects_what_it_cannot_translate_and_never_overwrites" = "不支持的写法在输出前报错，不覆盖已有文件"
+
 ["v0.8.0 · 动态值中的 u64"]
 "u64::u64_in_dynamic_values_keeps_its_type" = "对象属性、可变类型变量、混合数组和条件表达式中的 u64 保留类型，字面量随之适配，混用在对应位置报错；默认后端与 VM 一致"
 "u64::jx_backend_limits_for_dynamic_u64_fail_loudly" = "编译后的程序遇到两处已知限制时明确报错，不会算错"
@@ -1018,13 +1025,6 @@ import_aliases_preserve_live_bindings_types_and_read_only_access = "具名导入
 "regex::invalid_patterns_and_references_are_distinct_from_misses" = "区分非法模式、错误参数、越界引用和正常未命中"
 "regex::compilation_and_output_budgets_fail_before_publication" = "限制模式规模、编译工作、输入、搜索和结果总量"
 "regex::long_overlapping_failures_terminate_and_leave_the_program_reusable" = "长输入的重叠分支失败后可继续复用模式"
-
-["v0.8.0 · 导出 C11"]
-"c_export::c_export_matches_the_vm" = "数值、字符串、数组和尾调用的导出结果与 VM 和默认后端一致"
-"c_export::c_export_reports_errors_like_the_vm" = "13 类运行时错误的输出、位置和退出码一致"
-"c_export::c_export_keeps_json_diagnostics_exit_codes_and_write_errors" = "保留 JSON 诊断、退出码和写入失败原因"
-"c_export::c_programs_call_exported_functions_through_the_header" = "C 程序通过头文件调用导出函数，覆盖 0、1、1023、1024、1025 个元素"
-"c_export::c_export_rejects_what_it_cannot_translate_and_never_overwrites" = "不支持的写法在输出前报错，不覆盖已有文件"
 
 ["专业计算 · 数值数组"]
 "numeric::example_solves_and_reconstructs_data" = "示例验证 VM、JIT 回退和原生构建的支持范围"
