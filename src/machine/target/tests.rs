@@ -17,6 +17,21 @@ fn rejects(target: &LinuxX64, graph: &ModuleGraph, reason: &str) {
     assert!(error.contains(reason), "{error}");
 }
 
+// Another test may fork while publish still holds the new image open. Its
+// child keeps that writable descriptor until exec, so a launch can briefly
+// see ETXTBSY. Only this shared test process has the race.
+fn launch(command: &mut std::process::Command) -> std::process::Output {
+    for _ in 0..200 {
+        match command.output() {
+            Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy => {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            result => return result.unwrap(),
+        }
+    }
+    panic!("the image stayed busy for two seconds");
+}
+
 #[test]
 fn changing_services_rechecks_the_same_graph_and_imported_initializer() {
     let dir = Fixture::new();
@@ -49,7 +64,7 @@ fn scalar_image_ignores_unused_services_and_helpers() {
     assert_eq!(image(&target, &graph), baseline);
     let path = dir.0.join("scalar");
     crate::machine::host::publish(&path, &baseline).unwrap();
-    let result = std::process::Command::new(path).output().unwrap();
+    let result = launch(&mut std::process::Command::new(path));
     assert!(result.status.success());
     assert_eq!(result.stdout, b"42\n");
 
@@ -90,7 +105,7 @@ change(7)
     assert_eq!(binary, image(&LinuxX64::new(), &graph));
     let path = dir.0.join("reassign");
     crate::machine::host::publish(&path, &binary).unwrap();
-    let result = std::process::Command::new(path).output().unwrap();
+    let result = launch(&mut std::process::Command::new(path));
     assert!(result.status.success(), "{result:?}");
     assert_eq!(
         result.stdout,
@@ -287,10 +302,7 @@ fn relocated_frames_and_cells_run_from_a_different_working_directory() {
     assert_ne!(baseline, moved);
     let path = dir.0.join("moved");
     crate::machine::host::publish(&path, &moved).unwrap();
-    let result = std::process::Command::new(path)
-        .current_dir(&dir.0)
-        .output()
-        .unwrap();
+    let result = launch(std::process::Command::new(path).current_dir(&dir.0));
     assert!(result.status.success(), "{result:?}");
     assert_eq!(result.stdout, b"42\n");
     target.map.end = target.map.data + 4096;
