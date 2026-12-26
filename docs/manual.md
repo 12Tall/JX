@@ -51,6 +51,7 @@
 | `jx build 文件.jx --backend=rust -o 输出路径` | 选择 Rust 参考后端，调用 `rustc` 生成静态 musl 程序。 |
 | `jx build 文件.jx --aot=strict -o 输出路径` | 兼容旧脚本。未指定 `--backend` 时选择 Rust。 |
 | `jx build 文件.jx --backend=c [--header=输出.h] -o 输出.c` | 导出 C11 源码，可选生成头文件。见[导出 C11](#导出-c11)。 |
+| `jx build 文件.jx --emit=shared [--target=x86_64-windows] [--header=输出.h] -o 库文件` | 生成 `.so` 或 `.dll`，供 C、Python 等调用。见[生成动态库](#生成动态库)。 |
 | `jx build 文件.jx --backend=jx --target=x86_64-linux -o 输出路径` | 显式选择默认目标 Linux x86-64。`--target=名称` 仅适用于 `--backend=jx`，只接受一次。 |
 | `jx build 文件.jx --link-static=文件 -o 输出路径` | 仅限 Linux x86-64 [C ABI 验证版](linux-c-abi.md#05-f1-静态和动态链接)自研后端，从一个目标文件或归档链接固定函数。 |
 | `jx build 文件.jx --link-shared=文件 -o 输出路径` | 同一验证版可指定一个可信共享库。运行时依赖构建时解析的绝对路径及系统加载器。与静态选项互斥。 |
@@ -753,6 +754,32 @@ cc -std=c11 -O2 -DJX_NO_MAIN affine.c host.c -lm -o host
 | 编译选项 | 请用 `-std=c11`，不要用 `-ffast-math`。会改变浮点结果的常见选项在编译时报错 |
 
 已在 Linux x86-64 上用 GCC 验证，其他编译器和平台尚未测试。
+
+### 生成动态库
+
+开发版可以把入口模块的 `export fn` 编译成动态库。它先导出 C11，再调用 C 编译器，因此支持范围、命名、初始化、错误和线程约定都与[导出 C11](#导出-c11)相同。
+
+```sh
+jx build affine.jx --emit=shared --header=affine.h -o libaffine.so
+jx build affine.jx --emit=shared --target=x86_64-windows -o affine.dll
+```
+
+用 Python 调用：
+
+```python
+import ctypes
+lib = ctypes.CDLL("./libaffine.so")
+lib.jx_affine.argtypes, lib.jx_affine.restype = [ctypes.c_double], ctypes.c_double
+print(lib.jx_affine(3.0))  # 7.0
+```
+
+| 约定 | 说明 |
+| --- | --- |
+| 编译器 | `.so` 需要 `cc`，`.dll` 需要 MinGW-w64 的 `x86_64-w64-mingw32-gcc`。Debian 可安装 `gcc-mingw-w64-x86-64` |
+| 导出 | 只导出 `jx_` 开头的函数。没有可用的导出函数时报错 |
+| 初始化 | 第一次调用时执行模块顶层代码，没有 `jxrt_init()`。多个 JX 库可以同时加载，状态各自独立 |
+| 错误 | JX 运行时错误会结束加载它的**整个进程**，请先检查输入 |
+| Windows | 依赖系统的 `KERNEL32.dll` 和 `msvcrt.dll`。用 `LoadLibrary` 或 `ctypes` 加载，MinGW 可直接链接 |
 
 ## 2. REPL
 

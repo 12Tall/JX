@@ -178,7 +178,7 @@ python -B tools/windows_probe.py run --bundle target/windows --require-abi --out
 
 也可手动触发 [Windows x64 工作流](../.github/workflows/windows-target.yml)。Linux 作业检查 VM 与固定预期、重定位和文件摘要，Windows 作业运行同批程序，核对退出码和两条输出流，保存清单与报告。在 Linux 使用 `run --wine /path/to/wine64` 时报告单独标为 `wine`，`WINEPREFIX` 须在仓库外（如 `~/.cache/jx-wine`），否则探针拒绝运行。仅在原生 Windows 上通过完整验收后才可登记该平台。
 
-[Win64 互调测试](../tools/windows_abi.py)让 C 客户端直接链接适配对象，或通过导入库调用同一适配对象生成的 DLL。两条路径都向 JX 的四参数整数叶函数传值，再由适配器调用第五个参数指定的 C 回调。检查负数、正常结果、三处溢出和回调次数。此固定签名仅供测试。尚未提供通用 FFI、生成用户 DLL 或 JX 帧的 Windows 异常展开信息。原生加载器在 ASLR 下的重定位已由 [Windows x64 工作流](https://github.com/12Tall/JX/actions/runs/50201878364)验证。控制台代码页下的终端显示仍待验证。
+[Win64 互调测试](../tools/windows_abi.py)让 C 客户端直接链接适配对象，或通过导入库调用同一适配对象生成的 DLL。两条路径都向 JX 的四参数整数叶函数传值，再由适配器调用第五个参数指定的 C 回调。检查负数、正常结果、三处溢出和回调次数。此固定签名仅供测试。用户可用 [`--emit=shared`](manual.md#生成动态库) 经 C 导出生成 DLL。尚未提供通用 FFI 或 JX 帧的 Windows 异常展开信息。原生加载器在 ASLR 下的重定位已由 [Windows x64 工作流](https://github.com/12Tall/JX/actions/runs/50201878364)验证。控制台代码页下的终端显示仍待验证。
 
 [Linux x86-64 的 C ABI 验证](linux-c-abi.md)使用 System V 约定。它核对 JX 调用 C 的整数和字节缓冲区签名。此测试库仅供显式启用的 Linux 构建使用。
 

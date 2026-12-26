@@ -316,3 +316,133 @@ fn c_export_rejects_what_it_cannot_translate_and_never_overwrites() {
         failure(p.jx(&args), expected);
     }
 }
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn shared_libraries_export_only_jx_functions_and_keep_separate_state() {
+    let p = Project::new("c-shared");
+    for (name, op, header) in [("one", "a + b", "--header=one.h"), ("two", "a * b", "")] {
+        p.write(
+            "main.jx",
+            &format!(
+                "let calls: i32 = 0\nprint(\"start {name}\")\n\
+                 export fn join(a: i32, b: i32): i32 {{ calls += 1; return {op} }}\n\
+                 export fn calls_so_far(): i32 => calls\n\
+                 export fn scale(x: f64, n: i64, up: bool): f64 => up ? x * f64(n) : -x\n\
+                 export fn label(s: string): string => s\n"
+            ),
+        );
+        let output = format!("lib{name}.so");
+        let mut args = vec!["build", "main.jx", "--emit=shared", "-o", &output];
+        args.extend((!header.is_empty()).then_some(header));
+        assert!(success(p.jx(&args)).is_empty());
+    }
+    let header = fs::read_to_string(p.0.join("one.h")).unwrap();
+    assert!(header.contains("int32_t jx_join(int32_t a0, int32_t a1);"));
+    assert!(header.contains("label: only numbers and booleans"));
+    // Every library has its own initializer, so none is declared or exported.
+    assert!(!header.contains("jxrt_"));
+    p.write(
+        "host.c",
+        r#"#define _GNU_SOURCE
+#include "one.h"
+#include <dlfcn.h>
+#include <stdio.h>
+int main(void) {
+    int sum = jx_join(2, 5);
+    void *two = dlopen("./libtwo.so", RTLD_NOW | RTLD_GLOBAL);
+    if (!two) return 2;
+    int32_t (*join)(int32_t, int32_t) = 0, (*calls)(void) = 0;
+    *(void **)&join = dlsym(two, "jx_join");
+    *(void **)&calls = dlsym(two, "jx_calls_so_far");
+    if (!join || !calls || dlsym(two, "jxrt_init") || dlsym(two, "main")) return 3;
+    int product = join(2, 5) + join(1, 1);
+    printf("%d %d %d %d %g %g\n", sum, product, jx_calls_so_far(), calls(),
+           jx_scale(1.5, INT64_C(4), true), jx_scale(1.5, 4, false));
+    fflush(stdout);
+    jx_join(INT32_MAX, 1);
+    return 4;
+}
+"#,
+    );
+    let output = Command::new(std::env::var_os("CC").unwrap_or("cc".into()))
+        .args([
+            "-std=c11", "-Wall", "-Wextra", "-Werror", "host.c", "-o", "app",
+        ])
+        .args(["-L.", "-lone", "-ldl", "-Wl,-rpath,$ORIGIN"])
+        .current_dir(&p.0)
+        .output()
+        .unwrap();
+    assert!(success(output).is_empty());
+    let host = app(&p);
+    assert_eq!(host.status.code(), Some(1));
+    assert_eq!(
+        String::from_utf8_lossy(&host.stdout),
+        "start one\nstart two\n7 11 1 2 6 -1.5\n"
+    );
+    let error = String::from_utf8_lossy(&host.stderr).into_owned();
+    assert_eq!(error, "main.jx:3:60: i32 overflow\n");
+}
+
+#[test]
+fn shared_library_errors_leave_no_output() {
+    let p = Project::new("c-shared-reject");
+    p.write("main.jx", "export fn twice(n: i32): i32 => n * 2\n");
+    for (options, expected) in [
+        (&["--backend=jx"][..], "--emit=shared requires --backend=c"),
+        (&["--aot=strict"], "--emit=shared requires --backend=c"),
+        (&["-O3"], "-O3 require --backend=llvm"),
+        (
+            &["--target=aarch64-linux"],
+            "unsupported shared library target 'aarch64-linux'",
+        ),
+    ] {
+        let mut args = vec![
+            "build",
+            "main.jx",
+            "--emit=shared",
+            "--header=x.h",
+            "-o",
+            "x.so",
+        ];
+        args.extend(options);
+        failure(p.jx(&args), expected);
+    }
+    // No compiler on this path.
+    let missing = Command::new(env!("CARGO_BIN_EXE_jx"))
+        .args([
+            "build",
+            "main.jx",
+            "--emit=shared",
+            "--header=x.h",
+            "-o",
+            "x.so",
+        ])
+        .env("PATH", p.0.join("empty"))
+        .current_dir(&p.0)
+        .output()
+        .unwrap();
+    failure(missing, "shared library: cc: cannot launch the C compiler");
+    p.write(
+        "main.jx",
+        "export fn name(s: string): string => s\nprint(1)\n",
+    );
+    let args = [
+        "build",
+        "main.jx",
+        "--emit=shared",
+        "--header=x.h",
+        "-o",
+        "x.so",
+    ];
+    failure(
+        p.jx(&args),
+        "name: only numbers and booleans can cross the C boundary",
+    );
+    assert!(!p.0.join("x.h").exists() && !p.0.join("x.so").exists());
+    p.write("main.jx", "export fn twice(n: i32): i32 => n * 2\n");
+    p.write("x.so", "keep");
+    failure(p.jx(&args), "x.so: File exists");
+    assert!(!p.0.join("x.h").exists());
+    assert_eq!(fs::read(p.0.join("x.so")).unwrap(), b"keep");
+}

@@ -23,10 +23,17 @@ jobs:
           cargo build --release --locked --offline
           python3 -B tools/windows_probe.py build --jx target/release/jx \
             --cc x86_64-w64-mingw32-gcc-posix --bundle target/windows
+          mkdir target/windows-library
+          python3 -B tools/shared_library_probe.py build --jx target/release/jx target/windows-library/jx.dll
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
         with:
           name: windows-x64-programs
           path: target/windows/
+          if-no-files-found: error
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: windows-x64-library
+          path: target/windows-library/
           if-no-files-found: error
 
   native:
@@ -41,6 +48,12 @@ jobs:
         with:
           name: windows-x64-programs
           path: target/windows
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          name: windows-x64-library
+          path: target/windows-library
+      - name: Load a JX DLL and call its functions
+        run: python -B tools/shared_library_probe.py check target/windows-library/jx.dll
       - name: Verify Windows loader, output, errors and Win64 clients
         run: python -B tools/windows_probe.py run --require-abi --bundle target/windows --out target/windows-native.json
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
