@@ -2,6 +2,10 @@
 # 键为 tests/cli.rs 中的验收测试名。发布时只计入本次 musl 测试通过的项；
 # 尚未实现的测试名是预留的验收目标。首个未完成阶段的剩余项成为下一步计划。
 
+["v0.8.0 · 动态值中的 u64"]
+"u64::u64_in_dynamic_values_keeps_its_type" = "对象属性、可变类型变量、混合数组和条件表达式中的 u64 保留类型，字面量随之适配，混用在对应位置报错；默认后端与 VM 一致"
+"u64::jx_backend_limits_for_dynamic_u64_fail_loudly" = "编译后的程序遇到两处已知限制时明确报错，不会算错"
+
 ["v0.8.0 · 类的 f64 字段"]
 "float_fields::float_fields_match_the_vm_in_standalone_programs" = "默认后端编译含 f64 字段的类和结构体，覆盖继承、接口、运算符、泛型、数组与 JSON，输出与 VM 一致"
 "float_fields::float_field_errors_keep_the_vm_message_and_position" = "f64 字段与 i64、u64、字符串混用时，错误信息和位置与 VM 一致"

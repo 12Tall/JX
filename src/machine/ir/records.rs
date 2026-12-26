@@ -203,22 +203,32 @@ impl<'a> Lower<'a> {
             self.emit(access, Op::Field(old, base, i));
             if ty == Kind::ULong {
                 let value = self.unsigned_operand(rhs)?;
-                self.ulong_binary(at, op, old, value)?
+                if value.1 == Kind::Variant {
+                    let value = self.dynamic_binary(at, op, old, value, None)?;
+                    self.convert(value, ty, access)?
+                } else {
+                    self.ulong_binary(at, op, old, value)?
+                }
             } else if ty == Kind::Float {
                 // Mix widths as the operator does, not as a plain store.
                 let value = self.expr(rhs)?;
                 let value = match value.1 {
-                    Kind::Variant => self.dynamic_binary(at, op, old, value)?,
+                    Kind::Variant => self.dynamic_binary(at, op, old, value, None)?,
                     Kind::ULong => self.ulong_binary(at, op, old, value)?,
                     Kind::Long => self.long_binary(at, op, old, value)?,
                     _ => self.float_binary(at, op, old, value)?,
                 };
                 self.convert(value, ty, access)?
             } else {
-                let value = self.store_expr(rhs, ty, access)?;
-                let dst = self.slot(ty, at)?;
-                self.emit(at, Op::Binary(dst, op, old, value));
-                dst
+                let value = self.update_operand(rhs, ty, at)?;
+                if value.1 == Kind::Variant {
+                    let value = self.dynamic_binary(at, op, old, value, None)?;
+                    self.convert(value, ty, access)?
+                } else {
+                    let dst = self.slot(ty, at)?;
+                    self.emit(at, Op::Binary(dst, op, old, value));
+                    dst
+                }
             }
         } else if let (Kind::Record(id), Some((prepared, _))) = (base.1, self.module)
             && prepared.inferred_field(id, i)

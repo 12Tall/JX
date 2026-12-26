@@ -224,6 +224,8 @@ impl Lower<'_> {
         pos: Pos,
         literals: super::LiteralContext,
     ) -> Result<Slot> {
+        // Inferred with a u64 among mixed elements: every literal is a u64.
+        let u64s = element == Some(Kind::ULong);
         if let Some(array) = expected {
             element = Some(
                 array
@@ -241,6 +243,19 @@ impl Lower<'_> {
         let mut held = Vec::new();
         let mut packed = Vec::new();
         let mut inline = Vec::new();
+        // Otherwise only the values can tell whether one of them is a u64.
+        let literal = |e: &Expr| super::unsigned_literal(e).is_some();
+        let mut adaptable: Vec<(Slot, u64)> = Vec::new();
+        let wide = if self.u64s()
+            && !u64s
+            && element.is_none_or(|k| k == Kind::Variant)
+            && items.iter().any(literal)
+            && !items.iter().all(literal)
+        {
+            Some(self.imm(pos, Kind::Bool, 0)?)
+        } else {
+            None
+        };
         for item in items {
             // Keep conversions and type errors on the ordinary expression path.
             if self.module.is_some()
@@ -260,15 +275,28 @@ impl Lower<'_> {
                 // An inferred sibling is not a declaration. Promoting a
                 // later element could hide an i32 overflow on a future read.
                 Some(k) if expected.is_none() && k.fixed_leaf().wide() => {
-                    let value = self.expr(item)?;
-                    if (value.1 == Kind::ULong) != (k == Kind::ULong) {
-                        return Err(item.pos.error(crate::value::U64_DYNAMIC));
-                    }
-                    value.expect(k, item.pos)?
+                    self.expr(item)?.expect(k, item.pos)?
                 }
                 Some(Kind::Variant) => {
-                    let raw = self.expr(item)?;
-                    self.box_value(raw, item.pos)?
+                    let raw = match super::unsigned_literal(item) {
+                        Some(n) if u64s => self.ulong(item.pos, n)?,
+                        _ => self.expr(item)?,
+                    };
+                    let mut value = self.box_value(raw, item.pos)?;
+                    if let Some(flag) = wide {
+                        if let Some(n) = super::unsigned_literal(item) {
+                            value = self.snapshot(value, item.pos)?;
+                            adaptable.push((value, n));
+                        } else if raw.1 == Kind::ULong {
+                            self.emit(item.pos, Op::Imm(flag, 1));
+                        } else if raw.1 == Kind::Variant {
+                            let test = self.is_kind(raw, Kind::ULong, item.pos)?;
+                            let next = self.emit(item.pos, Op::Unless(test, 0));
+                            self.emit(item.pos, Op::Imm(flag, 1));
+                            self.bind(next);
+                        }
+                    }
+                    value
                 }
                 Some(k) => self.expected_expr(item, k, literals)?,
                 None => self.expr(item)?,
@@ -278,7 +306,8 @@ impl Lower<'_> {
                 packed.push(PackItem::Slot(value));
                 // Only newly computed results put pressure on the frame.
                 // Existing bindings remain live until Pack reads them.
-                if value.0 >= first_id && value.1.stageable() && !self.scoped(value.1) {
+                let settled = adaptable.last().is_none_or(|v| v.0.0 != value.0);
+                if value.0 >= first_id && settled && value.1.stageable() && !self.scoped(value.1) {
                     held.push(packed.len() - 1);
                 }
                 if held.len() == BATCH {
@@ -310,6 +339,15 @@ impl Lower<'_> {
             } else {
                 inline.push(value);
             }
+        }
+        if let Some(flag) = wide.filter(|_| !adaptable.is_empty()) {
+            let end = self.emit(pos, Op::Unless(flag, 0));
+            for (slot, n) in adaptable {
+                let n = self.ulong(pos, n)?;
+                let boxed = self.box_value(n, pos)?;
+                self.emit(pos, Op::Copy(slot, boxed));
+            }
+            self.bind(end);
         }
         let element = element.ok_or_else(|| pos.error("strict AOT requires an element type for an empty array literal; supply an explicit array type"))?;
         // Evaluate every child before constructing the parent. No evaluated

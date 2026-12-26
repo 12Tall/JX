@@ -89,6 +89,25 @@ pub(crate) fn require_none(graph: &mut ModuleGraph) -> ModuleResult<()> {
     Ok(())
 }
 
+/// Whether the program itself uses u64, or imports a standard helper that does.
+/// Dynamic operations test for a u64 only in such a program.
+pub(crate) fn used(graph: &ModuleGraph) -> bool {
+    graph.modules.iter().any(|m| {
+        let standard = m.path.as_ref().filter(|p| p.is_relative());
+        m.body.iter().any(|stmt| {
+            USES.stmt(stmt).is_some()
+                && match (&stmt.kind, standard) {
+                    (S::Function(name, ..), Some(path)) => graph.modules.iter().any(|user| {
+                        user.imports.iter().any(|i| {
+                            &i.target == path && i.names.iter().any(|n| &n.exported == name)
+                        })
+                    }),
+                    _ => true,
+                }
+        })
+    })
+}
+
 /// What a scan looks for: u64 types and conversions, or decimal literals
 /// beyond i64 (only the parser makes u64 literals before the VM runs).
 struct Scan {

@@ -337,6 +337,7 @@ impl Op {
                 (Inputs::Store(*base, None, *value), None)
             }
             Self::ConstrainArray(base) => (One(*base, Read), None),
+            Self::Constrained(dst, base) => (One(*base, Read), Some(Value(*dst))),
             Self::CheckStore(base, index, value) => {
                 e.may_fail = true;
                 (Triple(*base, *index, *value), None)

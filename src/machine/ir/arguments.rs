@@ -121,7 +121,14 @@ impl Lower<'_> {
                 // Local storage, by contrast, dies before a tail successor.
                 return Err(at.error("unsupported JX backend tail transfer of a local fixed array"));
             }
-            let converted = if matches!(expected, Kind::Record(_) | Kind::Variant)
+            let converted = if value.1 == Kind::Variant
+                && sig.annotated[i]
+                && mode != Mode::Deferred
+                && matches!(expected, Kind::Int | Kind::Long | Kind::ULong | Kind::Float)
+            {
+                // The VM converts all arguments at the call itself.
+                self.convert(value, expected, pos)?
+            } else if matches!(expected, Kind::Record(_) | Kind::Variant)
                 || (value.1 == Kind::Variant && sig.annotated[i] && mode != Mode::Deferred)
             {
                 self.convert(value, expected, at)?

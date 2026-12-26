@@ -240,6 +240,7 @@ type Symbols<'a> = HashMap<&'a str, Binding>;
 #[derive(Default)]
 struct Definitions {
     machine: bool,
+    u64s: bool, // a dynamic value can hold a u64
     // Possible receivers of a chained property access, in discovery order.
     dynamic_layouts: Vec<Type>,
     // Stable AST name addresses, like expression addresses in `sites`.
@@ -2486,6 +2487,7 @@ fn prepare_for(graph: &ModuleGraph, machine: bool) -> ModuleResult<Prepared<'_>>
     let tasks = includes(crate::stdlib::Builtin::Slot);
     let mut defs = Definitions {
         machine,
+        u64s: machine && crate::unsigned::used(graph),
         resources: tasks || includes(crate::stdlib::Builtin::Buffer),
         tasks,
         cleanup: graph.modules.iter().any(|m| tail::has_cleanup(&m.body)),
@@ -2678,6 +2680,10 @@ impl Prepared<'_> {
     pub(crate) fn boxed_expr(&self, module: usize, caller: Option<usize>, e: &Expr) -> bool {
         let owner = caller.map_or(Owner::Module(module), Owner::Function);
         self.defs.boxed_exprs.contains(&(owner, e))
+    }
+
+    pub(crate) fn u64s(&self) -> bool {
+        self.defs.u64s
     }
 
     pub(crate) fn u64_array(&self, module: usize, caller: Option<usize>, e: &Expr) -> bool {

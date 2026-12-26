@@ -6,6 +6,11 @@ use crate::stdlib::Builtin;
 use crate::value::Type;
 
 impl Lower<'_> {
+    // Only a program that uses u64 pays for testing its tag.
+    pub(super) fn u64s(&self) -> bool {
+        self.module.is_some_and(|(prepared, _)| prepared.u64s())
+    }
+
     // At this point operands are either i32 or immutable property snapshots.
     // Branch on the widest tag present, not every combination of argument tags.
     pub(super) fn dynamic_math(&mut self, op: Builtin, args: &[Slot], pos: Pos) -> Result<Slot> {
@@ -31,6 +36,9 @@ impl Lower<'_> {
             };
             let mut inputs = Vec::with_capacity(args.len());
             for &arg in args {
+                if width == Long && arg.1 == Variant && self.u64s() {
+                    self.reject_layout(arg, Kind::ULong, pos, &op.wrong_type(pos).message)?;
+                }
                 let value = if width == Int && arg.1 == Variant {
                     let valid = self.is_kind(arg, Int, pos)?;
                     self.emit(pos, Op::Require(valid, op.wrong_type(pos).message.into()));
@@ -84,6 +92,14 @@ impl Lower<'_> {
         Ok(dst)
     }
 
+    fn numbers(&self, kinds: &[Kind]) -> Vec<Kind> {
+        let mut kinds = kinds.to_vec();
+        if self.u64s() {
+            kinds.push(Kind::ULong);
+        }
+        kinds
+    }
+
     pub(super) fn unsigned_cast(
         &mut self,
         src: Slot,
@@ -98,7 +114,10 @@ impl Lower<'_> {
             Ok(dst)
         };
         match src.1 {
-            Variant => self.tagged_number(src, ty, &[Int, Long, Float], width.error(), pos, cast),
+            Variant => {
+                let accepted = self.numbers(&[Int, Long, Float]);
+                self.tagged_number(src, ty, &accepted, width.error(), pos, cast)
+            }
             Int | Long | Kind::ULong | Float => cast(self, src),
             _ => Err(pos.error("numeric conversion expects a number")),
         }
@@ -111,29 +130,36 @@ impl Lower<'_> {
         explicit: bool,
         pos: Pos,
     ) -> Result<Slot> {
-        use Kind::{Float, Int, Long};
-        if ty == Kind::ULong {
-            return Err(pos.error(crate::value::U64_DYNAMIC));
-        }
+        use Kind::{Float, Int, Long, ULong};
         let message = match ty {
             Int => "expected an in-range i32 integer",
             Long => "expected an in-range i64 integer",
             Float => "expected a number",
+            ULong => crate::value::U64_EXPECTED,
             _ => unreachable!(),
         };
         // An annotation permits i32 widening or checked f64 to i32. Crossing
         // between i64 and f64, or narrowing i64, requires an explicit cast.
-        let accepted: &[Kind] = match (explicit, ty) {
-            (true, _) => &[Int, Long, Float],
-            (false, Long) => &[Int, Long],
-            (false, Int) => &[Int, Float],
+        let accepted = match (explicit, ty) {
+            (true, _) => self.numbers(&[Int, Long, Float]),
+            (false, Long) => vec![Int, Long],
+            (false, Int) => vec![Int, Float],
+            (false, ULong) => vec![ULong],
             (false, Float) => {
                 self.reject_layout(src, Long, pos, "i64 and f64 require an explicit conversion")?;
-                &[Int, Float]
+                if self.u64s() {
+                    self.reject_layout(
+                        src,
+                        ULong,
+                        pos,
+                        "u64 and f64 require an explicit conversion",
+                    )?;
+                }
+                vec![Int, Float]
             }
             _ => unreachable!(),
         };
-        self.tagged_number(src, ty, accepted, message, pos, |lower, value| {
+        self.tagged_number(src, ty, &accepted, message, pos, |lower, value| {
             lower.cast_number(value, ty, pos)
         })
     }
@@ -154,12 +180,15 @@ impl Lower<'_> {
         if src.1 != Variant {
             return self.numeric_unary(op, src, arg, pos);
         }
-        let (accepted, message): (&[Kind], _) = match op {
-            "-" => (&[Int, Long, Float], "expected a number"),
-            "~" => (&[Int, Long], "bitwise operators require integer operands"),
+        let (accepted, message) = match op {
+            "-" => (self.numbers(&[Int, Long, Float]), "expected a number"),
+            "~" => (
+                self.numbers(&[Int, Long]),
+                "bitwise operators require integer operands",
+            ),
             _ => unreachable!(),
         };
-        self.tagged_number(src, Variant, accepted, message, pos, |lower, value| {
+        self.tagged_number(src, Variant, &accepted, message, pos, |lower, value| {
             let result = lower.numeric_unary(op, value, arg, pos)?;
             lower.box_value(result, pos)
         })

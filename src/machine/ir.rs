@@ -27,6 +27,7 @@ pub(super) mod liveness;
 mod loans;
 mod records;
 use arguments::Mode;
+use dynamic_writes::Place;
 
 // Maximum number of physical words. Standalone IR ids are virtual and
 // checked against the byte budget only after storage assignment.
@@ -583,6 +584,7 @@ pub(super) enum Op {
     Pop(Slot, Slot),
     Index(Slot, Slot, Slot),
     ConstrainArray(Slot),         // source annotation on a shared fixed array
+    Constrained(Slot, Slot),      // whether such an annotation applies
     CheckStore(Slot, Slot, Slot), // bounds and boxed element before conversion
     Store(Slot, Slot, Slot),
     Copy(Slot, Slot),
@@ -982,6 +984,11 @@ impl Function {
             Op::ConstrainArray(base) => {
                 if !base.1.fixed_numeric_array() {
                     return Err("invalid IR fixed array constraint");
+                }
+            }
+            Op::Constrained(dst, base) => {
+                if dst.1 != Kind::Bool || !base.1.fixed_numeric_array() {
+                    return Err("invalid IR fixed array test");
                 }
             }
             Op::CheckStore(base, index, value) => {
@@ -1664,7 +1671,9 @@ impl<'a> Lower<'a> {
             | (Kind::Float, Kind::Long)
             | (Kind::ULong, Kind::Int | Kind::Long | Kind::Float)
             | (Kind::Int | Kind::Long | Kind::Float, Kind::ULong) => self.cast_long(src, ty, pos),
-            (Kind::Int | Kind::Long | Kind::Float, _) => self.convert(src, ty, pos),
+            (Kind::Int | Kind::Long | Kind::Float, _) | (Kind::ULong, Kind::ULong) => {
+                self.convert(src, ty, pos)
+            }
             _ => Err(pos.error("numeric conversion expects a number")),
         }
     }
@@ -1698,16 +1707,13 @@ impl<'a> Lower<'a> {
 
     fn convert(&mut self, value: Slot, ty: Kind, pos: Pos) -> Result<Slot> {
         match (value.1, ty) {
-            (Kind::ULong, Kind::Variant) | (Kind::Variant, Kind::ULong) => {
-                Err(pos.error(crate::value::U64_DYNAMIC))
-            }
             (_, Kind::Variant) => self.box_value(value, pos),
             (Kind::LeaseChoice, Kind::Lease) => {
                 let lease = self.unbox(value, Kind::Lease, pos)?;
                 self.scope_drop(lease, pos, true);
                 Ok(lease)
             }
-            (Kind::Variant, Kind::Int | Kind::Long | Kind::Float) => {
+            (Kind::Variant, Kind::Int | Kind::Long | Kind::ULong | Kind::Float) => {
                 self.dynamic_cast(value, ty, false, pos)
             }
             (Kind::Variant, Kind::Bool) => {
@@ -1909,6 +1915,14 @@ impl<'a> Lower<'a> {
                         pos,
                         "i64 and f64 require an explicit conversion",
                     )?;
+                    if self.u64s() {
+                        self.reject_layout(
+                            *value,
+                            Kind::ULong,
+                            pos,
+                            &builtin.wrong_type(pos).message,
+                        )?;
+                    }
                 }
                 *value = self.convert(*value, target, pos)?;
             }
@@ -1949,6 +1963,26 @@ impl<'a> Lower<'a> {
             self.convert(value, Kind::Float, arg.pos)
         } else {
             self.typed_expr(arg, kind(ty, arg.pos)?)
+        }
+    }
+    // Only a dynamic index needs a test of its value.
+    fn subscript(&mut self, e: &Expr, text: bool, pos: Pos) -> Result<Slot> {
+        let index = self.expr(e)?;
+        if index.1 == Kind::Variant {
+            self.checked_subscript(index, text, pos)
+        } else {
+            index.expect(Kind::Int, e.pos)
+        }
+    }
+    // The right operand of an update. A dynamic one mixes as the operator
+    // does. Any other widens to the target first.
+    fn update_operand(&mut self, e: &Expr, ty: Kind, at: Pos) -> Result<Slot> {
+        let value = self.expr(e)?;
+        match (value.1, ty) {
+            (Kind::Variant, _) => Ok(value),
+            (_, Kind::Long) => self.convert_operand(value, ty, at),
+            (_, Kind::Float) => self.convert(value, ty, at),
+            _ => value.expect(ty, e.pos),
         }
     }
     fn typed_expr(&mut self, e: &Expr, ty: Kind) -> Result<Slot> {
@@ -2279,7 +2313,7 @@ impl<'a> Lower<'a> {
                     let index = self.expr(index)?;
                     return self.dynamic_index(receiver, index, p);
                 }
-                let index = self.typed_expr(index, Kind::Int)?;
+                let index = self.subscript(index, receiver.1 == Kind::Text, p)?;
                 let dst = if receiver.1 == Kind::Text {
                     let dst = self.slot(Kind::Text, p)?;
                     self.emit(p, Op::Slice(dst, receiver, index, None));
@@ -2375,8 +2409,7 @@ impl<'a> Lower<'a> {
                     ("push", [base, value]) => {
                         let array = self.expr(base)?;
                         if array.1 == Kind::Variant {
-                            let v = self.expr(value)?;
-                            let boxed = self.box_value(v, p)?;
+                            let boxed = self.dynamic_store(value, array, Place::Push, p)?;
                             return self.resize_dynamic(array, Some(boxed), p);
                         }
                         if !array.1.dynamic() {
@@ -2459,11 +2492,12 @@ impl<'a> Lower<'a> {
                 }
                 let right = self.contextual_expr(b, wide)?;
                 let (left, right) = self.adapt_literals(p, (a, left), (b, right))?;
+                let literal = unsigned_literal(b).or_else(|| unsigned_literal(a));
                 if matches!(*op, "==" | "!=") {
-                    return self.equality(p, op, left, right);
+                    return self.literal_equality(p, op, left, right, literal);
                 }
                 if left.1 == Kind::Variant || right.1 == Kind::Variant {
-                    return self.dynamic_binary(p, op, left, right);
+                    return self.dynamic_binary(p, op, left, right, literal);
                 }
                 if *op == "+" && left.1 == Kind::Text {
                     return self.concat(p, left, right);
@@ -2548,17 +2582,12 @@ impl<'a> Lower<'a> {
                     Kind::Variant
                 } else if yes.1 != other.1 && yes.1.lease_result() && other.1.lease_result() {
                     Kind::LeaseChoice
-                } else if other.1 == Kind::ULong && unsigned_literal(a).is_some() {
-                    Kind::ULong
                 } else {
                     yes.1
                 };
                 let dst = self.slot(ty, p)?;
-                let store = |value: Slot, pos, e: &Expr| -> Result<Op> {
-                    // A literal branch next to a u64 branch is a u64.
-                    if let Some(n) = unsigned_literal(e).filter(|_| ty == Kind::ULong) {
-                        Ok(Op::Long(dst, n as i64))
-                    } else if value.1 != ty
+                let store = |value: Slot, pos| -> Result<Op> {
+                    if value.1 != ty
                         && (ty == Kind::LeaseChoice
                             || ty == Kind::Variant && value.1.reusable() && !self.scoped(value.1))
                     {
@@ -2567,8 +2596,8 @@ impl<'a> Lower<'a> {
                         Ok(Op::Copy(dst, value.expect(ty, pos)?))
                     }
                 };
-                let yes_op = store(yes, a.pos, a)?;
-                let no_op = store(other, b.pos, b)?;
+                let yes_op = store(yes, a.pos)?;
+                let no_op = store(other, b.pos)?;
                 self.f.ops[store_yes].1 = yes_op;
                 self.emit(p, no_op);
                 self.leave(p, mark, true);
@@ -2598,6 +2627,9 @@ impl<'a> Lower<'a> {
                         let values = if matches!(b, Builtin::Min | Builtin::Max) {
                             let a = self.expr(&args.values[0])?;
                             let b_arg = self.expr(&args.values[1])?;
+                            if a.1 == Kind::Variant || b_arg.1 == Kind::Variant {
+                                return self.dynamic_extreme(b, a, b_arg, p);
+                            }
                             if a.1 == Kind::ULong || b_arg.1 == Kind::ULong {
                                 // Like the VM, no literal adapts in a call to min or max.
                                 if a.1 != b_arg.1 {
@@ -2612,18 +2644,9 @@ impl<'a> Lower<'a> {
                                 let op = if b == Builtin::Min { "min" } else { "max" };
                                 return self.long_binary(p, op, a, b_arg);
                             }
-                            let mut values = vec![a, b_arg];
-                            for v in &mut values {
-                                if v.1 == Kind::Variant {
-                                    let is_int = self.is_kind(*v, Kind::Int, p)?;
-                                    self.emit(
-                                        p,
-                                        Op::Require(is_int, b.wrong_type(p).message.into()),
-                                    );
-                                    *v = self.unbox(*v, Kind::Int, p)?;
-                                } else {
-                                    v.expect(Kind::Int, p)?;
-                                }
+                            let values = vec![a, b_arg];
+                            for v in &values {
+                                v.expect(Kind::Int, p)?;
                             }
                             values
                         } else {
@@ -2655,12 +2678,34 @@ impl<'a> Lower<'a> {
             _ => Err(p.error("unsupported JX backend expression")),
         }
     }
+    // Like `equality`, where one operand may be written as a literal.
+    fn literal_equality(
+        &mut self,
+        pos: Pos,
+        op: &'static str,
+        left: Slot,
+        right: Slot,
+        literal: Option<u64>,
+    ) -> Result<Slot> {
+        let Some((value, n)) = self.next_to_literal(left, right, literal) else {
+            return self.equality(pos, op, left, right);
+        };
+        let dst = self.slot(Kind::Bool, pos)?;
+        let test = self.is_kind(value, Kind::ULong, pos)?;
+        let other = self.emit(pos, Op::Unless(test, 0));
+        let value = self.unbox(value, Kind::ULong, pos)?;
+        let n = self.ulong(pos, n)?;
+        self.emit(pos, Op::Binary(dst, op, value, n));
+        let end = self.emit(pos, Op::Jump(0));
+        self.bind(other);
+        let same = self.equality(pos, op, left, right)?;
+        self.emit(pos, Op::Copy(dst, same));
+        self.bind(end);
+        Ok(dst)
+    }
     fn equality(&mut self, pos: Pos, op: &'static str, left: Slot, right: Slot) -> Result<Slot> {
         if (left.1 == Kind::ULong) != (right.1 == Kind::ULong) {
             match (left.1, right.1) {
-                (Kind::Variant, _) | (_, Kind::Variant) => {
-                    return Err(pos.error(crate::value::U64_DYNAMIC));
-                }
                 (Kind::Int | Kind::Long | Kind::Float, _)
                 | (_, Kind::Int | Kind::Long | Kind::Float) => {
                     return self.ulong_binary(pos, op, left, right);
@@ -2971,7 +3016,8 @@ impl<'a> Lower<'a> {
             entries.push(if let Some(test) = &arm.test {
                 let rhs = self.expr(test)?;
                 let (lhs, rhs) = self.adapt_literals(test.pos, (expr, value), (test, rhs))?;
-                let different = self.equality(test.pos, "!=", lhs, rhs)?;
+                let literal = unsigned_literal(test);
+                let different = self.literal_equality(test.pos, "!=", lhs, rhs, literal)?;
                 Some(self.emit(test.pos, Op::Unless(different, 0)))
             } else {
                 None
@@ -3390,7 +3436,7 @@ impl<'a> Lower<'a> {
                         self.leave(p, mark, true);
                         continue;
                     }
-                    let index = self.typed_expr(index, Kind::Int)?;
+                    let index = self.subscript(index, false, p)?;
                     let element = array
                         .1
                         .element()
@@ -3411,12 +3457,24 @@ impl<'a> Lower<'a> {
                         }
                         if element == Kind::Variant {
                             let right = self.expr(rhs)?;
-                            self.dynamic_binary(update.op_pos, update.op, old, right)?
+                            let literal = unsigned_literal(rhs);
+                            self.dynamic_binary(update.op_pos, update.op, old, right, literal)?
                         } else if element == Kind::ULong {
                             let right = self.unsigned_operand(rhs)?;
-                            self.ulong_binary(update.op_pos, update.op, old, right)?
+                            if right.1 == Kind::Variant {
+                                let v = self.dynamic_binary(
+                                    update.op_pos,
+                                    update.op,
+                                    old,
+                                    right,
+                                    None,
+                                )?;
+                                self.convert(v, element, p)?
+                            } else {
+                                self.ulong_binary(update.op_pos, update.op, old, right)?
+                            }
                         } else {
-                            let right = self.store_expr(rhs, element, p)?;
+                            let right = self.update_operand(rhs, element, update.op_pos)?;
                             let valid = match element {
                                 Kind::Float => float_kind(update.op) == Some(Kind::Float),
                                 Kind::Int | Kind::Long => binary_kind(update.op) == Some(Kind::Int),
@@ -3428,9 +3486,20 @@ impl<'a> Lower<'a> {
                                     .op_pos
                                     .error("unsupported JX backend array update"));
                             }
-                            let dst = self.slot(element, update.op_pos)?;
-                            self.emit(update.op_pos, Op::Binary(dst, update.op, old, right));
-                            dst
+                            if right.1 == Kind::Variant {
+                                let v = self.dynamic_binary(
+                                    update.op_pos,
+                                    update.op,
+                                    old,
+                                    right,
+                                    None,
+                                )?;
+                                self.convert(v, element, p)?
+                            } else {
+                                let dst = self.slot(element, update.op_pos)?;
+                                self.emit(update.op_pos, Op::Binary(dst, update.op, old, right));
+                                dst
+                            }
                         }
                     } else if array.1.fixed_len().is_some()
                         && element.fixed_leaf().wide()

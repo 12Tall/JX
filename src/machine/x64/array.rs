@@ -329,22 +329,38 @@ impl Code {
         }
         // Only an explicit boundary permits a numeric conversion. An
         // inferred layout describes storage, not a cast on assignment.
-        let source = match base.1.element() {
-            Some(Kind::Float | Kind::Long) => Kind::Int,
-            Some(Kind::Int) => Kind::Float,
+        const MISMATCH: &str = "JX backend: cannot change the element type of an inferred fixed array; add an explicit array type";
+        let element = base.1.element().unwrap();
+        // A u64 mixes with no other type, so its array takes nothing else.
+        let only = element == Kind::ULong;
+        let mut sources = match element {
+            Kind::Float | Kind::Long => vec![Kind::Int],
+            Kind::Int => vec![Kind::Float],
+            Kind::ULong => vec![Kind::ULong],
             _ => return Ok(()),
         };
+        if self.boxed_u64 && !only {
+            sources.push(Kind::ULong);
+        }
         self.emit(&[0xf6, 0x47, 0xf0, CONSTRAINED]); // descriptor points at header + 24
         let constrained = self.offset(&[0x0f, 0x85]);
         self.load(0, value);
         self.emit(&[0xf7, 0xd8]);
         let null = self.offset(&[0x0f, 0x84]);
-        let tag = self.box_tag(source)?;
-        self.emit(&[0x81, 0x78, 8]);
-        self.emit(&tag.to_le_bytes());
-        self.guard(0x75, pos, "JX backend: cannot change the element type of an inferred fixed array; add an explicit array type");
+        for source in sources {
+            let tag = self.box_tag(source)?;
+            self.emit(&[0x81, 0x78, 8]);
+            self.emit(&tag.to_le_bytes());
+            self.guard(if only { 0x74 } else { 0x75 }, pos, MISMATCH);
+        }
         self.here(null)?;
         self.here(constrained)
+    }
+    pub(super) fn constrained(&mut self, dst: Slot, base: Slot) {
+        self.load(7, base);
+        self.emit(&[0xf7, 0xdf, 0x31, 0xc0]); // edi = untagged fixed array
+        self.emit(&[0xf6, 0x47, 8, CONSTRAINED, 0x0f, 0x95, 0xc0]); // test tag; setnz al
+        self.save(0, dst);
     }
     fn load_element(&mut self, base: Slot) {
         if base.1.element().unwrap().wide() {
