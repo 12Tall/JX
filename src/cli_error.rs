@@ -56,6 +56,7 @@ fn header(mode: &str, phase: &str, args: &[String], artifact: bool) -> String {
 pub fn artifact_header(
     path: &str,
     backend: Backend,
+    shared: bool,
     target: Option<&str>,
     link: Option<&str>,
     check: bool,
@@ -71,6 +72,9 @@ pub fn artifact_header(
         }
         .into(),
     ];
+    if shared {
+        args.push("--emit=shared".into());
+    }
     if let Some(name) = target {
         args.push(format!("--target={name}"));
     }
@@ -81,7 +85,8 @@ pub fn artifact_header(
         args.push("--check-safety".into());
     }
     args.extend(["-o".into(), "./jx-repro".into()]);
-    header(backend.mode(), "runtime", &args, true)
+    // A library has no entry to run afterwards.
+    header(backend.mode(), "runtime", &args, !shared)
 }
 
 impl CliError {

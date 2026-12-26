@@ -2,6 +2,10 @@
 # 键为 tests/cli.rs 中的验收测试名。发布时只计入本次 musl 测试通过的项；
 # 尚未实现的测试名是预留的验收目标。首个未完成阶段的剩余项成为下一步计划。
 
+["v0.9.0 · 动态库"]
+"c_export::shared_libraries_export_only_jx_functions_and_keep_separate_state" = "C 程序链接和动态加载 JX 生成的 .so，两个库同时使用时状态互不影响"
+"c_export::shared_library_errors_leave_no_output" = "选项冲突、缺少编译器、无可用导出或目标文件已存在时报错，不留下任何输出"
+
 ["v0.8.0 · 导出 C11"]
 "c_export::c_export_matches_the_vm" = "数值、字符串、数组和尾调用的导出结果与 VM 和默认后端一致"
 "c_export::c_export_reports_errors_like_the_vm" = "13 类运行时错误的输出、位置和退出码一致"

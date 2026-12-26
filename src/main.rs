@@ -56,6 +56,9 @@ const USAGE: &str = "JX — Linux x86-64 MVP
                                   Linux x86-64 scalar AOT (Python 3, libLLVM 19, cc) or textual IR
   jx build FILE -o OUT.c --backend=c [--header=OUT.h]
                                   export C11 source: numbers, booleans, strings and arrays
+  jx build FILE -o OUT.so --emit=shared [--target=x86_64-linux|x86_64-windows] [--header=OUT.h]
+                                  shared library of the exported functions, through the C
+                                  export and a C compiler (cc, or MinGW-w64 for a .dll)
   jx build FILE -o OUT --backend=jx [--target=x86_64-linux|x86_64-windows|aarch64-linux|aarch64-none-virt]
                                   --target requires explicit --backend=jx (AArch64: scalar subset)
   jx build FILE -o OUT --trust-report=REPORT  JX backend: also write services and linked inputs as JSON
@@ -99,7 +102,7 @@ _jx() {
                     esac
                     cur=${cur#=}
                 else
-                    words='--aot=strict --backend=jx --backend=rust --backend=llvm --backend=c --emit=llvm-ir -O3 --header= --target=x86_64-linux --target=x86_64-windows --target=aarch64-linux --target=aarch64-none-virt --check-safety --trust-report= --check-report= --keep-checks -o'
+                    words='--aot=strict --backend=jx --backend=rust --backend=llvm --backend=c --emit=llvm-ir --emit=shared -O3 --header= --target=x86_64-linux --target=x86_64-windows --target=aarch64-linux --target=aarch64-none-virt --check-safety --trust-report= --check-report= --keep-checks -o'
                     if (( COMP_CWORD == 2 )); then files=source; fi
                 fi
                 ;;
@@ -176,6 +179,7 @@ impl Backend {
 struct BuildOptions<'a> {
     backend: Backend,
     emit_ir: bool,
+    shared: bool,
     output: Option<&'a str>,
     target_name: Option<&'a str>,
     link: Option<&'a str>,
@@ -195,6 +199,7 @@ impl<'a> BuildOptions<'a> {
         let mut explicit = None;
         let mut fallback = Backend::Jx;
         let mut emit_ir = false;
+        let mut shared = false;
         let mut optimize = false;
         let mut output = None;
         let mut target_name = None;
@@ -209,6 +214,7 @@ impl<'a> BuildOptions<'a> {
             match arg {
                 "--aot=strict" => fallback = Backend::Rust,
                 "--emit=llvm-ir" if !emit_ir => emit_ir = true,
+                "--emit=shared" if !shared => shared = true,
                 "-O3" if !optimize => optimize = true,
                 "--backend=jx" | "--backend=rust" | "--backend=llvm" | "--backend=c" => {
                     let backend = match arg {
@@ -297,7 +303,15 @@ impl<'a> BuildOptions<'a> {
                 }
             }
         }
-        if output.is_some() && target_name.is_some() && explicit != Some(Backend::Jx) {
+        if shared {
+            if explicit.is_none() && fallback == Backend::Jx {
+                fallback = Backend::C;
+            }
+            if explicit.unwrap_or(fallback) != Backend::C {
+                error.get_or_insert_with(|| "--emit=shared requires --backend=c".into());
+            }
+        }
+        if output.is_some() && target_name.is_some() && explicit != Some(Backend::Jx) && !shared {
             error.get_or_insert_with(|| "--target requires --backend=jx".into());
         }
         if (emit_ir || optimize) && explicit != Some(Backend::Llvm) {
@@ -312,7 +326,7 @@ impl<'a> BuildOptions<'a> {
         if keep_checks && explicit.unwrap_or(fallback) != Backend::Jx {
             error.get_or_insert_with(|| "--keep-checks requires the JX backend".into());
         }
-        if c_header.is_some() && explicit != Some(Backend::C) {
+        if c_header.is_some() && explicit != Some(Backend::C) && !shared {
             error.get_or_insert_with(|| "--header requires --backend=c".into());
         }
         if emit_ir && optimize {
@@ -321,6 +335,7 @@ impl<'a> BuildOptions<'a> {
         Self {
             backend: explicit.unwrap_or(fallback),
             emit_ir,
+            shared,
             output,
             target_name,
             link,
@@ -339,6 +354,7 @@ fn build(args: &[String], json: bool) -> Result<(), CliError> {
     let BuildOptions {
         backend,
         emit_ir,
+        shared,
         output,
         target_name,
         link,
@@ -362,6 +378,17 @@ fn build(args: &[String], json: bool) -> Result<(), CliError> {
                 .unwrap_or_default(),
         ),
     };
+    let library = match (shared, target_name.unwrap_or("x86_64-linux")) {
+        (false, _) => None,
+        (true, "x86_64-linux") => Some(machine::c::Library::Elf),
+        (true, "x86_64-windows") => Some(machine::c::Library::Dll),
+        (true, name) => {
+            return Err(format!(
+                "unsupported shared library target '{name}' (available: x86_64-linux, x86_64-windows)"
+            )
+            .into());
+        }
+    };
     if link.is_some() && !matches!(target, Some(machine::Target::LinuxX86_64)) {
         return Err("external linking requires the JX backend and target x86_64-linux".into());
     }
@@ -377,12 +404,13 @@ fn build(args: &[String], json: bool) -> Result<(), CliError> {
     if check {
         safety::Analysis::new(false).analyze(&graph)?;
     }
-    let header = json.then(|| cli_error::artifact_header(path, backend, target_name, link, check));
+    let header =
+        json.then(|| cli_error::artifact_header(path, backend, shared, target_name, link, check));
     if backend == Backend::Llvm {
         return machine::llvm::build(&graph, output, header.as_deref(), emit_ir);
     }
     if backend == Backend::C {
-        return machine::c::build(&graph, output, header.as_deref(), c_header);
+        return machine::c::build(&graph, output, header.as_deref(), c_header, library);
     }
     if let Some(target) = target {
         let reports = machine::Reports {

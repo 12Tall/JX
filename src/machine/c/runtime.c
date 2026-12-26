@@ -34,6 +34,19 @@
 #define JXRT_COLD static
 #endif
 
+/* A shared library exports the JX functions and nothing else. */
+#ifndef JX_SHARED
+#define JX_EXPORT
+#define JX_API
+#else
+#ifdef _WIN32
+#define JX_EXPORT __declspec(dllexport)
+#else
+#define JX_EXPORT __attribute__((visibility("default")))
+#endif
+#define JX_API static
+#endif
+
 #define JXRT_MAX_DEPTH 1024
 JXRT int32_t jxrt_depth;
 JXRT int32_t jxrt_next;

@@ -13,8 +13,21 @@ use crate::{
 };
 use std::{
     collections::{BTreeSet, HashMap, HashSet},
+    ffi::OsString,
     fmt::Write,
+    io::Write as _,
+    path::Path,
+    process::{Command, Stdio},
 };
+
+/// The file format of a shared library.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Library {
+    /// Linux `.so`
+    Elf,
+    /// Windows `.dll`
+    Dll,
+}
 
 // 1024 active calls must fit an ordinary 8 MiB stack, even without
 // optimization. An initializer has only one active frame.
@@ -26,9 +39,13 @@ pub(crate) fn build(
     output: &str,
     header: Option<&str>,
     c_header: Option<&str>,
+    library: Option<Library>,
 ) -> Result<(), CliError> {
     let program = ir::program(graph, x64::INTERNAL)?;
-    let (source, declarations) = generate(&program, header)?;
+    let (source, declarations) = generate(&program, header, library.is_some())?;
+    let image = library
+        .map(|kind| link(&source, output, kind))
+        .transpose()?;
     let write = |path: &str, text: String| {
         let [_, error] = crate::stdlib::fs::write_text_new(path, &text.into());
         if error.is_empty() {
@@ -41,11 +58,101 @@ pub(crate) fn build(
     if let Some(path) = c_header {
         write(path, declarations)?;
     }
-    write(output, source).inspect_err(|_| {
+    match image {
+        Some(image) => super::host::publish(Path::new(output), &image)
+            .map_err(|e| CliError::from(format!("{output}: {e}"))),
+        None => write(output, source),
+    }
+    .inspect_err(|_| {
         if let Some(path) = c_header {
             let _ = std::fs::remove_file(path);
         }
     })
+}
+
+/// Compile the generated source with a fixed command. Only `jx_` functions
+/// leave the library, so two JX libraries can share one process.
+fn link(source: &str, output: &str, kind: Library) -> Result<Vec<u8>, CliError> {
+    let compiler = match kind {
+        Library::Elf => "cc",
+        Library::Dll => "x86_64-w64-mingw32-gcc",
+    };
+    let fail =
+        |e: &dyn std::fmt::Display| CliError::from(format!("shared library: {compiler}: {e}"));
+    let path = std::env::temp_dir().join(format!("jx-shared-{}", std::process::id()));
+    let mut builder = std::fs::DirBuilder::new();
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    // Fails if the name exists, so nobody else can own the directory.
+    builder.create(&path).map_err(|e| fail(&e))?;
+    // MinGW adds .exe to a name without an extension.
+    let result = compile(source, output, kind, compiler, &path.join("library.dll"));
+    let _ = std::fs::remove_dir_all(&path);
+    result.map_err(|e| fail(&e))
+}
+
+fn compile(
+    source: &str,
+    output: &str,
+    kind: Library,
+    compiler: &str,
+    temp: &Path,
+) -> Result<Vec<u8>, String> {
+    let mut command = Command::new(compiler);
+    command.args([
+        "-std=c11",
+        "-O2",
+        "-shared",
+        "-DJX_NO_MAIN",
+        "-DJX_SHARED",
+        "-w",
+    ]);
+    match kind {
+        Library::Elf => {
+            let name = Path::new(output).file_name().unwrap_or_default();
+            let mut soname = OsString::from("-Wl,-soname,");
+            soname.push(name);
+            // The linker option is split at commas.
+            if name.as_encoded_bytes().contains(&b',') {
+                return Err("the library name must not contain a comma".into());
+            }
+            command
+                .args(["-m64", "-fPIC", "-fvisibility=hidden"])
+                .args(["-Wl,-z,defs", "-Wl,-z,noexecstack"])
+                .arg(soname);
+        }
+        Library::Dll => {
+            command.arg("-static-libgcc");
+        }
+    }
+    let mut child = command
+        .args(["-x", "c", "-", "-lm", "-o"])
+        .arg(temp)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("cannot launch the C compiler: {e}"))?;
+    let mut input = child.stdin.take().unwrap();
+    // The compiler may report an error before it has read everything.
+    let (result, sent) = std::thread::scope(|scope| {
+        let sent = scope.spawn(move || input.write_all(source.as_bytes()));
+        (child.wait_with_output(), sent.join().unwrap())
+    });
+    let result = result.map_err(|e| e.to_string())?;
+    if !result.status.success() {
+        let reason = String::from_utf8_lossy(&result.stderr);
+        return Err(format!("{}: {}", result.status, reason.trim()));
+    }
+    sent.map_err(|e| e.to_string())?;
+    let image = std::fs::read(temp).map_err(|e| e.to_string())?;
+    let magic: &[u8] = match kind {
+        Library::Elf => b"\x7fELF\x02\x01",
+        Library::Dll => b"MZ",
+    };
+    if !image.starts_with(magic) {
+        return Err("unexpected output format".into());
+    }
+    Ok(image)
 }
 
 const DYNAMIC: &str = "dynamic values; an explicit type may help";
@@ -223,7 +330,11 @@ struct Emitter<'a> {
     header: Option<&'a str>,
 }
 
-fn generate(program: &ir::Program<'_>, header: Option<&str>) -> Result<(String, String), CliError> {
+fn generate(
+    program: &ir::Program<'_>,
+    header: Option<&str>,
+    shared: bool,
+) -> Result<(String, String), CliError> {
     let mut e = Emitter {
         code: String::new(),
         texts: String::new(),
@@ -263,6 +374,14 @@ fn generate(program: &ir::Program<'_>, header: Option<&str>) -> Result<(String, 
         if let Some(reason) = reason {
             skipped.push((name.as_str(), reason));
         }
+    }
+    if shared && exports.is_empty() {
+        let mut message =
+            String::from("shared library: the entry module exports no usable function");
+        for (name, reason) in &skipped {
+            write!(message, "\n  {name}: {reason}").unwrap();
+        }
+        return Err(message.into());
     }
     let live = reachable(program, exports.iter().map(|&(_, id)| id));
     let targets = program.functions.iter().enumerate().collect();
@@ -310,7 +429,7 @@ fn generate(program: &ir::Program<'_>, header: Option<&str>) -> Result<(String, 
     }
     out.push_str(&prototypes);
     out.push_str(&e.code);
-    Ok((out, declarations(program, &exports, &skipped)))
+    Ok((out, declarations(program, &exports, &skipped, shared)))
 }
 
 // A module may define more than the program uses. Code that cannot run
@@ -360,15 +479,25 @@ fn declarations(
     program: &ir::Program<'_>,
     exports: &[(&str, usize)],
     skipped: &[(&str, &str)],
+    shared: bool,
 ) -> String {
-    let mut out = String::from(
-        "/* Generated by jx. Compile the matching C file with -DJX_NO_MAIN.\n\
+    let mut out = format!(
+        "/* Generated by jx. {}\n\
          \x20  A JX error prints its position and exits. Not thread safe. */\n\
          #pragma once\n#include <stdbool.h>\n#include <stdint.h>\n\
-         #ifdef __cplusplus\nextern \"C\" {\n#endif\n\n\
-         /* Runs the module bodies once. Exported functions do so when needed. */\n\
-         void jxrt_init(void);\n",
+         #ifdef __cplusplus\nextern \"C\" {{\n#endif\n\n",
+        if shared {
+            "The first call into the library runs the module bodies."
+        } else {
+            "Compile the matching C file with -DJX_NO_MAIN."
+        }
     );
+    if !shared {
+        out.push_str(
+            "/* Runs the module bodies once. Exported functions do so when needed. */\n\
+             void jxrt_init(void);\n",
+        );
+    }
     for (name, id) in exports {
         writeln!(out, "{};", prototype(name, &program.functions[*id])).unwrap();
     }
@@ -1035,7 +1164,7 @@ impl<'a> Emitter<'a> {
 
     fn entry(&mut self, program: &ir::Program<'_>, exports: &[(&str, usize)]) {
         self.code.push_str(
-            "\nvoid jxrt_init(void);\nvoid jxrt_init(void) {\n    \
+            "\nJX_API void jxrt_init(void);\nJX_API void jxrt_init(void) {\n    \
              static bool started;\n    if (started) return;\n    started = true;\n",
         );
         for id in 0..program.initializers {
@@ -1054,7 +1183,7 @@ impl<'a> Emitter<'a> {
             };
             writeln!(
                 self.code,
-                "\n{head};\n{head} {{\n    jxrt_init();\n    {result};\n}}"
+                "\nJX_EXPORT {head};\nJX_EXPORT {head} {{\n    jxrt_init();\n    {result};\n}}"
             )
             .unwrap();
         }
