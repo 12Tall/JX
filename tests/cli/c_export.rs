@@ -168,7 +168,7 @@ const LIBRARY: &str = r#"let calls = 0
 export fn affine(x: f64): f64 { calls += 1; return 2.0 * x + 1.0 }
 export fn count(): i32 => calls
 export fn mix(a: u64, b: bool, n: i64): i64 => b ? n : i64(a % 10)
-export fn label(n: i32): string => String(n)
+export fn labels(n: i32): string[] => [String(n)]
 export fn plus(n: i32, by: i32 = 2): i32 => n + by
 export fn reset() { calls = 0 }
 export const limit = 3
@@ -202,7 +202,7 @@ fn c_programs_call_exported_functions_through_the_header() {
         "int32_t jx_count(void);",
         "void jx_reset(void);",
         "int64_t jx_mix(uint64_t a0, bool a1, int64_t a2);",
-        "label: only numbers and booleans can cross the C boundary",
+        "labels: only numbers, booleans, strings and arrays of numbers or booleans can cross",
         "plus: not a function with fixed argument types",
         "limit: not a function",
     ] {
@@ -243,6 +243,199 @@ int main(void) {
             .collect()
     };
     assert_eq!(numbers(&c), numbers(&vm));
+}
+
+const VALUES_LIBRARY: &str = r#"let kept: f64[] = []
+export fn greet(name: string, times: i32): string {
+  let out = ""
+  for i in 0..times { out = out + "你好 " + name }
+  return out
+}
+export fn chars(s: string): i32 => s.length
+export fn fixed_text(): string => "constant"
+export fn keep(xs: f64[]) { kept = xs; xs.push(0.5) }
+export fn restore(): f64[] => kept
+export fn sorted(xs: i32[]): i32[] {
+  for i in 1..xs.length {
+    let j = i
+    while (j > 0 && xs[j - 1] > xs[j]) { let t = xs[j]; xs[j] = xs[j - 1]; xs[j - 1] = t; j -= 1 }
+  }
+  return xs
+}
+export fn longs(xs: i64[]): i64[] { xs.push(i64(xs.length)); return xs }
+export fn ulongs(xs: u64[], by: u64): u64[] { for i in 0..xs.length { xs[i] = xs[i] - by }; return xs }
+export fn flip(xs: bool[]): bool[] { for i in 0..xs.length { xs[i] = !xs[i] }; return xs }
+export fn dot(a: [f64; 3], b: [f64; 3]): f64 => a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+export fn axis(): [f64; 3] => [0.0, 1.5, 0.0]
+fn even(n: i32, s: string): string { if (n == 0) { return s }; return odd(n - 1, s) }
+fn odd(n: i32, s: string): string { if (n == 0) { return "odd" }; return even(n - 1, s) }
+export fn parity(n: i32, s: string): string => even(n, s)
+"#;
+
+#[test]
+fn c_programs_exchange_strings_and_arrays() {
+    let p = Project::new("c-values-abi");
+    p.write("main.jx", VALUES_LIBRARY);
+    let mut args = EXPORT.to_vec();
+    args.push("--header=lib.h");
+    success(p.jx(&args));
+    let header = fs::read_to_string(p.0.join("lib.h")).unwrap();
+    for part in [
+        "char *jx_greet(const char *a0, size_t a0_len, int32_t a1, size_t *result_len);",
+        "void jx_keep(const double *a0, size_t a0_len);",
+        "uint64_t *jx_ulongs(const uint64_t *a0, size_t a0_len, uint64_t a1, size_t *result_len);",
+        "void jxrt_free(void *result);",
+    ] {
+        assert!(header.contains(part), "missing {part} in {header}");
+    }
+    p.write(
+        "host.c",
+        r#"#include "lib.h"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#define CHECK(x) do { if (!(x)) { printf("line %d: %s\n", __LINE__, #x); return 2; } } while (0)
+int main(void) {
+    size_t n = 99;
+    char *s = jx_greet("a\0b", 3, 2, &n);
+    CHECK(n == 20 && !memcmp(s, "你好 a\0b你好 a\0b", 21));
+    jxrt_free(s);
+    s = jx_greet(NULL, 0, 0, &n);
+    CHECK(n == 0 && s && !*s);
+    jxrt_free(s);
+    CHECK(jx_chars("héllo甲😀", 13) == 7);
+    /* A changed result must not change the constant behind it. */
+    for (int i = 0; i < 2; i++) {
+        s = jx_fixed_text(NULL);
+        CHECK(!strcmp(s, "constant"));
+        s[0] = 'X';
+        jxrt_free(s);
+    }
+    double *mine = malloc(2 * sizeof *mine);
+    mine[0] = -0.25; mine[1] = 1e300;
+    jx_keep(mine, 2);
+    CHECK(mine[0] == -0.25 && mine[1] == 1e300);
+    free(mine);
+    double *back = jx_restore(&n);
+    CHECK(n == 3 && back[0] == -0.25 && back[1] == 1e300 && back[2] == 0.5);
+    jxrt_free(back);
+    jx_keep(NULL, 0);
+    back = jx_restore(&n);
+    CHECK(n == 1 && back[0] == 0.5);
+    jxrt_free(back);
+    const int sizes[] = {0, 1, 2, 1023, 1024, 1025};
+    for (int k = 0; k < 6; k++) {
+        int count = sizes[k];
+        int32_t *in = malloc(sizeof *in * (size_t)(count + 1));
+        for (int i = 0; i < count; i++) in[i] = count - i;
+        int32_t *out = jx_sorted(in, (size_t)count, &n);
+        CHECK(out && n == (size_t)count);
+        for (int i = 0; i < count; i++) CHECK(out[i] == i + 1 && in[i] == count - i);
+        jxrt_free(out);
+        free(in);
+    }
+    int64_t low = INT64_MIN, *l = jx_longs(&low, 1, &n);
+    CHECK(n == 2 && l[0] == INT64_MIN && l[1] == 1);
+    jxrt_free(l);
+    uint64_t big[] = {UINT64_MAX, 7}, *u = jx_ulongs(big, 2, 1, &n);
+    CHECK(n == 2 && u[0] == UINT64_MAX - 1 && u[1] == 6);
+    jxrt_free(u);
+    /* Other languages may store any nonzero byte. */
+    unsigned char raw[] = {0, 1, 2, 255};
+    bool *b = jx_flip((const bool *)raw, 4, &n);
+    CHECK(n == 4 && b[0] && !b[1] && !b[2] && !b[3]);
+    jxrt_free(b);
+    double x[] = {1, 2, 3}, *axis = jx_axis(&n);
+    CHECK(n == 3 && jx_dot(x, 3, axis, 3) == 3.0);
+    jxrt_free(axis);
+    s = jx_parity(100000, "even", 4, &n);
+    CHECK(n == 4 && !strcmp(s, "even"));
+    jxrt_free(s);
+    return 0;
+}
+"#,
+    );
+    cc(&p, &["-DJX_NO_MAIN", "out.c", "host.c", "-o", "app"]);
+    let host = app(&p);
+    assert!(
+        host.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&host.stdout),
+        String::from_utf8_lossy(&host.stderr)
+    );
+}
+
+#[test]
+fn invalid_strings_and_arrays_from_c_stop_before_the_function_runs() {
+    let p = Project::new("c-values-errors");
+    p.write(
+        "main.jx",
+        "print(\"start\")\nexport fn text(n: i32, s: string) { print(s) }\n\
+         export fn sum(a: [f64; 3]): f64 { print(\"sum\"); return a[0] }\n",
+    );
+    p.write(
+        "host.c",
+        r#"#include "out.h"
+#include <stdlib.h>
+int main(int argc, char **argv) {
+    const double x[2] = {0};
+    (void)argc;
+    switch (atoi(argv[1])) {
+        case 0: jx_text(1, "\xC0\x80", 2); break;
+        case 1: jx_text(1, "\xED\xA0\x80", 3); break;
+        case 2: jx_text(1, "甲", 2); break;
+        case 3: jx_text(1, NULL, 1); break;
+        case 4: jx_text(1, "", (size_t)-1); break;
+        case 5: jx_sum(x, 2); break;
+        case 6: jx_sum(NULL, 3); break;
+    }
+    return 0;
+}
+"#,
+    );
+    for json in [false, true] {
+        let mut args = if json {
+            vec!["--diagnostic=json"]
+        } else {
+            vec![]
+        };
+        args.extend(EXPORT);
+        args.push("--header=out.h");
+        for name in ["out.c", "out.h"] {
+            let _ = fs::remove_file(p.0.join(name));
+        }
+        success(p.jx(&args));
+        cc(&p, &["-DJX_NO_MAIN", "out.c", "host.c", "-o", "app"]);
+        for (i, message) in [
+            "text: argument 2 is not valid UTF-8",
+            "text: argument 2 is not valid UTF-8",
+            "text: argument 2 is not valid UTF-8",
+            "text: argument 2 is NULL",
+            "text: argument 2 is too long",
+            "sum: argument 1 must have 3 elements",
+            "sum: argument 1 is NULL",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let host = Command::new(p.0.join("app"))
+                .arg(i.to_string())
+                .output()
+                .unwrap();
+            let error = String::from_utf8(host.stderr).unwrap();
+            assert_eq!(host.status.code(), Some(1), "case {i}: {error}");
+            assert_eq!(host.stdout, b"start\n");
+            if json {
+                assert!(
+                    error.contains(&format!(r#""message":"{message}""#)),
+                    "{error}"
+                );
+                assert!(error.contains(r#""line":null,"column":null"#), "{error}");
+            } else {
+                assert_eq!(error, format!("main.jx: {message}\n"));
+            }
+        }
+    }
 }
 
 #[test]
@@ -329,7 +522,8 @@ fn shared_libraries_export_only_jx_functions_and_keep_separate_state() {
                  export fn join(a: i32, b: i32): i32 {{ calls += 1; return {op} }}\n\
                  export fn calls_so_far(): i32 => calls\n\
                  export fn scale(x: f64, n: i64, up: bool): f64 => up ? x * f64(n) : -x\n\
-                 export fn label(s: string): string => s\n"
+                 export fn label(s: string): string => s + \" {name}\"\n\
+                 export fn rows(s: i32[][]): i32 => s.length\n"
             ),
         );
         let output = format!("lib{name}.so");
@@ -339,15 +533,16 @@ fn shared_libraries_export_only_jx_functions_and_keep_separate_state() {
     }
     let header = fs::read_to_string(p.0.join("one.h")).unwrap();
     assert!(header.contains("int32_t jx_join(int32_t a0, int32_t a1);"));
-    assert!(header.contains("label: only numbers and booleans"));
+    assert!(header.contains("rows: only numbers, booleans, strings and arrays"));
     // Every library has its own initializer, so none is declared or exported.
-    assert!(!header.contains("jxrt_"));
+    assert!(!header.contains("jxrt_init"));
     p.write(
         "host.c",
         r#"#define _GNU_SOURCE
 #include "one.h"
 #include <dlfcn.h>
 #include <stdio.h>
+#include <string.h>
 int main(void) {
     int sum = jx_join(2, 5);
     void *two = dlopen("./libtwo.so", RTLD_NOW | RTLD_GLOBAL);
@@ -356,6 +551,13 @@ int main(void) {
     *(void **)&join = dlsym(two, "jx_join");
     *(void **)&calls = dlsym(two, "jx_calls_so_far");
     if (!join || !calls || dlsym(two, "jxrt_init") || dlsym(two, "main")) return 3;
+    char *(*label)(const char *, size_t, size_t *) = 0;
+    *(void **)&label = dlsym(two, "jx_label");
+    size_t n = 0;
+    char *first = jx_label("lib", 3, &n), *second = label("lib", 3, 0);
+    if (n != 7 || strcmp(first, "lib one") || strcmp(second, "lib two")) return 5;
+    jxrt_free(first);
+    jxrt_free(second);
     int product = join(2, 5) + join(1, 1);
     printf("%d %d %d %d %g %g\n", sum, product, jx_calls_so_far(), calls(),
            jx_scale(1.5, INT64_C(4), true), jx_scale(1.5, 4, false));
@@ -425,7 +627,7 @@ fn shared_library_errors_leave_no_output() {
     failure(missing, "shared library: cc: cannot launch the C compiler");
     p.write(
         "main.jx",
-        "export fn name(s: string): string => s\nprint(1)\n",
+        "export fn name(s: string[]): string => s[0]\nprint(1)\n",
     );
     let args = [
         "build",
@@ -437,7 +639,7 @@ fn shared_library_errors_leave_no_output() {
     ];
     failure(
         p.jx(&args),
-        "name: only numbers and booleans can cross the C boundary",
+        "name: only numbers, booleans, strings and arrays of numbers or booleans can cross the C boundary",
     );
     assert!(!p.0.join("x.h").exists() && !p.0.join("x.so").exists());
     p.write("main.jx", "export fn twice(n: i32): i32 => n * 2\n");
