@@ -2,6 +2,10 @@
 # 键为 tests/cli.rs 中的验收测试名。发布时只计入本次 musl 测试通过的项；
 # 尚未实现的测试名是预留的验收目标。首个未完成阶段的剩余项成为下一步计划。
 
+["v0.10.0 · 禁止内存分配"]
+"checks::no_alloc_names_the_first_managed_value_and_publishes_nothing" = "数组、结构体、字符串运算、动态值、异常和标准库中的分配在编译期报错定位，覆盖不执行的分支和其他模块"
+"checks::no_alloc_keeps_programs_that_use_only_fixed_storage" = "只用固定存储的程序照常构建，产物与不加选项时逐字节相同"
+
 ["v0.9.0 · 动态库"]
 "c_export::shared_libraries_export_only_jx_functions_and_keep_separate_state" = "C 程序链接和动态加载 JX 生成的 .so，两个库同时使用时状态互不影响"
 "c_export::shared_library_errors_leave_no_output" = "选项冲突、缺少编译器、无可用导出或目标文件已存在时报错，不留下任何输出"

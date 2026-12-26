@@ -11,6 +11,7 @@ mod ir;
 #[cfg(feature = "c-abi-probe")]
 mod link;
 pub(crate) mod llvm;
+mod no_alloc;
 mod pe;
 mod report;
 mod target;

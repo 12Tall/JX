@@ -64,6 +64,7 @@ const USAGE: &str = "JX — Linux x86-64 MVP
   jx build FILE -o OUT --trust-report=REPORT  JX backend: also write services and linked inputs as JSON
   jx build FILE -o OUT --check-report=REPORT  JX backend: also write which array bounds checks were removed, and why others stay, as JSON
   jx build FILE -o OUT --keep-checks  keep array bounds checks that are proven redundant (Linux x86-64)
+  jx build FILE -o OUT --no-alloc  JX backend: reject code that can allocate managed memory
   jx run FILE --jit [--jit-stats]      compile supported scalar call graphs in memory
   jx run FILE --jit-hot=N [--jit-stats]  compile each eligible function on call N
   jx run FILE --coroutines FN...       schedule named zero-argument VM functions
@@ -102,7 +103,7 @@ _jx() {
                     esac
                     cur=${cur#=}
                 else
-                    words='--aot=strict --backend=jx --backend=rust --backend=llvm --backend=c --emit=llvm-ir --emit=shared -O3 --header= --target=x86_64-linux --target=x86_64-windows --target=aarch64-linux --target=aarch64-none-virt --check-safety --trust-report= --check-report= --keep-checks -o'
+                    words='--aot=strict --backend=jx --backend=rust --backend=llvm --backend=c --emit=llvm-ir --emit=shared -O3 --header= --target=x86_64-linux --target=x86_64-windows --target=aarch64-linux --target=aarch64-none-virt --check-safety --trust-report= --check-report= --keep-checks --no-alloc -o'
                     if (( COMP_CWORD == 2 )); then files=source; fi
                 fi
                 ;;
@@ -187,6 +188,7 @@ struct BuildOptions<'a> {
     checks: Option<&'a str>,
     c_header: Option<&'a str>,
     keep_checks: bool,
+    no_alloc: bool,
     check: bool,
     error: Option<String>,
 }
@@ -208,6 +210,7 @@ impl<'a> BuildOptions<'a> {
         let mut checks = None;
         let mut c_header = None;
         let mut keep_checks = false;
+        let mut no_alloc = false;
         let mut check = false;
         let mut error = None;
         while let Some(arg) = args.next() {
@@ -285,6 +288,7 @@ impl<'a> BuildOptions<'a> {
                 }
                 "--check-safety" if !check => check = true,
                 "--keep-checks" if !keep_checks => keep_checks = true,
+                "--no-alloc" if !no_alloc => no_alloc = true,
                 "-o" => {
                     let path = args.next();
                     if output.is_some() {
@@ -326,6 +330,9 @@ impl<'a> BuildOptions<'a> {
         if keep_checks && explicit.unwrap_or(fallback) != Backend::Jx {
             error.get_or_insert_with(|| "--keep-checks requires the JX backend".into());
         }
+        if no_alloc && explicit.unwrap_or(fallback) != Backend::Jx {
+            error.get_or_insert_with(|| "--no-alloc requires the JX backend".into());
+        }
         if c_header.is_some() && explicit != Some(Backend::C) && !shared {
             error.get_or_insert_with(|| "--header requires --backend=c".into());
         }
@@ -343,6 +350,7 @@ impl<'a> BuildOptions<'a> {
             checks,
             c_header,
             keep_checks,
+            no_alloc,
             check,
             error,
         }
@@ -362,6 +370,7 @@ fn build(args: &[String], json: bool) -> Result<(), CliError> {
         checks,
         c_header,
         keep_checks,
+        no_alloc,
         check,
         error,
     } = BuildOptions::parse(args);
@@ -413,6 +422,9 @@ fn build(args: &[String], json: bool) -> Result<(), CliError> {
         return machine::c::build(&graph, output, header.as_deref(), c_header, library);
     }
     if let Some(target) = target {
+        if no_alloc {
+            target.check_no_alloc(&graph)?;
+        }
         let reports = machine::Reports {
             source: path,
             trust: report.map(Path::new),

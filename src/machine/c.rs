@@ -383,7 +383,7 @@ fn generate(
         }
         return Err(message.into());
     }
-    let live = reachable(program, exports.iter().map(|&(_, id)| id));
+    let live = program.reachable(exports.iter().map(|&(_, id)| id));
     let targets = program.functions.iter().enumerate().collect();
     for &id in &live {
         e.check(id, program, &targets)?;
@@ -430,31 +430,6 @@ fn generate(
     out.push_str(&prototypes);
     out.push_str(&e.code);
     Ok((out, declarations(program, &exports, &skipped, shared)))
-}
-
-// A module may define more than the program uses. Code that cannot run
-// neither blocks the export nor enlarges the file.
-fn reachable(program: &ir::Program<'_>, exports: impl Iterator<Item = usize>) -> BTreeSet<usize> {
-    let mut live = BTreeSet::new();
-    let mut next = (0..program.initializers).chain(exports).collect::<Vec<_>>();
-    while let Some(id) = next.pop() {
-        if !live.insert(id) {
-            continue;
-        }
-        for (_, op) in &program.functions[id].ops {
-            match op {
-                Op::Call(_, target, _)
-                | Op::TailView(_, _, target, _)
-                | Op::Defer {
-                    target: Some(target),
-                    ..
-                } => next.push(*target),
-                Op::Route(arms) => next.extend(arms.iter().map(|arm| arm.1)),
-                _ => {}
-            }
-        }
-    }
-    live
 }
 
 fn prototype(name: &str, f: &Function) -> String {

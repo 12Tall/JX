@@ -1,5 +1,6 @@
 //! Single-core QEMU virt firmware. Reset at flash address zero in EL1,
 //! MMU off. No Linux, semihosting, allocator, interrupts or external runtime.
+mod audit;
 mod image;
 
 use super::{ABI, Code, EQ, Kind, Op, Pos, Program, Slot};
@@ -33,6 +34,7 @@ pub(in crate::machine) fn virt_image(graph: &ModuleGraph) -> Result<Vec<u8>, Cli
     let address = image::data_load(c.words.len())?;
     c.words[load] = 0x52800009 | ((address & 0xffff) << 5);
     c.words[load + 1] = 0x72a00009 | ((address >> 16) << 5);
+    audit::check(&c.words)?;
     Ok(image::build(&c.words, &entries, stack)?)
 }
 
