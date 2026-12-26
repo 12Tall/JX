@@ -191,10 +191,10 @@ pub(crate) fn predict(
 fn repeat(head: &str, from: usize, earlier: &str) -> Option<String> {
     let mut last = ' ';
     for (i, ch) in head.char_indices() {
-        let boundary = !(identifier(last) && identifier(ch)) && !ch.is_whitespace();
+        let inside = ch.is_whitespace() || identifier(last) && identifier(ch);
         last = ch;
         let tail = &head[i..];
-        if !boundary || i < from {
+        if inside || i < from {
             continue;
         }
         // Two tokens or more, one of them a name.
