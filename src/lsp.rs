@@ -99,7 +99,7 @@ impl Server {
                 concat!(
                     r#"{{"capabilities":{{"positionEncoding":"utf-16","textDocumentSync":1,"#,
                     r#""documentFormattingProvider":true,"documentSymbolProvider":true,"#,
-                    r#""completionProvider":{{"triggerCharacters":["."]}},"#,
+                    r#""completionProvider":{{"triggerCharacters":["."]}},"inlineCompletionProvider":true,"#,
                     r#""hoverProvider":true,"definitionProvider":true,"referencesProvider":true,"#,
                     r#""renameProvider":{{"prepareProvider":true}},"#,
                     r#""semanticTokensProvider":{{"legend":{{"tokenTypes":{},"tokenModifiers":[]}},"full":true}}}},"#,
@@ -118,6 +118,7 @@ impl Server {
             }
             "textDocument/formatting"
             | "textDocument/completion"
+            | "textDocument/inlineCompletion"
             | "textDocument/hover"
             | "textDocument/definition"
             | "textDocument/references"
@@ -143,6 +144,16 @@ impl Server {
                                 document::members(self, &uri, receiver)
                             })
                             .ok_or(-32602)
+                        } else if method == "textDocument/inlineCompletion" {
+                            let byte = document::offset(&doc.source, line, column).ok_or(-32602)?;
+                            let text = if assist::in_literal(&doc.source, byte) {
+                                None
+                            } else {
+                                document::predict(&doc.source, byte, |receiver| {
+                                    document::members(self, &uri, receiver)
+                                })
+                            };
+                            Ok(document::inline(text))
                         } else {
                             document::query(self, &uri, method, params, line, column)
                         }
@@ -318,6 +329,22 @@ pub(crate) mod assist {
     pub(crate) fn complete(source: &str, byte: usize) -> Vec<String> {
         let server = server(source);
         document::names_at(source, byte, |receiver| {
+            document::members(&server, URI, receiver)
+        })
+    }
+
+    /// Names that continue the word before `byte`, most likely first.
+    pub(crate) fn matching(source: &str, byte: usize) -> Vec<String> {
+        let server = server(source);
+        document::matching(source, byte, |receiver| {
+            document::members(&server, URI, receiver)
+        })
+    }
+
+    /// The likely rest of the line at the end of `source`, outside literals.
+    pub(crate) fn predict(source: &str) -> Option<String> {
+        let server = server(source);
+        document::predict(source, source.len(), |receiver| {
             document::members(&server, URI, receiver)
         })
     }
