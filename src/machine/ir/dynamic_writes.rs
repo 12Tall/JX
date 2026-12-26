@@ -82,8 +82,11 @@ impl Lower<'_> {
     // Lower a value for which `unsigned::adapts` holds with its literals as
     // u64. Errors stay at runtime: the program may never take this path.
     fn adapted(&mut self, e: &Expr, at: Pos) -> Result<Slot> {
+        if let Some(n) = unsigned_literal(e) {
+            let value = self.ulong(e.pos, n)?;
+            return self.box_value(value, at);
+        }
         let value = match &e.kind {
-            _ if let Some(n) = unsigned_literal(e) => self.ulong(e.pos, n)?,
             E::Choose(test, yes, no) => {
                 let dst = self.slot(Kind::Variant, e.pos)?;
                 let other = self.condition(test)?;
