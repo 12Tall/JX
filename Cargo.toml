@@ -3,6 +3,7 @@ name = "jx"
 version = "0.8.0"
 edition = "2024"
 rust-version = "1.88"
+license = "MIT"
 publish = false
 
 [features]
