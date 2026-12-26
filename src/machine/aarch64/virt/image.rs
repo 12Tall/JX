@@ -8,6 +8,7 @@ pub(super) const STACK_BASE: u32 = 0x4020_0000;
 pub(super) const STACK_TOP: u32 = 0x4021_0000;
 pub(super) const INITIAL: u32 = 40;
 
+const UART_BYTES: u32 = 4096;
 const FLASH_BYTES: u32 = 1 << 20;
 const RAM_START: u32 = 0x4000_0000;
 const RAM_END: u32 = RAM_START + (128 << 20);
@@ -50,6 +51,30 @@ fn validate_ram(regions: &[(u32, u32)]) -> Result<(), String> {
     Ok(())
 }
 
+// Flash, devices and RAM are separate address ranges with different access
+// rules. (name, base, size, alignment)
+type Region = (&'static str, u32, u32, u32);
+const BOARD: [Region; 3] = [
+    ("flash", 0, FLASH_BYTES, 4096),
+    ("UART", UART, UART_BYTES, 4096),
+    ("RAM", RAM_START, RAM_END - RAM_START, 4096),
+];
+
+fn validate_board(regions: &[Region]) -> Result<(), String> {
+    for (i, &(name, base, size, align)) in regions.iter().enumerate() {
+        if size == 0 || !base.is_multiple_of(align) || !size.is_multiple_of(align) {
+            return Err(format!("virt: {name} region is empty or misaligned"));
+        }
+        let end = base.checked_add(size).ok_or(OVERFLOW)?;
+        for &(other, start, length, _) in &regions[..i] {
+            if base < start.checked_add(length).ok_or(OVERFLOW)? && start < end {
+                return Err(format!("virt: {name} region overlaps {other}"));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn put(out: &mut Vec<u8>, words: &[u64]) {
     out.extend(words.iter().flat_map(|w| w.to_le_bytes()));
 }
@@ -81,6 +106,7 @@ pub(super) fn build(
         .and_then(|n| n.checked_next_multiple_of(16))
         .ok_or(OVERFLOW)?;
     budget("stack", stack, STACK_BYTES)?;
+    validate_board(&BOARD)?;
     validate_ram(&[
         (RESULT, RESULT_BYTES),
         (DATA, DATA_BYTES),
@@ -271,6 +297,28 @@ mod tests {
         assert!(error.contains("65552") && error.contains("65536"));
         assert!(budget("flash", FLASH_BYTES, FLASH_BYTES - 1).is_err());
         assert!(budget("stack", STACK_BYTES, STACK_BYTES - 1).is_err());
+    }
+
+    #[test]
+    fn board_regions_are_aligned_and_disjoint() {
+        validate_board(&BOARD).unwrap();
+        for (region, expected) in [
+            (
+                ("UART", FLASH_BYTES - 4096, 4096, 4096),
+                "UART region overlaps flash",
+            ),
+            (
+                ("UART", RAM_END - 4096, 4096, 4096),
+                "UART region overlaps RAM",
+            ),
+            (("UART", UART + 4, 4096, 4096), "misaligned"),
+            (("UART", UART, 64, 4096), "misaligned"),
+            (("UART", UART, 0, 4096), "empty"),
+            (("UART", 0u32.wrapping_sub(4096), 4096, 4096), "overflow"),
+        ] {
+            let error = validate_board(&[BOARD[0], BOARD[2], region]).unwrap_err();
+            assert!(error.contains(expected), "{error}");
+        }
     }
 
     #[test]

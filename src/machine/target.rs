@@ -73,13 +73,7 @@ impl Target {
             }
             _ => (self.image(graph, header, keep_checks)?, None),
         };
-        // Lower again with this target's convention: a loaded standard module
-        // does not mean every export is called.
-        let program = match self {
-            Self::LinuxX86_64 | Self::WindowsX86_64 => ir::program(graph, x64::INTERNAL)?,
-            Self::LinuxAarch64 => ir::program(graph, super::aarch64::ABI)?,
-            Self::VirtAarch64 => ir::program_with_entry(graph, super::aarch64::ABI, Some("main"))?,
-        };
+        let program = self.lower(graph)?;
         Ok(super::Recorded {
             image,
             platform: self.name(),
@@ -95,6 +89,20 @@ impl Target {
                 Vec::new()
             },
         })
+    }
+
+    // Lower with this target's convention: a loaded standard module does not
+    // mean every export is called.
+    fn lower(self, graph: &ModuleGraph) -> Result<ir::Program<'_>, CliError> {
+        Ok(match self {
+            Self::LinuxX86_64 | Self::WindowsX86_64 => ir::program(graph, x64::INTERNAL)?,
+            Self::LinuxAarch64 => ir::program(graph, super::aarch64::ABI)?,
+            Self::VirtAarch64 => ir::program_with_entry(graph, super::aarch64::ABI, Some("main"))?,
+        })
+    }
+
+    pub(crate) fn check_no_alloc(self, graph: &ModuleGraph) -> Result<(), CliError> {
+        super::no_alloc::check(&self.lower(graph)?, self.name())
     }
 
     fn name(self) -> &'static str {

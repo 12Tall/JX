@@ -141,3 +141,112 @@ fn check_report_failures_publish_nothing() {
     failure(p.jx(&all), "app: ");
     assert!(!p.0.join("a.json").exists());
 }
+
+/// Every row is one way to reach managed memory, with its reported position.
+#[test]
+fn no_alloc_names_the_first_managed_value_and_publishes_nothing() {
+    let p = Project::new("no-alloc");
+    p.write("existing", "keep");
+    p.write("lib.jx", "export fn label(n: i32): string => `n ${n}`\n");
+    for (source, expected) in [
+        (
+            "print(1)\nconst a: i32[] = [1, 2]",
+            "main.jx:2:18: JX backend: x86_64-linux: --no-alloc: this array needs",
+        ),
+        (
+            "struct P { x: i32 }\nprint(P { x: 1 }.x)",
+            "main.jx:2:7: JX backend: x86_64-linux: --no-alloc: a struct or class value",
+        ),
+        (
+            "fn f(s: string): string => s + \"!\"\nprint(f(\"a\"))",
+            "main.jx:1:30: JX backend: x86_64-linux: --no-alloc: string concatenation",
+        ),
+        (
+            "fn f(s: string): string => s.slice(1, 2)\nprint(f(\"ab\"))",
+            "--no-alloc: 'slice' or a string index",
+        ),
+        (
+            "fn f(n: i32): string => String(n)\nprint(f(1))",
+            "--no-alloc: converting a value to a string",
+        ),
+        ("let o = {a: 1}\nprint(o.a)", "--no-alloc: a dynamic value"),
+        (
+            "try { print(1 % 0) } catch (e) { print(2) }",
+            "--no-alloc: an exception value",
+        ),
+        (
+            "import { toUpper } from \"std.ascii\"\nprint(toUpper(\"a\"))",
+            "main.jx:2:7: JX backend: x86_64-linux: --no-alloc: 'toUpper'",
+        ),
+        // Code that never runs, and code in another module.
+        (
+            "if false { const a = [1]\nprint(a[0]) }",
+            "--no-alloc: this array",
+        ),
+        (
+            "import { label } from \"./lib\"\nprint(label(2))",
+            "lib.jx:1:41: JX backend: x86_64-linux: --no-alloc",
+        ),
+    ] {
+        p.write("main.jx", source);
+        success(p.jx(&["build", "main.jx", "-o", "plain"]));
+        fs::remove_file(p.0.join("plain")).unwrap();
+        for path in ["new", "existing"] {
+            failure(
+                p.jx(&["build", "main.jx", "--no-alloc", "-o", path]),
+                expected,
+            );
+        }
+        assert!(!p.0.join("new").exists());
+        assert_eq!(fs::read(p.0.join("existing")).unwrap(), b"keep");
+    }
+    for target in ["aarch64-linux", "x86_64-windows"] {
+        p.write("main.jx", "const a: i32[] = [1]\nprint(a[0])");
+        let target = format!("--target={target}");
+        let args = [
+            "build",
+            "main.jx",
+            "--backend=jx",
+            &target,
+            "--no-alloc",
+            "-o",
+            "new",
+        ];
+        failure(p.jx(&args), "--no-alloc: this array needs managed memory");
+    }
+    for backend in ["--backend=c", "--backend=rust"] {
+        failure(
+            p.jx(&["build", "main.jx", backend, "--no-alloc", "-o", "new"]),
+            "--no-alloc requires the JX backend",
+        );
+    }
+}
+
+#[test]
+fn no_alloc_keeps_programs_that_use_only_fixed_storage() {
+    let p = Project::new("no-alloc-ok");
+    p.write(
+        "main.jx",
+        r#"import { clamp, sqrt } from "std.math"
+let total: i64 = 0
+fn unused(): string => String(1)
+fn add(n: i32) { total += i64(n) }
+fn fact(n: i32): i32 { if n == 0 { return 1 }; return n * fact(n - 1) }
+fn risky(n: i32): i32 { defer print("done", n); errdefer print("failed"); return 100 % n }
+for i in 0..5 { add(i) }
+const name = "café"
+print(name, name.length, name == "x", total, fact(5), sqrt(2.0), clamp(9, 1, 5), u64(7) << 3)
+print(risky(7), risky(0))
+"#,
+    );
+    let vm = p.jx(&["run", "main.jx"]);
+    assert_eq!(vm.status.code(), Some(1));
+    success(p.jx(&["build", "main.jx", "--no-alloc", "-o", "app"]));
+    success(p.jx(&["build", "main.jx", "-o", "plain"]));
+    assert_eq!(p.app(), vm);
+    // The option only rejects. It never changes the program.
+    assert_eq!(
+        fs::read(p.0.join("app")).unwrap(),
+        fs::read(p.0.join("plain")).unwrap()
+    );
+}

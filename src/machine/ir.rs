@@ -3940,6 +3940,36 @@ pub(super) struct Program<'a> {
     pub initializers: usize,
 }
 
+impl Program<'_> {
+    /// Functions that can run, starting from the module bodies and `roots`. A
+    /// module may define more than the program uses.
+    pub(super) fn reachable(
+        &self,
+        roots: impl Iterator<Item = usize>,
+    ) -> std::collections::BTreeSet<usize> {
+        let mut live = std::collections::BTreeSet::new();
+        let mut next = (0..self.initializers).chain(roots).collect::<Vec<_>>();
+        while let Some(id) = next.pop() {
+            if !live.insert(id) {
+                continue;
+            }
+            for (_, op) in &self.functions[id].ops {
+                match op {
+                    Op::Call(_, target, _)
+                    | Op::TailView(_, _, target, _)
+                    | Op::Defer {
+                        target: Some(target),
+                        ..
+                    } => next.push(*target),
+                    Op::Route(arms) => next.extend(arms.iter().map(|arm| arm.1)),
+                    _ => {}
+                }
+            }
+        }
+        live
+    }
+}
+
 pub(super) fn program(graph: &ModuleGraph, abi: Convention) -> ModuleResult<Program<'_>> {
     program_with_entry(graph, abi, None)
 }
