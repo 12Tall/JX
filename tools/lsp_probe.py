@@ -75,6 +75,11 @@ def session(command, root):
         params = dict(textDocument=doc, position=dict(line=line, character=character))
         return {item["label"] for item in request("textDocument/completion", params)["result"]}
 
+    def predicted(line, character):
+        params = dict(textDocument=doc, position=dict(line=line, character=character))
+        items = request("textDocument/inlineCompletion", params)["result"]["items"]
+        return [item["insertText"] for item in items]
+
     def query(method, line, character, target=uri, **params):
         params.update(textDocument=dict(uri=target), position=dict(line=line, character=character))
         return request("textDocument/" + method, params)
@@ -308,6 +313,12 @@ print(a?.name ?? "none")"""
         send("textDocument/didClose", dict(textDocument=dict(uri=dep_uri)))
         assert diagnostics(dep_uri) == []
         assert diagnostics(uri, v + 1) == []
+        # Predictions only append to a line, outside strings and comments.
+        change(uri, v + 2, "const 总数 = 1\nprint(总数)\npri\n// pri\nprint(总")
+        diagnostics(uri, v + 2)
+        assert predicted(2, 3) == ["nt(总数)"]
+        assert predicted(4, 7) == ["数)"]
+        assert not predicted(2, 1) and not predicted(3, 6)
         send("textDocument/didClose", dict(textDocument=doc))
         assert diagnostics(uri) == []
         assert request("textDocument/formatting", fmt)["error"]["code"] == -32602
