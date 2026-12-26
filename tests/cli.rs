@@ -17,6 +17,9 @@ mod bootstrap;
 mod build_backend;
 #[path = "cli/c_abi.rs"]
 mod c_abi;
+#[cfg(unix)]
+#[path = "cli/c_export.rs"]
+mod c_export;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #[path = "cli/checks.rs"]
 mod checks;
@@ -435,6 +438,8 @@ check strict build source.jx --aot = str
 check --backend=jx build source.jx --backend=j
 check --backend=rust build source.jx --backend=ru
 check --backend=llvm build source.jx --backend=ll
+check --backend=c build source.jx --backend=c
+check --header= build source.jx --he
 check llvm build source.jx --backend = l
 check llvm-ir build source.jx --emit = l
 check jx build source.jx --backend = j

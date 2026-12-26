@@ -668,6 +668,7 @@ print(`坐标：${x}, ${height}`); // 坐标：7, 7
 - **文件与 REPL**：使用自研栈式字节码 VM。不再加载 `.js`。`.jx`、REPL 和 `-e` 的十进制整数字面量限于 `i32`，整数运算检查溢出。支持 `i32` / `int32`、`f64` / `float64`、`bool`、`string` 的运行时边界检查。
 - **调用**：VM 在没有待执行清理时复用返回类型相同的尾调用帧，普通调用深度上限为 1024。示例见 [相互尾递归](examples/tail.jx)。
 - **默认构建**　`jx build` 与 `jx build --backend=jx` 使用同一个自研后端。Linux x86-64 产物直接调用内核接口。无法编译时直接报错，不会自动改用 Rust 或 VM。
+- **C11 导出**　`jx build 文件.jx --backend=c -o 输出.c` 导出独立的 C 源码，支持数值、字符串和数组，可生成头文件供 C 调用。详见[导出 C11](docs/manual.md#导出-c11)。
 - **Rust 参考后端**　`--backend=rust` 调用 `rustc` 链接静态 musl。只写 `--aot=strict` 也会选择 Rust。两者同时出现时，以显式后端为准。
 - **目标选择** 运行 `jx build examples/scalar.jx --backend=jx --target=x86_64-linux -o scalar` 可显式选择 Linux x86-64。省略 `--target` 时目标相同。换用 `--target=aarch64-linux` 可从本机生成实验性 Linux AArch64 标量程序。见[使用示例](docs/manual.md#交叉生成-linux-aarch64-elf实验)。另可用 `--target=aarch64-none-virt` 构建[裸机样例](examples/virt.jx)，按[全系统模拟步骤](docs/manual.md#qemu-virt-裸机启动实验)从复位入口运行。
 - **Windows x64 实验目标** 在 Linux x86-64 上运行 `jx build examples/answer.jx --backend=jx --target=x86_64-windows -o answer.exe` 可生成 [PE32+ 控制台程序](docs/manual.md#交叉生成-windows-x64-pe实验)。原有用例已通过 Wine 与原生 Windows Server 2025 测试。05-T1 新增用例目前只在 Wine 上运行过。

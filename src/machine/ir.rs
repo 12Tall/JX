@@ -3931,6 +3931,9 @@ pub(super) struct DisplayLayout {
 
 pub(super) struct Program<'a> {
     pub entry: Option<usize>,
+    /// Names exported by the entry module, in order, with the function that a
+    /// caller can reach by passing every parameter.
+    pub exports: Vec<(String, Option<usize>)>,
     pub displays: std::collections::BTreeMap<usize, DisplayLayout>,
     pub functions: Vec<Function>,
     pub sources: Vec<&'a str>,
@@ -4102,13 +4105,22 @@ pub(super) fn program_with_entry<'a>(
             pos.error("JX backend: tail call cycle without a value or error exit"),
         ));
     }
-    let entry = name
-        .and_then(|name| prepared.local_function(initializers - 1, name))
-        .and_then(|id| signatures.get(&id))
-        .filter(|sig| sig.layout.is_some() && sig.required == sig.args.len())
-        .map(|sig| sig.index);
+    let plain = |name: &str| {
+        prepared
+            .local_function(initializers - 1, name)
+            .and_then(|id| signatures.get(&id))
+            .filter(|sig| sig.layout.is_some() && sig.required == sig.args.len())
+            .map(|sig| sig.index)
+    };
+    let mut exports = graph.modules[initializers - 1]
+        .exports
+        .iter()
+        .map(|name| (name.clone(), plain(name)))
+        .collect::<Vec<_>>();
+    exports.sort_unstable();
     Ok(Program {
-        entry,
+        entry: name.and_then(plain),
+        exports,
         displays,
         functions,
         sources,

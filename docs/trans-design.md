@@ -2,6 +2,8 @@
 
 **已暂停，当前主线为 [D1 编译器自举](selfhost.md)。** 保留[后续路线图](v0.3.0-plan.md)与可选 CPU 原型。`std.trans` 标准库接口尚未实现。
 
+C11 导出已在构建工具中实现，用法见[手册](manual.md#导出-c11)。它复用默认后端的中间表示，LLVM 与 GPU 部分仍暂停。
+
 暂停前的原型可用 `jx build FILE --backend=llvm --emit=llvm-ir -o OUT.ll` 导出部分标量程序。去掉 `--emit=llvm-ir` 时通过 Python 3、libLLVM 19 和 cc 构建 Linux x86-64 程序。默认后端无此依赖。
 
 ## 先跑通一个函数

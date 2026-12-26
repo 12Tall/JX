@@ -54,6 +54,8 @@ const USAGE: &str = "JX — Linux x86-64 MVP
                                   --aot=strict selects Rust unless --backend is given
   jx build FILE -o OUT --backend=llvm [--emit=llvm-ir | -O3]
                                   Linux x86-64 scalar AOT (Python 3, libLLVM 19, cc) or textual IR
+  jx build FILE -o OUT.c --backend=c [--header=OUT.h]
+                                  export C11 source: numbers, booleans, strings and arrays
   jx build FILE -o OUT --backend=jx [--target=x86_64-linux|x86_64-windows|aarch64-linux|aarch64-none-virt]
                                   --target requires explicit --backend=jx (AArch64: scalar subset)
   jx build FILE -o OUT --trust-report=REPORT  JX backend: also write services and linked inputs as JSON
@@ -91,13 +93,13 @@ _jx() {
                     if [[ $prev == = ]]; then option=${COMP_WORDS[COMP_CWORD-2]}; fi
                     case "$option" in
                         --aot) words=strict ;;
-                        --backend) words='jx rust llvm' ;;
+                        --backend) words='jx rust llvm c' ;;
                         --emit) words=llvm-ir ;;
                         --target) words='x86_64-linux x86_64-windows aarch64-linux aarch64-none-virt' ;;
                     esac
                     cur=${cur#=}
                 else
-                    words='--aot=strict --backend=jx --backend=rust --backend=llvm --emit=llvm-ir -O3 --target=x86_64-linux --target=x86_64-windows --target=aarch64-linux --target=aarch64-none-virt --check-safety --trust-report= --check-report= --keep-checks -o'
+                    words='--aot=strict --backend=jx --backend=rust --backend=llvm --backend=c --emit=llvm-ir -O3 --header= --target=x86_64-linux --target=x86_64-windows --target=aarch64-linux --target=aarch64-none-virt --check-safety --trust-report= --check-report= --keep-checks -o'
                     if (( COMP_CWORD == 2 )); then files=source; fi
                 fi
                 ;;
@@ -157,6 +159,7 @@ enum Backend {
     Jx,
     Rust,
     Llvm,
+    C,
 }
 
 impl Backend {
@@ -165,6 +168,7 @@ impl Backend {
             Self::Jx => "jx-aot",
             Self::Rust => "rust-aot",
             Self::Llvm => "llvm-aot",
+            Self::C => "c-export",
         }
     }
 }
@@ -177,6 +181,7 @@ struct BuildOptions<'a> {
     link: Option<&'a str>,
     report: Option<&'a str>,
     checks: Option<&'a str>,
+    c_header: Option<&'a str>,
     keep_checks: bool,
     check: bool,
     error: Option<String>,
@@ -196,6 +201,7 @@ impl<'a> BuildOptions<'a> {
         let mut link = None;
         let mut report = None;
         let mut checks = None;
+        let mut c_header = None;
         let mut keep_checks = false;
         let mut check = false;
         let mut error = None;
@@ -204,10 +210,11 @@ impl<'a> BuildOptions<'a> {
                 "--aot=strict" => fallback = Backend::Rust,
                 "--emit=llvm-ir" if !emit_ir => emit_ir = true,
                 "-O3" if !optimize => optimize = true,
-                "--backend=jx" | "--backend=rust" | "--backend=llvm" => {
+                "--backend=jx" | "--backend=rust" | "--backend=llvm" | "--backend=c" => {
                     let backend = match arg {
                         "--backend=jx" => Backend::Jx,
                         "--backend=llvm" => Backend::Llvm,
+                        "--backend=c" => Backend::C,
                         _ => Backend::Rust,
                     };
                     match explicit {
@@ -251,6 +258,14 @@ impl<'a> BuildOptions<'a> {
                 option if option.starts_with("--check-report=") => {
                     if checks.replace(&option["--check-report=".len()..]).is_some() {
                         error.get_or_insert_with(|| "duplicate --check-report".into());
+                    }
+                }
+                "--header" | "--header=" => {
+                    error.get_or_insert_with(|| "--header requires a file path".into());
+                }
+                option if option.starts_with("--header=") => {
+                    if c_header.replace(&option["--header=".len()..]).is_some() {
+                        error.get_or_insert_with(|| "duplicate --header".into());
                     }
                 }
                 "--target" | "--target=" => {
@@ -297,6 +312,9 @@ impl<'a> BuildOptions<'a> {
         if keep_checks && explicit.unwrap_or(fallback) != Backend::Jx {
             error.get_or_insert_with(|| "--keep-checks requires the JX backend".into());
         }
+        if c_header.is_some() && explicit != Some(Backend::C) {
+            error.get_or_insert_with(|| "--header requires --backend=c".into());
+        }
         if emit_ir && optimize {
             error.get_or_insert_with(|| "textual LLVM IR is emitted before optimization".into());
         }
@@ -308,6 +326,7 @@ impl<'a> BuildOptions<'a> {
             link,
             report,
             checks,
+            c_header,
             keep_checks,
             check,
             error,
@@ -325,6 +344,7 @@ fn build(args: &[String], json: bool) -> Result<(), CliError> {
         link,
         report,
         checks,
+        c_header,
         keep_checks,
         check,
         error,
@@ -334,7 +354,7 @@ fn build(args: &[String], json: bool) -> Result<(), CliError> {
     }
     let output = output.ok_or("build requires -o OUT")?;
     let target = match backend {
-        Backend::Rust | Backend::Llvm => None,
+        Backend::Rust | Backend::Llvm | Backend::C => None,
         Backend::Jx => Some(
             target_name
                 .map(machine::Target::parse)
@@ -347,9 +367,9 @@ fn build(args: &[String], json: bool) -> Result<(), CliError> {
     }
     let mut graph = ModuleGraph::from_file(Path::new(path))?;
     inheritance::link_graph(&mut graph)?;
-    // The VM and the JX backend for x86-64 Linux run u64. Every other
+    // The VM, C and the JX backend for x86-64 Linux run u64. Every other
     // backend rejects it before any output.
-    if matches!(target, Some(machine::Target::LinuxX86_64)) {
+    if backend == Backend::C || matches!(target, Some(machine::Target::LinuxX86_64)) {
         unsigned::check_literals(&graph)?;
     } else {
         unsigned::require_none(&mut graph)?;
@@ -360,6 +380,9 @@ fn build(args: &[String], json: bool) -> Result<(), CliError> {
     let header = json.then(|| cli_error::artifact_header(path, backend, target_name, link, check));
     if backend == Backend::Llvm {
         return machine::llvm::build(&graph, output, header.as_deref(), emit_ir);
+    }
+    if backend == Backend::C {
+        return machine::c::build(&graph, output, header.as_deref(), c_header);
     }
     if let Some(target) = target {
         let reports = machine::Reports {

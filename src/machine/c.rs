@@ -1,0 +1,1077 @@
+//! C11 export. Reuses the verified JX IR, like the LLVM prototype, and prints
+//! one self-contained source file. Every managed slot owns one reference, so
+//! no liveness facts are needed and each function releases its own slots.
+use super::{
+    ir::{self, BATCH, Function, Kind, Op, PackItem, Slot},
+    x64,
+};
+use crate::{
+    CliError, diagnostic,
+    lexer::Pos,
+    module::{ModuleError, ModuleGraph},
+    stdlib::Builtin,
+};
+use std::{
+    collections::{BTreeSet, HashMap, HashSet},
+    fmt::Write,
+};
+
+// 1024 active calls must fit an ordinary 8 MiB stack, even without
+// optimization. An initializer has only one active frame.
+const FRAME_BYTES: usize = 4096;
+const INITIALIZER_BYTES: usize = 1 << 20;
+
+pub(crate) fn build(
+    graph: &ModuleGraph,
+    output: &str,
+    header: Option<&str>,
+    c_header: Option<&str>,
+) -> Result<(), CliError> {
+    let program = ir::program(graph, x64::INTERNAL)?;
+    let (source, declarations) = generate(&program, header)?;
+    let write = |path: &str, text: String| {
+        let [_, error] = crate::stdlib::fs::write_text_new(path, &text.into());
+        if error.is_empty() {
+            Ok(())
+        } else {
+            Err(CliError::from(format!("{path}: {error}")))
+        }
+    };
+    // Publish both files or neither.
+    if let Some(path) = c_header {
+        write(path, declarations)?;
+    }
+    write(output, source).inspect_err(|_| {
+        if let Some(path) = c_header {
+            let _ = std::fs::remove_file(path);
+        }
+    })
+}
+
+const DYNAMIC: &str = "dynamic values; an explicit type may help";
+
+/// Why this value type cannot be exported, or its C type.
+fn ty(k: Kind) -> Result<&'static str, &'static str> {
+    Ok(match k {
+        Kind::Int => "int32_t",
+        Kind::Long => "int64_t",
+        Kind::ULong => "uint64_t",
+        Kind::Bool => "bool",
+        Kind::Float => "double",
+        Kind::Text => "jxrt_text *",
+        // Every operation that boxes a value is rejected, so the only dynamic
+        // value left is null: the result of a function without one.
+        Kind::Unit | Kind::Variant => "uint8_t",
+        Kind::Record(_) => return Err("struct and class values"),
+        Kind::Object => return Err("dynamic objects"),
+        k if k.array() => {
+            let element = k.element().unwrap();
+            if element == Kind::Variant {
+                return Err(DYNAMIC);
+            }
+            ty(element)?;
+            "jxrt_array *"
+        }
+        _ => return Err("resource and task values"),
+    })
+}
+
+fn tag(k: Kind) -> &'static str {
+    match k {
+        Kind::Int => "JXRT_I32",
+        Kind::Long => "JXRT_I64",
+        Kind::ULong => "JXRT_U64",
+        Kind::Float => "JXRT_F64",
+        Kind::Bool => "JXRT_BOOL",
+        Kind::Text => "JXRT_TEXT",
+        _ => "JXRT_ARRAY",
+    }
+}
+
+fn group(k: Kind) -> Option<&'static str> {
+    match k {
+        Kind::Text => Some("text"),
+        k if k.array() => Some("array"),
+        _ => None,
+    }
+}
+
+fn unsupported(op: &Op) -> Option<String> {
+    let what = match op {
+        Op::Protect(_) | Op::Caught(_) | Op::Throw(_) => "exceptions",
+        Op::Defer { .. } | Op::DeferBuiltin(..) | Op::Leave { count: 1.., .. } => "defer",
+        Op::JsonParse(..) | Op::JsonGet(..) | Op::JsonSet(..) | Op::JsonStringify(..) => "JSON",
+        Op::Record(..) | Op::Field(..) | Op::SetField(..) | Op::Route(_) | Op::View(..) => {
+            "struct and class values"
+        }
+        Op::TailView(..) => "struct and class values",
+        Op::Object(_)
+        | Op::Get(..)
+        | Op::Has(..)
+        | Op::ObjectRest(..)
+        | Op::ObjectSpread(..)
+        | Op::Set(..) => "dynamic objects",
+        Op::BoxValue(..)
+        | Op::Unbox(..)
+        | Op::Is(..)
+        | Op::Constrained(..)
+        | Op::CheckStore(..) => DYNAMIC,
+        Op::Group(_) | Op::Kernel(..) => "worker threads",
+        Op::Builtin(_, b, _) if !supported(*b) => {
+            return Some(format!("the built-in function '{}'", b.name()));
+        }
+        _ => return None,
+    };
+    Some(what.into())
+}
+
+fn supported(b: Builtin) -> bool {
+    use Builtin::*;
+    matches!(
+        b,
+        Min | Max
+            | IsEven
+            | IsOdd
+            | Abs
+            | AbsI64
+            | AbsF64
+            | Clamp
+            | ClampI64
+            | ClampF64
+            | IsNaN
+            | IsFinite
+            | IsInfinite
+            | IsNormal
+            | IsSubnormal
+            | IsNegativeZero
+            | Floor
+            | Ceil
+            | Trunc
+            | Round
+            | Sqrt
+            | SetExitCode
+    )
+}
+
+// Encode every byte. Source text never reaches the output as C syntax.
+fn quoted(s: &str) -> String {
+    let mut out = String::from("\"");
+    for b in s.bytes() {
+        match b {
+            b'\n' => out.push_str("\\n"),
+            b'"' | b'\\' => {
+                out.push('\\');
+                out.push(b.into());
+            }
+            // Avoid trigraphs.
+            b' '..=b'~' if b != b'?' => out.push(b.into()),
+            _ => write!(out, "\\{b:03o}").unwrap(),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn double(x: f64) -> String {
+    if x.is_nan() {
+        return "NAN".into();
+    }
+    let sign = if x.is_sign_negative() { "-" } else { "" };
+    if x.is_infinite() {
+        return format!("{sign}INFINITY");
+    }
+    let bits = x.abs().to_bits();
+    let (exp, fraction) = ((bits >> 52) as i32, bits & ((1 << 52) - 1));
+    if bits == 0 {
+        return format!("{sign}0.0");
+    }
+    let (lead, exp) = if exp == 0 {
+        (0, -1022)
+    } else {
+        (1, exp - 1023)
+    };
+    format!("{sign}0x{lead}.{fraction:013x}p{exp:+}")
+}
+
+fn long(n: i64) -> String {
+    if n == i64::MIN {
+        "INT64_MIN".into()
+    } else {
+        format!("INT64_C({n})")
+    }
+}
+
+fn int(n: i32) -> String {
+    if n == i32::MIN {
+        "INT32_MIN".into()
+    } else {
+        n.to_string()
+    }
+}
+
+struct Emitter<'a> {
+    code: String,
+    texts: String,
+    literals: HashMap<String, usize>,
+    globals: HashMap<usize, Kind>,
+    /// Functions reached by a tail call from another function.
+    landings: BTreeSet<usize>,
+    /// Functions that make such a call, and so need a trampoline.
+    bounces: HashSet<usize>,
+    file: &'a str,
+    pos: Pos,
+    header: Option<&'a str>,
+}
+
+fn generate(program: &ir::Program<'_>, header: Option<&str>) -> Result<(String, String), CliError> {
+    let mut e = Emitter {
+        code: String::new(),
+        texts: String::new(),
+        literals: HashMap::new(),
+        globals: HashMap::new(),
+        landings: BTreeSet::new(),
+        bounces: HashSet::new(),
+        file: "",
+        pos: Pos { line: 1, col: 1 },
+        header,
+    };
+    // C can call an exported function of the entry module when each argument
+    // is one plain number or boolean and the name is a C identifier.
+    let mut exports = Vec::new();
+    let mut skipped = Vec::new();
+    for (name, id) in &program.exports {
+        let scalar = |k: Kind| ty(k).is_ok() && group(k).is_none();
+        let reason = match id {
+            None => Some("not a function with fixed argument types"),
+            Some(id) => {
+                let f = &program.functions[*id];
+                if !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+                    Some("the name is not a C identifier")
+                } else if !f.slots[..f.params]
+                    .iter()
+                    .copied()
+                    .all(|k| k != Kind::Variant && scalar(k))
+                    || !f.result.is_some_and(scalar)
+                {
+                    Some("only numbers and booleans can cross the C boundary")
+                } else {
+                    exports.push((name.as_str(), *id));
+                    None
+                }
+            }
+        };
+        if let Some(reason) = reason {
+            skipped.push((name.as_str(), reason));
+        }
+    }
+    let live = reachable(program, exports.iter().map(|&(_, id)| id));
+    let targets = program.functions.iter().enumerate().collect();
+    for &id in &live {
+        e.check(id, program, &targets)?;
+    }
+    let live_functions = || live.iter().map(|&id| (id, &program.functions[id]));
+    for (id, f) in live_functions() {
+        for (_, op) in &f.ops {
+            if let Op::Call(None, target, _) = op
+                && *target != id
+            {
+                e.landings.insert(*target);
+                e.bounces.insert(id);
+            }
+        }
+    }
+    let mut prototypes = String::new();
+    for (id, f) in live_functions() {
+        writeln!(prototypes, "JXRT {};", e.signature("f", id, f)).unwrap();
+        if e.bounces.contains(&id) {
+            writeln!(prototypes, "JXRT {};", e.signature("b", id, f)).unwrap();
+        }
+    }
+    for &id in &e.landings {
+        let f = &program.functions[id];
+        prototypes.push_str("static struct { ");
+        for (i, &k) in f.slots[..f.params].iter().enumerate() {
+            write!(prototypes, "{} a{i}; ", ty(k).unwrap()).unwrap();
+        }
+        // C has no empty structures.
+        writeln!(prototypes, "char unused; }} t{id};").unwrap();
+    }
+    for (id, f) in live_functions() {
+        e.function(id, f, &program.sources)?;
+    }
+    e.trampolines(program, &live);
+    e.entry(program, &exports);
+    let mut out = String::from(include_str!("c/runtime.c"));
+    out.push_str(&e.texts);
+    let mut globals = e.globals.into_iter().collect::<Vec<_>>();
+    globals.sort_unstable_by_key(|g| g.0);
+    for (id, k) in globals {
+        writeln!(out, "static {} g{id};\nstatic bool r{id};", ty(k).unwrap()).unwrap();
+    }
+    out.push_str(&prototypes);
+    out.push_str(&e.code);
+    Ok((out, declarations(program, &exports, &skipped)))
+}
+
+// A module may define more than the program uses. Code that cannot run
+// neither blocks the export nor enlarges the file.
+fn reachable(program: &ir::Program<'_>, exports: impl Iterator<Item = usize>) -> BTreeSet<usize> {
+    let mut live = BTreeSet::new();
+    let mut next = (0..program.initializers).chain(exports).collect::<Vec<_>>();
+    while let Some(id) = next.pop() {
+        if !live.insert(id) {
+            continue;
+        }
+        for (_, op) in &program.functions[id].ops {
+            match op {
+                Op::Call(_, target, _)
+                | Op::TailView(_, _, target, _)
+                | Op::Defer {
+                    target: Some(target),
+                    ..
+                } => next.push(*target),
+                Op::Route(arms) => next.extend(arms.iter().map(|arm| arm.1)),
+                _ => {}
+            }
+        }
+    }
+    live
+}
+
+fn prototype(name: &str, f: &Function) -> String {
+    let params = f.slots[..f.params]
+        .iter()
+        .enumerate()
+        .map(|(i, &k)| format!("{} a{i}", ty(k).unwrap()))
+        .collect::<Vec<_>>();
+    let result = match f.result {
+        None | Some(Kind::Unit | Kind::Variant) => "void",
+        Some(k) => ty(k).unwrap(),
+    };
+    let params = if params.is_empty() {
+        "void".into()
+    } else {
+        params.join(", ")
+    };
+    format!("{result} jx_{name}({params})")
+}
+
+fn declarations(
+    program: &ir::Program<'_>,
+    exports: &[(&str, usize)],
+    skipped: &[(&str, &str)],
+) -> String {
+    let mut out = String::from(
+        "/* Generated by jx. Compile the matching C file with -DJX_NO_MAIN.\n\
+         \x20  A JX error prints its position and exits. Not thread safe. */\n\
+         #pragma once\n#include <stdbool.h>\n#include <stdint.h>\n\
+         #ifdef __cplusplus\nextern \"C\" {\n#endif\n\n\
+         /* Runs the module bodies once. Exported functions do so when needed. */\n\
+         void jxrt_init(void);\n",
+    );
+    for (name, id) in exports {
+        writeln!(out, "{};", prototype(name, &program.functions[*id])).unwrap();
+    }
+    if !skipped.is_empty() {
+        out.push_str("\n/* Not available from C:\n");
+        for (name, reason) in skipped {
+            writeln!(out, "   {name}: {reason}").unwrap();
+        }
+        out.push_str("*/\n");
+    }
+    out.push_str("\n#ifdef __cplusplus\n}\n#endif\n");
+    out
+}
+
+impl<'a> Emitter<'a> {
+    fn error(&self, message: &str) -> CliError {
+        ModuleError::new(self.file, self.pos.error(format!("C backend: {message}"))).into()
+    }
+
+    fn check(
+        &mut self,
+        id: usize,
+        program: &ir::Program<'a>,
+        targets: &HashMap<usize, &Function>,
+    ) -> Result<(), CliError> {
+        let f = &program.functions[id];
+        self.file = program.sources[id];
+        if let Some((pos, _)) = f.ops.first() {
+            self.pos = *pos;
+        }
+        let reject = |e: &Self, what: &str| Err(e.error(&format!("no support for {what}")));
+        // Report the first unsupported operation at its own position. A slot
+        // has no position, so its type is reported where it is first written.
+        for (pos, op) in &f.ops {
+            self.pos = *pos;
+            if let Op::Source(module) = op {
+                self.file = program.sources[module.unwrap_or(id)];
+            }
+            if let Some(what) = unsupported(op) {
+                return reject(self, &what);
+            }
+            if let Some(out) = op.effects().output {
+                let kind = match out.slot().1 {
+                    k @ Kind::Batch { .. } => k.batch_element().unwrap(),
+                    k => k,
+                };
+                if let Err(what) = ty(kind) {
+                    return reject(self, what);
+                }
+            }
+        }
+        self.file = program.sources[id];
+        if let Some((pos, _)) = f.ops.first() {
+            self.pos = *pos;
+        }
+        let mut bytes = 0;
+        for &kind in &f.slots {
+            let (kind, count) = match kind.batch_element() {
+                Some(element) => (element, BATCH),
+                None => (kind, 1),
+            };
+            if let Err(what) = ty(kind) {
+                return reject(self, what);
+            }
+            bytes += 8 * count;
+        }
+        let limit = if id < program.initializers {
+            INITIALIZER_BYTES
+        } else {
+            FRAME_BYTES
+        };
+        if bytes > limit {
+            return Err(self.error("this function needs too many local values; split it up"));
+        }
+        f.verify_for(x64::INTERNAL)?;
+        f.verify_calls(targets, |_, _| {})?;
+        Ok(())
+    }
+
+    fn line(&mut self, text: impl std::fmt::Display) {
+        writeln!(self.code, "    {text}").unwrap();
+    }
+
+    fn report(&self, message: &str) -> String {
+        match self.header {
+            Some(header) => format!(
+                "{header}{}{}\n",
+                diagnostic::source(Some(self.file)),
+                diagnostic::detail(Some((self.pos.line, self.pos.col)), message)
+            ),
+            None => format!("{}:{}: {message}\n", self.file, self.pos),
+        }
+    }
+
+    fn fail_if(&mut self, test: impl std::fmt::Display, message: &str) {
+        let report = quoted(&self.report(message));
+        self.line(format!("if ({test}) jxrt_fail({report});"));
+    }
+
+    fn set(&mut self, Slot(id, k): Slot, value: impl std::fmt::Display) {
+        self.line(match group(k) {
+            Some(g) => format!("jxrt_set_{g}(&s{id}, {value});"),
+            None => format!("s{id} = {value};"),
+        });
+    }
+
+    // A fresh allocation. Free the old value only once the new one exists.
+    fn create(&mut self, Slot(id, k): Slot, value: impl std::fmt::Display, message: &str) {
+        let g = group(k).unwrap();
+        self.line(format!("{{ {}n = {value};", ty(k).unwrap()));
+        self.fail_if("!n", message);
+        self.line(format!("jxrt_set_{g}(&s{id}, n); }}"));
+    }
+
+    fn text(&mut self, s: &str) -> String {
+        let next = self.literals.len();
+        let id = *self.literals.entry(s.into()).or_insert(next);
+        if id == next {
+            writeln!(
+                self.texts,
+                "static jxrt_text c{id} = {{-1, {}, {}, {}}};",
+                s.len(),
+                s.chars().count(),
+                quoted(s)
+            )
+            .unwrap();
+        }
+        format!("&c{id}")
+    }
+
+    fn signature(&self, prefix: &str, id: usize, f: &Function) -> String {
+        let params = f.slots[..f.params]
+            .iter()
+            .enumerate()
+            .map(|(i, &k)| format!("{} s{i}", ty(k).unwrap()))
+            .collect::<Vec<_>>();
+        format!(
+            "{} {prefix}{id}({})",
+            f.result.map_or("void", |k| ty(k).unwrap()),
+            if params.is_empty() {
+                "void".into()
+            } else {
+                params.join(", ")
+            }
+        )
+    }
+
+    fn global(&mut self, id: usize, k: Kind, name: Option<&str>) {
+        let known = *self.globals.entry(id).or_insert(k);
+        debug_assert!(known == k, "inconsistent IR global type");
+        if let Some(name) = name {
+            self.fail_if(
+                format!("!r{id}"),
+                &format!("cannot access '{name}' before initialization"),
+            );
+        }
+    }
+
+    fn function(&mut self, id: usize, f: &Function, sources: &[&'a str]) -> Result<(), CliError> {
+        self.file = sources[id];
+        let bounces = self.bounces.contains(&id);
+        let head = self.signature(if bounces { "b" } else { "f" }, id, f);
+        writeln!(self.code, "\nJXRT {head} {{").unwrap();
+        let targets = f
+            .ops
+            .iter()
+            .filter_map(|(_, op)| match op {
+                Op::Jump(to) | Op::Unless(_, to) => Some(*to),
+                _ => None,
+            })
+            .collect::<HashSet<_>>();
+        for (i, &k) in f.slots.iter().enumerate().skip(f.params) {
+            if let Some(element) = k.batch_element() {
+                self.line(format!("{} s{i}[{BATCH}];", ty(element).unwrap()));
+            } else {
+                self.line(format!("{} s{i} = 0;", ty(k).unwrap()));
+            }
+        }
+        if let Some(k) = f.result {
+            self.line(format!("{} result = 0;", ty(k).unwrap()));
+        }
+        // An optimizer may prove a slot unused. That is not a C mistake.
+        let unused = (0..f.slots.len())
+            .map(|i| format!("(void)s{i};"))
+            .collect::<Vec<_>>();
+        for part in unused.chunks(8) {
+            self.line(part.join(" "));
+        }
+        let restarts = f
+            .ops
+            .iter()
+            .any(|(_, op)| matches!(op, Op::Call(None, target, _) if *target == id));
+        if restarts {
+            self.code.push_str("start:;\n");
+        }
+        for (i, &(pos, ref op)) in f.ops.iter().enumerate() {
+            self.pos = pos;
+            if targets.contains(&i) {
+                writeln!(self.code, "l{i}:;").unwrap();
+            }
+            if let Op::Source(module) = op {
+                self.file = sources[module.unwrap_or(id)];
+            } else {
+                self.op(id, op)?;
+            }
+        }
+        if targets.contains(&f.ops.len()) {
+            writeln!(self.code, "l{}:;", f.ops.len()).unwrap();
+        }
+        // Each exit leaves through one place that gives up every slot.
+        self.line("goto done;");
+        self.code.push_str("done:;\n");
+        for (i, &k) in f.slots.iter().enumerate() {
+            if let Some(g) = group(k) {
+                self.line(format!("jxrt_drop_{g}(s{i});"));
+            }
+        }
+        if f.result.is_some() {
+            self.line("return result;");
+        }
+        self.code.push_str("}\n");
+        Ok(())
+    }
+
+    // The callee owns its arguments.
+    fn arguments(&self, args: &[Slot]) -> Vec<String> {
+        args.iter().map(|&s| kept(s)).collect()
+    }
+
+    fn op(&mut self, id: usize, op: &Op) -> Result<(), CliError> {
+        match *op {
+            Op::Imm(d, n) if d.1 == Kind::Bool => self.set(d, n != 0),
+            Op::Imm(d, n) => self.set(d, int(n)),
+            Op::Long(d, n) if d.1 == Kind::ULong => self.set(d, format!("UINT64_C({})", n as u64)),
+            Op::Long(d, n) => self.set(d, long(n)),
+            Op::Float(d, x) => self.set(d, double(x)),
+            Op::Text(d, ref s) => {
+                let s = self.text(s);
+                self.set(d, s);
+            }
+            Op::Omitted(d) => self.set(d, "NULL"),
+            Op::Copy(d, x) => self.set(d, kept(x)),
+            Op::Global(d, g, ref name) => {
+                self.global(g, d.1, Some(name));
+                self.set(d, keep(d.1, format!("g{g}")));
+            }
+            Op::SetGlobal(g, x, ref name) => {
+                self.global(g, x.1, name.as_deref());
+                match group(x.1) {
+                    Some(kind) => self.line(format!("jxrt_set_{kind}(&g{g}, {});", kept(x))),
+                    None => self.line(format!("g{g} = s{};", x.0)),
+                }
+                self.line(format!("r{g} = true;"));
+            }
+            Op::Binary(d, op, a, b) => self.binary(d, op, a, b)?,
+            Op::Widen(d, x) | Op::Cast(d, x) | Op::Narrow(d, x) => self.convert(d, x)?,
+            Op::Unsigned(d, x, width) => {
+                let v = format!("s{}", x.0);
+                let max = width.max();
+                if x.1 == Kind::Float {
+                    self.fail_if(
+                        format!("!({v} >= 0.0 && {v} <= {max}.0) || (double)(int64_t){v} != {v}"),
+                        width.error(),
+                    );
+                } else if x.1 == Kind::ULong {
+                    self.fail_if(format!("{v} > {max}u"), width.error());
+                } else {
+                    let test = format!("(int64_t){v} < 0 || (int64_t){v} > INT64_C({max})");
+                    self.fail_if(test, width.error());
+                }
+                self.set(d, format!("({}){v}", ty(d.1).unwrap()));
+            }
+            Op::Negate(d, x) => match x.1 {
+                Kind::Float => self.set(d, format!("-s{}", x.0)),
+                Kind::Long => {
+                    self.fail_if(format!("s{} == INT64_MIN", x.0), "i64 overflow");
+                    self.set(d, format!("-s{}", x.0));
+                }
+                _ => {
+                    self.fail_if(format!("s{} != 0", x.0), "u64 underflow");
+                    self.set(d, 0);
+                }
+            },
+            Op::Builtin(d, b, ref args) => self.math(d, b, args),
+            Op::Stringify(d, x) => {
+                self.put(x);
+                self.create(d, "jxrt_take()", "string allocation failed");
+            }
+            Op::Length(d, x) if x.1 == Kind::Text => {
+                self.set(d, format!("(int32_t)s{}->chars", x.0))
+            }
+            Op::Length(d, x) => self.set(d, format!("s{}->len", x.0)),
+            Op::ByteLength(d, x) => self.set(d, format!("(int32_t)s{}->bytes", x.0)),
+            Op::Slice(d, x, from, Some(to)) => {
+                let (x, from, to) = (x.0, from.0, to.0);
+                self.fail_if(
+                    format!("s{from} < 0 || s{from} > s{to} || (uint32_t)s{to} > s{x}->chars"),
+                    "slice bounds out of range",
+                );
+                let value = format!("jxrt_slice(s{x}, s{from}, s{to})");
+                self.create(d, value, "string allocation failed");
+            }
+            Op::Slice(d, x, at, None) => {
+                let (x, at) = (x.0, at.0);
+                self.fail_if(
+                    format!("(uint32_t)s{at} >= s{x}->chars"),
+                    "index out of bounds",
+                );
+                let value = format!("jxrt_slice(s{x}, s{at}, s{at} + 1)");
+                self.create(d, value, "string allocation failed");
+            }
+            Op::Find(d, x, needle) => self.set(d, format!("jxrt_find(s{}, s{})", x.0, needle.0)),
+            Op::Fixed(d, ref values) => {
+                self.array(d, values.len(), values.iter().map(|&s| kept(s)).collect())
+            }
+            Op::Pack(d, ref values) => {
+                let mut items = Vec::with_capacity(values.len());
+                for value in values {
+                    items.push(match value {
+                        PackItem::Int(n) => int(*n),
+                        PackItem::Bool(b) => b.to_string(),
+                        PackItem::Text(s) => self.text(s),
+                        PackItem::Slot(s) => kept(*s),
+                        // The batch already owns this reference.
+                        PackItem::Staged(batch, i) => format!("s{}[{i}]", batch.0),
+                    });
+                }
+                self.array(d, values.len(), items);
+            }
+            Op::Stage(batch, ref values) => {
+                for (i, &v) in values.iter().enumerate() {
+                    self.line(format!("s{}[{i}] = {};", batch.0, kept(v)));
+                }
+            }
+            Op::Index(d, base, index) => {
+                self.bounds(base, index);
+                let element = format!("{}, s{}, s{}", ty(d.1).unwrap(), base.0, index.0);
+                self.set(d, keep(d.1, format!("JXRT_AT({element})")));
+            }
+            Op::Store(base, index, x) => {
+                self.bounds(base, index);
+                let t = ty(x.1).unwrap();
+                let at = format!("JXRT_AT({t}, s{}, s{})", base.0, index.0);
+                match group(x.1) {
+                    Some(g) => self.line(format!("jxrt_set_{g}(&{at}, {});", kept(x))),
+                    None => self.line(format!("{at} = s{};", x.0)),
+                }
+            }
+            Op::Push(d, base, x) => {
+                self.fail_if(format!("jxrt_grow(s{})", base.0), "array allocation failed");
+                let (t, b) = (ty(x.1).unwrap(), base.0);
+                self.line(format!("JXRT_AT({t}, s{b}, s{b}->len) = {};", kept(x)));
+                self.set(d, format!("++s{b}->len"));
+            }
+            Op::Pop(d, base) => {
+                let b = base.0;
+                self.fail_if(format!("s{b}->len == 0"), "cannot pop an empty array");
+                self.line(format!("s{b}->len--;"));
+                // The element's reference moves to the result.
+                self.set(d, format!("JXRT_AT({}, s{b}, s{b}->len)", ty(d.1).unwrap()));
+            }
+            Op::FixedSpread(d, x) => {
+                let n = d.1.fixed_len().unwrap();
+                self.fail_if(
+                    format!("s{}->len != {n}", x.0),
+                    &format!("expected array of length {n}"),
+                );
+                self.set(d, kept(x));
+            }
+            Op::Require(test, ref message) => self.fail_if(format!("!s{}", test.0), message),
+            Op::CheckDepth => self.check_depth(),
+            Op::Jump(to) => self.line(format!("goto l{to};")),
+            Op::Unless(test, to) => self.line(format!("if (!s{}) goto l{to};", test.0)),
+            Op::Call(Some(d), target, ref args) => {
+                self.check_depth();
+                self.line("jxrt_depth++;");
+                let args = self.arguments(args).join(", ");
+                self.set(d, format!("f{target}({args})"));
+                self.line("jxrt_depth--;");
+            }
+            Op::Call(None, target, ref args) => {
+                // Read all arguments before replacing any parameter.
+                let values = self.arguments(args);
+                if target == id {
+                    self.line("{");
+                    for (i, (arg, value)) in args.iter().zip(values).enumerate() {
+                        self.line(format!("{} n{i} = {value};", ty(arg.1).unwrap()));
+                    }
+                    for (i, arg) in args.iter().enumerate() {
+                        self.set(Slot(i, arg.1), format!("n{i}"));
+                    }
+                    self.line("}");
+                    self.line("goto start;");
+                } else {
+                    for (i, value) in values.iter().enumerate() {
+                        self.line(format!("t{target}.a{i} = {value};"));
+                    }
+                    self.line(format!("jxrt_next = {};", target + 1));
+                    self.line("goto done;");
+                }
+            }
+            Op::Return(x) => {
+                self.line(format!("result = {};", kept(x)));
+                self.line("goto done;");
+            }
+            Op::Print(ref args) => {
+                for (i, &x) in args.iter().enumerate() {
+                    if i != 0 {
+                        self.line("jxrt_put(\" \", 1);");
+                    }
+                    self.put(x);
+                }
+                // The reason is known only at run time.
+                const REASON: &str = "<reason>";
+                let report = self.report(REASON);
+                let (before, after) = report.rsplit_once(REASON).unwrap();
+                self.line(format!(
+                    "if (jxrt_print()) jxrt_io_fail({}, {});",
+                    quoted(before),
+                    quoted(after)
+                ));
+            }
+            // Array element rules matter only to dynamic values.
+            Op::ConstrainArray(_) | Op::Temporary(_) | Op::Drop(_) | Op::Leave { .. } => {}
+            _ => return Err(self.error("unsupported operation")),
+        }
+        Ok(())
+    }
+
+    fn check_depth(&mut self) {
+        self.fail_if("jxrt_depth >= JXRT_MAX_DEPTH", "call depth exceeded");
+    }
+
+    fn bounds(&mut self, base: Slot, index: Slot) {
+        self.fail_if(
+            format!("!JXRT_IN(s{}, s{})", base.0, index.0),
+            "index out of bounds",
+        );
+    }
+
+    fn put(&mut self, Slot(id, k): Slot) {
+        self.line(match k {
+            Kind::Int | Kind::Long => format!("jxrt_put_i64(s{id});"),
+            Kind::ULong => format!("jxrt_put_u64(s{id});"),
+            Kind::Float => format!("jxrt_put_f64(s{id});"),
+            Kind::Bool => format!("jxrt_put_bool(s{id});"),
+            Kind::Text => format!("jxrt_put_text(s{id});"),
+            Kind::Variant => "jxrt_put(\"null\", 4);".into(),
+            _ => format!("jxrt_put_array(s{id});"),
+        });
+    }
+
+    fn array(&mut self, d: Slot, len: usize, items: Vec<String>) {
+        let element = d.1.element().unwrap();
+        let t = ty(element).unwrap();
+        self.line(format!(
+            "{{ jxrt_array *n = jxrt_array_new({}, {len});",
+            tag(element)
+        ));
+        self.fail_if("!n", "array allocation failed");
+        for (i, item) in items.into_iter().enumerate() {
+            self.line(format!("JXRT_AT({t}, n, {i}) = {item};"));
+        }
+        self.line(format!("jxrt_set_array(&s{}, n); }}", d.0));
+    }
+
+    fn convert(&mut self, d: Slot, x: Slot) -> Result<(), CliError> {
+        const I32: &str = "expected an in-range i32 integer";
+        const I64: &str = "expected an in-range i64 integer";
+        const U64: &str = crate::value::U64_EXPECTED;
+        let (v, to) = (format!("s{}", x.0), format!("s{}", d.0));
+        let test = match (x.1, d.1) {
+            (Kind::Int, Kind::Long) | (Kind::Int | Kind::Long | Kind::ULong, Kind::Float) => None,
+            (Kind::Long, Kind::Int) => Some((format!("jxrt_i32({v}, &{to})"), I32)),
+            (Kind::Float, Kind::Int) => Some((format!("jxrt_f64_i32({v}, &{to})"), I32)),
+            (Kind::Float, Kind::Long) => Some((format!("jxrt_f64_i64({v}, &{to})"), I64)),
+            (Kind::Float, Kind::ULong) => Some((format!("jxrt_f64_u64({v}, &{to})"), U64)),
+            (Kind::ULong, Kind::Int) => {
+                self.fail_if(format!("{v} > INT32_MAX"), I32);
+                None
+            }
+            (Kind::ULong, Kind::Long) => {
+                self.fail_if(format!("{v} > INT64_MAX"), I64);
+                None
+            }
+            (Kind::Int | Kind::Long, Kind::ULong) => {
+                self.fail_if(format!("{v} < 0"), U64);
+                None
+            }
+            _ => return Err(self.error("unsupported conversion")),
+        };
+        match test {
+            Some((test, message)) => self.fail_if(test, message),
+            None => self.set(d, format!("({}){v}", ty(d.1).unwrap())),
+        }
+        Ok(())
+    }
+
+    fn binary(&mut self, d: Slot, op: &str, x: Slot, y: Slot) -> Result<(), CliError> {
+        let (a, b) = (format!("s{}", x.0), format!("s{}", y.0));
+        if x.1 == Kind::Text {
+            match op {
+                "+" => {
+                    self.fail_if(
+                        format!("(uint64_t){a}->bytes + {b}->bytes > INT32_MAX"),
+                        "string length out of range",
+                    );
+                    let value = format!("jxrt_concat({a}, {b})");
+                    self.create(d, value, "string allocation failed");
+                }
+                "==" => self.set(d, format!("jxrt_same_text({a}, {b})")),
+                _ => self.set(d, format!("!jxrt_same_text({a}, {b})")),
+            }
+            return Ok(());
+        }
+        let suffix = match x.1 {
+            Kind::Long => "i64",
+            Kind::ULong => "u64",
+            _ => "i32",
+        };
+        match op {
+            // Everything but these compares or needs no check.
+            _ if x.1 == Kind::Float && op == "%" => self.set(d, format!("fmod({a}, {b})")),
+            _ if x.1 == Kind::Float => self.set(d, format!("{a} {op} {b}")),
+            "+" | "-" | "*" | "#range_index" => {
+                let name = match op {
+                    "+" => "add",
+                    "*" => "mul",
+                    _ => "sub",
+                };
+                let message = match (op, x.1) {
+                    ("#range_index", _) => "iteration index exceeds i32".into(),
+                    ("-", Kind::ULong) => "u64 underflow".into(),
+                    _ => format!("{suffix} overflow"),
+                };
+                let test = format!("jxrt_{name}_{suffix}({a}, {b}, &s{})", d.0);
+                self.fail_if(test, &message);
+            }
+            "%" => {
+                self.fail_if(format!("{b} == 0"), "remainder by zero");
+                match x.1 {
+                    Kind::ULong => self.set(d, format!("{a} % {b}")),
+                    // JX traps i32::MIN % -1, but defines i64::MIN % -1 as 0.
+                    Kind::Long => self.set(d, format!("{b} == -1 ? 0 : {a} % {b}")),
+                    _ => {
+                        self.fail_if(format!("{b} == -1 && {a} == INT32_MIN"), "i32 overflow");
+                        self.set(d, format!("{a} % {b}"));
+                    }
+                }
+            }
+            "<<" | ">>" | ">>>" => {
+                let (width, unsigned) = match x.1 {
+                    Kind::Int => (32, "uint32_t"),
+                    _ => (64, "uint64_t"),
+                };
+                self.fail_if(
+                    format!("({unsigned}){b} >= {width}"),
+                    &format!("shift count must be in 0..{}", width - 1),
+                );
+                let t = ty(x.1).unwrap();
+                self.set(
+                    d,
+                    match op {
+                        "<<" => format!("({t})(({unsigned}){a} << {b})"),
+                        ">>" if x.1 != Kind::ULong => format!("jxrt_sar_{suffix}({a}, {b})"),
+                        _ => format!("({t})(({unsigned}){a} >> {b})"),
+                    },
+                );
+            }
+            // Arrays compare by identity, like the VM.
+            "&" | "|" | "^" | "==" | "!=" | "<" | "<=" | ">" | ">=" => {
+                self.set(d, format!("{a} {op} {b}"))
+            }
+            _ => return Err(self.error(&format!("unsupported operator '{op}'"))),
+        }
+        Ok(())
+    }
+
+    fn math(&mut self, d: Slot, b: Builtin, args: &[Slot]) {
+        use Builtin::*;
+        let x = format!("s{}", args[0].0);
+        let arg = |i: usize| format!("s{}", args[i].0);
+        let value = match b {
+            Min => format!("{x} > {0} ? {0} : {x}", arg(1)),
+            Max => format!("{x} < {0} ? {0} : {x}", arg(1)),
+            IsEven => format!("({x} & 1) == 0"),
+            IsOdd => format!("({x} & 1) != 0"),
+            Abs | AbsI64 => {
+                let (min, message) = match b {
+                    Abs => ("INT32_MIN", "i32 overflow"),
+                    _ => ("INT64_MIN", "i64 overflow"),
+                };
+                self.fail_if(format!("{x} == {min}"), message);
+                format!("{x} < 0 ? -{x} : {x}")
+            }
+            AbsF64 => format!("fabs({x})"),
+            Clamp | ClampI64 | ClampF64 => {
+                let (low, high) = (arg(1), arg(2));
+                self.fail_if(format!("!({low} <= {high})"), "invalid clamp bounds");
+                format!("{low} > {x} ? {low} : {x} > {high} ? {high} : {x}")
+            }
+            IsNaN => format!("{x} != {x}"),
+            IsFinite => format!("isfinite({x}) != 0"),
+            IsInfinite => format!("isinf({x}) != 0"),
+            IsNormal => format!("isnormal({x}) != 0"),
+            IsSubnormal => format!("fpclassify({x}) == FP_SUBNORMAL"),
+            IsNegativeZero => format!("{x} == 0.0 && signbit({x})"),
+            Floor => format!("floor({x})"),
+            Ceil => format!("ceil({x})"),
+            Trunc => format!("trunc({x})"),
+            Round => format!("nearbyint({x})"),
+            Sqrt => format!("sqrt({x})"),
+            SetExitCode => {
+                self.fail_if(
+                    format!("{x} < 0 || {x} > 255"),
+                    "exit code must be in 0..255",
+                );
+                self.line(format!("jxrt_exit = {x};"));
+                "0".into()
+            }
+            _ => unreachable!("checked builtin subset"),
+        };
+        self.set(d, value);
+    }
+
+    // A tail call to another function returns its target here instead of
+    // growing the C stack. One loop per result type runs the whole chain.
+    fn trampolines(&mut self, program: &ir::Program<'_>, live: &BTreeSet<usize>) {
+        for &id in live {
+            let f = &program.functions[id];
+            let Some(result) = f.result.filter(|_| self.bounces.contains(&id)) else {
+                continue;
+            };
+            let head = self.signature("f", id, f);
+            writeln!(self.code, "\nJXRT {head} {{").unwrap();
+            let params = (0..f.params).map(|i| format!("s{i}")).collect::<Vec<_>>();
+            let t = ty(result).unwrap();
+            self.line(format!("{t} result = b{id}({});", params.join(", ")));
+            self.line("while (jxrt_next) {");
+            self.line("int32_t next = jxrt_next;");
+            self.line("jxrt_next = 0;");
+            self.line("switch (next) {");
+            for &to in &self.landings.clone() {
+                let g = &program.functions[to];
+                if g.result != f.result {
+                    continue;
+                }
+                let prefix = if self.bounces.contains(&to) { "b" } else { "f" };
+                let args = (0..g.params)
+                    .map(|i| format!("t{to}.a{i}"))
+                    .collect::<Vec<_>>();
+                let args = args.join(", ");
+                self.line(format!(
+                    "case {}: result = {prefix}{to}({args}); break;",
+                    to + 1
+                ));
+            }
+            self.line("}");
+            self.line("}");
+            self.line("return result;");
+            self.code.push_str("}\n");
+        }
+    }
+
+    fn entry(&mut self, program: &ir::Program<'_>, exports: &[(&str, usize)]) {
+        self.code.push_str(
+            "\nvoid jxrt_init(void);\nvoid jxrt_init(void) {\n    \
+             static bool started;\n    if (started) return;\n    started = true;\n",
+        );
+        for id in 0..program.initializers {
+            self.line(format!("f{id}();"));
+        }
+        self.code.push_str("}\n");
+        for &(name, id) in exports {
+            let f = &program.functions[id];
+            let head = prototype(name, f);
+            let args = (0..f.params).map(|i| format!("a{i}")).collect::<Vec<_>>();
+            let call = format!("f{id}({})", args.join(", "));
+            let result = if matches!(f.result, Some(Kind::Unit | Kind::Variant)) {
+                call
+            } else {
+                format!("return {call}")
+            };
+            writeln!(
+                self.code,
+                "\n{head};\n{head} {{\n    jxrt_init();\n    {result};\n}}"
+            )
+            .unwrap();
+        }
+        self.code.push_str(
+            "\n#ifndef JX_NO_MAIN\nint main(void) {\n#ifdef SIGPIPE\n    \
+             signal(SIGPIPE, SIG_IGN);\n#endif\n    jxrt_init();\n    return jxrt_exit;\n}\n#endif\n",
+        );
+    }
+}
+
+fn keep(k: Kind, value: String) -> String {
+    match group(k) {
+        Some(g) => format!("jxrt_keep_{g}({value})"),
+        None => value,
+    }
+}
+
+fn kept(s: Slot) -> String {
+    keep(s.1, format!("s{}", s.0))
+}

@@ -51,7 +51,7 @@ pub(in crate::machine) enum Write {
 }
 
 impl Write {
-    pub(super) fn slot(self) -> Slot {
+    pub(in crate::machine) fn slot(self) -> Slot {
         match self {
             Self::Value(s) | Self::Borrowed(s) | Self::Batch(s) | Self::Scratch(s) => s,
         }
