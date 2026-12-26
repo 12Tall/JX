@@ -2,6 +2,10 @@
 # 键为 tests/cli.rs 中的验收测试名。发布时只计入本次 musl 测试通过的项；
 # 尚未实现的测试名是预留的验收目标。首个未完成阶段的剩余项成为下一步计划。
 
+["动态库中的字符串与数组"]
+"c_export::c_programs_exchange_strings_and_arrays" = "C 程序向导出函数传入并取回字符串、数值和布尔数组，内存检查无泄漏或越界"
+"c_export::invalid_strings_and_arrays_from_c_stop_before_the_function_runs" = "无效 UTF-8、空指针、过大长度和定长不符时，在函数执行前报错"
+
 ["v0.10.0 · 禁止内存分配"]
 "checks::no_alloc_names_the_first_managed_value_and_publishes_nothing" = "数组、结构体、字符串运算、动态值、异常和标准库中的分配在编译期报错定位，覆盖不执行的分支和其他模块"
 "checks::no_alloc_keeps_programs_that_use_only_fixed_storage" = "只用固定存储的程序照常构建，产物与不加选项时逐字节相同"

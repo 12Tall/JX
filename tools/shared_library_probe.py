@@ -14,13 +14,15 @@ print("start")
 export fn add(a: i32, b: i32): i32 { calls += 1; return a + b }
 export fn count(): i32 => calls
 export fn mix(n: u64, x: f64, up: bool, d: i64): f64 => up ? f64(n % u64(10)) + x : x - f64(d)
+export fn greet(name: string): string => "你好 " + name
+export fn scale(xs: f64[], by: f64): f64[] { for i in 0..xs.length { xs[i] = xs[i] * by }; return xs }
 """
 
 
 def build(jx, output):
     windows = output.suffix == '.dll'
     with tempfile.TemporaryDirectory() as tmp:
-        (Path(tmp) / 'main.jx').write_text(SOURCE)
+        (Path(tmp) / 'main.jx').write_text(SOURCE, encoding='utf-8')
         subprocess.run([jx, 'build', 'main.jx', '--emit=shared', '-o', output,
                         '--target=x86_64-' + ('windows' if windows else 'linux')],
                        cwd=tmp, check=True)
@@ -34,6 +36,23 @@ def call(path):
     assert library.jx_count() == 2
     assert library.jx_mix(2**64 - 1, 0.5, True, 0) == 5.5
     assert library.jx_mix(0, 0.5, False, -2**40) == 2**40 + 0.5
+    length = ctypes.c_size_t()
+    library.jxrt_free.argtypes, library.jxrt_free.restype = (ctypes.c_void_p,), None
+    library.jx_greet.argtypes = (ctypes.c_char_p, ctypes.c_size_t, ctypes.POINTER(ctypes.c_size_t))
+    library.jx_greet.restype = ctypes.c_void_p
+    name = 'a\0甲'.encode()
+    text = library.jx_greet(name, len(name), length)
+    assert ctypes.string_at(text, length.value).decode() == '你好 a\0甲'
+    library.jxrt_free(text)
+    doubles = ctypes.POINTER(ctypes.c_double)
+    library.jx_scale.argtypes = (doubles, ctypes.c_size_t, ctypes.c_double, ctypes.POINTER(ctypes.c_size_t))
+    library.jx_scale.restype = doubles
+    for count in (0, 1, 1025):
+        values = (ctypes.c_double * count)(*range(count))
+        result = library.jx_scale(values, count, 0.5, length)
+        assert result[:length.value] == [i * 0.5 for i in range(count)]
+        assert list(values) == list(range(count))
+        library.jxrt_free(result)
     for name in ('jxrt_init', 'main'):
         assert not hasattr(library, name), name
     library.jx_add(2**31 - 1, 1)

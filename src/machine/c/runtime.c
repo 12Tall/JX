@@ -363,3 +363,37 @@ JXRT jxrt_array *jxrt_array_new(int kind, int32_t len) {
 #define JXRT_AT(type, a, i) (((type *)(a)->data)[i])
 #define JXRT_IN(a, i) ((uint32_t)(i) < (uint32_t)(a)->len)
 
+
+/* Values cross the C boundary as a pointer and a length, and are copied. */
+JXRT bool jxrt_utf8(const char *text, size_t n) {
+    const unsigned char *s = (const unsigned char *)text;
+    for (size_t i = 0; i < n;) {
+        unsigned char c = s[i];
+        size_t more = c < 0x80 ? 0 : c >= 0xC2 && c <= 0xDF ? 1 : (c & 0xF0) == 0xE0 ? 2
+            : c >= 0xF0 && c <= 0xF4 ? 3 : n;
+        if (more >= n - i) return false;
+        /* The second byte excludes long forms, surrogates and large values. */
+        if (more > 1 && (s[i + 1] < (c == 0xE0 ? 0xA0 : c == 0xF0 ? 0x90 : 0x80)
+            || s[i + 1] > (c == 0xED ? 0x9F : c == 0xF4 ? 0x8F : 0xBF))) return false;
+        for (size_t k = 1; k <= more; k++) if ((s[i + k] & 0xC0) != 0x80) return false;
+        i += more + 1;
+    }
+    return true;
+}
+JXRT jxrt_array *jxrt_array_in(int kind, const void *data, size_t len) {
+    jxrt_array *a = jxrt_array_new(kind, (int32_t)len);
+    if (!a || !len) return a;
+    if (kind == JXRT_BOOL)
+        /* A foreign caller may store any nonzero byte. */
+        for (size_t i = 0; i < len; i++) ((bool *)a->data)[i] = ((const unsigned char *)data)[i] != 0;
+    else memcpy(a->data, data, len * jxrt_width(kind));
+    return a;
+}
+/* The caller frees the copy, which is never NULL. */
+JXRT void *jxrt_copy_out(const void *data, size_t n) {
+    char *copy = malloc(n + 1);
+    if (!copy) return NULL;
+    if (n) memcpy(copy, data, n);
+    copy[n] = 0;
+    return copy;
+}

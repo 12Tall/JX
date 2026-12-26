@@ -771,11 +771,39 @@ cc -std=c11 -O2 -DJX_NO_MAIN affine.c host.c -lm -o host
 
 | 约定 | 说明 |
 | --- | --- |
-| 名称 | `affine` 在 C 中为 `jx_affine`。形参和返回值只能是数值或布尔；其余导出项列在头文件末尾并说明原因 |
+| 名称 | `affine` 在 C 中为 `jx_affine`。不能从 C 调用的导出项列在头文件末尾并说明原因 |
+| 类型 | 形参和返回值可以是数值、布尔、字符串，以及数值或布尔的一维数组。不支持 `string[]`、嵌套数组和默认参数 |
 | 初始化 | 首次调用时自动执行一次模块顶层代码，也可提前调用 `jxrt_init()` |
 | 错误 | JX 运行时错误写入标准错误并以状态 1 结束整个进程 |
 | 线程 | 生成的代码使用全局状态，不能从多个线程同时调用 |
 | 编译选项 | 请用 `-std=c11`，不要用 `-ffast-math`。会改变浮点结果的常见选项在编译时报错 |
+
+字符串和数组按“指针加长度”传递：
+
+```jx
+export fn greet(name: string): string => "你好 " + name
+export fn scale(xs: f64[], by: f64): f64[] {
+  for i in 0..xs.length { xs[i] = xs[i] * by }
+  return xs
+}
+```
+
+```c
+size_t n;
+char *text = jx_greet("JX", 2, &n);           /* n 为字节数 */
+double in[] = {1.0, 2.0};
+double *out = jx_scale(in, 2, 0.5, &n);       /* n 为元素个数，in 不变 */
+jxrt_free(text);
+jxrt_free(out);
+```
+
+| 约定 | 说明 |
+| --- | --- |
+| 参数 | 每个字符串或数组后面跟一个 `size_t` 长度：字符串为 UTF-8 字节数，数组为元素个数。长度为 0 时指针可以是 `NULL` |
+| 复制 | JX 使用参数的副本，函数内的修改不影响调用方。需要修改结果时请返回数组 |
+| 返回值 | 末尾的 `size_t *result_len` 接收长度，不需要时传 `NULL`。返回的指针不会是 `NULL`，字符串末尾另有一个零字节 |
+| 释放 | 每个返回的字符串或数组都要用**同一个库**的 `jxrt_free` 释放，不要用 `free` |
+| 检查 | 字符串不是有效 UTF-8、指针为空但长度不为 0、长度过大或与定长数组不符时报错并结束进程。指针和长度是否匹配由调用方保证 |
 
 已在 Linux x86-64 上用 GCC 验证，其他编译器和平台尚未测试。
 
@@ -797,10 +825,23 @@ lib.jx_affine.argtypes, lib.jx_affine.restype = [ctypes.c_double], ctypes.c_doub
 print(lib.jx_affine(3.0))  # 7.0
 ```
 
+返回字符串或数组时，`restype` 请用 `c_void_p` 或数值指针。用 `c_char_p` 会丢失指针，无法释放：
+
+```python
+n = ctypes.c_size_t()
+lib.jx_greet.argtypes = [ctypes.c_char_p, ctypes.c_size_t, ctypes.POINTER(ctypes.c_size_t)]
+lib.jx_greet.restype = ctypes.c_void_p
+lib.jxrt_free.argtypes, lib.jxrt_free.restype = [ctypes.c_void_p], None
+name = "JX".encode()
+text = lib.jx_greet(name, len(name), n)
+print(ctypes.string_at(text, n.value).decode())  # 你好 JX
+lib.jxrt_free(text)
+```
+
 | 约定 | 说明 |
 | --- | --- |
 | 编译器 | `.so` 需要 `cc`，`.dll` 需要 MinGW-w64 的 `x86_64-w64-mingw32-gcc`。Debian 可安装 `gcc-mingw-w64-x86-64` |
-| 导出 | 只导出 `jx_` 开头的函数。没有可用的导出函数时报错 |
+| 导出 | 只导出 `jx_` 开头的函数，以及需要时的 `jxrt_free`。没有可用的导出函数时报错 |
 | 初始化 | 第一次调用时执行模块顶层代码，没有 `jxrt_init()`。多个 JX 库可以同时加载，状态各自独立 |
 | 错误 | JX 运行时错误会结束加载它的**整个进程**，请先检查输入 |
 | Windows | 依赖系统的 `KERNEL32.dll` 和 `msvcrt.dll`。用 `LoadLibrary` 或 `ctypes` 加载，MinGW 可直接链接 |
