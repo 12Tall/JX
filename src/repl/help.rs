@@ -125,6 +125,7 @@ macro_rules! keys {
             "  Backspace/Delete remove the previous/next character.\n",
             "  Tab completes the word before the cursor; a second Tab lists the choices. At the start\n",
             "  of a line, Tab indents.\n",
+            "  Matching names appear below the line. Right accepts the dimmed prediction at its end.\n",
             "  Up/Down browse submitted lines, then return to your draft.\n",
             "  PageUp/PageDown move through history one screenful at a time.\n",
             "  Ctrl+C cancels input, including unfinished multiline input.\n",

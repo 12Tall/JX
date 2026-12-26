@@ -1,9 +1,11 @@
 mod completion;
 mod highlight;
 mod navigation;
+mod predict;
 pub(super) use completion::{call_at, complete, names_at};
 pub(super) use highlight::{LEGEND, highlight, lexed_end, spans};
 pub(super) use navigation::{describe, members, query};
+pub(super) use predict::{matching, predict};
 
 use crate::diagnostic::{classify, quote};
 use crate::lexer::{Kind, Pos, Token, editor_tokens};
@@ -46,6 +48,18 @@ struct Cursor<'a> {
     pos: Pos,
     line: usize,
     character: usize,
+}
+
+/// The byte offset of an LSP position.
+pub(super) fn offset(source: &str, line: usize, character: usize) -> Option<usize> {
+    let mut cursor = Cursor::new(source);
+    cursor.locate(line, character)?;
+    Some(cursor.byte)
+}
+
+pub(super) fn inline(text: Option<String>) -> String {
+    let item = text.map(|text| format!(r#"{{"insertText":{}}}"#, quote(&text)));
+    format!(r#"{{"items":[{}]}}"#, item.unwrap_or_default())
 }
 
 impl<'a> Cursor<'a> {

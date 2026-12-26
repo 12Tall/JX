@@ -158,6 +158,8 @@ struct LineEditor {
     color: bool,
     // A parameter hint is shown on the line under the prompt.
     hinted: bool,
+    // Predicted text shown dimmed after a cursor at the end of the line.
+    ghost: String,
 }
 
 /// What a Tab press did to the line.
@@ -172,6 +174,16 @@ enum Tab {
 // jx-lsp token types to SGR colours: keyword, type, function, variable,
 // property, string, number, comment, operator.
 const COLORS: [&str; 9] = ["35", "36", "34", "", "", "32", "33", "90", ""];
+
+/// The start of `text` that fits in `width` cells.
+fn fit(text: &str, width: usize) -> &str {
+    let mut cells = 0;
+    let end = text.char_indices().find(|&(_, ch)| {
+        cells += if ch == '\t' { 8 } else { cell_width(ch) };
+        cells > width
+    });
+    &text[..end.map_or(text.len(), |(i, _)| i)]
+}
 
 fn identifier(ch: char) -> bool {
     ch.is_alphanumeric() || ch == '_' || ch == '$'
@@ -311,6 +323,56 @@ impl LineEditor {
         Tab::Ambiguous
     }
 
+    /// Suggest names for the word being typed and predict the rest of the
+    /// line. A prediction needs colour to look different from typed text.
+    fn suggest(&mut self, context: &str, fresh: bool) -> Vec<String> {
+        self.ghost.clear();
+        let Edit { text, cursor } = &self.edit;
+        let at_end = *cursor == text.len() && self.color;
+        if text.trim().is_empty() {
+            return vec![];
+        }
+        // REPL commands are not JX and never continue the previous input.
+        if fresh && text.starts_with('.') {
+            if at_end
+                && let Some(command) = [".exit", ".help"]
+                    .iter()
+                    .find(|c| c.starts_with(text.as_str()))
+            {
+                self.ghost = command[text.len()..].into();
+            }
+            return vec![];
+        }
+        let source = format!("{context}{text}");
+        let at = context.len() + cursor;
+        if crate::lsp::assist::in_literal(&source, at) {
+            return vec![];
+        }
+        if at_end {
+            let recalled = self.history.iter().rev().find_map(|line| {
+                line.strip_prefix(text.as_str())
+                    .filter(|rest| !rest.is_empty())
+            });
+            self.ghost = match recalled {
+                Some(rest) => rest.into(),
+                None => crate::lsp::assist::predict(&source).unwrap_or_default(),
+            };
+        }
+        let mut names = crate::lsp::assist::matching(&source, at);
+        // The word is already complete.
+        if let [name] = names.as_slice()
+            && text[..*cursor].ends_with(name.as_str())
+        {
+            names.clear();
+        }
+        names
+    }
+
+    fn accept(&mut self) {
+        self.edit.text.push_str(&std::mem::take(&mut self.ghost));
+        self.edit.cursor = self.edit.text.len();
+    }
+
     /// The visible part of the line, coloured when enabled. `pending` is the
     /// unfinished multiline input, so strings and comments span lines.
     fn render(&self, pending: &str, width: usize) -> (String, usize) {
@@ -393,16 +455,13 @@ impl LineEditor {
         let prompt = &prompt[..prompt.len().min(width)];
         let (visible, before) = self.render(pending, width - prompt.len());
         write!(output, "\r\x1b[2K{prompt}{visible}")?;
+        if !self.ghost.is_empty() {
+            let shown = fit(&self.ghost, width - prompt.len() - before);
+            write!(output, "\x1b[90m{shown}\x1b[0m")?;
+        }
         // The hint occupies the next row; clear it once there is none.
         if let Some(hint) = hint {
-            let mut cells = 0;
-            let shown: String = hint
-                .chars()
-                .take_while(|&ch| {
-                    cells += cell_width(ch);
-                    cells <= width
-                })
-                .collect();
+            let shown = fit(hint, width);
             let (dim, reset) = if self.color {
                 ("\x1b[90m", "\x1b[0m")
             } else {
@@ -433,9 +492,18 @@ impl LineEditor {
         loop {
             let size = term.size();
             let context = format!("{session}{pending}");
-            let hint = help::hint(&context, &self.edit.text, self.edit.cursor);
+            let names = self.suggest(&context, pending.is_empty());
+            let hint = if names.is_empty() {
+                help::hint(&context, &self.edit.text, self.edit.cursor)
+            } else {
+                Some(names[..names.len().min(40)].join("  "))
+            };
             self.redraw(prompt, pending, hint.as_deref(), size.cols, output)?;
             let key = read_key(input)?;
+            // The cursor is where the prediction starts.
+            if !self.ghost.is_empty() {
+                output.write_all(b"\x1b[K")?;
+            }
             if key != Key::Tab {
                 self.tabbed = false;
             }
@@ -470,6 +538,7 @@ impl LineEditor {
                     return Ok(Line::Eof);
                 }
                 Key::Eof => return Ok(Line::Eof),
+                Key::Right if !self.ghost.is_empty() => self.accept(),
                 key => self.apply(key, size.page_height()),
             }
         }
@@ -769,6 +838,47 @@ mod tests {
         type_text(&mut editor, "  ");
         assert_eq!(editor.tab(""), Tab::Inserted);
         assert_eq!(editor.edit.text, "  \t");
+    }
+
+    #[test]
+    fn suggests_while_typing_and_accepts_a_prediction() {
+        let mut editor = LineEditor {
+            color: true,
+            history: vec!["print(total)".into()],
+            ..LineEditor::default()
+        };
+        let session = "const total = 1\nconst totem = 2\n";
+        type_text(&mut editor, "to");
+        assert_eq!(editor.suggest(session, true), ["totem", "total"]);
+        assert_eq!(editor.ghost, "tem");
+        editor.accept();
+        assert_eq!(
+            (editor.edit.text.as_str(), editor.edit.cursor),
+            ("totem", 5)
+        );
+        assert!(editor.suggest(session, true).is_empty() && editor.ghost.is_empty());
+        editor.clear();
+        type_text(&mut editor, "p");
+        editor.suggest(session, true);
+        assert_eq!(editor.ghost, "rint(total)");
+        let mut out = vec![];
+        editor.redraw("> ", "", None, 8, &mut out).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(text, "\r\x1b[2K> p\x1b[90mrint\x1b[0m\r\x1b[3C");
+        // Nothing in the middle of a line, inside a string or without colour.
+        editor.apply(Key::Home, 1);
+        editor.suggest(session, true);
+        assert!(editor.ghost.is_empty());
+        editor.clear();
+        type_text(&mut editor, "'to");
+        assert!(editor.suggest(session, true).is_empty() && editor.ghost.is_empty());
+        editor.clear();
+        type_text(&mut editor, ".e");
+        assert!(editor.suggest(session, true).is_empty());
+        assert_eq!(editor.ghost, "xit");
+        editor.color = false;
+        editor.suggest(session, true);
+        assert!(editor.ghost.is_empty());
     }
 
     #[test]
