@@ -10,6 +10,7 @@ use crate::{
     lexer::Pos,
     module::{ModuleError, ModuleGraph},
     stdlib::Builtin,
+    value::StructId,
 };
 use records::Records;
 use std::{
@@ -234,9 +235,6 @@ fn unsupported(op: &Op) -> Option<String> {
         Op::Protect(_) | Op::Caught(_) | Op::Throw(_) => "exceptions",
         Op::Defer { .. } | Op::DeferBuiltin(..) | Op::Leave { count: 1.., .. } => "defer",
         Op::JsonParse(..) | Op::JsonGet(..) | Op::JsonSet(..) | Op::JsonStringify(..) => "JSON",
-        Op::Route(_) | Op::View(..) | Op::TailView(..) => {
-            "inherited classes, overridden methods and interfaces"
-        }
         Op::Object(_)
         | Op::Get(..)
         | Op::Has(..)
@@ -460,12 +458,27 @@ fn generate<'a>(
     let live_functions = || live.iter().map(|&id| (id, &program.functions[id]));
     for (id, f) in live_functions() {
         for (_, op) in &f.ops {
-            if let Op::Call(None, target, _) = op
-                && *target != id
-            {
-                e.landings.insert(*target);
-                e.bounces.insert(id);
+            match op {
+                Op::Call(None, target, _) | Op::TailView(_, _, target, _) if *target != id => {
+                    e.landings.insert(*target);
+                    e.bounces.insert(id);
+                }
+                _ => {}
             }
+        }
+    }
+    e.records.create(live_functions().flat_map(|(_, f)| {
+        f.ops.iter().filter_map(|(_, op)| match op {
+            Op::Record(d, _) => Some(d.1),
+            _ => None,
+        })
+    }));
+    // A method selected at run time may make a tail call, too.
+    for (id, f) in live_functions() {
+        if let [(_, Op::Route(arms))] = f.ops.as_slice()
+            && arms.iter().any(|(_, to)| e.bounces.contains(to))
+        {
+            e.bounces.insert(id);
         }
     }
     let mut prototypes = String::new();
@@ -771,6 +784,10 @@ impl<'a> Emitter<'a> {
 
     fn function(&mut self, id: usize, f: &Function, sources: &[&'a str]) -> Result<(), CliError> {
         self.file = sources[id];
+        if let [(_, Op::Route(arms))] = f.ops.as_slice() {
+            self.route(id, f, arms);
+            return Ok(());
+        }
         let bounces = self.bounces.contains(&id);
         let head = self.signature(if bounces { "b" } else { "f" }, id, f);
         writeln!(self.code, "\nJXRT {head} {{").unwrap();
@@ -799,10 +816,9 @@ impl<'a> Emitter<'a> {
         for part in unused.chunks(8) {
             self.line(part.join(" "));
         }
-        let restarts = f
-            .ops
-            .iter()
-            .any(|(_, op)| matches!(op, Op::Call(None, target, _) if *target == id));
+        let restarts = f.ops.iter().any(
+            |(_, op)| matches!(op, Op::Call(None, to, _) | Op::TailView(_, _, to, _) if *to == id),
+        );
         if restarts {
             self.code.push_str("start:;\n");
         }
@@ -835,6 +851,34 @@ impl<'a> Emitter<'a> {
         Ok(())
     }
 
+    /// Call the method for the receiver's class. It takes over the arguments,
+    /// and the caller of this function has already checked the depth.
+    fn route(&mut self, id: usize, f: &Function, arms: &[(StructId, usize)]) {
+        let name = |e: &Self, id| if e.bounces.contains(&id) { "b" } else { "f" };
+        let head = self.signature(name(self, id), id, f);
+        writeln!(self.code, "\nJXRT {head} {{").unwrap();
+        let args = (0..f.params).map(|i| format!("s{i}")).collect::<Vec<_>>();
+        let args = args.join(", ");
+        let calls = arms
+            .iter()
+            .filter_map(|&(class, to)| {
+                let layout = self.records.created(class)?;
+                Some((layout, format!("return {}{to}({args});", name(self, to))))
+            })
+            .collect::<Vec<_>>();
+        if let Some(((_, last), others)) = calls.split_last() {
+            for (layout, call) in others {
+                self.line(format!("if (s0->layout == &d{layout}) {call}"));
+            }
+            self.line(last);
+        } else {
+            // No receiver exists, so this never runs.
+            let to = arms[0].1;
+            self.line(format!("return {}{to}({args});", name(self, to)));
+        }
+        self.code.push_str("}\n");
+    }
+
     // The callee owns its arguments.
     fn arguments(&self, args: &[Slot]) -> Vec<String> {
         args.iter().map(|&s| kept(s)).collect()
@@ -852,7 +896,8 @@ impl<'a> Emitter<'a> {
                 self.set(d, s);
             }
             Op::Omitted(d) => self.set(d, "NULL"),
-            Op::Copy(d, x) => self.set(d, kept(x)),
+            // Every record has the same C type, so an upcast changes nothing.
+            Op::Copy(d, x) | Op::View(d, x) => self.set(d, kept(x)),
             Op::Global(d, g, ref name) => {
                 self.global(g, d.1, Some(name));
                 self.set(d, keep(d.1, format!("g{g}")));
@@ -1006,7 +1051,7 @@ impl<'a> Emitter<'a> {
                 self.set(d, format!("f{target}({args})"));
                 self.line("jxrt_depth--;");
             }
-            Op::Call(None, target, ref args) => {
+            Op::Call(None, target, ref args) | Op::TailView(_, _, target, ref args) => {
                 // Read all arguments before replacing any parameter.
                 let values = self.arguments(args);
                 if target == id {
@@ -1082,17 +1127,17 @@ impl<'a> Emitter<'a> {
     }
 
     fn record(&mut self, d: Slot, values: &[Slot]) {
-        let (id, count) = self.records.create(d.1);
-        debug_assert_eq!(count, values.len());
+        let (id, fields) = self.records.members(d.1);
+        debug_assert_eq!(fields.len(), values.len());
         self.line(format!("{{ R{id} *n = jxrt_alloc(sizeof *n, JXRT_RECORD);"));
         self.fail_if("!n", "record allocation failed");
         self.line(format!(
-            "n->head = (jxrt_record){{.refs = 1, .layout = &d{id}}};"
+            "*(jxrt_record *)n = (jxrt_record){{.refs = 1, .layout = &d{id}}};"
         ));
-        for (i, &value) in values.iter().enumerate() {
-            self.line(format!("n->v{i} = {};", kept(value)));
+        for (field, &value) in fields.iter().zip(values) {
+            self.line(format!("{field} = {};", kept(value)));
         }
-        self.line(format!("jxrt_set_record(&s{}, &n->head); }}", d.0));
+        self.line(format!("jxrt_set_record(&s{}, (jxrt_record *)n); }}", d.0));
     }
 
     fn put(&mut self, Slot(id, k): Slot) {
@@ -1300,7 +1345,7 @@ impl<'a> Emitter<'a> {
             self.line("switch (next) {");
             for &to in &self.landings.clone() {
                 let g = &program.functions[to];
-                if g.result != f.result {
+                if g.result.map(chain) != f.result.map(chain) {
                     continue;
                 }
                 let prefix = if self.bounces.contains(&to) { "b" } else { "f" };
@@ -1504,6 +1549,14 @@ impl<'a> Emitter<'a> {
             "\n#ifndef JX_NO_MAIN\nint main(void) {\n#ifdef SIGPIPE\n    \
              signal(SIGPIPE, SIG_IGN);\n#endif\n    jxrt_start();\n    return jxrt_exit;\n}\n#endif\n",
         );
+    }
+}
+
+/// Tail calls stay within one result type, except that one can upcast.
+fn chain(k: Kind) -> Kind {
+    match k {
+        Kind::Record(_) => Kind::Record(StructId(0)),
+        k => k,
     }
 }
 

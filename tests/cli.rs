@@ -18,9 +18,11 @@ mod build_backend;
 #[path = "cli/c_abi.rs"]
 mod c_abi;
 #[cfg(unix)]
+#[path = "cli/c_classes.rs"]
+mod c_classes;
+#[cfg(unix)]
 #[path = "cli/c_export.rs"]
 mod c_export;
-#[cfg(unix)]
 #[path = "cli/c_structs.rs"]
 mod c_structs;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
