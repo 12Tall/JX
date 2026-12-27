@@ -823,7 +823,7 @@ export fn mark(names: string[], suffix: string = "!"): string[] {
 ```c
 const char *in[] = {"甲", "乙"};
 size_t *lens, n;
-char **out = jx_mark(in, NULL, 2, "?", 1, &lens, &n);
+const char **out = jx_mark(in, NULL, 2, "?", 1, &lens, &n);
 for (size_t i = 0; i < n; i++) printf("%s %zu\n", out[i], lens[i]);  /* 甲? 4，乙? 4 */
 jxrt_free(out);                                /* 同时释放所有字符串和 lens */
 ```
@@ -832,6 +832,7 @@ jxrt_free(out);                                /* 同时释放所有字符串和
 | --- | --- |
 | 参数长度 | `a0_lens` 是各字符串的字节数。传 `NULL` 表示每个字符串都以零字节结尾 |
 | 返回值 | 指针、长度和内容在同一块内存中，只需对返回的指针调用一次 `jxrt_free`，不要单独释放其中的字符串或长度 |
+| 再次传入 | 返回的数组和长度可以直接作为另一个 JX 函数的参数，不需要转换类型。字符串内容只读 |
 | 返回长度 | `result_lens` 接收各字符串的字节数，`result_len` 接收元素个数，不需要时传 `NULL`。出错时分别为 `NULL` 和 0 |
 | 检查 | 任一字符串无效时，在函数执行前报错并指出从 0 开始的下标，如 `mark: argument 1 at index 1 is not valid UTF-8` |
 
@@ -840,7 +841,7 @@ jxrt_free(out);                                /* 同时释放所有字符串和
 C 没有默认参数，因此每种省略方式各有一个函数，名称末尾是传入的 JX 参数个数。上例的 `mark` 还会生成 `jx_mark_1`：
 
 ```c
-char **out = jx_mark_1(in, NULL, 2, &lens, &n);  /* suffix 为 "!" */
+const char **out = jx_mark_1(in, NULL, 2, &lens, &n);  /* suffix 为 "!" */
 ```
 
 | 约定 | 说明 |

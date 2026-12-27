@@ -869,7 +869,7 @@ fn c_programs_exchange_string_arrays() {
     success(p.jx(&args));
     let header = fs::read_to_string(p.0.join("out.h")).unwrap();
     for part in [
-        "char **jx_echo(const char *const *a0, const size_t *a0_lens, size_t a0_len, \
+        "const char **jx_echo(const char *const *a0, const size_t *a0_lens, size_t a0_len, \
          size_t **result_lens, size_t *result_len);",
         "void jx_keep(const char *const *a0, const size_t *a0_lens, size_t a0_len);",
     ] {
@@ -892,11 +892,14 @@ int main(void) {
     const char *in[] = {"a\0b", "", "你好😀", NULL};
     const size_t sizes[] = {3, 0, 10, 0};
     size_t n, *lens;
-    char **out = jx_echo(in, sizes, 4, &lens, &n);
+    const char **out = jx_echo(in, sizes, 4, &lens, &n);
     CHECK(n == 4 && lens[0] == 3 && !lens[1] && lens[2] == 10 && !lens[3]);
     CHECK(!memcmp(out[0], "a\0b", 4) && !*out[1] && !strcmp(out[2], "你好😀") && !*out[3]);
-    out[0][0] = 'X';
+    /* A result is also an argument, without a cast. */
+    const char **again = jx_echo(out, lens, n, &lens, &n);
     jxrt_free(out);
+    CHECK(n == 4 && lens[0] == 3 && !memcmp(again[0], "a\0b", 4) && !strcmp(again[2], "你好😀"));
+    jxrt_free(again);
     /* Without lengths, a zero byte ends each string. */
     out = jx_change(in, NULL, 3, NULL, &n);
     CHECK(n == 4 && !strcmp(out[0], "a!") && !strcmp(out[3], "new") && !strcmp(in[0], "a"));
