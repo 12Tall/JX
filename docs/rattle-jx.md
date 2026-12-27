@@ -342,6 +342,7 @@ python3 -B tools/oracle.py --profile leases --budget 14 --seed 1 --count 2000 \
 python3 -B tools/oracle.py --profile effects --budget 12 --seed 1 --count 1000 --out target/oracle/effects
 python3 -B tools/oracle.py --profile scalar --qemu "$(command -v qemu-aarch64)" --count 1000 --out target/oracle/aarch64
 python3 -B tools/oracle.py --profile structs --budget 34 --cc "$(command -v cc)" --count 450 --out target/oracle/structs
+python3 -B tools/oracle.py --profile classes --budget 34 --cc "$(command -v cc)" --count 450 --out target/oracle/classes
 python3 -B tools/oracle.py --corpus examples examples/modules --rust --qemu "$(command -v qemu-aarch64)" \
     --jxc "$work/boot/native3" --jxb "$work/boot/jxb" --out target/oracle/examples
 python3 -B tools/oracle.py --show 8 --out /dev/null   # 只打印种子 8 的程序

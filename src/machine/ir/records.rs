@@ -43,7 +43,10 @@ pub(super) fn layouts(
         .collect::<Vec<_>>();
     let pos = Pos { line: 1, col: 1 };
     while let Some(id) = queue.pop() {
-        let Some(def) = prepared.record_fields(id) else {
+        let Some(def) = prepared
+            .record_fields(id)
+            .or_else(|| prepared.interface(id))
+        else {
             continue;
         };
         let Ok(kinds) = (0..def.field_types().len())
@@ -52,16 +55,20 @@ pub(super) fn layouts(
         else {
             continue;
         };
+        let parent = prepared.record_parent(id);
         queue.extend(
             kinds
                 .iter()
                 .filter_map(|k| k.record_leaf())
+                .chain(parent)
                 .filter(|&id| seen.insert(id)),
         );
         let layout = super::RecordLayout {
             id: def.id.0,
             name: def.name.clone(),
             fields: def.field_names().iter().cloned().zip(kinds).collect(),
+            parent,
+            variants: prepared.record_variants(id),
         };
         found.insert(id, layout);
     }

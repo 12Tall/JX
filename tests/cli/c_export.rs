@@ -443,11 +443,6 @@ fn c_export_rejects_what_it_cannot_translate_and_never_overwrites() {
     let p = Project::new("c-reject");
     for (source, expected) in [
         (
-            "class A(x: i32) { get(): i32 => x }\nclass B() : A { override get(): i32 => 2 }\n\
-             fn f(a: A[]): i32 => a[0].get()\nprint(f([A(1), B(1)]))",
-            "C backend: no support for inherited classes",
-        ),
-        (
             "let o = {a: 1}\nprint(o)",
             "C backend: no support for dynamic objects",
         ),

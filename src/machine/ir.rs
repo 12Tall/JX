@@ -3933,7 +3933,11 @@ pub(super) struct DisplayLayout {
 pub(super) struct RecordLayout {
     pub id: usize,
     pub name: String,
+    /// Inherited fields come first, in the order of the parent.
     pub fields: Vec<(String, Kind)>,
+    pub parent: Option<crate::value::StructId>,
+    /// The types of the instances that a slot of this type can hold.
+    pub variants: Vec<crate::value::StructId>,
 }
 
 /// An exported function with fixed argument types.
@@ -3952,8 +3956,8 @@ pub(super) struct Program<'a> {
     /// an outside caller can reach.
     pub exports: Vec<(String, Option<Export>)>,
     pub displays: std::collections::BTreeMap<usize, DisplayLayout>,
-    /// Every record type of a slot, and those its fields lead to. A type
-    /// without one fixed layout, such as an interface, is missing.
+    /// Every record type of a slot, and those its fields and parents lead to.
+    /// An interface has no fields. A type with a dynamic field is missing.
     pub records: HashMap<crate::value::StructId, RecordLayout>,
     pub functions: Vec<Function>,
     pub sources: Vec<&'a str>,

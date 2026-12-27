@@ -22,6 +22,10 @@ struct Item { name: string, weight: f64, parts: Item[] }
 let root = Item { name: "root", weight: 0.5, parts: [] }
 export fn put(name: string, weight: f64): i32 { root.parts.push(Item { name, weight, parts: [] }); return root.parts.length }
 export fn wrap(depth: i32): string { let top = root; for i in 0..depth { top = Item { name: "w", weight: f64(i), parts: [top] } }; if (depth > 1) { root.parts.push(top) }; return String(top) }
+interface Shape { area(): f64 }
+class Rect(w: f64, h: f64) : Shape { area(): f64 => w * h }
+class Box(d: f64, w: f64, inside: Shape[] = []) : Rect(w, w) { override area(): f64 { let sum = super.area() * d; for s in inside { sum += s.area() }; return sum } }
+export fn area(n: i32, side: f64): f64 { let top: Shape = Rect(side, 0.5); for i in 0..n { top = Box(2.0, side, [top]) }; return top.area() }
 """
 
 
@@ -85,6 +89,8 @@ def call(path):
         'Item {name: w, weight: 0, parts: [Item {name: root, weight: 0.5, '
         'parts: [Item {name: 甲, weight: 1.25, parts: []}]}]}')
     library.jxrt_free(text)
+    library.jx_area.argtypes, library.jx_area.restype = (ctypes.c_int32, ctypes.c_double), ctypes.c_double
+    assert [library.jx_area(n, 3) for n in (0, 1, 100)] == [1.5, 19.5, 1801.5]
     for name in ('jxrt_init', 'main'):
         assert not hasattr(library, name), name
     library.jx_add(2**31 - 1, 1)
@@ -116,6 +122,9 @@ def errors(path):
         assert library.jx_wrap(depth, length) is None
         error = library.jxrt_error()
         assert error.endswith(b': array push would create a cycle'), error
+    library.jx_area.argtypes, library.jx_area.restype = (ctypes.c_int32, ctypes.c_double), ctypes.c_double
+    assert library.jx_area(2000, 1) == 0 and library.jxrt_error().endswith(b': call depth exceeded')
+    assert library.jx_area(1, 1) == 2.5 and library.jxrt_error() is None
     assert library.jx_add(1, 2) == 3 and library.jx_count() == 1001
 
 

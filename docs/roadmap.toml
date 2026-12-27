@@ -2,10 +2,13 @@
 # 键为 tests/cli.rs 中的验收测试名。发布时只计入本次 musl 测试通过的项；
 # 尚未实现的测试名是预留的验收目标。首个未完成阶段的剩余项成为下一步计划。
 
-["动态库代码中的结构体"]
+["动态库代码中的结构体与类"]
 "c_structs::structs_match_the_vm" = "导出的代码可以构造、修改、比较和打印结构体，结果与 VM 一致"
 "c_structs::struct_writes_that_would_make_a_cycle_fail_like_the_vm" = "形成循环引用的写入报错，文本和位置与 VM 一致"
 "c_structs::libraries_keep_and_recover_structs_between_calls" = "动态库在多次调用之间保留结构体，出错后可继续使用，不泄漏内存"
+"c_classes::classes_match_the_vm" = "导出的代码可以使用继承、重写、super、接口、组合、闭包和泛型类，结果与 VM 一致"
+"c_classes::class_writes_that_would_make_a_cycle_fail_like_the_vm" = "只有子类或闭包才能形成的循环引用也会报错，文本和位置与 VM 一致"
+"c_classes::libraries_keep_and_recover_classes_between_calls" = "动态库在多次调用之间保留类的实例，方法内部出错后可继续使用，不泄漏内存"
 
 ["v0.13.0 · 动态库中的字符串数组与默认参数"]
 "c_export::c_programs_exchange_string_arrays" = "C 程序向导出函数传入并取回字符串数组，无效输入报错时指出下标，反复调用和出错不泄漏内存"

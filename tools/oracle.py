@@ -466,6 +466,8 @@ fn count(t: Tree): i32 { let n = 1; for kid in t.kids { n += count(kid) }; retur
 class StructGenerator:
     """Shared, mutable structs. Some writes would make a tree contain itself, which stops the program."""
 
+    prelude = STRUCT_PRELUDE
+
     def __init__(self, seed, budget=16):
         self.rng = random.Random(seed)
         self.budget = budget
@@ -524,12 +526,78 @@ class StructGenerator:
 
     def program(self):
         body = self.block([], 2, 12)
-        functions = [Node(STRUCT_PRELUDE.rstrip("\n")), Node("fn run(): i32 {", body + [Node("return made")])]
+        functions = [Node(self.prelude.rstrip("\n")), Node("fn run(): i32 {", body + [Node("return made")])]
         return Program(functions, self.block([], 1, 8) + [Node("print(run())"), Node("print(made)")])
 
 
+CLASS_PRELUDE = """interface Sized { size(): i32 }
+interface Fold { call(by: i32): i32 }
+interface Walk { walk(n: i32): Walk }
+let made = 0
+class Wide(far: i64, half: f64, id: i32, up: Sized[]) : Tree(id, []) {
+  override name(sep: string = "-"): string => super.name(sep) + sep + String(far)
+  override size(): i32 { let n = super.size(); for s in up { n += s.size() }; return n }
+}
+class Tree(id: i32, kids: Tree[], on: bool = id > 3) : Sized, Walk {
+  size(): i32 { let n = 1; for kid in kids { n += kid.size() }; return n }
+  name(sep: string = "-"): string => "t" + sep + String(id)
+  walk(n: i32): Walk { if (n == 0) { return this }; return next(n) }
+  next(n: i32): Walk => walk(n - 1)
+  add(t: Tree): i32 { kids.push(t); return kids.length }
+}
+class Turn(id: i32, other: Tree) : Tree(id, [other]) {
+  override next(n: i32): Walk { id += 1; if (n % 3 == 0) { return other.walk(n - 1) }; return walk(n - 1) }
+}
+class Gear(teeth: i32) { spin(): i32 { teeth += 1; return teeth } }
+class Hook(fold: Fold, id: i32, ...Gear(id) as gear) : Tree(id, []) {
+  override size(): i32 => fold.call(1) + gear.spin()
+  override name(sep: string = "+"): string => "h" + sep + String(gear.spin())
+}
+fn counter(start: i32): Fold { let n = start; return fn Fold(by) { n += by; return n } }
+fn sized(all: Sized[]): Sized[] => all
+fn sizes(t: Tree): Fold => fn Fold(by) => t.id + by
+fn tree(n: i32): Tree {
+  made += 1
+  if (n % 5 == 0) { return Tree(n, []) }
+  if (n % 5 == 1) { return Wide(i64(n) * i64(3000000000), f64(n) / 4.0, n, []) }
+  if (n % 5 == 2) { return Hook(counter(n), n) }
+  return Turn(n, Tree(n + 1, []))
+}
+fn over(t: Tree, n: i32): Tree { if (n % 2 == 0) { return Turn(n, t) }; if (n % 3 == 0) { return Hook(sizes(t), n) }; return Wide(i64(n), 0.5, n, [t]) }
+"""
+
+
+class ClassGenerator(StructGenerator):
+    """Shared instances of several classes behind one parent type, with methods chosen at run time."""
+
+    prelude = CLASS_PRELUDE
+
+    def fresh(self, trees):
+        n, r = self.rng.randint(0, 9), self.rng.random()
+        if not trees or r < 0.4:
+            return f"tree({n})"
+        t = self.rng.choice(trees)
+        return self.rng.choice([t, f"over({t}, {n})", f"over({t}, {n * 3})",
+                                f"({t}.id > 2 ? {t} : tree({n}))"])
+
+    def write(self, trees):
+        t, u, n = self.rng.choice(trees), self.rng.choice(trees), self.rng.randint(0, 9)
+        safe = [f"{t}.id += {n}", f"{t}.kids.push(tree({n}))", f"{t}.kids = [tree({n}), tree({n + 1})]", f"{t}.kids = []",
+                f"if ({t}.kids.length > 1) {{ {t}.kids.pop() }}", f"{t}.id = {u}.add(tree({n}))"]
+        risky = [f"{t}.add({self.fresh(trees)})", f"{t}.kids = [{self.fresh(trees)}, {u}]", f"{t}.kids = {u}.kids",
+                 f"if ({t}.kids.length > 0) {{ {t}.kids[0] = {self.fresh(trees)} }}"]
+        return Node(self.rng.choice(risky if self.rng.random() < 0.12 else safe))
+
+    def show(self, trees):
+        t, u, n = self.rng.choice(trees), self.rng.choice(trees), self.rng.randint(0, 40)
+        return Node(self.rng.choice([
+            f"print({t})", f"print({t}.name(), {t}.name(\"/\"), {t}.size())", f"print({t} == {u}, {t}.kids)",
+            f"print({t}.walk({n}), {t}.id)", f"print({t}.walk({n * 300}) == {t})", f"for kid in {t}.kids {{ print(kid.name(), kid == {u}) }}",
+            f"for s in sized([{t}, {u}]) {{ print(s.size()) }}", f"print(`${{{t}}}`, made)"]))
+
+
 PROFILES = {"general": Generator, "leases": LeaseGenerator, "effects": EffectGenerator,
-            "scalar": ScalarGenerator, "structs": StructGenerator}
+            "scalar": ScalarGenerator, "structs": StructGenerator, "classes": ClassGenerator}
 
 
 def generate(seed, budget=24, profile="general"):

@@ -2866,6 +2866,23 @@ impl Prepared<'_> {
         self.defs
             .accepts(&Type::Struct(actual), &Type::Struct(expected))
     }
+    /// The layouts that a value of this type can have.
+    pub(crate) fn record_variants(&self, id: StructId) -> Vec<StructId> {
+        match poly::bound_id(&Type::Struct(id)) {
+            Some(expected) => self.defs.layouts(expected).collect(),
+            None => vec![id],
+        }
+    }
+    pub(crate) fn record_parent(&self, id: StructId) -> Option<StructId> {
+        self.defs.parents.get(&poly::layout(id)).copied()
+    }
+    pub(crate) fn interface(&self, id: StructId) -> Option<&StructDef> {
+        let id = poly::layout(id);
+        self.defs
+            .structs
+            .get(id.0)
+            .filter(|_| self.defs.interfaces.contains(&id))
+    }
     pub(crate) fn scoped_record(&self, id: StructId) -> bool {
         self.defs.scoped_records.contains(&poly::layout(id))
     }
