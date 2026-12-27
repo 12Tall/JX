@@ -2,6 +2,10 @@
 # 键为 tests/cli.rs 中的验收测试名。发布时只计入本次 musl 测试通过的项；
 # 尚未实现的测试名是预留的验收目标。首个未完成阶段的剩余项成为下一步计划。
 
+["动态库返回错误"]
+"c_export::libraries_return_errors_and_stay_usable_when_asked" = "调用 jxrt_return_errors 后，出错的函数返回调用方，错误文本与 VM 一致，反复出错不泄漏内存"
+"c_export::library_start_and_output_errors_reach_the_caller" = "模块初始化失败和输出失败也能返回给调用方"
+
 ["v0.11.0 · 动态库中的字符串与数组"]
 "c_export::c_programs_exchange_strings_and_arrays" = "C 程序向导出函数传入并取回字符串、数值和布尔数组，内存检查无泄漏或越界"
 "c_export::invalid_strings_and_arrays_from_c_stop_before_the_function_runs" = "无效 UTF-8、空指针、过大长度和定长不符时，在函数执行前报错"

@@ -3,6 +3,7 @@
 #include <float.h>
 #include <inttypes.h>
 #include <math.h>
+#include <setjmp.h>
 #include <signal.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -27,47 +28,99 @@
 /* A JX program may compare a value with itself or test a known range. */
 #pragma GCC diagnostic ignored "-Wtautological-compare"
 #pragma GCC diagnostic ignored "-Wtype-limits"
+#ifndef __clang__
+/* Constants are never released: their count is negative. */
+#pragma GCC diagnostic ignored "-Wfree-nonheap-object"
+#pragma GCC diagnostic ignored "-Warray-bounds"
+#endif
 #define JXRT static __attribute__((unused))
 #define JXRT_COLD static __attribute__((unused, cold, noinline))
+#define JXRT_BODY static __attribute__((noinline))
 #else
 #define JXRT static
 #define JXRT_COLD static
+#define JXRT_BODY static
 #endif
 
 /* A shared library exports the JX functions and nothing else. */
 #ifndef JX_SHARED
 #define JX_EXPORT
-#define JX_API
 #else
 #ifdef _WIN32
 #define JX_EXPORT __declspec(dllexport)
 #else
 #define JX_EXPORT __attribute__((visibility("default")))
 #endif
-#define JX_API static
 #endif
 
 #define JXRT_MAX_DEPTH 1024
 JXRT int32_t jxrt_depth;
 JXRT int32_t jxrt_next;
 JXRT int32_t jxrt_exit;
+/* 0: not started, 1: running the module bodies, 2: ready, 3: they failed. */
+static int jxrt_state;
 
 /* Managed values are counted. A negative count marks a constant. */
 typedef struct { int64_t refs; uint32_t bytes, chars; const char *data; } jxrt_text;
 enum { JXRT_I32, JXRT_I64, JXRT_U64, JXRT_F64, JXRT_BOOL, JXRT_TEXT, JXRT_ARRAY };
 typedef struct { int64_t refs; int32_t len, cap; uint8_t kind; void *data; } jxrt_array;
 
-/* Every report ends the process, like an uncaught error in the VM. */
+#ifdef JX_NO_MAIN
+/* A library can return errors. A failed call leaves the JX functions without
+   releasing their values, so every managed allocation is on one list. */
+typedef struct jxrt_link { _Alignas(8) struct jxrt_link *prev; struct jxrt_link *next; bool array; } jxrt_link;
+static jxrt_link *jxrt_links;
+static jmp_buf jxrt_caller;
+static bool jxrt_returning;
+static const char *jxrt_message, *jxrt_start_message;
+static char *jxrt_built;
+JXRT void *jxrt_alloc(size_t n, bool array) {
+    jxrt_link *l = n > SIZE_MAX - sizeof *l ? NULL : malloc(sizeof *l + n);
+    if (!l) return NULL;
+    *l = (jxrt_link){NULL, jxrt_links, array};
+    if (jxrt_links) jxrt_links->prev = l;
+    jxrt_links = l;
+    return l + 1;
+}
+JXRT void jxrt_release(void *value) {
+    jxrt_link *l = (jxrt_link *)value - 1;
+    if (l->prev) l->prev->next = l->next; else jxrt_links = l->next;
+    if (l->next) l->next->prev = l->prev;
+    free(l);
+}
+#else
+#define jxrt_alloc(n, array) malloc(n)
+#define jxrt_release(value) free(value)
+#endif
+
+/* A report ends the process, like an uncaught error in the VM, unless the
+   caller of a library asked for errors. */
 JXRT_COLD _Noreturn void jxrt_fail(const char *report) {
+#ifdef JX_NO_MAIN
+    if (jxrt_returning) {
+        jxrt_message = report;
+        longjmp(jxrt_caller, 1);
+    }
+#endif
     fflush(stdout);
-    fputs(report, stderr);
+    fprintf(stderr, "%s\n", report);
     exit(1);
 }
 /* before and after enclose the message at its source position. */
 JXRT_COLD _Noreturn void jxrt_io_fail(const char *before, const char *after) {
     int code = errno;
     const char *reason = strerror(code);
-    fprintf(stderr, "%s%s (os error %d)%s", before, reason, code, after);
+#ifdef JX_NO_MAIN
+    if (jxrt_returning) {
+        size_t n = strlen(before) + strlen(reason) + strlen(after) + 32;
+        free(jxrt_built);
+        jxrt_built = malloc(n);
+        if (!jxrt_built) jxrt_fail("out of memory");
+        snprintf(jxrt_built, n, "%s%s (os error %d)%s", before, reason, code, after);
+        jxrt_fail(jxrt_built);
+    }
+#endif
+    fprintf(stderr, "%s%s (os error %d)%s\n", before, reason, code, after);
     exit(1);
 }
 
@@ -76,7 +129,7 @@ JXRT jxrt_text *jxrt_keep_text(jxrt_text *s) {
     return s;
 }
 JXRT void jxrt_drop_text(jxrt_text *s) {
-    if (s && s->refs >= 0 && --s->refs == 0) free(s);
+    if (s && s->refs >= 0 && --s->refs == 0) jxrt_release(s);
 }
 JXRT jxrt_array *jxrt_keep_array(jxrt_array *a) {
     if (a) a->refs++;
@@ -89,7 +142,7 @@ JXRT void jxrt_drop_array(jxrt_array *a) {
     else if (a->kind == JXRT_ARRAY)
         for (int32_t i = 0; i < a->len; i++) jxrt_drop_array(((jxrt_array **)a->data)[i]);
     free(a->data);
-    free(a);
+    jxrt_release(a);
 }
 /* Store a value that the caller already owns. */
 JXRT void jxrt_set_text(jxrt_text **slot, jxrt_text *s) {
@@ -284,7 +337,7 @@ JXRT uint32_t jxrt_chars(const char *s, size_t n) {
 /* Join two byte ranges in one allocation. NULL means failure. */
 JXRT jxrt_text *jxrt_text_new(const char *a, size_t n, const char *b, size_t m) {
     if (n > INT32_MAX || m > INT32_MAX - n) return NULL;
-    jxrt_text *s = malloc(sizeof *s + n + m);
+    jxrt_text *s = jxrt_alloc(sizeof *s + n + m, false);
     if (!s) return NULL;
     char *data = (char *)(s + 1);
     if (n) memcpy(data, a, n);
@@ -350,14 +403,14 @@ JXRT bool jxrt_grow(jxrt_array *a) {
     return false;
 }
 JXRT jxrt_array *jxrt_array_new(int kind, int32_t len) {
-    jxrt_array *a = malloc(sizeof *a);
+    jxrt_array *a = jxrt_alloc(sizeof *a, true);
     size_t width = jxrt_width(kind);
     if (!a) return NULL;
     *a = (jxrt_array){1, len, len, (uint8_t)kind, NULL};
     if (!len) return a;
     a->data = (size_t)len > SIZE_MAX / width ? NULL : malloc((size_t)len * width);
     if (a->data) return a;
-    free(a);
+    jxrt_release(a);
     return NULL;
 }
 #define JXRT_AT(type, a, i) (((type *)(a)->data)[i])
@@ -397,3 +450,56 @@ JXRT void *jxrt_copy_out(const void *data, size_t n) {
     copy[n] = 0;
     return copy;
 }
+
+#ifdef JX_NO_MAIN
+JXRT void jxrt_mark_text(jxrt_text *s) { jxrt_keep_text(s); }
+JXRT void jxrt_mark_array(jxrt_array *a) {
+    if (!a || a->refs++) return;
+    if (a->kind == JXRT_TEXT)
+        for (int32_t i = 0; i < a->len; i++) jxrt_mark_text(((jxrt_text **)a->data)[i]);
+    else if (a->kind == JXRT_ARRAY)
+        for (int32_t i = 0; i < a->len; i++) jxrt_mark_array(((jxrt_array **)a->data)[i]);
+}
+/* Marks every module variable. */
+static void jxrt_roots(void);
+/* Between calls only module variables own values. Count those references
+   again and free the values that the failed call left behind. */
+JXRT_COLD void jxrt_recover(void) {
+    jxrt_depth = jxrt_next = 0;
+    jxrt_out.len = 0;
+    jxrt_out_failed = false;
+    if (jxrt_state == 1) {
+        jxrt_state = 3;
+        jxrt_start_message = jxrt_message;
+    }
+    /* The count is the first member of both value types. */
+    for (jxrt_link *l = jxrt_links; l; l = l->next) *(int64_t *)(void *)(l + 1) = 0;
+    jxrt_roots();
+    for (jxrt_link *l = jxrt_links, *next; l; l = next) {
+        next = l->next;
+        if (*(int64_t *)(void *)(l + 1)) continue;
+        if (l->array) free(((jxrt_array *)(void *)(l + 1))->data);
+        jxrt_release(l + 1);
+    }
+}
+JX_EXPORT void jxrt_return_errors(void);
+JX_EXPORT void jxrt_return_errors(void) { jxrt_returning = true; }
+JX_EXPORT const char *jxrt_error(void);
+JX_EXPORT const char *jxrt_error(void) { return jxrt_message; }
+/* With a frame, longjmp on 64-bit Windows starts an exception unwind, which
+   fails here. Without one it only restores the registers. */
+#if defined(_WIN64) && defined(__MINGW32__)
+#define JXRT_SETJMP(caller) _setjmp(caller, NULL)
+#else
+#define JXRT_SETJMP(caller) setjmp(caller)
+#endif
+/* Runs at the start of every call from C. The function that calls setjmp must
+   stay active, so this is a macro. */
+#define JXRT_CALL(failed) \
+    jxrt_message = NULL; \
+    if (jxrt_returning) { \
+        if (JXRT_SETJMP(jxrt_caller)) { jxrt_recover(); failed; } \
+    }
+#else
+#define JXRT_CALL(failed)
+#endif

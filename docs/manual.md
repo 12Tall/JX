@@ -776,7 +776,7 @@ cc -std=c11 -O2 -DJX_NO_MAIN affine.c host.c -lm -o host
 | 名称 | `affine` 在 C 中为 `jx_affine`。不能从 C 调用的导出项列在头文件末尾并说明原因 |
 | 类型 | 形参和返回值可以是数值、布尔、字符串，以及数值或布尔的一维数组。不支持 `string[]`、嵌套数组和默认参数 |
 | 初始化 | 首次调用时自动执行一次模块顶层代码，也可提前调用 `jxrt_init()` |
-| 错误 | JX 运行时错误写入标准错误并以状态 1 结束整个进程 |
+| 错误 | JX 运行时错误默认写入标准错误，并以状态 1 结束整个进程。也可以[返回给调用方](#返回错误) |
 | 线程 | 生成的代码使用全局状态，不能从多个线程同时调用 |
 | 编译选项 | 请用 `-std=c11`，不要用 `-ffast-math`。会改变浮点结果的常见选项在编译时报错 |
 
@@ -803,9 +803,29 @@ jxrt_free(out);
 | --- | --- |
 | 参数 | 每个字符串或数组后面跟一个 `size_t` 长度：字符串为 UTF-8 字节数，数组为元素个数。长度为 0 时指针可以是 `NULL` |
 | 复制 | JX 使用参数的副本，函数内的修改不影响调用方。需要修改结果时请返回数组 |
-| 返回值 | 末尾的 `size_t *result_len` 接收长度，不需要时传 `NULL`。返回的指针不会是 `NULL`，字符串末尾另有一个零字节 |
+| 返回值 | 末尾的 `size_t *result_len` 接收长度，不需要时传 `NULL`。只有出错时才返回 `NULL`。字符串末尾另有一个零字节 |
 | 释放 | 每个返回的字符串或数组都要用**同一个库**的 `jxrt_free` 释放，不要用 `free` |
-| 检查 | 字符串不是有效 UTF-8、指针为空但长度不为 0、长度过大或与定长数组不符时报错并结束进程。指针和长度是否匹配由调用方保证 |
+| 检查 | 字符串不是有效 UTF-8、指针为空但长度不为 0、长度过大或与定长数组不符时，在函数执行前报错。指针和长度是否匹配由调用方保证 |
+
+#### 返回错误
+
+默认情况下，JX 运行时错误会结束整个进程。加载后调用一次 `jxrt_return_errors()`，出错的函数就会返回调用方，进程继续运行：
+
+```c
+jxrt_return_errors();
+double y = jx_affine(3.0);
+const char *error = jxrt_error();              /* 成功时为 NULL */
+if (error) fprintf(stderr, "%s\n", error);     /* 如 main.jx:3:7: index out of bounds */
+```
+
+| 约定 | 说明 |
+| --- | --- |
+| 检查 | 每次调用后都要查看 `jxrt_error()`。只看返回值不够，因为 0 也可能是正常结果 |
+| 返回值 | 出错时数值为 0，布尔为 `false`，字符串和数组为 `NULL`，`*result_len` 为 0 |
+| 错误文本 | 与默认打印的内容相同，末尾没有换行。下次调用 JX 函数前有效，不要释放 |
+| 已有改动 | 出错前对模块变量的修改和已打印的输出会保留。其余内存自动释放，之后可以继续调用 |
+| 初始化失败 | 模块顶层代码只执行一次。如果它出错，之后每次调用都返回同一个错误 |
+| 生效范围 | 只影响当前库，不能关闭。同时使用多个 JX 库时，请用 `dlopen` 或 `ctypes` 分别取得各库的这两个函数 |
 
 已在 Linux x86-64 上用 GCC 验证，其他编译器和平台尚未测试。
 
@@ -840,12 +860,28 @@ print(ctypes.string_at(text, n.value).decode())  # 你好 JX
 lib.jxrt_free(text)
 ```
 
+把 JX 错误转换成 Python 异常：
+
+```python
+lib.jxrt_error.restype = ctypes.c_char_p
+lib.jxrt_return_errors()
+
+def call(function, *args):
+    result = function(*args)
+    error = lib.jxrt_error()
+    if error is not None:
+        raise RuntimeError(error.decode())
+    return result
+
+print(call(lib.jx_affine, 3.0))  # 7.0
+```
+
 | 约定 | 说明 |
 | --- | --- |
 | 编译器 | `.so` 需要 `cc`，`.dll` 需要 MinGW-w64 的 `x86_64-w64-mingw32-gcc`。Debian 可安装 `gcc-mingw-w64-x86-64` |
-| 导出 | 只导出 `jx_` 开头的函数，以及需要时的 `jxrt_free`。没有可用的导出函数时报错 |
+| 导出 | 只导出 `jx_` 开头的函数、`jxrt_return_errors`、`jxrt_error`，以及需要时的 `jxrt_free`。没有可用的导出函数时报错 |
 | 初始化 | 第一次调用时执行模块顶层代码，没有 `jxrt_init()`。多个 JX 库可以同时加载，状态各自独立 |
-| 错误 | JX 运行时错误会结束加载它的**整个进程**，请先检查输入 |
+| 错误 | JX 运行时错误默认会结束加载它的**整个进程**。长期运行的程序请先调用 `jxrt_return_errors()`，见[返回错误](#返回错误) |
 | Windows | 依赖系统的 `KERNEL32.dll` 和 `msvcrt.dll`。用 `LoadLibrary` 或 `ctypes` 加载，MinGW 可直接链接 |
 
 ## 2. REPL

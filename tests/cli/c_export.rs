@@ -648,3 +648,197 @@ fn shared_library_errors_leave_no_output() {
     assert!(!p.0.join("x.h").exists());
     assert_eq!(fs::read(p.0.join("x.so")).unwrap(), b"keep");
 }
+
+const FAILING_LIBRARY: &str = r#"let rows: i32[][] = [[1, 2]]
+let names: string[] = ["a" + String(1)]
+let shared: i32[] = rows[0]
+let calls = 0
+print("start")
+fn deep(n: i32, s: string): i32 { if (n == 0) { return 0 }; return 1 + deep(n - 1, s + ".") }
+fn even(n: i32, s: string): string { if (n == 0) { return s[99] }; return odd(n - 1, s + "") }
+fn odd(n: i32, s: string): string { if (n == 0) { return s }; return even(n - 1, s + "") }
+export fn at(xs: f64[], i: i32): f64 { calls += 1; return xs[i] }
+export fn add(a: i32, b: i32): i32 => a + b
+export fn positive(n: i32): bool => [true][n]
+export fn check(n: i32) { let held = [String(n)]; print(5 % n, held.length) }
+export fn repeat(s: string, n: i32): string { let all: string[] = []; for i in 0..n { all.push(s + String(i)) }; return all[n] }
+export fn first(xs: i32[], i: i32): i32[] { xs.push(1); let t: i32[][] = [xs, [xs[i]]]; return t[1] }
+export fn dive(s: string, n: i32): i32 => deep(n, s)
+export fn bounce(n: i32, s: string): string => even(n, s)
+export fn grow(n: i32, bad: i32): i32 {
+  shared.push(n)
+  rows.push([n])
+  names[0] = names[0] + String(n)
+  let last = rows[rows.length - 1]
+  last.push(n)
+  rows[bad].pop()
+  return rows.length
+}
+export fn state(): string => String(rows) + names[0] + String(shared == rows[0]) + String(calls)
+export fn clear() { rows = [[7]]; names = ["z"]; shared = [0] }
+"#;
+
+#[test]
+fn libraries_return_errors_and_stay_usable_when_asked() {
+    let p = Project::new("c-return-errors");
+    p.write("main.jx", FAILING_LIBRARY);
+    let mut args = EXPORT.to_vec();
+    args.push("--header=out.h");
+    success(p.jx(&args));
+    // The messages below are the VM's.
+    for (call, expected) in [
+        ("at([1.5, 2.5], 2)", "9:63: index out of bounds"),
+        ("add(2147483647, 1)", "10:41: i32 overflow"),
+        ("check(0)", "12:59: remainder by zero"),
+        ("repeat(\"甲\", 20)", "13:126: index out of bounds"),
+        ("dive(\"s\", 2000)", "6:72: call depth exceeded"),
+        ("bounce(1000, \"s\")", "7:63: index out of bounds"),
+        ("grow(3, 9)", "23:11: index out of bounds"),
+    ] {
+        let vm = Project::new("c-return-errors-vm").run(&format!("{FAILING_LIBRARY}{call}\n"));
+        failure(vm, &format!("main.jx:{expected}"));
+    }
+    // The host includes the source to count values that are still allocated.
+    p.write(
+        "host.c",
+        r#"#include "out.c"
+#include "out.h"
+#define CHECK(ok) do { if (!(ok)) { printf("line %d\n", __LINE__); return 1; } } while (0)
+#define FAILS(call, message) do { (void)(call); \
+    const char *e = jxrt_error(); \
+    if (!e || strcmp(e, message)) { printf("line %d: %s\n", __LINE__, e ? e : "no error"); return 1; } } while (0)
+static int live(void) {
+    int n = 0;
+    for (jxrt_link *l = jxrt_links; l; l = l->next) n++;
+    return n;
+}
+int main(void) {
+    const double x[] = {1.5, 2.5};
+    const int32_t ints[] = {4, 5};
+    size_t n;
+    /* The choice may come after the first call. */
+    CHECK(jx_add(1, 2) == 3 && !jxrt_error());
+    int before = live();
+    jxrt_return_errors();
+    for (int i = 0; i < 300; i++) {
+        FAILS(jx_at(x, 2, 2), "main.jx:9:63: index out of bounds");
+        CHECK(jx_at(x, 2, 2) == 0.0);
+        CHECK(jx_at(x, 2, 1) == 2.5 && !jxrt_error());
+        FAILS(jx_add(INT32_MAX, 1), "main.jx:10:41: i32 overflow");
+        CHECK(jx_add(INT32_MAX, 1) == 0);
+        CHECK(!jx_positive(1) && jxrt_error());
+        FAILS(jx_check(0), "main.jx:12:59: remainder by zero");
+        n = 9;
+        FAILS(jx_repeat("甲", 3, 20, &n), "main.jx:13:126: index out of bounds");
+        CHECK(n == 0 && !jx_repeat("甲", 3, 20, NULL));
+        n = 9;
+        CHECK(!jx_first(ints, 2, 9, &n) && n == 0 && jxrt_error());
+        FAILS(jx_dive("s", 1, 2000), "main.jx:6:72: call depth exceeded");
+        CHECK(jx_dive("s", 1, 1000) == 1000 && !jxrt_error());
+        FAILS(jx_bounce(1000, "s", 1, &n), "main.jx:7:63: index out of bounds");
+        FAILS(jx_bounce(1, "\xff", 1, &n), "main.jx: bounce: argument 2 is not valid UTF-8");
+        FAILS(jx_at(NULL, 1, 0), "main.jx: at: argument 1 is NULL");
+        char *s = jx_bounce(1, "ok", 2, &n);
+        CHECK(!jxrt_error() && n == 2 && !strcmp(s, "ok"));
+        jxrt_free(s);
+        int32_t *a = jx_first(ints, 2, 1, &n);
+        CHECK(!jxrt_error() && n == 1 && a[0] == 5);
+        jxrt_free(a);
+        CHECK(live() == before);
+    }
+    /* Changes made before the error stay, and shared values stay shared. */
+    FAILS(jx_grow(3, 9), "main.jx:23:11: index out of bounds");
+    char *s = jx_state(&n);
+    CHECK(s && !strcmp(s, "[[1, 2, 3], [3, 3]]a13true900"));
+    jxrt_free(s);
+    CHECK(jx_grow(8, 0) == 3 && !jxrt_error());
+    s = jx_state(&n);
+    CHECK(s && !strcmp(s, "[[1, 2, 3], [3, 3], [8, 8]]a138true900"));
+    jxrt_free(s);
+    CHECK(live() == 6);
+    /* The counts are right again: replaced values are freed. */
+    jx_clear();
+    CHECK(!jxrt_error() && live() == 4);
+    return 0;
+}
+"#,
+    );
+    cc(&p, &["-DJX_NO_MAIN", "host.c", "-o", "app"]);
+    let host = app(&p);
+    assert_eq!(String::from_utf8_lossy(&host.stdout), "start\n");
+    assert!(success(host).starts_with("start"));
+}
+
+#[test]
+fn library_start_and_output_errors_reach_the_caller() {
+    let p = Project::new("c-return-start");
+    p.write(
+        "main.jx",
+        "let a = [String(1)]\nprint(\"start\")\nlet b = a[1]\nexport fn one(): i32 => 1\n",
+    );
+    let mut args = vec!["--diagnostic=json"];
+    args.extend(EXPORT);
+    args.push("--header=out.h");
+    success(p.jx(&args));
+    p.write(
+        "host.c",
+        r#"#include "out.h"
+#include <stdio.h>
+#include <string.h>
+int main(void) {
+    char first[4096];
+    if (jxrt_error()) return 2;
+    jxrt_return_errors();
+    jxrt_init();
+    if (!jxrt_error()) return 3;
+    strcpy(first, jxrt_error());
+    for (int i = 0; i < 3; i++)
+        if (jx_one() != 0 || !jxrt_error() || strcmp(first, jxrt_error())) return 4;
+    puts(first);
+    return 0;
+}
+"#,
+    );
+    cc(&p, &["-DJX_NO_MAIN", "out.c", "host.c", "-o", "app"]);
+    let out = success(app(&p));
+    let (start, error) = out.split_once('\n').unwrap();
+    assert_eq!(start, "start");
+    for part in [
+        r#""line":3,"column":12"#,
+        r#""message":"index out of bounds""#,
+    ] {
+        assert!(error.contains(part), "{error}");
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let p = Project::new("c-return-output");
+        p.write("main.jx", "export fn show(n: i32) { print(n) }\n");
+        let mut args = EXPORT.to_vec();
+        args.push("--header=out.h");
+        success(p.jx(&args));
+        p.write(
+            "host.c",
+            r#"#include "out.h"
+#include <stdio.h>
+int main(void) {
+    jxrt_return_errors();
+    for (int i = 0; i < 2; i++) {
+        jx_show(1);
+        if (!jxrt_error()) return 2;
+        fprintf(stderr, "%s\n", jxrt_error());
+    }
+    return 0;
+}
+"#,
+        );
+        cc(&p, &["-DJX_NO_MAIN", "out.c", "host.c", "-o", "app"]);
+        let full = fs::OpenOptions::new()
+            .write(true)
+            .open("/dev/full")
+            .unwrap();
+        let out = Command::new(p.0.join("app")).stdout(full).output().unwrap();
+        let line = "main.jx:1:26: No space left on device (os error 28)\n";
+        assert_eq!(String::from_utf8_lossy(&out.stderr), line.repeat(2));
+        assert_eq!(out.status.code(), Some(0));
+    }
+}

@@ -15,6 +15,7 @@ export fn add(a: i32, b: i32): i32 { calls += 1; return a + b }
 export fn count(): i32 => calls
 export fn mix(n: u64, x: f64, up: bool, d: i64): f64 => up ? f64(n % u64(10)) + x : x - f64(d)
 export fn greet(name: string): string => "你好 " + name
+export fn pick(names: string, i: i32): string { let all = [names + "!"]; return all[i] }
 export fn scale(xs: f64[], by: f64): f64[] { for i in 0..xs.length { xs[i] = xs[i] * by }; return xs }
 """
 
@@ -59,9 +60,30 @@ def call(path):
     sys.exit('the overflow did not end the process')
 
 
+def errors(path):
+    """Failed calls return, and the library stays usable."""
+    library = ctypes.CDLL(str(path))
+    library.jxrt_error.restype = ctypes.c_char_p
+    library.jxrt_free.argtypes, library.jxrt_free.restype = (ctypes.c_void_p,), None
+    library.jx_pick.argtypes = (ctypes.c_char_p, ctypes.c_size_t, ctypes.c_int32,
+                                ctypes.POINTER(ctypes.c_size_t))
+    library.jx_pick.restype = ctypes.c_void_p
+    library.jxrt_return_errors()
+    length = ctypes.c_size_t()
+    for _ in range(1000):
+        assert library.jx_add(2**31 - 1, 1) == 0
+        assert library.jxrt_error() == b'main.jx:3:59: i32 overflow'
+        assert library.jx_pick(b'ab', 2, 1, length) is None and length.value == 0
+        assert library.jxrt_error() == b'main.jx:7:86: index out of bounds'
+        text = library.jx_pick(b'ab', 2, 0, length)
+        assert library.jxrt_error() is None and ctypes.string_at(text, length.value) == b'ab!'
+        library.jxrt_free(text)
+    assert library.jx_add(1, 2) == 3 and library.jx_count() == 1001
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('mode', choices=('build', 'check', 'call'))
+    parser.add_argument('mode', choices=('build', 'check', 'call', 'errors'))
     parser.add_argument('library', type=Path)
     parser.add_argument('--jx', type=Path)
     args = parser.parse_args()
@@ -70,12 +92,19 @@ def main():
         return build(args.jx.resolve(strict=True), path)
     if args.mode == 'call':
         return call(path)
+    if args.mode == 'errors':
+        return errors(path)
     # An uncaught JX error ends the host, so call from a second process.
     result = subprocess.run([sys.executable, '-B', __file__, 'call', path],
                             capture_output=True, text=True, encoding='utf-8', timeout=60)
     observed = (result.returncode, result.stdout, result.stderr)
     if observed != (1, 'start\n', 'main.jx:3:59: i32 overflow\n'):
         sys.exit(f'unexpected result: {observed!r}')
+    result = subprocess.run([sys.executable, '-B', __file__, 'errors', path],
+                            capture_output=True, text=True, encoding='utf-8', timeout=60)
+    observed = (result.returncode, result.stdout, result.stderr)
+    if observed != (0, 'start\n', ''):
+        sys.exit(f'unexpected result with returned errors: {observed!r}')
     print('loaded', path.name)
 
 
