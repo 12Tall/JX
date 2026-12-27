@@ -486,12 +486,19 @@ JX_EXPORT void jxrt_return_errors(void);
 JX_EXPORT void jxrt_return_errors(void) { jxrt_returning = true; }
 JX_EXPORT const char *jxrt_error(void);
 JX_EXPORT const char *jxrt_error(void) { return jxrt_message; }
+/* With a frame, longjmp on 64-bit Windows starts an exception unwind, which
+   fails here. Without one it only restores the registers. */
+#if defined(_WIN64) && defined(__MINGW32__)
+#define JXRT_SETJMP(caller) _setjmp(caller, NULL)
+#else
+#define JXRT_SETJMP(caller) setjmp(caller)
+#endif
 /* Runs at the start of every call from C. The function that calls setjmp must
    stay active, so this is a macro. */
 #define JXRT_CALL(failed) \
     jxrt_message = NULL; \
     if (jxrt_returning) { \
-        if (setjmp(jxrt_caller)) { jxrt_recover(); failed; } \
+        if (JXRT_SETJMP(jxrt_caller)) { jxrt_recover(); failed; } \
     }
 #else
 #define JXRT_CALL(failed)
