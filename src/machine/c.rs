@@ -520,7 +520,7 @@ fn prototype(entry: &Entry<'_>, f: &Function) -> String {
         .chain(returned(f).map(|_| "size_t *result_len".into()))
         .collect::<Vec<_>>();
     let result = match (f.result, returned(f)) {
-        (Some(k), Some(_)) if texts(k) => "char **".into(),
+        (Some(k), Some(_)) if texts(k) => "const char **".into(),
         (_, Some(element)) => format!("{element} *"),
         (None | Some(Kind::Unit | Kind::Variant), _) => "void ".into(),
         (Some(k), _) => format!("{} ", ty(k).unwrap()),
@@ -1356,7 +1356,7 @@ impl<'a> Emitter<'a> {
                 self.line(format!("size_t length = (size_t)value->{length};"));
                 if texts(k) {
                     self.line("size_t *lens;");
-                    self.line("char **copy = jxrt_texts_out(value, &lens);");
+                    self.line("const char **copy = jxrt_texts_out(value, &lens);");
                 } else {
                     self.line(format!(
                         "{element} *copy = jxrt_copy_out(value->data, length * sizeof({element}));"

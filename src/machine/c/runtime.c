@@ -478,14 +478,14 @@ JXRT jxrt_array *jxrt_texts_in(const char *const *data, const size_t *lens, size
     return a;
 }
 /* One block holds the pointers, the lengths and then the bytes. */
-JXRT char **jxrt_texts_out(const jxrt_array *a, size_t **lens) {
+JXRT const char **jxrt_texts_out(const jxrt_array *a, size_t **lens) {
     size_t len = (size_t)a->len, n = len * (sizeof(char *) + sizeof(size_t));
     for (size_t i = 0; i < len; i++) {
         size_t bytes = (size_t)((jxrt_text **)a->data)[i]->bytes + 1;
         if (bytes > SIZE_MAX - n) return NULL;
         n += bytes;
     }
-    char **out = malloc(n ? n : 1);
+    const char **out = malloc(n ? n : 1);
     if (!out) return NULL;
     *lens = (size_t *)(void *)(out + len);
     char *at = (char *)(*lens + len);
