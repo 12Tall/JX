@@ -168,8 +168,8 @@ const LIBRARY: &str = r#"let calls = 0
 export fn affine(x: f64): f64 { calls += 1; return 2.0 * x + 1.0 }
 export fn count(): i32 => calls
 export fn mix(a: u64, b: bool, n: i64): i64 => b ? n : i64(a % 10)
-export fn labels(n: i32): string[] => [String(n)]
-export fn plus(n: i32, by: i32 = 2): i32 => n + by
+export fn labels(n: i32): string[][] => [[String(n)]]
+export fn plus(n: i32, ...by: i32[]): i32 => n + by.length
 export fn reset() { calls = 0 }
 export const limit = 3
 print("ready")
@@ -202,7 +202,7 @@ fn c_programs_call_exported_functions_through_the_header() {
         "int32_t jx_count(void);",
         "void jx_reset(void);",
         "int64_t jx_mix(uint64_t a0, bool a1, int64_t a2);",
-        "labels: only numbers, booleans, strings and arrays of numbers or booleans can cross",
+        "labels: only numbers, booleans, strings and flat arrays of them can cross",
         "plus: not a function with fixed argument types",
         "limit: not a function",
     ] {
@@ -533,7 +533,7 @@ fn shared_libraries_export_only_jx_functions_and_keep_separate_state() {
     }
     let header = fs::read_to_string(p.0.join("one.h")).unwrap();
     assert!(header.contains("int32_t jx_join(int32_t a0, int32_t a1);"));
-    assert!(header.contains("rows: only numbers, booleans, strings and arrays"));
+    assert!(header.contains("rows: only numbers, booleans, strings and flat arrays"));
     // Every library has its own initializer, so none is declared or exported.
     assert!(!header.contains("jxrt_init"));
     p.write(
@@ -627,7 +627,7 @@ fn shared_library_errors_leave_no_output() {
     failure(missing, "shared library: cc: cannot launch the C compiler");
     p.write(
         "main.jx",
-        "export fn name(s: string[]): string => s[0]\nprint(1)\n",
+        "export fn name(s: string[][]): string => s[0][0]\nprint(1)\n",
     );
     let args = [
         "build",
@@ -639,7 +639,7 @@ fn shared_library_errors_leave_no_output() {
     ];
     failure(
         p.jx(&args),
-        "name: only numbers, booleans, strings and arrays of numbers or booleans can cross the C boundary",
+        "name: only numbers, booleans, strings and flat arrays of them can cross the C boundary",
     );
     assert!(!p.0.join("x.h").exists() && !p.0.join("x.so").exists());
     p.write("main.jx", "export fn twice(n: i32): i32 => n * 2\n");
@@ -841,4 +841,253 @@ int main(void) {
         assert_eq!(String::from_utf8_lossy(&out.stderr), line.repeat(2));
         assert_eq!(out.status.code(), Some(0));
     }
+}
+
+/// Build the host next to the exported library and require a clean exit.
+fn host(p: &Project, code: &str) -> String {
+    p.write("host.c", code);
+    cc(p, &["-DJX_NO_MAIN", "host.c", "-o", "app"]);
+    success(app(p))
+}
+
+const TEXTS_LIBRARY: &str = r#"let kept: string[] = []
+export fn echo(xs: string[]): string[] => xs
+export fn change(xs: string[]): string[] { xs[0] = xs[0] + "!"; xs.push("new"); return xs }
+export fn keep(xs: string[]) { kept = xs }
+export fn restore(): string[] => kept
+export fn pair(xs: [string; 2]): string => xs[1] + xs[0]
+export fn pick(xs: string[], i: i32): string[] => [xs[i]]
+export fn total(xs: string[]): i32 { let n = 0; for x in xs { n += x.length }; return n }
+"#;
+
+#[test]
+fn c_programs_exchange_string_arrays() {
+    let p = Project::new("c-texts");
+    p.write("main.jx", TEXTS_LIBRARY);
+    let mut args = EXPORT.to_vec();
+    args.push("--header=out.h");
+    success(p.jx(&args));
+    let header = fs::read_to_string(p.0.join("out.h")).unwrap();
+    for part in [
+        "char **jx_echo(const char *const *a0, const size_t *a0_lens, size_t a0_len, \
+         size_t **result_lens, size_t *result_len);",
+        "void jx_keep(const char *const *a0, const size_t *a0_lens, size_t a0_len);",
+    ] {
+        assert!(header.contains(part), "missing {part} in {header}");
+    }
+    let out = host(
+        &p,
+        r#"#include "out.c"
+#include "out.h"
+#define CHECK(ok) do { if (!(ok)) { printf("line %d\n", __LINE__); return 1; } } while (0)
+#define FAILS(call, message) do { (void)(call); \
+    const char *e = jxrt_error(); \
+    if (!e || strcmp(e, message)) { printf("line %d: %s\n", __LINE__, e ? e : "no error"); return 1; } } while (0)
+static int live(void) {
+    int n = 0;
+    for (jxrt_link *l = jxrt_links; l; l = l->next) n++;
+    return n;
+}
+int main(void) {
+    const char *in[] = {"a\0b", "", "你好😀", NULL};
+    const size_t sizes[] = {3, 0, 10, 0};
+    size_t n, *lens;
+    char **out = jx_echo(in, sizes, 4, &lens, &n);
+    CHECK(n == 4 && lens[0] == 3 && !lens[1] && lens[2] == 10 && !lens[3]);
+    CHECK(!memcmp(out[0], "a\0b", 4) && !*out[1] && !strcmp(out[2], "你好😀") && !*out[3]);
+    out[0][0] = 'X';
+    jxrt_free(out);
+    /* Without lengths, a zero byte ends each string. */
+    out = jx_change(in, NULL, 3, NULL, &n);
+    CHECK(n == 4 && !strcmp(out[0], "a!") && !strcmp(out[3], "new") && !strcmp(in[0], "a"));
+    jxrt_free(out);
+    out = jx_echo(NULL, NULL, 0, &lens, &n);
+    CHECK(out && lens && n == 0);
+    jxrt_free(out);
+    out = jx_echo(in, NULL, 1, NULL, NULL);
+    CHECK(!strcmp(out[0], "a"));
+    jxrt_free(out);
+    char *s = jx_pair(in, sizes, 2, &n);
+    CHECK(n == 3 && !memcmp(s, "a\0b", 4));
+    jxrt_free(s);
+    /* A later call sees the copy, not the memory of the caller. */
+    char mine[] = "mine";
+    const char *own[] = {mine};
+    jx_keep(own, NULL, 1);
+    mine[0] = 'X';
+    out = jx_restore(NULL, &n);
+    CHECK(n == 1 && !strcmp(out[0], "mine"));
+    jxrt_free(out);
+    const int counts[] = {1, 1023, 1024, 1025, 70000};
+    for (int k = 0; k < 5; k++) {
+        size_t count = (size_t)counts[k];
+        const char **many = malloc(count * sizeof *many);
+        for (size_t i = 0; i < count; i++) many[i] = i % 3 ? "ab" : "甲";
+        out = jx_echo(many, NULL, count, &lens, &n);
+        CHECK(n == count);
+        for (size_t i = 0; i < count; i++) CHECK(!strcmp(out[i], many[i]) && lens[i] == strlen(many[i]));
+        jxrt_free(out);
+        CHECK(jx_total(many, NULL, count) == (int32_t)(2 * count - (count + 2) / 3));
+        free(many);
+    }
+    jxrt_return_errors();
+    int before = live();
+    const char *bad[] = {"ok", "\xff"};
+    const size_t hidden[] = {3, 0, 10, 1}, huge[] = {1, (size_t)INT32_MAX + 1};
+    for (int i = 0; i < 100; i++) {
+        lens = &n;
+        n = 9;
+        FAILS(jx_echo(in, NULL, 4, &lens, &n), "main.jx: echo: argument 1 at index 3 is NULL");
+        CHECK(!lens && !n && !jx_echo(in, NULL, 4, NULL, NULL));
+        FAILS(jx_echo(in, hidden, 4, NULL, &n), "main.jx: echo: argument 1 at index 3 is NULL");
+        FAILS(jx_echo(bad, NULL, 2, NULL, &n), "main.jx: echo: argument 1 at index 1 is not valid UTF-8");
+        FAILS(jx_echo(bad, huge, 2, NULL, &n), "main.jx: echo: argument 1 at index 1 is too long");
+        FAILS(jx_echo(NULL, NULL, 1, NULL, &n), "main.jx: echo: argument 1 is NULL");
+        FAILS(jx_echo(in, NULL, (size_t)-1, NULL, &n), "main.jx: echo: argument 1 is too long");
+        FAILS(jx_pair(in, NULL, 1, &n), "main.jx: pair: argument 1 must have 2 elements");
+        FAILS(jx_pick(in, NULL, 2, 2, NULL, &n), "main.jx:7:56: index out of bounds");
+        out = jx_pick(in, NULL, 3, 2, NULL, &n);
+        CHECK(!jxrt_error() && n == 1 && !strcmp(out[0], "你好😀"));
+        jxrt_free(out);
+        CHECK(live() == before);
+    }
+    puts("ok");
+    return 0;
+}
+"#,
+    );
+    assert_eq!(out, "ok\n");
+    // The index is also inside the JSON message, and the default is to exit.
+    for name in ["out.c", "out.h"] {
+        fs::remove_file(p.0.join(name)).unwrap();
+    }
+    args.insert(0, "--diagnostic=json");
+    success(p.jx(&args));
+    p.write(
+        "host.c",
+        "#include \"out.c\"\nint main(void) { const char *x[] = {\"a\", \"\\xff\"}; \
+         jx_keep(x, NULL, 2); return 0; }\n",
+    );
+    cc(&p, &["-DJX_NO_MAIN", "host.c", "-o", "app"]);
+    let output = app(&p);
+    let error = String::from_utf8(output.stderr).unwrap();
+    assert_eq!(output.status.code(), Some(1), "{error}");
+    assert!(
+        error.contains(r#""message":"keep: argument 1 at index 1 is not valid UTF-8""#),
+        "{error}"
+    );
+}
+
+const DEFAULTS_LIBRARY: &str = r#"let base: i32 = 10
+let calls: i32 = 0
+fn next(): i32 { calls += 1; return calls }
+export fn setBase(n: i32) { base = n }
+export fn plus(n: i32, by: i32 = 2, times: i32 = by): i32 => (n + by) * times
+export fn begin(n: i32, start: i32 = n + base): i32 => start
+export fn count(n: i32 = next()): i32 => n
+export fn show(a: i64 = 5, b: u64 = 6, c: f64 = 0.5, d: bool = true, e: string = "é", f: string[] = [e, "z"], g: i32[] = [1, 2]): string { f.push("p"); g.push(3); return `${a} ${b} ${c} ${d} ${e} ${f} ${g}` }
+export fn risky(xs: string[], i: i32 = xs.length, s: string = xs[i]): string => s
+export fn taken(a: i32, b: i32 = 1, c: i32 = 2): i32 => a + b + c
+export fn taken_1(a: i32): i32 => -a
+export fn sum(n: i32, times: i32 = 0): i32 { if (n == 0) { return times }; return sum(n - 1, times + 1) }
+"#;
+
+#[test]
+fn c_programs_omit_default_arguments() {
+    let p = Project::new("c-defaults");
+    // More parameters than one mask word can describe.
+    let wide = (0..40)
+        .map(|i| format!("p{i}: i32 = {i}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let values = (0..40).map(|i| format!("p{i}")).collect::<Vec<_>>();
+    let ones = ["1"; 33].join(", ");
+    let source = format!(
+        "{DEFAULTS_LIBRARY}export fn wide({wide}): string => String([{}])\n",
+        values.join(", ")
+    );
+    let calls = format!(
+        r#"print(plus(1), plus(1, 5), plus(1, 5, 3))
+print(begin(1))
+setBase(20)
+print(begin(1), begin(1, 7))
+print(count(), count(9), count())
+print(show())
+print(show(1, 2, 1.5))
+print(show(1, 2, 1.5, false, "q"))
+print(show(1, 2, 1.5, false, "q", ["w"], [9]))
+print(show())
+print(taken(1, 5), taken_1(1), sum(100000))
+print(wide())
+print(wide(-1))
+print(wide({ones}))
+"#
+    );
+    let vm = success(p.run(&format!("{source}{calls}")));
+    let vm_error = p.run(&format!("{source}print(risky([\"a\"]))\n"));
+    p.write("main.jx", &source);
+    let mut args = EXPORT.to_vec();
+    args.push("--header=out.h");
+    success(p.jx(&args));
+    let header = fs::read_to_string(p.0.join("out.h")).unwrap();
+    // C cannot reach taken(1): the export taken_1 keeps that name.
+    for part in [
+        "int32_t jx_plus(int32_t a0, int32_t a1, int32_t a2);",
+        "int32_t jx_plus_2(int32_t a0, int32_t a1);",
+        "int32_t jx_plus_1(int32_t a0);",
+        "int32_t jx_count_0(void);",
+        "int32_t jx_taken_1(int32_t a0);",
+        "taken with 1 of 3 arguments: another exported function has the name of this short form",
+    ] {
+        assert_eq!(header.matches(part).count(), 1, "{part} in {header}");
+    }
+    assert!(!header.contains("jx_plus_0") && !header.contains("jx_plus_3"));
+    let code = r#"#include "out.c"
+#include "out.h"
+#define CHECK(ok) do { if (!(ok)) { printf("line %d\n", __LINE__); return 1; } } while (0)
+#define SHOW(call) do { char *s = call; CHECK(s); puts(s); jxrt_free(s); } while (0)
+static int live(void) {
+    int n = 0;
+    for (jxrt_link *l = jxrt_links; l; l = l->next) n++;
+    return n;
+}
+int main(int argc, char **argv) {
+    const char *w[] = {"w"}, *a[] = {"a"};
+    const int32_t nine[] = {9};
+    (void)argv;
+    if (argc > 1) { jx_risky_1(a, NULL, 1, NULL); return 0; }
+    printf("%d %d %d\n", jx_plus_1(1), jx_plus_2(1, 5), jx_plus(1, 5, 3));
+    printf("%d\n", jx_begin_1(1));
+    jx_setBase(20);
+    printf("%d %d\n", jx_begin_1(1), jx_begin(1, 7));
+    int first = jx_count_0(), given = jx_count(9);
+    printf("%d %d %d\n", first, given, jx_count_0());
+    SHOW(jx_show_0(NULL));
+    SHOW(jx_show_3(1, 2, 1.5, NULL));
+    SHOW(jx_show_5(1, 2, 1.5, false, "q", 1, NULL));
+    SHOW(jx_show(1, 2, 1.5, false, "q", 1, w, NULL, 1, nine, 1, NULL));
+    SHOW(jx_show_0(NULL));
+    printf("%d %d %d\n", jx_taken_2(1, 5), jx_taken_1(1), jx_sum_1(100000));
+    SHOW(jx_wide_0(NULL));
+    SHOW(jx_wide_1(-1, NULL));
+    SHOW(jx_wide_33(ONES, NULL));
+    jxrt_return_errors();
+    int before = live();
+    for (int i = 0; i < 100; i++) {
+        size_t n = 9;
+        CHECK(!jx_risky_1(a, NULL, 1, &n) && !n);
+        CHECK(strstr(jxrt_error(), "index out of bounds"));
+        char *s = jx_risky_2(a, NULL, 1, 0, &n);
+        CHECK(!jxrt_error() && n == 1 && !strcmp(s, "a"));
+        jxrt_free(s);
+        CHECK(live() == before);
+    }
+    return 0;
+}
+"#
+    .replace("ONES", &ones);
+    assert_eq!(host(&p, &code), vm);
+    let output = Command::new(p.0.join("app")).arg("fail").output().unwrap();
+    failure(vm_error.clone(), "index out of bounds");
+    assert_eq!(output, vm_error);
 }

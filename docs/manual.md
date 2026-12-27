@@ -776,7 +776,7 @@ cc -std=c11 -O2 -DJX_NO_MAIN affine.c host.c -lm -o host
 | 约定 | 说明 |
 | --- | --- |
 | 名称 | `affine` 在 C 中为 `jx_affine`。不能从 C 调用的导出项列在头文件末尾并说明原因 |
-| 类型 | 形参和返回值可以是数值、布尔、字符串，以及数值或布尔的一维数组。不支持 `string[]`、嵌套数组和默认参数 |
+| 类型 | 形参和返回值可以是数值、布尔、字符串，以及它们的一维数组。不支持嵌套数组和剩余参数。[默认参数](#从-c-省略默认参数)可以省略 |
 | 初始化 | 首次调用时自动执行一次模块顶层代码，也可提前调用 `jxrt_init()` |
 | 错误 | JX 运行时错误默认写入标准错误，并以状态 1 结束整个进程。也可以[返回给调用方](#返回错误) |
 | 线程 | 生成的代码使用全局状态，不能从多个线程同时调用 |
@@ -808,6 +808,46 @@ jxrt_free(out);
 | 返回值 | 末尾的 `size_t *result_len` 接收长度，不需要时传 `NULL`。只有出错时才返回 `NULL`。字符串末尾另有一个零字节 |
 | 释放 | 每个返回的字符串或数组都要用**同一个库**的 `jxrt_free` 释放，不要用 `free` |
 | 检查 | 字符串不是有效 UTF-8、指针为空但长度不为 0、长度过大或与定长数组不符时，在函数执行前报错。指针和长度是否匹配由调用方保证 |
+
+#### 字符串数组
+
+`string[]` 参数是一个指针数组，后面跟每个字符串的字节数和元素个数：
+
+```jx
+export fn mark(names: string[], suffix: string = "!"): string[] {
+  for i in 0..names.length { names[i] = names[i] + suffix }
+  return names
+}
+```
+
+```c
+const char *in[] = {"甲", "乙"};
+size_t *lens, n;
+char **out = jx_mark(in, NULL, 2, "?", 1, &lens, &n);
+for (size_t i = 0; i < n; i++) printf("%s %zu\n", out[i], lens[i]);  /* 甲? 4，乙? 4 */
+jxrt_free(out);                                /* 同时释放所有字符串和 lens */
+```
+
+| 约定 | 说明 |
+| --- | --- |
+| 参数长度 | `a0_lens` 是各字符串的字节数。传 `NULL` 表示每个字符串都以零字节结尾 |
+| 返回值 | 指针、长度和内容在同一块内存中，只需对返回的指针调用一次 `jxrt_free`，不要单独释放其中的字符串或长度 |
+| 返回长度 | `result_lens` 接收各字符串的字节数，`result_len` 接收元素个数，不需要时传 `NULL`。出错时分别为 `NULL` 和 0 |
+| 检查 | 任一字符串无效时，在函数执行前报错并指出从 0 开始的下标，如 `mark: argument 1 at index 1 is not valid UTF-8` |
+
+#### 从 C 省略默认参数
+
+C 没有默认参数，因此每种省略方式各有一个函数，名称末尾是传入的 JX 参数个数。上例的 `mark` 还会生成 `jx_mark_1`：
+
+```c
+char **out = jx_mark_1(in, NULL, 2, &lens, &n);  /* suffix 为 "!" */
+```
+
+| 约定 | 说明 |
+| --- | --- |
+| 默认值 | 每次调用时由 JX 计算，可以引用前面的参数和模块变量，结果与在 JX 中调用相同 |
+| 范围 | 只能省略末尾的参数。`jx_mark` 仍需要全部参数 |
+| 重名 | 如果同时导出了可从 C 调用的 `mark_1`，`jx_mark_1` 指向它，头文件末尾会列出缺少的省略形式 |
 
 #### 返回错误
 
@@ -860,6 +900,20 @@ name = "JX".encode()
 text = lib.jx_greet(name, len(name), n)
 print(ctypes.string_at(text, n.value).decode())  # 你好 JX
 lib.jxrt_free(text)
+```
+
+传入和取回 `string[]`，并省略默认参数：
+
+```python
+sizes = ctypes.POINTER(ctypes.c_size_t)
+lib.jx_mark_1.argtypes = [ctypes.POINTER(ctypes.c_char_p), sizes, ctypes.c_size_t,
+                          ctypes.POINTER(sizes), sizes]
+lib.jx_mark_1.restype = ctypes.POINTER(ctypes.c_void_p)
+names = [name.encode() for name in ("甲", "乙")]
+lens = sizes()
+out = lib.jx_mark_1((ctypes.c_char_p * len(names))(*names), None, len(names), lens, n)
+print([ctypes.string_at(out[i], lens[i]).decode() for i in range(n.value)])  # ['甲!', '乙!']
+lib.jxrt_free(out)
 ```
 
 把 JX 错误转换成 Python 异常：

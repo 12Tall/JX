@@ -2,7 +2,7 @@
 //! one self-contained source file. Every managed slot owns one reference, so
 //! no liveness facts are needed and each function releases its own slots.
 use super::{
-    ir::{self, BATCH, Function, Kind, Op, PackItem, Slot},
+    ir::{self, BATCH, Export, Function, Kind, Op, PackItem, Slot},
     x64,
 };
 use crate::{
@@ -209,9 +209,15 @@ fn elements(k: Kind) -> Option<&'static str> {
         Kind::Text => Some("char"),
         _ => match k.element()? {
             e @ (Kind::Int | Kind::Long | Kind::ULong | Kind::Float | Kind::Bool) => ty(e).ok(),
+            Kind::Text => Some("char *"),
             _ => None,
         },
     }
+}
+
+/// An array of strings has a second array with the length of each string.
+fn texts(k: Kind) -> bool {
+    k.element() == Some(Kind::Text)
 }
 
 fn crosses(k: Kind) -> bool {
@@ -331,6 +337,16 @@ fn int(n: i32) -> String {
     }
 }
 
+/// A C function that calls an exported function with `given` arguments.
+struct Entry<'p> {
+    /// The name in JX, for messages.
+    function: &'p str,
+    /// The name in C, without the prefix.
+    name: String,
+    export: Export,
+    given: usize,
+}
+
 struct Emitter<'a> {
     code: String,
     texts: String,
@@ -362,35 +378,64 @@ fn generate(
         header,
     };
     // C can call an exported function of the entry module when each argument
-    // is a number, a boolean, a string or a flat array of numbers or booleans,
-    // and the name is a C identifier.
+    // is a number, a boolean, a string or a flat array of these, and the name
+    // is a C identifier.
     let mut exports = Vec::new();
     let mut skipped = Vec::new();
-    for (name, id) in &program.exports {
-        let reason = match id {
+    for (name, export) in &program.exports {
+        let reason = match export {
             None => Some("not a function with fixed argument types"),
-            Some(id) => {
-                let f = &program.functions[*id];
+            Some(export) => {
+                let f = &program.functions[export.id];
                 if !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
                     Some("the name is not a C identifier")
-                } else if !f.slots[..f.params]
+                } else if !f.slots[..export.params]
                     .iter()
                     .copied()
                     .all(|k| k != Kind::Variant && crosses(k))
                     || !f.result.is_some_and(crosses)
                 {
                     Some(
-                        "only numbers, booleans, strings and arrays of numbers or booleans \
+                        "only numbers, booleans, strings and flat arrays of them \
                          can cross the C boundary",
                     )
                 } else {
-                    exports.push((name.as_str(), *id));
+                    exports.push(Entry {
+                        function: name,
+                        name: name.clone(),
+                        export: *export,
+                        given: export.params,
+                    });
                     None
                 }
             }
         };
         if let Some(reason) = reason {
-            skipped.push((name.as_str(), reason));
+            skipped.push((name.clone(), reason));
+        }
+    }
+    // C has no optional arguments, so each shorter call is its own function.
+    // The argument count ends its name; a function of that name comes first.
+    let full = std::mem::take(&mut exports);
+    let names = full.iter().map(|e| e.function).collect::<HashSet<_>>();
+    for entry in full {
+        let (function, export) = (entry.function, entry.export);
+        exports.push(entry);
+        for given in (export.required..export.params).rev() {
+            let name = format!("{function}_{given}");
+            if names.contains(name.as_str()) {
+                skipped.push((
+                    format!("{function} with {given} of {} arguments", export.params),
+                    "another exported function has the name of this short form",
+                ));
+            } else {
+                exports.push(Entry {
+                    function,
+                    name,
+                    export,
+                    given,
+                });
+            }
         }
     }
     if shared && exports.is_empty() {
@@ -401,7 +446,7 @@ fn generate(
         }
         return Err(message.into());
     }
-    let live = program.reachable(exports.iter().map(|&(_, id)| id));
+    let live = program.reachable(exports.iter().map(|e| e.export.id));
     let targets = program.functions.iter().enumerate().collect();
     for &id in &live {
         e.check(id, program, &targets)?;
@@ -455,17 +500,27 @@ fn returned(f: &Function) -> Option<&'static str> {
     f.result.and_then(elements)
 }
 
-fn prototype(name: &str, f: &Function) -> String {
-    let params = f.slots[..f.params]
+fn prototype(entry: &Entry<'_>, f: &Function) -> String {
+    let name = &entry.name;
+    let params = f.slots[..entry.given]
         .iter()
         .enumerate()
         .map(|(i, &k)| match elements(k) {
+            Some(_) if texts(k) => {
+                format!("const char *const *a{i}, const size_t *a{i}_lens, size_t a{i}_len")
+            }
             Some(element) => format!("const {element} *a{i}, size_t a{i}_len"),
             None => format!("{} a{i}", ty(k).unwrap()),
         })
+        .chain(
+            f.result
+                .filter(|&k| texts(k))
+                .map(|_| "size_t **result_lens".into()),
+        )
         .chain(returned(f).map(|_| "size_t *result_len".into()))
         .collect::<Vec<_>>();
     let result = match (f.result, returned(f)) {
+        (Some(k), Some(_)) if texts(k) => "char **".into(),
         (_, Some(element)) => format!("{element} *"),
         (None | Some(Kind::Unit | Kind::Variant), _) => "void ".into(),
         (Some(k), _) => format!("{} ", ty(k).unwrap()),
@@ -480,8 +535,8 @@ fn prototype(name: &str, f: &Function) -> String {
 
 fn declarations(
     program: &ir::Program<'_>,
-    exports: &[(&str, usize)],
-    skipped: &[(&str, &str)],
+    exports: &[Entry<'_>],
+    skipped: &[(String, &str)],
     shared: bool,
 ) -> String {
     let mut out = format!(
@@ -507,11 +562,22 @@ fn declarations(
          \x20  jxrt_error() is the message until the next call, or NULL after success. */\n\
          void jxrt_return_errors(void);\nconst char *jxrt_error(void);\n",
     );
-    let functions = || exports.iter().map(|(_, id)| &program.functions[*id]);
-    if functions().any(|f| f.slots[..f.params].iter().any(|&k| elements(k).is_some())) {
+    let functions = || exports.iter().map(|e| &program.functions[e.export.id]);
+    let parameters = || {
+        exports
+            .iter()
+            .flat_map(|e| &program.functions[e.export.id].slots[..e.given])
+    };
+    if parameters().any(|&k| elements(k).is_some()) {
         out.push_str(
             "/* Strings are UTF-8. A length counts bytes of a string or elements of an\n\
              \x20  array. Arguments are copied, so JX never changes or keeps them. */\n",
+        );
+    }
+    if parameters().any(|&k| texts(k)) {
+        out.push_str(
+            "/* a0_lens holds the byte length of each string in a0. When it is NULL, every\n\
+             \x20  string ends with a zero byte. */\n",
         );
     }
     if functions().any(|f| returned(f).is_some()) {
@@ -521,8 +587,21 @@ fn declarations(
              void jxrt_free(void *result);\n",
         );
     }
-    for (name, id) in exports {
-        writeln!(out, "{};", prototype(name, &program.functions[*id])).unwrap();
+    if functions().any(|f| f.result.is_some_and(texts)) {
+        out.push_str(
+            "/* One jxrt_free releases a returned array, its strings and *result_lens, the\n\
+             \x20  byte length of each string. */\n",
+        );
+    }
+    if exports.iter().any(|e| e.given < e.export.params) {
+        out.push_str(
+            "/* A name that ends with an argument count, such as jx_f_1, calls the function\n\
+             \x20  with only its first arguments. JX computes the other defaults. */\n",
+        );
+    }
+    for entry in exports {
+        let f = &program.functions[entry.export.id];
+        writeln!(out, "{};", prototype(entry, f)).unwrap();
     }
     if !skipped.is_empty() {
         out.push_str("\n/* Not available from C:\n");
@@ -1186,27 +1265,35 @@ impl<'a> Emitter<'a> {
     }
 
     /// Check and copy the arguments, call the function, and copy its result.
-    fn wrapper(&mut self, name: &str, id: usize, f: &Function, file: &str) {
+    fn wrapper(&mut self, entry: &Entry<'_>, f: &Function, file: &str) {
+        let Entry {
+            function,
+            name,
+            export,
+            given,
+        } = entry;
         let header = self.header;
-        let fail = |test: String, message: &str| {
-            let message = format!("{name}: {message}");
-            let report = match header {
+        let report = |message: &str| {
+            let message = format!("{function}: {message}");
+            match header {
                 Some(header) => format!(
                     "{header}{}{}",
                     diagnostic::source(Some(file)),
                     diagnostic::detail(None, &message)
                 ),
                 None => format!("{file}: {message}"),
-            };
-            format!("if ({test}) jxrt_fail({});", quoted(&report))
+            }
         };
-        let head = prototype(name, f);
+        let fail = |test: String, message: &str| {
+            format!("if ({test}) jxrt_fail({});", quoted(&report(message)))
+        };
+        let head = prototype(entry, f);
         // The part that can fail runs below the function that returns errors.
         let body = head.replacen(&format!("jx_{name}("), &format!("w_{name}("), 1);
         writeln!(self.code, "\nJXRT_BODY {body} {{").unwrap();
         self.line("jxrt_start();");
         let mut args = Vec::new();
-        for (i, &k) in f.slots[..f.params].iter().enumerate() {
+        for (i, &k) in f.slots[..*given].iter().enumerate() {
             if elements(k).is_none() {
                 args.push(format!("a{i}"));
                 continue;
@@ -1229,6 +1316,17 @@ impl<'a> Emitter<'a> {
                     &argument("is not valid UTF-8"),
                 ));
                 format!("jxrt_text_new(a{i}, a{i}_len, NULL, 0)")
+            } else if texts(k) {
+                // The index and the problem are known only at run time.
+                const PROBLEM: &str = "<problem>";
+                let report = report(&argument(&format!("at index {PROBLEM}")));
+                let (before, after) = report.rsplit_once(PROBLEM).unwrap();
+                self.line(format!(
+                    "jxrt_check_texts(a{i}, a{i}_lens, a{i}_len, {}, {});",
+                    quoted(before),
+                    quoted(after)
+                ));
+                format!("jxrt_texts_in(a{i}, a{i}_lens, a{i}_len)")
             } else {
                 format!(
                     "jxrt_array_in({}, a{i}, a{i}_len)",
@@ -1239,17 +1337,36 @@ impl<'a> Emitter<'a> {
             self.line(fail(format!("!p{i}"), "out of memory"));
             args.push(format!("p{i}"));
         }
-        let call = format!("f{id}({})", args.join(", "));
+        // Like a JX call, pass an unused value and a mask bit for each default.
+        let mut masks = vec![0u32; f.params - export.params];
+        for (i, &k) in f.slots[..export.params].iter().enumerate().skip(*given) {
+            let (word, bit) = super::abi::mask_bit(i);
+            masks[word] |= bit;
+            args.push(match k {
+                Kind::Text => self.text(""),
+                _ => "0".into(),
+            });
+        }
+        args.extend(masks.into_iter().map(|mask| int(mask as i32)));
+        let call = format!("f{}({})", export.id, args.join(", "));
         match (f.result, returned(f)) {
             (Some(k), Some(element)) => {
                 let length = if k == Kind::Text { "bytes" } else { "len" };
                 self.line(format!("{} value = {call};", ty(k).unwrap()));
                 self.line(format!("size_t length = (size_t)value->{length};"));
-                self.line(format!(
-                    "{element} *copy = jxrt_copy_out(value->data, length * sizeof({element}));"
-                ));
+                if texts(k) {
+                    self.line("size_t *lens;");
+                    self.line("char **copy = jxrt_texts_out(value, &lens);");
+                } else {
+                    self.line(format!(
+                        "{element} *copy = jxrt_copy_out(value->data, length * sizeof({element}));"
+                    ));
+                }
                 self.line(fail("!copy".into(), "out of memory"));
                 self.line(format!("jxrt_drop_{}(value);", group(k).unwrap()));
+                if texts(k) {
+                    self.line("if (result_lens) *result_lens = lens;");
+                }
                 self.line("if (result_len) *result_len = length;");
                 self.line("return copy;");
             }
@@ -1258,13 +1375,23 @@ impl<'a> Emitter<'a> {
         }
         writeln!(self.code, "}}\nJX_EXPORT {head};\nJX_EXPORT {head} {{").unwrap();
         let mut args = Vec::new();
-        for (i, &k) in f.slots[..f.params].iter().enumerate() {
+        for (i, &k) in f.slots[..*given].iter().enumerate() {
             args.push(format!("a{i}"));
+            if texts(k) {
+                args.push(format!("a{i}_lens"));
+            }
             args.extend(elements(k).map(|_| format!("a{i}_len")));
+        }
+        if f.result.is_some_and(texts) {
+            args.push("result_lens".into());
         }
         args.extend(returned(f).map(|_| "result_len".into()));
         let call = format!("w_{name}({});", args.join(", "));
         let (failed, call) = match (f.result, returned(f)) {
+            (Some(k), Some(_)) if texts(k) => (
+                "if (result_lens) *result_lens = NULL; if (result_len) *result_len = 0; return NULL",
+                format!("return {call}"),
+            ),
             (_, Some(_)) => (
                 "if (result_len) *result_len = 0; return NULL",
                 format!("return {call}"),
@@ -1277,7 +1404,7 @@ impl<'a> Emitter<'a> {
         self.code.push_str("}\n");
     }
 
-    fn entry(&mut self, program: &ir::Program<'_>, exports: &[(&str, usize)]) {
+    fn entry(&mut self, program: &ir::Program<'_>, exports: &[Entry<'_>]) {
         self.code
             .push_str("\n#ifdef JX_NO_MAIN\nstatic void jxrt_roots(void) {\n");
         let mut globals = self
@@ -1306,15 +1433,16 @@ impl<'a> Emitter<'a> {
         );
         if exports
             .iter()
-            .any(|&(_, id)| returned(&program.functions[id]).is_some())
+            .any(|e| returned(&program.functions[e.export.id]).is_some())
         {
             self.code.push_str(
                 "\nJX_EXPORT void jxrt_free(void *result);\n\
                  JX_EXPORT void jxrt_free(void *result) { free(result); }\n",
             );
         }
-        for &(name, id) in exports {
-            self.wrapper(name, id, &program.functions[id], program.sources[id]);
+        for entry in exports {
+            let id = entry.export.id;
+            self.wrapper(entry, &program.functions[id], program.sources[id]);
         }
         self.code.push_str(
             "\n#ifndef JX_NO_MAIN\nint main(void) {\n#ifdef SIGPIPE\n    \

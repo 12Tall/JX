@@ -17,6 +17,7 @@ export fn mix(n: u64, x: f64, up: bool, d: i64): f64 => up ? f64(n % u64(10)) + 
 export fn greet(name: string): string => "你好 " + name
 export fn pick(names: string, i: i32): string { let all = [names + "!"]; return all[i] }
 export fn scale(xs: f64[], by: f64): f64[] { for i in 0..xs.length { xs[i] = xs[i] * by }; return xs }
+export fn tag(names: string[], mark: string = names[0] + "!", start: i32 = 0): string[] { for i in start..names.length { names[i] = names[i] + mark }; return names }
 """
 
 
@@ -53,6 +54,24 @@ def call(path):
         result = library.jx_scale(values, count, 0.5, length)
         assert result[:length.value] == [i * 0.5 for i in range(count)]
         assert list(values) == list(range(count))
+        library.jxrt_free(result)
+    pointers, lengths = ctypes.POINTER(ctypes.c_char_p), ctypes.POINTER(ctypes.c_size_t)
+    tag_1, tag = library.jx_tag_1, library.jx_tag
+    results = [ctypes.POINTER(lengths), lengths]
+    tag_1.argtypes = [pointers, lengths, ctypes.c_size_t, *results]
+    tag.argtypes = [pointers, lengths, ctypes.c_size_t, ctypes.c_char_p, ctypes.c_size_t,
+                    ctypes.c_int32, *results]
+    tag_1.restype = tag.restype = ctypes.POINTER(ctypes.c_void_p)
+    names = ['甲', '', 'b\0c']
+    encoded = [name.encode() for name in names]
+    data, sizes = (ctypes.c_char_p * 3)(*encoded), (ctypes.c_size_t * 3)(*map(len, encoded))
+    result_sizes = lengths()
+    for function, extra, expected in (
+            (tag_1, (), [name + '甲!' for name in names]),
+            (tag, (b'?', 1, 2), names[:2] + ['b\0c?'])):
+        result = function(data, sizes, 3, *extra, result_sizes, length)
+        assert [ctypes.string_at(result[i], result_sizes[i]).decode()
+                for i in range(length.value)] == expected
         library.jxrt_free(result)
     for name in ('jxrt_init', 'main'):
         assert not hasattr(library, name), name
