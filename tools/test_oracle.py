@@ -253,18 +253,20 @@ def built_jx():
 
 @unittest.skipUnless(built_jx(), "no built jx")
 class Smoke(unittest.TestCase):
-    """A few seeds of each profile on VM, JIT and ELF. Any divergence fails."""
+    """A few seeds of each profile on VM, JIT, ELF and the C export. Any divergence fails."""
 
     def test_profiles_agree_with_the_vm(self):
         jx = built_jx()
         vm = oracle.VM(jx)
-        chosen = oracle.backends(jx)
+        chosen = oracle.backends(jx, cc=shutil.which("cc"))
         with tempfile.TemporaryDirectory() as tmp:
             out = Path(tmp)
-            for profile, budget in (("general", 24), ("leases", 14), ("effects", 12), ("scalar", 24)):
+            for profile, budget in (("general", 24), ("leases", 14), ("effects", 12), ("scalar", 24), ("structs", 30)):
                 for seed in range(1, 13):
                     row = oracle.run_seed(seed, vm, chosen, out, out, budget, False, profile)
                     self.assertEqual(row["result"], "match", (profile, row))
+                    if profile == "structs" and "c" in row["kinds"]:
+                        self.assertEqual(row["kinds"]["c"], "ok", row)
 
     def test_examples_that_list_their_directory_or_print_usage(self):
         jx = built_jx()

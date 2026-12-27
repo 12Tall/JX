@@ -158,7 +158,7 @@ impl Kind {
                 Self::Int | Self::Long | Self::ULong | Self::Float
             )
     }
-    fn record_leaf(mut self) -> Option<crate::value::StructId> {
+    pub(super) fn record_leaf(mut self) -> Option<crate::value::StructId> {
         while let Some(element) = self.element() {
             self = element;
         }
@@ -3929,6 +3929,13 @@ pub(super) struct DisplayLayout {
     pub fields: Vec<(String, Kind)>,
 }
 
+/// The fields of a record type that some function uses.
+pub(super) struct RecordLayout {
+    pub id: usize,
+    pub name: String,
+    pub fields: Vec<(String, Kind)>,
+}
+
 /// An exported function with fixed argument types.
 #[derive(Clone, Copy)]
 pub(super) struct Export {
@@ -3945,6 +3952,9 @@ pub(super) struct Program<'a> {
     /// an outside caller can reach.
     pub exports: Vec<(String, Option<Export>)>,
     pub displays: std::collections::BTreeMap<usize, DisplayLayout>,
+    /// Every record type of a slot, and those its fields lead to. A type
+    /// without one fixed layout, such as an interface, is missing.
+    pub records: HashMap<crate::value::StructId, RecordLayout>,
     pub functions: Vec<Function>,
     pub sources: Vec<&'a str>,
     pub initializers: usize,
@@ -4169,6 +4179,7 @@ pub(super) fn program_with_entry<'a>(
             .map(|e| e.id),
         exports,
         displays,
+        records: records::layouts(&prepared, &functions),
         functions,
         sources,
         initializers,

@@ -18,6 +18,10 @@ export fn greet(name: string): string => "你好 " + name
 export fn pick(names: string, i: i32): string { let all = [names + "!"]; return all[i] }
 export fn scale(xs: f64[], by: f64): f64[] { for i in 0..xs.length { xs[i] = xs[i] * by }; return xs }
 export fn tag(names: string[], mark: string = names[0] + "!", start: i32 = 0): string[] { for i in start..names.length { names[i] = names[i] + mark }; return names }
+struct Item { name: string, weight: f64, parts: Item[] }
+let root = Item { name: "root", weight: 0.5, parts: [] }
+export fn put(name: string, weight: f64): i32 { root.parts.push(Item { name, weight, parts: [] }); return root.parts.length }
+export fn wrap(depth: i32): string { let top = root; for i in 0..depth { top = Item { name: "w", weight: f64(i), parts: [top] } }; if (depth > 1) { root.parts.push(top) }; return String(top) }
 """
 
 
@@ -73,6 +77,14 @@ def call(path):
         assert [ctypes.string_at(result[i], result_sizes[i]).decode()
                 for i in range(length.value)] == expected
         library.jxrt_free(result)
+    library.jx_put.argtypes = (ctypes.c_char_p, ctypes.c_size_t, ctypes.c_double)
+    library.jx_wrap.argtypes, library.jx_wrap.restype = (ctypes.c_int32, lengths), ctypes.c_void_p
+    assert library.jx_put('甲'.encode(), 3, 1.25) == 1
+    text = library.jx_wrap(1, length)
+    assert ctypes.string_at(text, length.value).decode() == (
+        'Item {name: w, weight: 0, parts: [Item {name: root, weight: 0.5, '
+        'parts: [Item {name: 甲, weight: 1.25, parts: []}]}]}')
+    library.jxrt_free(text)
     for name in ('jxrt_init', 'main'):
         assert not hasattr(library, name), name
     library.jx_add(2**31 - 1, 1)
@@ -97,6 +109,13 @@ def errors(path):
         text = library.jx_pick(b'ab', 2, 0, length)
         assert library.jxrt_error() is None and ctypes.string_at(text, length.value) == b'ab!'
         library.jxrt_free(text)
+    library.jx_wrap.argtypes = (ctypes.c_int32, ctypes.POINTER(ctypes.c_size_t))
+    library.jx_wrap.restype = ctypes.c_void_p
+    # The nesting is far deeper than the C stack of a Windows program.
+    for depth in (2, 100000):
+        assert library.jx_wrap(depth, length) is None
+        error = library.jxrt_error()
+        assert error.endswith(b': array push would create a cycle'), error
     assert library.jx_add(1, 2) == 3 and library.jx_count() == 1001
 
 

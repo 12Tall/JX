@@ -6,6 +6,7 @@
 #include <setjmp.h>
 #include <signal.h>
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -62,22 +63,43 @@ static int jxrt_state;
 
 /* Managed values are counted. A negative count marks a constant. */
 typedef struct { int64_t refs; uint32_t bytes, chars; const char *data; } jxrt_text;
-enum { JXRT_I32, JXRT_I64, JXRT_U64, JXRT_F64, JXRT_BOOL, JXRT_TEXT, JXRT_ARRAY };
-typedef struct { int64_t refs; int32_t len, cap; uint8_t kind; void *data; } jxrt_array;
+enum { JXRT_I32, JXRT_I64, JXRT_U64, JXRT_F64, JXRT_BOOL, JXRT_TEXT, JXRT_ARRAY, JXRT_RECORD };
+/* JXRT_GRAPH: some write could make a value contain itself. The link is only
+   in use while such a write is checked. */
+typedef struct jxrt_array {
+    int64_t refs;
+    int32_t len, cap;
+    uint8_t kind;
+    void *data;
+#ifdef JXRT_GRAPH
+    struct jxrt_array *link;
+#endif
+} jxrt_array;
+/* A record starts with this. Its layout describes the fields that follow. A
+   private field has no label. */
+typedef struct { const char *label; size_t at; uint8_t kind; } jxrt_field;
+typedef struct { const char *name; const jxrt_field *fields; int32_t count; } jxrt_layout;
+typedef struct jxrt_record {
+    int64_t refs;
+    const jxrt_layout *layout;
+#ifdef JXRT_GRAPH
+    struct jxrt_record *link;
+#endif
+} jxrt_record;
 
 #ifdef JX_NO_MAIN
 /* A library can return errors. A failed call leaves the JX functions without
    releasing their values, so every managed allocation is on one list. */
-typedef struct jxrt_link { _Alignas(8) struct jxrt_link *prev; struct jxrt_link *next; bool array; } jxrt_link;
+typedef struct jxrt_link { _Alignas(8) struct jxrt_link *prev; struct jxrt_link *next; uint8_t kind; } jxrt_link;
 static jxrt_link *jxrt_links;
 static jmp_buf jxrt_caller;
 static bool jxrt_returning;
 static const char *jxrt_message, *jxrt_start_message;
 static char *jxrt_built;
-JXRT void *jxrt_alloc(size_t n, bool array) {
+JXRT void *jxrt_alloc(size_t n, uint8_t kind) {
     jxrt_link *l = n > SIZE_MAX - sizeof *l ? NULL : malloc(sizeof *l + n);
     if (!l) return NULL;
-    *l = (jxrt_link){NULL, jxrt_links, array};
+    *l = (jxrt_link){NULL, jxrt_links, kind};
     if (jxrt_links) jxrt_links->prev = l;
     jxrt_links = l;
     return l + 1;
@@ -89,7 +111,7 @@ JXRT void jxrt_release(void *value) {
     free(l);
 }
 #else
-#define jxrt_alloc(n, array) malloc(n)
+#define jxrt_alloc(n, kind) malloc(n)
 #define jxrt_release(value) free(value)
 #endif
 
@@ -135,14 +157,82 @@ JXRT jxrt_array *jxrt_keep_array(jxrt_array *a) {
     if (a) a->refs++;
     return a;
 }
+JXRT jxrt_record *jxrt_keep_record(jxrt_record *r) {
+    if (r) r->refs++;
+    return r;
+}
+/* The managed value at this address. */
+JXRT void *jxrt_load(int kind, const void *at) {
+    switch (kind) {
+        case JXRT_TEXT: return *(jxrt_text *const *)at;
+        case JXRT_ARRAY: return *(jxrt_array *const *)at;
+        default: return *(jxrt_record *const *)at;
+    }
+}
+JXRT const void *jxrt_item(const jxrt_array *a, int32_t i) {
+    switch (a->kind) {
+        case JXRT_TEXT: return (jxrt_text **)a->data + i;
+        case JXRT_ARRAY: return (jxrt_array **)a->data + i;
+        default: return (jxrt_record **)a->data + i;
+    }
+}
+JXRT const void *jxrt_slot(const jxrt_record *r, int32_t i) {
+    return (const char *)r + r->layout->fields[i].at;
+}
+/* Data decides how deep records nest, so no walk may use the C stack. Values
+   without references wait in two lists, linked through their free counts. */
+typedef struct { jxrt_array *arrays; jxrt_record *records; } jxrt_dead;
+JXRT void jxrt_unref(jxrt_dead *dead, int kind, void *value) {
+    if (kind == JXRT_TEXT) {
+        jxrt_drop_text(value);
+    } else if (kind == JXRT_ARRAY) {
+        jxrt_array *a = value;
+        if (!a || --a->refs) return;
+        if (a->kind < JXRT_TEXT) {
+            free(a->data);
+            jxrt_release(a);
+            return;
+        }
+        a->refs = (int64_t)(intptr_t)dead->arrays;
+        dead->arrays = a;
+    } else {
+        jxrt_record *r = value;
+        if (!r || --r->refs) return;
+        r->refs = (int64_t)(intptr_t)dead->records;
+        dead->records = r;
+    }
+}
+JXRT void jxrt_bury(int kind, void *value) {
+    jxrt_dead dead = {NULL, NULL};
+    jxrt_unref(&dead, kind, value);
+    while (dead.arrays || dead.records) {
+        if (dead.arrays) {
+            jxrt_array *a = dead.arrays;
+            dead.arrays = (jxrt_array *)(intptr_t)a->refs;
+            for (int32_t i = 0; i < a->len; i++) jxrt_unref(&dead, a->kind, jxrt_load(a->kind, jxrt_item(a, i)));
+            free(a->data);
+            jxrt_release(a);
+        } else {
+            jxrt_record *r = dead.records;
+            dead.records = (jxrt_record *)(intptr_t)r->refs;
+            for (int32_t i = 0; i < r->layout->count; i++) {
+                int kind_i = r->layout->fields[i].kind;
+                if (kind_i >= JXRT_TEXT) jxrt_unref(&dead, kind_i, jxrt_load(kind_i, jxrt_slot(r, i)));
+            }
+            jxrt_release(r);
+        }
+    }
+}
 JXRT void jxrt_drop_array(jxrt_array *a) {
-    if (!a || --a->refs) return;
-    if (a->kind == JXRT_TEXT)
-        for (int32_t i = 0; i < a->len; i++) jxrt_drop_text(((jxrt_text **)a->data)[i]);
-    else if (a->kind == JXRT_ARRAY)
-        for (int32_t i = 0; i < a->len; i++) jxrt_drop_array(((jxrt_array **)a->data)[i]);
+    if (!a) return;
+    if (a->refs > 1) { a->refs--; return; }
+    if (a->kind >= JXRT_TEXT) { jxrt_bury(JXRT_ARRAY, a); return; }
     free(a->data);
     jxrt_release(a);
+}
+JXRT void jxrt_drop_record(jxrt_record *r) {
+    if (!r) return;
+    if (r->refs > 1) r->refs--; else jxrt_bury(JXRT_RECORD, r);
 }
 /* Store a value that the caller already owns. */
 JXRT void jxrt_set_text(jxrt_text **slot, jxrt_text *s) {
@@ -155,6 +245,64 @@ JXRT void jxrt_set_array(jxrt_array **slot, jxrt_array *a) {
     *slot = a;
     jxrt_drop_array(old);
 }
+JXRT void jxrt_set_record(jxrt_record **slot, jxrt_record *r) {
+    jxrt_record *old = *slot;
+    *slot = r;
+    jxrt_drop_record(old);
+}
+
+#ifdef JXRT_GRAPH
+/* Every value found so far, in two lists. The last one links to itself, so a
+   link also marks its value as seen. */
+typedef struct { jxrt_array *array, *last_array; jxrt_record *record, *last_record; const void *target; bool found; } jxrt_walk;
+JXRT void jxrt_visit(jxrt_walk *w, int kind, void *value) {
+    if (value == w->target) w->found = true;
+    if (kind == JXRT_ARRAY) {
+        jxrt_array *a = value;
+        if (!a || a->link) return;
+        if (w->last_array) w->last_array->link = a; else w->array = a;
+        w->last_array = a->link = a;
+    } else if (kind == JXRT_RECORD) {
+        jxrt_record *r = value;
+        if (!r || r->link) return;
+        if (w->last_record) w->last_record->link = r; else w->record = r;
+        w->last_record = r->link = r;
+    }
+}
+/* Whether the target is this value or part of it. No link stays set. */
+JXRT bool jxrt_reaches(int kind, void *value, const void *target) {
+    jxrt_walk w = {NULL, NULL, NULL, NULL, target, false};
+    jxrt_array *a = NULL;
+    jxrt_record *r = NULL;
+    jxrt_visit(&w, kind, value);
+    while (!w.found) {
+        if (a != w.last_array) {
+            a = a ? a->link : w.array;
+            if (a->kind >= JXRT_ARRAY)
+                for (int32_t i = 0; i < a->len; i++) jxrt_visit(&w, a->kind, jxrt_load(a->kind, jxrt_item(a, i)));
+        } else if (r != w.last_record) {
+            r = r ? r->link : w.record;
+            for (int32_t i = 0; i < r->layout->count; i++) {
+                int kind_i = r->layout->fields[i].kind;
+                if (kind_i >= JXRT_ARRAY) jxrt_visit(&w, kind_i, jxrt_load(kind_i, jxrt_slot(r, i)));
+            }
+        } else {
+            break;
+        }
+    }
+    for (a = w.array; a;) {
+        jxrt_array *next = a->link == a ? NULL : a->link;
+        a->link = NULL;
+        a = next;
+    }
+    for (r = w.record; r;) {
+        jxrt_record *next = r->link == r ? NULL : r->link;
+        r->link = NULL;
+        r = next;
+    }
+    return w.found;
+}
+#endif
 
 /* Checked arithmetic. A true result means that *out is not usable. */
 JXRT bool jxrt_i32(int64_t n, int32_t *out) {
@@ -304,7 +452,10 @@ JXRT void jxrt_put_f64(double x) {
         jxrt_put(digits + exp + 1, n - (size_t)exp - 1);
     }
 }
-JXRT void jxrt_put_array(const jxrt_array *a) {
+/* Arrays and records that are partly printed. The buffer is kept, too. */
+typedef struct { const jxrt_array *array; const jxrt_record *record; int32_t next; bool more; } jxrt_open;
+static struct { jxrt_open *data; size_t len, cap; } jxrt_opened;
+JXRT void jxrt_put_flat(const jxrt_array *a) {
     jxrt_put("[", 1);
     for (int32_t i = 0; i < a->len; i++) {
         if (i) jxrt_put(", ", 2);
@@ -314,12 +465,61 @@ JXRT void jxrt_put_array(const jxrt_array *a) {
             case JXRT_U64: jxrt_put_u64(((uint64_t *)a->data)[i]); break;
             case JXRT_F64: jxrt_put_f64(((double *)a->data)[i]); break;
             case JXRT_BOOL: jxrt_put_bool(((bool *)a->data)[i]); break;
-            case JXRT_TEXT: jxrt_put_text(((jxrt_text **)a->data)[i]); break;
-            default: jxrt_put_array(((jxrt_array **)a->data)[i]); break;
+            default: jxrt_put_text(((jxrt_text **)a->data)[i]); break;
         }
     }
     jxrt_put("]", 1);
 }
+JXRT void jxrt_enter(const jxrt_array *a, const jxrt_record *r) {
+    if (a && a->kind <= JXRT_TEXT) { jxrt_put_flat(a); return; }
+    if (jxrt_opened.len == jxrt_opened.cap) {
+        size_t cap = jxrt_opened.cap ? jxrt_opened.cap * 2 : 16;
+        jxrt_open *next = cap > SIZE_MAX / sizeof *next ? NULL : realloc(jxrt_opened.data, cap * sizeof *next);
+        if (!next) { jxrt_out_failed = true; return; }
+        jxrt_opened.data = next;
+        jxrt_opened.cap = cap;
+    }
+    jxrt_opened.data[jxrt_opened.len++] = (jxrt_open){a, r, 0, false};
+    if (r) jxrt_put(r->layout->name, strlen(r->layout->name));
+    jxrt_put(r ? " {" : "[", r ? 2 : 1);
+}
+JXRT void jxrt_put_at(int kind, const void *at) {
+    switch (kind) {
+        case JXRT_I32: jxrt_put_i64(*(const int32_t *)at); break;
+        case JXRT_I64: jxrt_put_i64(*(const int64_t *)at); break;
+        case JXRT_U64: jxrt_put_u64(*(const uint64_t *)at); break;
+        case JXRT_F64: jxrt_put_f64(*(const double *)at); break;
+        case JXRT_BOOL: jxrt_put_bool(*(const bool *)at); break;
+        case JXRT_TEXT: jxrt_put_text(*(jxrt_text *const *)at); break;
+        case JXRT_ARRAY: jxrt_enter(*(jxrt_array *const *)at, NULL); break;
+        default: jxrt_enter(NULL, *(jxrt_record *const *)at); break;
+    }
+}
+JXRT void jxrt_put_open(void) {
+    while (jxrt_opened.len) {
+        /* Entering a value can move the buffer. */
+        jxrt_open *o = &jxrt_opened.data[jxrt_opened.len - 1];
+        int32_t i = o->next++;
+        if (o->array) {
+            const jxrt_array *a = o->array;
+            if (i == a->len) { jxrt_put("]", 1); jxrt_opened.len--; continue; }
+            if (i) jxrt_put(", ", 2);
+            jxrt_put_at(a->kind, jxrt_item(a, i));
+        } else {
+            const jxrt_layout *layout = o->record->layout;
+            if (i == layout->count) { jxrt_put("}", 1); jxrt_opened.len--; continue; }
+            const jxrt_field *f = &layout->fields[i];
+            if (!f->label) continue;
+            if (o->more) jxrt_put(", ", 2);
+            o->more = true;
+            jxrt_put(f->label, strlen(f->label));
+            jxrt_put(": ", 2);
+            jxrt_put_at(f->kind, jxrt_slot(o->record, i));
+        }
+    }
+}
+JXRT void jxrt_put_array(const jxrt_array *a) { jxrt_enter(a, NULL); jxrt_put_open(); }
+JXRT void jxrt_put_record(const jxrt_record *r) { jxrt_enter(NULL, r); jxrt_put_open(); }
 /* One line per call, flushed like the VM. A true result means failure. */
 JXRT bool jxrt_print(void) {
     jxrt_put("\n", 1);
@@ -337,7 +537,7 @@ JXRT uint32_t jxrt_chars(const char *s, size_t n) {
 /* Join two byte ranges in one allocation. NULL means failure. */
 JXRT jxrt_text *jxrt_text_new(const char *a, size_t n, const char *b, size_t m) {
     if (n > INT32_MAX || m > INT32_MAX - n) return NULL;
-    jxrt_text *s = jxrt_alloc(sizeof *s + n + m, false);
+    jxrt_text *s = jxrt_alloc(sizeof *s + n + m, JXRT_TEXT);
     if (!s) return NULL;
     char *data = (char *)(s + 1);
     if (n) memcpy(data, a, n);
@@ -386,6 +586,7 @@ JXRT size_t jxrt_width(int kind) {
         case JXRT_BOOL: return sizeof(bool);
         case JXRT_TEXT: return sizeof(jxrt_text *);
         case JXRT_ARRAY: return sizeof(jxrt_array *);
+        case JXRT_RECORD: return sizeof(jxrt_record *);
         default: return 8;
     }
 }
@@ -403,10 +604,10 @@ JXRT bool jxrt_grow(jxrt_array *a) {
     return false;
 }
 JXRT jxrt_array *jxrt_array_new(int kind, int32_t len) {
-    jxrt_array *a = jxrt_alloc(sizeof *a, true);
+    jxrt_array *a = jxrt_alloc(sizeof *a, JXRT_ARRAY);
     size_t width = jxrt_width(kind);
     if (!a) return NULL;
-    *a = (jxrt_array){1, len, len, (uint8_t)kind, NULL};
+    *a = (jxrt_array){.refs = 1, .len = len, .cap = len, .kind = (uint8_t)kind};
     if (!len) return a;
     a->data = (size_t)len > SIZE_MAX / width ? NULL : malloc((size_t)len * width);
     if (a->data) return a;
@@ -509,13 +710,25 @@ JXRT void *jxrt_copy_out(const void *data, size_t n) {
 }
 
 #ifdef JX_NO_MAIN
+/* Values whose parts are not counted yet, linked through prev. */
+static jxrt_link *jxrt_marked;
 JXRT void jxrt_mark_text(jxrt_text *s) { jxrt_keep_text(s); }
 JXRT void jxrt_mark_array(jxrt_array *a) {
     if (!a || a->refs++) return;
-    if (a->kind == JXRT_TEXT)
-        for (int32_t i = 0; i < a->len; i++) jxrt_mark_text(((jxrt_text **)a->data)[i]);
-    else if (a->kind == JXRT_ARRAY)
-        for (int32_t i = 0; i < a->len; i++) jxrt_mark_array(((jxrt_array **)a->data)[i]);
+    jxrt_link *l = (jxrt_link *)(void *)a - 1;
+    l->prev = jxrt_marked;
+    jxrt_marked = l;
+}
+JXRT void jxrt_mark_record(jxrt_record *r) {
+    if (!r || r->refs++) return;
+    jxrt_link *l = (jxrt_link *)(void *)r - 1;
+    l->prev = jxrt_marked;
+    jxrt_marked = l;
+}
+JXRT void jxrt_mark(int kind, void *value) {
+    if (kind == JXRT_TEXT) jxrt_mark_text(value);
+    else if (kind == JXRT_ARRAY) jxrt_mark_array(value);
+    else if (kind == JXRT_RECORD) jxrt_mark_record(value);
 }
 /* Marks every module variable. */
 static void jxrt_roots(void);
@@ -529,13 +742,30 @@ JXRT_COLD void jxrt_recover(void) {
         jxrt_state = 3;
         jxrt_start_message = jxrt_message;
     }
-    /* The count is the first member of both value types. */
+    /* The count is the first member of every value type. */
     for (jxrt_link *l = jxrt_links; l; l = l->next) *(int64_t *)(void *)(l + 1) = 0;
+    jxrt_marked = NULL;
     jxrt_roots();
+    while (jxrt_marked) {
+        jxrt_link *l = jxrt_marked;
+        jxrt_marked = l->prev;
+        if (l->kind == JXRT_ARRAY) {
+            jxrt_array *a = (void *)(l + 1);
+            if (a->kind >= JXRT_TEXT)
+                for (int32_t i = 0; i < a->len; i++) jxrt_mark(a->kind, jxrt_load(a->kind, jxrt_item(a, i)));
+        } else {
+            jxrt_record *r = (void *)(l + 1);
+            for (int32_t i = 0; i < r->layout->count; i++) {
+                int kind = r->layout->fields[i].kind;
+                if (kind >= JXRT_TEXT) jxrt_mark(kind, jxrt_load(kind, jxrt_slot(r, i)));
+            }
+        }
+    }
+    for (jxrt_link *l = jxrt_links, *prev = NULL; l; prev = l, l = l->next) l->prev = prev;
     for (jxrt_link *l = jxrt_links, *next; l; l = next) {
         next = l->next;
         if (*(int64_t *)(void *)(l + 1)) continue;
-        if (l->array) free(((jxrt_array *)(void *)(l + 1))->data);
+        if (l->kind == JXRT_ARRAY) free(((jxrt_array *)(void *)(l + 1))->data);
         jxrt_release(l + 1);
     }
 }
