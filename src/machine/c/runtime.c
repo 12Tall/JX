@@ -442,6 +442,63 @@ JXRT jxrt_array *jxrt_array_in(int kind, const void *data, size_t len) {
     else memcpy(a->data, data, len * jxrt_width(kind));
     return a;
 }
+/* Without lens, each string ends with a zero byte. */
+JXRT size_t jxrt_text_len(const char *const *data, const size_t *lens, size_t i) {
+    return lens ? lens[i] : strlen(data[i]);
+}
+/* before and after enclose the index of the first bad string and its problem. */
+JXRT void jxrt_check_texts(const char *const *data, const size_t *lens, size_t len,
+    const char *before, const char *after) {
+    for (size_t i = 0; i < len; i++) {
+        const char *problem = !data[i] && (!lens || lens[i]) ? "is NULL"
+            : jxrt_text_len(data, lens, i) > INT32_MAX ? "is too long"
+            : !jxrt_utf8(data[i], jxrt_text_len(data, lens, i)) ? "is not valid UTF-8" : NULL;
+        if (!problem) continue;
+        size_t n = strlen(before) + strlen(after) + 64;
+        char *report = malloc(n);
+        if (!report) jxrt_fail("out of memory");
+        snprintf(report, n, "%s%zu %s%s", before, i, problem, after);
+#ifdef JX_NO_MAIN
+        free(jxrt_built);
+        jxrt_built = report;
+#endif
+        jxrt_fail(report);
+    }
+}
+JXRT jxrt_array *jxrt_texts_in(const char *const *data, const size_t *lens, size_t len) {
+    jxrt_array *a = jxrt_array_new(JXRT_TEXT, (int32_t)len);
+    if (!a) return NULL;
+    /* Only the finished strings belong to the array. */
+    a->len = 0;
+    for (size_t i = 0; i < len; i++) {
+        jxrt_text *s = jxrt_text_new(data[i], jxrt_text_len(data, lens, i), NULL, 0);
+        if (!s) { jxrt_drop_array(a); return NULL; }
+        ((jxrt_text **)a->data)[a->len++] = s;
+    }
+    return a;
+}
+/* One block holds the pointers, the lengths and then the bytes. */
+JXRT char **jxrt_texts_out(const jxrt_array *a, size_t **lens) {
+    size_t len = (size_t)a->len, n = len * (sizeof(char *) + sizeof(size_t));
+    for (size_t i = 0; i < len; i++) {
+        size_t bytes = (size_t)((jxrt_text **)a->data)[i]->bytes + 1;
+        if (bytes > SIZE_MAX - n) return NULL;
+        n += bytes;
+    }
+    char **out = malloc(n ? n : 1);
+    if (!out) return NULL;
+    *lens = (size_t *)(void *)(out + len);
+    char *at = (char *)(*lens + len);
+    for (size_t i = 0; i < len; i++) {
+        const jxrt_text *s = ((jxrt_text **)a->data)[i];
+        out[i] = at;
+        (*lens)[i] = s->bytes;
+        if (s->bytes) memcpy(at, s->data, s->bytes);
+        at += s->bytes;
+        *at++ = 0;
+    }
+    return out;
+}
 /* The caller frees the copy, which is never NULL. */
 JXRT void *jxrt_copy_out(const void *data, size_t n) {
     char *copy = malloc(n + 1);

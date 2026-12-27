@@ -3929,11 +3929,21 @@ pub(super) struct DisplayLayout {
     pub fields: Vec<(String, Kind)>,
 }
 
+/// An exported function with fixed argument types.
+#[derive(Clone, Copy)]
+pub(super) struct Export {
+    pub id: usize,
+    /// Declared parameters. Any slots after them are masks of omitted ones.
+    pub params: usize,
+    /// Parameters without a default. They come first.
+    pub required: usize,
+}
+
 pub(super) struct Program<'a> {
     pub entry: Option<usize>,
-    /// Names exported by the entry module, in order, with the function that a
-    /// caller can reach by passing every parameter.
-    pub exports: Vec<(String, Option<usize>)>,
+    /// Names exported by the entry module, in order, with the functions that
+    /// an outside caller can reach.
+    pub exports: Vec<(String, Option<Export>)>,
     pub displays: std::collections::BTreeMap<usize, DisplayLayout>,
     pub functions: Vec<Function>,
     pub sources: Vec<&'a str>,
@@ -4135,21 +4145,28 @@ pub(super) fn program_with_entry<'a>(
             pos.error("JX backend: tail call cycle without a value or error exit"),
         ));
     }
-    let plain = |name: &str| {
+    let export = |name: &str| {
         prepared
             .local_function(initializers - 1, name)
             .and_then(|id| signatures.get(&id))
-            .filter(|sig| sig.layout.is_some() && sig.required == sig.args.len())
-            .map(|sig| sig.index)
+            .filter(|sig| sig.layout.is_some() && !sig.rest)
+            .map(|sig| Export {
+                id: sig.index,
+                params: sig.args.len(),
+                required: sig.required,
+            })
     };
     let mut exports = graph.modules[initializers - 1]
         .exports
         .iter()
-        .map(|name| (name.clone(), plain(name)))
+        .map(|name| (name.clone(), export(name)))
         .collect::<Vec<_>>();
-    exports.sort_unstable();
+    exports.sort_unstable_by(|a, b| a.0.cmp(&b.0));
     Ok(Program {
-        entry: name.and_then(plain),
+        entry: name
+            .and_then(export)
+            .filter(|e| e.required == e.params)
+            .map(|e| e.id),
         exports,
         displays,
         functions,
