@@ -2,10 +2,10 @@ use super::{Project, failure, success};
 use std::fs;
 use std::process::{Command, Output};
 
-const EXPORT: [&str; 5] = ["build", "main.jx", "--backend=c", "-o", "out.c"];
+pub(super) const EXPORT: [&str; 5] = ["build", "main.jx", "--backend=c", "-o", "out.c"];
 
 // Strict warnings, and sanitizers for memory errors, leaks and overflow.
-fn cc(p: &Project, args: &[&str]) {
+pub(super) fn cc(p: &Project, args: &[&str]) {
     let output = Command::new(std::env::var_os("CC").unwrap_or("cc".into()))
         .args(["-std=c11", "-O1", "-Wall", "-Wextra", "-Wpedantic"])
         .args(["-Werror", "-Wno-overlength-strings"])
@@ -18,7 +18,7 @@ fn cc(p: &Project, args: &[&str]) {
     assert!(success(output).is_empty());
 }
 
-fn app(p: &Project) -> Output {
+pub(super) fn app(p: &Project) -> Output {
     Command::new(p.0.join("app"))
         .current_dir(&p.0)
         .output()
@@ -27,7 +27,7 @@ fn app(p: &Project) -> Output {
 
 /// Export, compile and compare the whole outcome with the VM and, where it
 /// runs, the default backend.
-fn matches_vm(name: &str, source: &str) -> Output {
+pub(super) fn matches_vm(name: &str, source: &str) -> Output {
     let p = Project::new(name);
     let vm = p.run(source);
     success(p.jx(&EXPORT));
@@ -443,8 +443,9 @@ fn c_export_rejects_what_it_cannot_translate_and_never_overwrites() {
     let p = Project::new("c-reject");
     for (source, expected) in [
         (
-            "struct P { x: i32 }\nprint(P { x: 1 })",
-            "main.jx:2:7: C backend: no support for struct",
+            "class A(x: i32) { get(): i32 => x }\nclass B() : A { override get(): i32 => 2 }\n\
+             fn f(a: A[]): i32 => a[0].get()\nprint(f([A(1), B(1)]))",
+            "C backend: no support for inherited classes",
         ),
         (
             "let o = {a: 1}\nprint(o)",
@@ -844,7 +845,7 @@ int main(void) {
 }
 
 /// Build the host next to the exported library and require a clean exit.
-fn host(p: &Project, code: &str) -> String {
+pub(super) fn host(p: &Project, code: &str) -> String {
     p.write("host.c", code);
     cc(p, &["-DJX_NO_MAIN", "host.c", "-o", "app"]);
     success(app(p))

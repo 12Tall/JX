@@ -29,7 +29,7 @@ JX = ROOT / "target/x86_64-unknown-linux-musl/release/jx"
 TIMEOUT = 10
 # Build failures that mean "this backend does not support the program".
 REJECTIONS = ("unsupported", "strict AOT", "cannot infer", "requires", "require the ", "not supported", "exceeds",
-              "print individual fields or elements", "runtime service unavailable")
+              "print individual fields or elements", "runtime service unavailable", "C backend: no support")
 RESOURCE = ("Cannot allocate memory", "mapping failed", "Resource temporarily unavailable", "scratch capacity")
 EDGES = [0, 1, -1, 2, 3, 7, 31, 32, 100, -100, 2147483647, -2147483647, 65535, 46341]
 
@@ -452,8 +452,84 @@ class ScalarGenerator(Generator):
     effects = False
 
 
+STRUCT_PRELUDE = """struct Leaf { n: i32, name: string }
+struct Tree { id: i32, leaf: Leaf, kids: Tree[], rows: i32[][], size: f64, far: i64, on: bool }
+let made = 0
+fn leaf(n: i32): Leaf { return Leaf { name: "l" + String(n), n } }
+fn tree(id: i32): Tree { made += 1; return Tree { id, leaf: leaf(id), kids: [], rows: [[id]], size: f64(id) / 2.0, far: i64(id) * i64(3000000000), on: id > 2 } }
+fn over(t: Tree, id: i32): Tree { const up = tree(id); up.kids.push(t); return up }
+fn same(t: Tree, n: i32): Tree { if (n == 0) { return t }; return same(t, n - 1) }
+fn count(t: Tree): i32 { let n = 1; for kid in t.kids { n += count(kid) }; return n }
+"""
+
+
+class StructGenerator:
+    """Shared, mutable structs. Some writes would make a tree contain itself, which stops the program."""
+
+    def __init__(self, seed, budget=16):
+        self.rng = random.Random(seed)
+        self.budget = budget
+        self.count = 0
+
+    def fresh(self, trees):
+        """An expression for a tree, mostly built from existing ones."""
+        n, r = self.rng.randint(0, 5), self.rng.random()
+        if not trees or r < 0.35:
+            return f"tree({n})"
+        t = self.rng.choice(trees)
+        return self.rng.choice([t, f"over({t}, {n})", f"same({t}, {n * 9})", f"({t}.kids.length > 0 ? {t}.kids[0] : {t})",
+                                f"({t}.on ? {t} : tree({n}))"])
+
+    def write(self, trees):
+        t, u, n = self.rng.choice(trees), self.rng.choice(trees), self.rng.randint(0, 3)
+        safe = [f"{t}.id += {n}", f"{t}.leaf.n -= {n}", f"{t}.leaf = {u}.leaf", f"{t}.leaf = leaf({n})",
+                f"{t}.leaf.name = {t}.leaf.name + {u}.leaf.name.slice(0, 1)", f"{t}.size *= 0.5",
+                f"{t}.far = {u}.far - i64({n})", f"{t}.on = !{u}.on", f"{t}.rows.push({u}.rows[0])",
+                f"{t}.rows[0].push({n})", f"{t}.rows = [[{n}], {u}.rows[0]]", f"{t}.kids = []",
+                f"{t}.kids.push(tree({n}))", f"{t}.kids = [tree({n}), tree({n})]",
+                f"if ({t}.kids.length > 1) {{ {t}.kids.pop() }}"]
+        risky = [f"{t}.kids.push({self.fresh(trees)})", f"{t}.kids[{n}] = {self.fresh(trees)}",
+                 f"{t}.kids = {u}.kids", f"{t}.kids = [{self.fresh(trees)}, {u}]"]
+        return Node(self.rng.choice(risky if self.rng.random() < 0.12 else safe))
+
+    def show(self, trees):
+        t, u = self.rng.choice(trees), self.rng.choice(trees)
+        return Node(self.rng.choice([
+            f"print({t})", f"print({t}.kids, {t}.leaf)", f"print({t} == {u}, {t}.leaf == {u}.leaf)",
+            f"print(count({t}), {t}.far, {t}.size, {t}.on)", f"print(`${{{t}.leaf}}`, {t}.kids.length)",
+            f"for kid in {t}.kids {{ print(kid.id, kid == {u}) }}", f"print([{t}.leaf, {u}.leaf])"]))
+
+    def block(self, trees, depth, size):
+        out, local = [], list(trees)
+        for _ in range(size):
+            if self.budget <= 0:
+                break
+            self.budget -= 1
+            r = self.rng.random()
+            if r < 0.25 or not local:
+                self.count += 1
+                word = self.rng.choice(["const", "let"])
+                out.append(Node(f"{word} t{self.count} = {self.fresh(local)}"))
+                local.append(f"t{self.count}")
+            elif r < 0.65:
+                out.append(self.write(local))
+            elif r < 0.75 and depth < 3:
+                body = self.block(local, depth + 1, self.rng.randint(1, 3))
+                head = self.rng.choice([f"for i in 0..{self.rng.randint(1, 3)} {{",
+                                        f"if ({self.rng.choice(local)}.on) {{"])
+                out.append(Node(head, body))
+            else:
+                out.append(self.show(local))
+        return out
+
+    def program(self):
+        body = self.block([], 2, 12)
+        functions = [Node(STRUCT_PRELUDE.rstrip("\n")), Node("fn run(): i32 {", body + [Node("return made")])]
+        return Program(functions, self.block([], 1, 8) + [Node("print(run())"), Node("print(made)")])
+
+
 PROFILES = {"general": Generator, "leases": LeaseGenerator, "effects": EffectGenerator,
-            "scalar": ScalarGenerator}
+            "scalar": ScalarGenerator, "structs": StructGenerator}
 
 
 def generate(seed, budget=24, profile="general"):
@@ -599,7 +675,7 @@ class Control(Backend):
         return outcome
 
 
-def backends(jx, jxc=None, jxb=None, rust=False, qemu=None):
+def backends(jx, jxc=None, jxb=None, rust=False, qemu=None, cc=None):
     found = [
         Command("jit", [], [jx, "run", "{src}", "--jit"]),
         Command("jit-hot", [], [jx, "run", "{src}", "--jit-hot=1"]),
@@ -612,6 +688,12 @@ def backends(jx, jxc=None, jxb=None, rust=False, qemu=None):
         found.append(Command("jxb", [[jxc, "{src}", "{out}"]], [jxb, "run", "{out}"], level="message"))
         found.append(Command("native", [[jxc, "{src}", "{dir}native.jxe", "--native"], [jxb, "link", "{dir}native.jxe", "{out}"]],
                              ["{out}"], level="message"))
+    if cc:
+        # Sanitizers turn a memory error or a leak into a different result.
+        found.append(Command("c", [[jx, "build", "{src}", "-o", "{dir}export.c", "--backend=c"],
+                                   [cc, "-std=c11", "-O1", "-w", "-fsanitize=address,undefined",
+                                    "-fno-sanitize-recover=all", "{dir}export.c", "-lm", "-o", "{out}"]],
+                             ["{out}"], build_env={"PATH": os.environ.get("PATH", "")}))
     if qemu:
         found.append(Command("aarch64", [[jx, "build", "{src}", "-o", "{out}", "--backend=jx", "--target=aarch64-linux"]],
                              [qemu, "{out}"]))
@@ -789,6 +871,7 @@ def main():
     parser.add_argument("--jxb", type=Path, help="JXB runtime and native linker")
     parser.add_argument("--rust", action="store_true", help="include the strict Rust AOT (needs rustc)")
     parser.add_argument("--qemu", type=Path, help="qemu-aarch64 for the AArch64 cross target")
+    parser.add_argument("--cc", type=Path, help="C compiler for the C11 export, with sanitizers")
     parser.add_argument("--seed", type=int, default=1)
     parser.add_argument("--count", type=int, default=100)
     parser.add_argument("--budget", type=int, default=24, help="statements per program")
@@ -806,7 +889,7 @@ def main():
     args.out.mkdir(parents=True)
     vm = VM(args.jx.resolve())
     chosen = backends(args.jx.resolve(), args.jxc and args.jxc.resolve(), args.jxb and args.jxb.resolve(),
-                      args.rust, args.qemu and args.qemu.resolve())
+                      args.rust, args.qemu and args.qemu.resolve(), args.cc and args.cc.resolve())
     if args.control:
         chosen.append(Control(vm))
     rows = []
@@ -850,6 +933,8 @@ def unavailable(args):
         missing.append("rust (pass --rust)")
     if not args.qemu:
         missing.append("aarch64 (pass --qemu)")
+    if not args.cc:
+        missing.append("c (pass --cc)")
     return missing
 
 

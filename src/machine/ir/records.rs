@@ -30,6 +30,44 @@ pub(super) fn field_kind(def: &StructDef, i: usize, pos: Pos) -> Result<Kind> {
     }
 }
 
+pub(super) fn layouts(
+    prepared: &Prepared<'_>,
+    functions: &[super::Function],
+) -> std::collections::HashMap<StructId, super::RecordLayout> {
+    let mut found = std::collections::HashMap::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut queue = functions
+        .iter()
+        .flat_map(|f| f.slots.iter().filter_map(|k| k.record_leaf()))
+        .filter(|&id| seen.insert(id))
+        .collect::<Vec<_>>();
+    let pos = Pos { line: 1, col: 1 };
+    while let Some(id) = queue.pop() {
+        let Some(def) = prepared.record_fields(id) else {
+            continue;
+        };
+        let Ok(kinds) = (0..def.field_types().len())
+            .map(|i| field_kind(def, i, pos))
+            .collect::<Result<Vec<_>>>()
+        else {
+            continue;
+        };
+        queue.extend(
+            kinds
+                .iter()
+                .filter_map(|k| k.record_leaf())
+                .filter(|&id| seen.insert(id)),
+        );
+        let layout = super::RecordLayout {
+            id: def.id.0,
+            name: def.name.clone(),
+            fields: def.field_names().iter().cloned().zip(kinds).collect(),
+        };
+        found.insert(id, layout);
+    }
+    found
+}
+
 // A parsed record need not have any constructor sites in the program.
 // Validate every reachable layout, even through empty or recursive arrays.
 pub(super) fn json_layouts(

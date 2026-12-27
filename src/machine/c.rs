@@ -11,6 +11,7 @@ use crate::{
     module::{ModuleError, ModuleGraph},
     stdlib::Builtin,
 };
+use records::Records;
 use std::{
     collections::{BTreeSet, HashMap, HashSet},
     ffi::OsString,
@@ -19,6 +20,8 @@ use std::{
     path::Path,
     process::{Command, Stdio},
 };
+
+mod records;
 
 /// The file format of a shared library.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -169,7 +172,7 @@ fn ty(k: Kind) -> Result<&'static str, &'static str> {
         // Every operation that boxes a value is rejected, so the only dynamic
         // value left is null: the result of a function without one.
         Kind::Unit | Kind::Variant => "uint8_t",
-        Kind::Record(_) => return Err("struct and class values"),
+        Kind::Record(_) => "jxrt_record *",
         Kind::Object => return Err("dynamic objects"),
         k if k.array() => {
             let element = k.element().unwrap();
@@ -191,6 +194,7 @@ fn tag(k: Kind) -> &'static str {
         Kind::Float => "JXRT_F64",
         Kind::Bool => "JXRT_BOOL",
         Kind::Text => "JXRT_TEXT",
+        Kind::Record(_) => "JXRT_RECORD",
         _ => "JXRT_ARRAY",
     }
 }
@@ -198,6 +202,7 @@ fn tag(k: Kind) -> &'static str {
 fn group(k: Kind) -> Option<&'static str> {
     match k {
         Kind::Text => Some("text"),
+        Kind::Record(_) => Some("record"),
         k if k.array() => Some("array"),
         _ => None,
     }
@@ -229,10 +234,9 @@ fn unsupported(op: &Op) -> Option<String> {
         Op::Protect(_) | Op::Caught(_) | Op::Throw(_) => "exceptions",
         Op::Defer { .. } | Op::DeferBuiltin(..) | Op::Leave { count: 1.., .. } => "defer",
         Op::JsonParse(..) | Op::JsonGet(..) | Op::JsonSet(..) | Op::JsonStringify(..) => "JSON",
-        Op::Record(..) | Op::Field(..) | Op::SetField(..) | Op::Route(_) | Op::View(..) => {
-            "struct and class values"
+        Op::Route(_) | Op::View(..) | Op::TailView(..) => {
+            "inherited classes, overridden methods and interfaces"
         }
-        Op::TailView(..) => "struct and class values",
         Op::Object(_)
         | Op::Get(..)
         | Op::Has(..)
@@ -356,14 +360,15 @@ struct Emitter<'a> {
     landings: BTreeSet<usize>,
     /// Functions that make such a call, and so need a trampoline.
     bounces: HashSet<usize>,
+    records: Records<'a>,
     file: &'a str,
     pos: Pos,
     header: Option<&'a str>,
 }
 
-fn generate(
-    program: &ir::Program<'_>,
-    header: Option<&str>,
+fn generate<'a>(
+    program: &'a ir::Program<'a>,
+    header: Option<&'a str>,
     shared: bool,
 ) -> Result<(String, String), CliError> {
     let mut e = Emitter {
@@ -373,6 +378,7 @@ fn generate(
         globals: HashMap::new(),
         landings: BTreeSet::new(),
         bounces: HashSet::new(),
+        records: Records::new(&program.records),
         file: "",
         pos: Pos { line: 1, col: 1 },
         header,
@@ -483,7 +489,12 @@ fn generate(
     }
     e.trampolines(program, &live);
     e.entry(program, &exports);
-    let mut out = String::from(include_str!("c/runtime.c"));
+    let mut out = String::new();
+    if e.records.graph {
+        out.push_str("#define JXRT_GRAPH\n");
+    }
+    out.push_str(include_str!("c/runtime.c"));
+    out.push_str(&e.records.declarations());
     out.push_str(&e.texts);
     let mut globals = e.globals.into_iter().collect::<Vec<_>>();
     globals.sort_unstable_by_key(|g| g.0);
@@ -646,7 +657,7 @@ impl<'a> Emitter<'a> {
                     k @ Kind::Batch { .. } => k.batch_element().unwrap(),
                     k => k,
                 };
-                if let Err(what) = ty(kind) {
+                if let Err(what) = self.records.check(kind) {
                     return reject(self, what);
                 }
             }
@@ -661,7 +672,7 @@ impl<'a> Emitter<'a> {
                 Some(element) => (element, BATCH),
                 None => (kind, 1),
             };
-            if let Err(what) = ty(kind) {
+            if let Err(what) = self.records.check(kind) {
                 return reject(self, what);
             }
             bytes += 8 * count;
@@ -941,6 +952,7 @@ impl<'a> Emitter<'a> {
             }
             Op::Store(base, index, x) => {
                 self.bounds(base, index);
+                self.acyclic(base, x, "array assignment would create a cycle");
                 let t = ty(x.1).unwrap();
                 let at = format!("JXRT_AT({t}, s{}, s{})", base.0, index.0);
                 match group(x.1) {
@@ -948,7 +960,21 @@ impl<'a> Emitter<'a> {
                     None => self.line(format!("{at} = s{};", x.0)),
                 }
             }
+            Op::Record(d, ref values) => self.record(d, values),
+            Op::Field(d, base, word) => {
+                let field = self.records.field(base.0, base.1, word);
+                self.set(d, keep(d.1, field));
+            }
+            Op::SetField(base, word, x) => {
+                self.acyclic(base, x, "property assignment would create a cycle");
+                let field = self.records.field(base.0, base.1, word);
+                match group(x.1) {
+                    Some(g) => self.line(format!("jxrt_set_{g}(&{field}, {});", kept(x))),
+                    None => self.line(format!("{field} = s{};", x.0)),
+                }
+            }
             Op::Push(d, base, x) => {
+                self.acyclic(base, x, "array push would create a cycle");
                 self.fail_if(format!("jxrt_grow(s{})", base.0), "array allocation failed");
                 let (t, b) = (ty(x.1).unwrap(), base.0);
                 self.line(format!("JXRT_AT({t}, s{b}, s{b}->len) = {};", kept(x)));
@@ -1040,6 +1066,35 @@ impl<'a> Emitter<'a> {
         );
     }
 
+    /// Stop before a write that would make a value contain itself. Types show
+    /// that most writes cannot. Debug builds check those, too.
+    fn acyclic(&mut self, base: Slot, value: Slot, message: &str) {
+        let message = if self.records.recursive(value.1) {
+            message
+        } else if cfg!(debug_assertions) && value.1.record_leaf().is_some() {
+            "internal error: unexpected cycle"
+        } else {
+            return;
+        };
+        self.records.graph = true;
+        let test = format!("jxrt_reaches({}, s{}, s{})", tag(value.1), value.0, base.0);
+        self.fail_if(test, message);
+    }
+
+    fn record(&mut self, d: Slot, values: &[Slot]) {
+        let (id, count) = self.records.create(d.1);
+        debug_assert_eq!(count, values.len());
+        self.line(format!("{{ R{id} *n = jxrt_alloc(sizeof *n, JXRT_RECORD);"));
+        self.fail_if("!n", "record allocation failed");
+        self.line(format!(
+            "n->head = (jxrt_record){{.refs = 1, .layout = &d{id}}};"
+        ));
+        for (i, &value) in values.iter().enumerate() {
+            self.line(format!("n->v{i} = {};", kept(value)));
+        }
+        self.line(format!("jxrt_set_record(&s{}, &n->head); }}", d.0));
+    }
+
     fn put(&mut self, Slot(id, k): Slot) {
         self.line(match k {
             Kind::Int | Kind::Long => format!("jxrt_put_i64(s{id});"),
@@ -1048,6 +1103,7 @@ impl<'a> Emitter<'a> {
             Kind::Bool => format!("jxrt_put_bool(s{id});"),
             Kind::Text => format!("jxrt_put_text(s{id});"),
             Kind::Variant => "jxrt_put(\"null\", 4);".into(),
+            Kind::Record(_) => format!("jxrt_put_record(s{id});"),
             _ => format!("jxrt_put_array(s{id});"),
         });
     }
