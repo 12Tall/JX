@@ -9,3 +9,7 @@ publish = false
 [features]
 # Fixed test symbols only. Ordinary builds have no C toolchain dependency.
 c-abi-probe = []
+
+# Function names would add 1 MB to the program, and only panics show them.
+[profile.release]
+strip = "symbols"
