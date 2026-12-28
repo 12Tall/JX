@@ -2,9 +2,9 @@ mod completion;
 mod highlight;
 mod navigation;
 mod predict;
-pub(super) use completion::{call_at, complete, names_at};
+pub(super) use completion::{complete, module_path, names_at};
 pub(super) use highlight::{LEGEND, highlight, lexed_end, spans};
-pub(super) use navigation::{describe, members, query};
+pub(super) use navigation::{Signature, describe, members, query, signature};
 pub(super) use predict::{matching, predict};
 
 use crate::diagnostic::{classify, quote};
@@ -40,6 +40,9 @@ pub(super) fn file_path(uri: &str) -> Option<PathBuf> {
     editor_path(&path).or(Some(path))
 }
 
+/// The name, LSP kind and signature, if known, of each member.
+pub(super) type Members = Vec<(String, u8, String)>;
+
 // JX counts scalars and treats U+2028/U+2029 as newlines. Editors count
 // UTF-16 code units and split only at LF, CR or CRLF. Walk once in token order.
 struct Cursor<'a> {
@@ -55,6 +58,12 @@ pub(super) fn offset(source: &str, line: usize, character: usize) -> Option<usiz
     let mut cursor = Cursor::new(source);
     cursor.locate(line, character)?;
     Some(cursor.byte)
+}
+
+pub(super) fn position(source: &str, byte: usize) -> Pos {
+    let mut cursor = Cursor::new(source);
+    while cursor.byte < byte && cursor.step() {}
+    cursor.pos
 }
 
 pub(super) fn inline(text: Option<String>) -> String {

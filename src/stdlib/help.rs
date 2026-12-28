@@ -2,6 +2,7 @@
 //! jx-lsp. Tests compare the names and parameters with the registry and run
 //! each example as `.help NAME` shows it.
 use super::{StandardModule, lookup};
+use std::ops::Range;
 
 pub(crate) struct Entry {
     pub name: &'static str,
@@ -79,7 +80,72 @@ pub(crate) fn named(name: &str) -> impl Iterator<Item = (&'static str, &'static 
         .filter(move |(_, e)| e.name == name)
 }
 
+/// The byte range of each parameter in a signature on one line.
+pub(crate) fn parameters(label: &str) -> Vec<Range<usize>> {
+    let Some(open) = label.find('(') else {
+        return vec![];
+    };
+    let (mut found, mut depth, mut start) = (vec![], 0, open + 1);
+    for (i, c) in label.char_indices().skip_while(|&(i, _)| i <= open) {
+        match c {
+            ')' if depth == 0 => {
+                if start < i {
+                    found.push(start..i);
+                }
+                break;
+            }
+            '(' | '[' | '<' => depth += 1,
+            ')' | ']' | '>' => depth -= 1,
+            ',' if depth == 0 => {
+                found.push(start..i);
+                start = i + 2; // Skip the space too.
+            }
+            _ => {}
+        }
+    }
+    found
+}
+
+/// The public methods of a collection for these type arguments, such as
+/// `push(value: i32): i32`. Its source keeps each signature on one line.
+pub(crate) fn methods(class: &str, types: &[&str]) -> Option<Vec<String>> {
+    let replace = |word: &str| {
+        let i = match word {
+            "T" | "K" => 0,
+            "V" => 1,
+            _ => return word.to_owned(),
+        };
+        types.get(i).map_or(word, |t| *t).to_owned()
+    };
+    let source = crate::syntax::collection_source(class)?;
+    let methods = source.lines().filter_map(|line| {
+        let line = line.strip_prefix("    ")?;
+        let name = line.starts_with(|c: char| c.is_ascii_lowercase());
+        let method = line[..line.find('(')?].chars().all(char::is_alphanumeric);
+        let line = line
+            .split_once(" =>")
+            .or_else(|| line.split_once(" {"))
+            .filter(|_| name && method)?
+            .0;
+        let words = line.split_inclusive(|c: char| !c.is_alphanumeric());
+        Some(
+            words
+                .map(|part| {
+                    let word = part.trim_end_matches(|c: char| !c.is_alphanumeric());
+                    replace(word) + &part[word.len()..]
+                })
+                .collect(),
+        )
+    });
+    Some(methods.collect())
+}
+
 impl Entry {
+    /// Written in JX, so that its arguments can be given by name.
+    pub fn is_source(&self) -> bool {
+        self.signature.is_empty()
+    }
+
     /// How to call it, such as `min(a: number, b: number): number`.
     pub fn usage(&self, path: &str) -> String {
         let name = self.name;
@@ -1527,25 +1593,6 @@ mod tests {
     use crate::value::Type;
     use std::collections::BTreeSet;
 
-    // Split at the commas outside any brackets.
-    fn split(text: &str) -> Vec<&str> {
-        let (mut parts, mut depth, mut start) = (vec![], 0, 0);
-        for (i, c) in text.char_indices() {
-            match c {
-                '(' | '[' | '<' => depth += 1,
-                ')' | ']' | '>' => depth -= 1,
-                ',' if depth == 0 => {
-                    parts.push(text[start..i].trim());
-                    start = i + 1;
-                }
-                _ => {}
-            }
-        }
-        parts.push(text[start..].trim());
-        parts.retain(|p| !p.is_empty());
-        parts
-    }
-
     fn matches(shown: &str, actual: &Type) -> bool {
         let expected = match actual {
             // The registry leaves the exact rule to the implementation.
@@ -1629,15 +1676,11 @@ mod tests {
                     continue;
                 };
                 let (params, result) = op.signature();
-                let call = usage.split_once(entry.name).unwrap().1;
-                let mut depth = 0;
-                let end = call
-                    .find(|c| {
-                        depth += i32::from(c == '(') - i32::from(c == ')');
-                        depth == 0
-                    })
-                    .unwrap();
-                let shown = split(&call[1..end]);
+                let ranges = parameters(&usage);
+                let end = ranges
+                    .last()
+                    .map_or(usage.find('(').unwrap() + 1, |r| r.end);
+                let shown: Vec<_> = ranges.into_iter().map(|r| &usage[r]).collect();
                 assert_eq!(shown.len(), params.len(), "{at}");
                 for (shown, actual) in shown.iter().zip(params) {
                     let ty = shown.split_once(": ").map_or("any", |p| p.1);
@@ -1646,7 +1689,7 @@ mod tests {
                         ty == "number" && (*actual == Type::Number || WIDER.contains(&entry.name));
                     assert!(wide || matches(ty, actual), "{at}: {shown}");
                 }
-                let shown = call[end + 1..].trim_start_matches(": ");
+                let shown = usage[end + 1..].trim_start_matches(": ");
                 if op.pair().is_some() {
                     assert!(usage.starts_with("const ") && shown.is_empty(), "{at}");
                 } else if entry.name == "setExitCode" {

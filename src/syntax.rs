@@ -7,7 +7,9 @@ use std::{
 
 mod closures;
 mod collections;
-pub(crate) use collections::{Collection, Family as CollectionFamily};
+pub(crate) use collections::{
+    Collection, Family as CollectionFamily, template as collection_source,
+};
 #[cfg(test)]
 mod frontend_tests;
 mod generic_scopes;

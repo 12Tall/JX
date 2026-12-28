@@ -22,6 +22,17 @@ impl Family {
         }
     }
 
+    fn exported(name: &str) -> Option<Self> {
+        Some(match name {
+            "Map" | "HashMap" => Self::Map,
+            "Set" | "HashSet" => Self::Set,
+            "Queue" => Self::Queue,
+            "Stack" => Self::Stack,
+            "Vector" => Self::Vector,
+            _ => return None,
+        })
+    }
+
     fn template(self) -> &'static str {
         match self {
             Self::Map => include_str!("../stdlib/collections/map.jx"),
@@ -31,6 +42,12 @@ impl Family {
             Self::Vector => include_str!("../stdlib/collections/vector.jx"),
         }
     }
+}
+
+/// The JX source of an exported collection. K and V, or T, stand for its type
+/// arguments.
+pub(crate) fn template(name: &str) -> Option<&'static str> {
+    Family::exported(name).map(Family::template)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -116,18 +133,11 @@ impl Parser<'_> {
         program: &mut Program,
     ) -> Result<()> {
         for item in decl.names.drain(..) {
-            let family = match item.exported.as_str() {
-                "Map" | "HashMap" => Family::Map,
-                "Set" | "HashSet" => Family::Set,
-                "Queue" => Family::Queue,
-                "Stack" => Family::Stack,
-                "Vector" => Family::Vector,
-                _ => {
-                    return Err(item.pos.error(format!(
-                        "module 'std.collections' does not export '{}'",
-                        item.exported
-                    )));
-                }
+            let Some(family) = Family::exported(&item.exported) else {
+                return Err(item.pos.error(format!(
+                    "module 'std.collections' does not export '{}'",
+                    item.exported
+                )));
             };
             item.check_struct_name()?;
             program

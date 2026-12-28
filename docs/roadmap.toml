@@ -5,6 +5,10 @@
 ["标准库帮助"]
 "library_help::every_example_in_the_library_help_works" = "`.help 名字` 为全部 188 个标准库导出名显示参数、说明和示例，示例都能运行，输出与帮助一致"
 "library_help::hover_and_completion_show_the_same_library_help_as_the_repl" = "编辑器的悬停和补全显示与 REPL 相同的参数和说明，支持导入别名"
+"argument_hints::the_current_parameter_is_found_in_nested_and_unfinished_calls" = "输入函数调用时，REPL 与编辑器标出当前参数，支持嵌套调用、未写完的代码、方法和命名参数"
+"argument_hints::hints_follow_the_import_and_the_nearest_definition" = "同名函数和导入别名的参数提示来自正确的模块，本地定义优先"
+"argument_hints::module_names_replace_the_whole_path" = "在 `from \"` 之后补全标准模块名，替换整个路径"
+"argument_hints::collections_list_methods_that_work_and_no_internals" = "7 个集合补全全部公开方法，附参数和返回类型，不含内部字段"
 
 ["v0.14.0 · 动态库代码中的结构体与类"]
 "c_structs::structs_match_the_vm" = "导出的代码可以构造、修改、比较和打印结构体，结果与 VM 一致"

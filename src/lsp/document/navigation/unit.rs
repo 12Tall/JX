@@ -304,8 +304,10 @@ impl Unit {
                             if !self.word(k) {
                                 continue;
                             }
-                            if self.at(k + 1) == "(" && self.prev(k) != "=>" && self.prev(k) != "."
-                            {
+                            // Not a call in the expression of a short method.
+                            let starts = matches!(self.prev(k), "{" | "}" | ";" | ",")
+                                || self.tokens[k - 1].end_line < self.tokens[k].pos.line;
+                            if self.at(k + 1) == "(" && starts {
                                 self.member(i, k, Role::Method);
                                 self.callable(k, k + 1, false);
                             } else if self.at(k + 1) == ":" && matches!(self.prev(k), "{" | ",") {
@@ -336,12 +338,21 @@ impl Unit {
         }
     }
 
-    pub fn hover(&self, i: usize) -> String {
-        if let Some(import) = self
-            .imports
+    /// The import that the token at `i` names.
+    pub fn imported(&self, i: usize) -> Option<&Import> {
+        self.imports
             .iter()
             .find(|item| item.local == i || item.original == i)
-        {
+    }
+
+    /// The original name of a collection imported at `i`.
+    pub fn collection(&self, i: usize) -> Option<&str> {
+        let import = self.imported(i)?;
+        (import.path == "std.collections").then(|| self.at(import.original))
+    }
+
+    pub fn hover(&self, i: usize) -> String {
+        if let Some(import) = self.imported(i) {
             let start = self.sites[import.original].byte;
             let end = self.sites[import.local].byte + self.at(import.local).len();
             return format!(

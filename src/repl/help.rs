@@ -1,6 +1,7 @@
 //! The REPL manual by topic, `.help NAME` lookup and the parameter hint.
 //! Names come from the same code as jx-lsp hover and completion.
-use crate::stdlib::{Builtin, StandardModule, help as std_help, lookup as standard};
+use super::fit;
+use crate::stdlib::help as std_help;
 
 macro_rules! head {
     () => {
@@ -112,8 +113,8 @@ macro_rules! manual {
             "  At the > prompt, ? or .help lists topics; .help all shows the whole manual; .exit quits.\n",
             "  .help NAME shows a keyword, a name defined in this session or a standard library function.\n",
             "  .help std.math lists the functions of one standard module.\n",
-            "  Tab completes keywords, session names, members after a dot and names in std import lists.\n",
-            "  Inside a call, the line under the prompt shows the parameters of the function being called.\n",
+            "  Tab completes keywords, session names, members after a dot, std modules and their exports.\n",
+            "  Inside a call, the line under the prompt shows its parameters, with the current one in [ ].\n",
             "  Input is coloured as you type and errors are red. Set NO_COLOR to turn colour off.\n",
             "  Redirected input has no interactive editor; redirected output is not paged.\n",
         )
@@ -180,16 +181,6 @@ pub(super) const ALL: &str = concat!(
     "\nPager (help and long results)\n",
     pager!()
 );
-
-/// The builtin called `name`, for its argument types.
-fn builtin(name: &str) -> Option<Builtin> {
-    std_help::named(name).find_map(|(module, _)| match standard(module)? {
-        StandardModule::Builtins(ops) | StandardModule::Source(_, ops) => {
-            ops.iter().copied().find(|op| op.name() == name)
-        }
-        StandardModule::Collections => None,
-    })
-}
 
 /// Every function of one standard module, a line each.
 fn module(path: &str) -> Option<String> {
@@ -260,16 +251,45 @@ pub(super) fn lookup(arg: &str, session: &str) -> String {
     out
 }
 
-/// One line describing the call open at `cursor` of `text`, after `context`.
-pub(super) fn hint(context: &str, text: &str, cursor: usize) -> Option<String> {
+/// One line for the call open at `cursor` of `text`, after `context`, with
+/// the current parameter in brackets. Matching `names` follow the parameters.
+pub(super) fn hint(
+    context: &str,
+    text: &str,
+    cursor: usize,
+    names: &[String],
+    width: usize,
+) -> Option<String> {
+    let names = names[..names.len().min(40)].join("  ");
     let source = format!("{context}{text}");
-    let name = crate::lsp::assist::call_at(&source, context.len() + cursor)?;
-    let defined = crate::lsp::assist::describe(&source, &name);
-    // An imported builtin has no source declaration; describe its arguments.
-    if defined.as_deref().is_none_or(|d| d.starts_with("import ")) {
-        return builtin(&name).map(|op| format!("{name}(...) expects {}", op.expects()));
+    let Some(call) = crate::lsp::assist::signature(&source, context.len() + cursor) else {
+        return Some(names).filter(|n| !n.is_empty());
+    };
+    let label = &call.label;
+    let mut out = match call.active.map(|i| call.params[i].clone()) {
+        Some(at) => {
+            let head = &label[..at.start];
+            let marked = format!("[{}]", &label[at.clone()]);
+            let mut out = format!("{head}{marked}");
+            // Keep the current parameter in view.
+            if fit(&out, width).len() < out.len() {
+                let first = call.params[0].start;
+                out = format!("{}…, {marked}", &label[..first]);
+            }
+            out + &label[at.end..]
+        }
+        None => label.clone(),
+    };
+    let rest = if names.is_empty() {
+        call.text.lines().next().unwrap_or("")
+    } else {
+        &names
+    };
+    if !rest.is_empty() {
+        out.push_str("   ");
+        out.push_str(rest);
     }
-    defined?.lines().next().map(|l| l.trim().to_string())
+    Some(out)
 }
 
 #[cfg(test)]
@@ -320,19 +340,44 @@ mod tests {
     }
 
     #[test]
-    fn hints_name_the_innermost_open_call() {
-        let session = "fn twice(x: i32): i32 => x * 2\nimport { readText } from \"std.fs\"\n";
-        assert_eq!(
-            hint(session, "twice(", 6).as_deref(),
-            Some("fn twice(x: i32): i32")
+    fn hints_mark_the_parameter_of_the_innermost_open_call() {
+        let session = concat!(
+            "// Doubles a number.\nfn twice(x: i32): i32 => x * 2\n",
+            "import { readText } from \"std.fs\"\n",
         );
+        let hint = |text: &str| hint(session, text, text.len(), &[], 200);
         assert_eq!(
-            hint(session, "twice(readText(", 15).as_deref(),
-            Some("readText(...) expects a string path and an i32 limit")
+            hint("twice(").as_deref(),
+            Some("twice([x: i32]): i32   Doubles a number.")
         );
-        assert_eq!(hint(session, "twice(3)", 8), None);
-        assert_eq!(hint(session, "fn other(", 9), None);
-        assert_eq!(hint(session, "'twice(", 7), None);
-        assert_eq!(hint("", "unknown(", 8), None);
+        let text =
+            "Read a UTF-8 file of at most limit bytes. err is null or a name such as NotFound.";
+        assert_eq!(
+            hint("twice(readText(a, "),
+            Some(format!(
+                "const text, err = readText(path: string, [limit: i32])   {text}"
+            ))
+        );
+        for none in ["twice(3)", "fn other(", "'twice(", "unknown("] {
+            assert_eq!(hint(none), None, "{none}");
+        }
+    }
+
+    #[test]
+    fn hints_put_matching_names_last_and_keep_the_parameter_in_view() {
+        let session = "import { clamp } from \"std.math\"\nconst lower = 1\n";
+        let names = ["low".to_string(), "lower".to_string()];
+        let show =
+            |text: &str, names: &[String], width| hint(session, text, text.len(), names, width);
+        assert_eq!(
+            show("clamp(1, lo", &names, 80).as_deref(),
+            Some("clamp(x: number, [low: number], high: number): number   low  lower")
+        );
+        assert_eq!(show("lo", &names, 80).as_deref(), Some("low  lower"));
+        assert!(
+            show("clamp(1, 2, ", &[], 30)
+                .unwrap()
+                .starts_with("clamp(…, [high: number]): number")
+        );
     }
 }

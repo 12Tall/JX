@@ -1,9 +1,11 @@
 //! Resolve identifiers using open buffers and their known JX dependencies.
 //! This makes navigation independent of the server's working directory.
+mod signature;
 mod unit;
 use super::*;
 use crate::lsp::{Server, field, text};
 use crate::value::Value;
+pub(crate) use signature::{Signature, signature};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::Path;
 use std::rc::Rc;
@@ -133,13 +135,18 @@ impl Index {
 
     // Infer only shapes supported by positive evidence. Follow annotated
     // parameters, constructors, record literals, aliases and typed results.
+    // A collection has no declaration here: return its name where it is used
+    // with type arguments, for `methods`.
     fn shape(&self, (f, i): Id, depth: usize) -> Option<Id> {
         if depth > 24 {
             return None;
         }
         let unit = &self.files[f];
         let i = match unit.at(i) {
-            ")" => unit.sites[i].pair?.checked_sub(1)?,
+            ")" => {
+                let i = unit.sites[i].pair?.checked_sub(1)?;
+                unit.generic_name(i).unwrap_or(i)
+            }
             "}" => {
                 let open = unit.sites[i].pair?;
                 if unit.members.contains_key(&open) {
@@ -153,6 +160,9 @@ impl Index {
         let def = &self.files[file];
         if def.members.contains_key(&decl) {
             return Some((file, decl));
+        }
+        if unit.at(i + 1) == "<" && def.collection(decl).is_some() {
+            return Some((f, i));
         }
         let next = if def.at(decl + 1) == "(" {
             def.sites[decl + 1].pair? + 1
@@ -170,6 +180,18 @@ impl Index {
             return self.shape((file, value + 2), depth + 1);
         }
         self.shape((file, value), depth + 1)
+    }
+
+    /// The methods of a collection that `shape` found.
+    fn methods(&self, (file, i): Id) -> Option<Vec<String>> {
+        let unit = &self.files[file];
+        let (file, decl) = self.resolve((file, i), false, 0)?;
+        let types: Vec<_> = (i + 2..unit.tokens.len())
+            .take_while(|&k| unit.at(k) != ">")
+            .filter(|&k| unit.word(k))
+            .map(|k| unit.at(k))
+            .collect();
+        crate::stdlib::help::methods(self.files[file].collection(decl)?, &types)
     }
 
     fn location(&self, (file, i): Id) -> String {
@@ -269,7 +291,7 @@ impl Index {
     }
 }
 
-pub(crate) fn members(server: &Server, uri: &str, receiver: usize) -> Vec<(String, u8)> {
+pub(crate) fn members(server: &Server, uri: &str, receiver: usize) -> Members {
     let index = Index::new(server);
     let Some(file) = index.files.iter().position(|u| u.uri == uri) else {
         return vec![];
@@ -278,7 +300,14 @@ pub(crate) fn members(server: &Server, uri: &str, receiver: usize) -> Vec<(Strin
         return vec![];
     };
     let unit = &index.files[file];
-    unit.members[&owner]
+    let Some(members) = unit.members.get(&owner) else {
+        let methods = index.methods((file, owner)).unwrap_or_default();
+        return methods
+            .into_iter()
+            .map(|m| (m[..m.find('(').unwrap_or(m.len())].into(), 2, m))
+            .collect();
+    };
+    members
         .iter()
         .map(|(name, i)| {
             (
@@ -288,6 +317,7 @@ pub(crate) fn members(server: &Server, uri: &str, receiver: usize) -> Vec<(Strin
                 } else {
                     5
                 },
+                String::new(),
             )
         })
         .collect()
@@ -330,10 +360,7 @@ pub(crate) fn query(
         "textDocument/definition" => Ok(index.location(target)),
         "textDocument/hover" => {
             let unit_of = &index.files[target.0];
-            let standard = unit_of.imports.iter().find_map(|import| {
-                if import.local != target.1 && import.original != target.1 {
-                    return None;
-                }
+            let standard = unit_of.imported(target.1).and_then(|import| {
                 let entry = crate::stdlib::help::find(&import.path, unit_of.at(import.original))?;
                 Some(entry.hover(&import.path))
             });

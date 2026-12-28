@@ -6,6 +6,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
 // Keep language suites under one test binary: release.py verifies its complete result.
+#[cfg(unix)]
+#[path = "cli/argument_hints.rs"]
+mod argument_hints;
 #[path = "cli/audit.rs"]
 mod audit;
 #[path = "cli/bitwise.rs"]
