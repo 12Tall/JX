@@ -1,0 +1,71 @@
+# Written before the suggestion rules, to judge them. Each line has a name as
+# typed and the library name that must be among the suggestions, or - when
+# nothing may be suggested.
+
+# Only the case differs
+isnan isNaN
+readtext readText
+ReadText readText
+vector Vector
+hashmap HashMap
+setexitcode setExitCode
+toupper toUpper
+replaceall replaceAll
+tcpconnect tcpConnect
+getenv getEnv
+
+# Names from other languages
+toUpperCase toUpper
+toLowerCase toLower
+readFile readText
+writeFile writeTextNew
+mkdir makeDir
+rmdir removeDir
+listDir readDir
+getcwd currentDir
+charCodeAt codeAt
+fromCharCode fromCode
+average mean
+argv arg
+
+# One letter missing, extra, wrong or swapped with its neighbour
+sqr sqrt
+clmap clamp
+flor floor
+celi ceil
+rond round
+variace variance
+interpolte interpolate
+readTxt readText
+splitt split
+matmull matmul
+trunk trunc
+isEvn isEven
+stdev stddev
+stringfy stringify
+parce parse
+replcae replace
+Vectr Vector
+tranfer transfer
+
+# Unrelated short names
+map -
+foo -
+bar -
+id -
+row -
+key -
+val -
+str -
+len -
+num -
+tmp -
+res -
+idx -
+obj -
+cat -
+url -
+add -
+pop -
+run -
+data -
