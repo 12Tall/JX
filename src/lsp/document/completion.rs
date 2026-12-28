@@ -1,47 +1,45 @@
 use super::*;
-use crate::stdlib::{StandardModule, lookup};
+use crate::stdlib::help::{self, Entry};
 use std::collections::BTreeMap;
 
+/// The LSP kind of a name, and its help if it is a standard export.
+type Item = (u8, Option<(&'static str, &'static Entry)>);
+
 #[derive(Default)]
-struct Items(BTreeMap<String, u8>);
+struct Items(BTreeMap<String, Item>);
 
 impl Items {
     fn add(&mut self, name: &str, kind: u8) {
-        self.0.insert(name.to_owned(), kind);
+        self.0.insert(name.to_owned(), (kind, None));
     }
 
     fn list(self) -> String {
         let items: Vec<_> = self
             .0
             .into_iter()
-            .map(|(name, kind)| format!(r#"{{"label":{},"kind":{kind}}}"#, quote(&name)))
+            .map(|(name, (kind, help))| {
+                let help = help.map_or(String::new(), |(path, entry)| {
+                    format!(
+                        r#","detail":{},"documentation":{}"#,
+                        quote(&entry.usage(path)),
+                        quote(entry.text)
+                    )
+                });
+                format!(r#"{{"label":{},"kind":{kind}{help}}}"#, quote(&name))
+            })
             .collect();
         format!("[{}]", items.join(","))
     }
 
     fn standard(&mut self, module: &str) {
-        let builtins = match lookup(module) {
-            Some(StandardModule::Builtins(ops)) => ops,
-            Some(StandardModule::Source(source, ops)) => {
-                if let Ok(program) = crate::syntax::parse(source) {
-                    for name in program.exports {
-                        self.add(&name, 3);
-                    }
-                }
-                ops
+        for &(path, entries) in help::MODULES.iter().filter(|m| m.0 == module) {
+            for entry in entries {
+                // Classes start with a capital letter.
+                let class = entry.name.starts_with(char::is_uppercase);
+                let kind = if class { 7 } else { 3 };
+                self.0
+                    .insert(entry.name.to_owned(), (kind, Some((path, entry))));
             }
-            Some(StandardModule::Collections) => {
-                for name in [
-                    "Map", "Set", "HashMap", "HashSet", "Stack", "Queue", "Vector",
-                ] {
-                    self.add(name, 7);
-                }
-                return;
-            }
-            None => return,
-        };
-        for op in builtins {
-            self.add(op.name(), 3);
         }
     }
 }
@@ -56,6 +54,7 @@ fn imports(tokens: &[Token], pos: Pos, names: &mut Items) -> Option<Items> {
             continue;
         }
         let start = i + 1;
+        let mut bound = vec![];
         i += 2;
         while i < tokens.len() && spelling(&tokens[i]) != "}" {
             if let Kind::Word(name) = &tokens[i].kind
@@ -63,8 +62,24 @@ fn imports(tokens: &[Token], pos: Pos, names: &mut Items) -> Option<Items> {
                 && tokens.get(i + 1).map(spelling) != Some("as")
             {
                 names.add(name, 6);
+                let original = match spelling(&tokens[i - 1]) {
+                    "as" => spelling(&tokens[i - 2]),
+                    _ => name,
+                };
+                bound.push((name, original));
             }
             i += 1;
+        }
+        // Describe imported functions by their original names.
+        if let [from, module, ..] = tokens.get(i + 1..).unwrap_or(&[])
+            && spelling(from) == "from"
+            && let Kind::Text(module) = &module.kind
+            && let Some((path, _)) = help::MODULES.iter().find(|m| m.0 == module)
+        {
+            for (name, original) in bound {
+                let entry = help::find(path, original).map(|entry| (*path, entry));
+                names.0.insert(name.clone(), (6, entry));
+            }
         }
         if let Some(close) = tokens.get(i)
             && pos >= end(&tokens[start])
@@ -119,7 +134,9 @@ fn candidates(source: &str, pos: Pos, members: impl FnOnce(usize) -> Vec<(String
         if before > 1 && spelling(&tokens[before - 2]) == "JSON" {
             items.standard("std.json");
         } else if before > 1 {
-            items.0.extend(members(before - 2));
+            for (name, kind) in members(before - 2) {
+                items.add(&name, kind);
+            }
         }
         return items;
     }

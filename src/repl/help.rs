@@ -1,6 +1,6 @@
 //! The REPL manual by topic, `.help NAME` lookup and the parameter hint.
 //! Names come from the same code as jx-lsp hover and completion.
-use crate::stdlib::{Builtin, StandardModule, lookup as standard};
+use crate::stdlib::{Builtin, StandardModule, help as std_help, lookup as standard};
 
 macro_rules! head {
     () => {
@@ -111,6 +111,7 @@ macro_rules! manual {
             "  Enter submits a line. The ... prompt asks for more lines to finish it.\n",
             "  At the > prompt, ? or .help lists topics; .help all shows the whole manual; .exit quits.\n",
             "  .help NAME shows a keyword, a name defined in this session or a standard library function.\n",
+            "  .help std.math lists the functions of one standard module.\n",
             "  Tab completes keywords, session names, members after a dot and names in std import lists.\n",
             "  Inside a call, the line under the prompt shows the parameters of the function being called.\n",
             "  Input is coloured as you type and errors are red. Set NO_COLOR to turn colour off.\n",
@@ -146,7 +147,7 @@ pub(super) const INDEX: &str = concat!(
     head!(),
     "\nTopics\n",
     "  .help syntax   bindings, types, operators, functions, classes and control flow\n",
-    "  .help std      standard library imports\n",
+    "  .help std      standard library imports; .help std.math lists one module\n",
     "  .help repl     submitting input, completion, colours and help\n",
     "  .help keys     keyboard shortcuts and the pager\n",
     "  .help all      the whole manual\n",
@@ -180,66 +181,24 @@ pub(super) const ALL: &str = concat!(
     pager!()
 );
 
-// Every registered standard module, for name lookup.
-const MODULES: &[&str] = &[
-    "std.ascii",
-    "std.bytes",
-    "std.collections",
-    "std.compare",
-    "std.compress",
-    "std.crypto",
-    "std.db",
-    "std.device",
-    "std.fs",
-    "std.io",
-    "std.json",
-    "std.log",
-    "std.math",
-    "std.modbus",
-    "std.net",
-    "std.numeric",
-    "std.os",
-    "std.path",
-    "std.process",
-    "std.random",
-    "std.regex",
-    "std.resource",
-    "std.string",
-    "std.task",
-    "std.time",
-    "std.tui",
-    "std.unicode",
-];
-
-/// Standard modules exporting `name`, with the builtin when it is one.
-fn exports(name: &str) -> Vec<(&'static str, Option<Builtin>)> {
-    let mut out = vec![];
-    for &module in MODULES {
-        let (source, builtins) = match standard(module) {
-            Some(StandardModule::Builtins(ops)) => (None, ops),
-            Some(StandardModule::Source(source, ops)) => (Some(source), ops),
-            Some(StandardModule::Collections) => {
-                if [
-                    "Map", "Set", "HashMap", "HashSet", "Stack", "Queue", "Vector",
-                ]
-                .contains(&name)
-                {
-                    out.push((module, None));
-                }
-                continue;
-            }
-            None => continue,
-        };
-        if let Some(&op) = builtins.iter().find(|op| op.name() == name) {
-            out.push((module, Some(op)));
-        } else if source
-            .and_then(|s| crate::syntax::parse(s).ok())
-            .is_some_and(|program| program.exports.contains(name))
-        {
-            out.push((module, None));
+/// The builtin called `name`, for its argument types.
+fn builtin(name: &str) -> Option<Builtin> {
+    std_help::named(name).find_map(|(module, _)| match standard(module)? {
+        StandardModule::Builtins(ops) | StandardModule::Source(_, ops) => {
+            ops.iter().copied().find(|op| op.name() == name)
         }
+        StandardModule::Collections => None,
+    })
+}
+
+/// Every function of one standard module, a line each.
+fn module(path: &str) -> Option<String> {
+    let mut out = format!("Help for {path}\n\n");
+    for entry in std_help::module(path)? {
+        out.push_str(&format!("  {}\n", entry.usage(path)));
     }
-    out
+    out.push_str("\n.help NAME describes one of them and shows an example.\n");
+    Some(out)
 }
 
 fn mentions(line: &str, name: &str) -> bool {
@@ -261,6 +220,9 @@ pub(super) fn lookup(arg: &str, session: &str) -> String {
         "all" => return ALL.into(),
         _ => {}
     }
+    if let Some(text) = module(arg) {
+        return text;
+    }
     let mut out = format!("Help for {arg}\n");
     let start = out.len();
     if let Some(text) = crate::lsp::assist::describe(session, arg) {
@@ -273,14 +235,15 @@ pub(super) fn lookup(arg: &str, session: &str) -> String {
             out.push('\n');
         }
     }
-    let modules = exports(arg);
-    if !modules.is_empty() {
-        out.push_str("\nStandard library\n");
-        for (module, builtin) in modules {
-            out.push_str(&format!("  import {{ {arg} }} from \"{module}\"\n"));
-            if let Some(op) = builtin {
-                out.push_str(&format!("  {arg}(...) expects {}\n", op.expects()));
-            }
+    for (path, entry) in std_help::named(arg) {
+        out.push_str(&format!(
+            "\nStandard library\n  {}\n  {}\n  {}\n\n  Example\n",
+            entry.import(path),
+            entry.usage(path),
+            entry.text
+        ));
+        for line in entry.example().lines() {
+            out.push_str(&format!("    {line}\n"));
         }
     }
     let notes: Vec<_> = ALL.lines().filter(|l| mentions(l, arg)).take(12).collect();
@@ -304,11 +267,7 @@ pub(super) fn hint(context: &str, text: &str, cursor: usize) -> Option<String> {
     let defined = crate::lsp::assist::describe(&source, &name);
     // An imported builtin has no source declaration; describe its arguments.
     if defined.as_deref().is_none_or(|d| d.starts_with("import ")) {
-        let found = exports(&name);
-        if let [(_, Some(op))] | [(_, Some(op)), ..] = found.as_slice() {
-            return Some(format!("{name}(...) expects {}", op.expects()));
-        }
-        return None;
+        return builtin(&name).map(|op| format!("{name}(...) expects {}", op.expects()));
     }
     defined?.lines().next().map(|l| l.trim().to_string())
 }
@@ -318,10 +277,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn every_listed_module_is_registered_and_topics_split_the_manual() {
-        for module in MODULES {
-            assert!(standard(module).is_some(), "{module}");
-        }
+    fn topics_split_the_manual() {
         for (topic, heading) in [
             ("syntax", "\nSyntax\n"),
             ("std", "\nStandard library\n"),
@@ -344,7 +300,16 @@ mod tests {
         assert!(text.contains("\nIn the manual\n"), "{text}");
         assert_eq!(
             lookup("readText", ""),
-            "Help for readText\n\nStandard library\n  import { readText } from \"std.fs\"\n  readText(...) expects a string path and an i32 limit\n"
+            concat!(
+                "Help for readText\n\nStandard library\n",
+                "  import { readText } from \"std.fs\"\n",
+                "  const text, err = readText(path: string, limit: i32)\n",
+                "  Read a UTF-8 file of at most limit bytes. err is null or a name such as NotFound.\n",
+                "\n  Example\n",
+                "    const text, err = readText(\"notes.txt\", 65536)\n",
+                "    if err == null { print(text) } else { print(err) }\n",
+                "    // hello\n",
+            )
         );
         assert!(lookup("Vector", "").contains("import { Vector } from \"std.collections\""));
         assert!(lookup("formatUtc", "").contains("import { formatUtc } from \"std.time\""));

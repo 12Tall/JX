@@ -329,7 +329,15 @@ pub(crate) fn query(
     match method {
         "textDocument/definition" => Ok(index.location(target)),
         "textDocument/hover" => {
-            let value = quote(&index.files[target.0].hover(target.1));
+            let unit_of = &index.files[target.0];
+            let standard = unit_of.imports.iter().find_map(|import| {
+                if import.local != target.1 && import.original != target.1 {
+                    return None;
+                }
+                let entry = crate::stdlib::help::find(&import.path, unit_of.at(import.original))?;
+                Some(entry.hover(&import.path))
+            });
+            let value = quote(&standard.unwrap_or_else(|| unit_of.hover(target.1)));
             Ok(format!(
                 r#"{{"contents":{{"kind":"plaintext","value":{value}}},"range":{}}}"#,
                 unit.range(site)
