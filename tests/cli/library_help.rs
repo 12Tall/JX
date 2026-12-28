@@ -185,8 +185,9 @@ fn every_example_in_the_library_help_works() {
 }
 
 /// Call the language server, and return the result of each request.
-fn serve(
+pub(super) fn serve(
     p: &Project,
+    capabilities: &str,
     documents: &[String],
     requests: &[(usize, &str, usize, usize)],
 ) -> Vec<String> {
@@ -194,7 +195,9 @@ fn serve(
     let mut send = |body: String| {
         input.push_str(&format!("Content-Length: {}\r\n\r\n{body}", body.len()));
     };
-    send(r#"{"jsonrpc":"2.0","id":"start","method":"initialize","params":{}}"#.into());
+    send(format!(
+        r#"{{"jsonrpc":"2.0","id":"start","method":"initialize","params":{{"capabilities":{capabilities}}}}}"#
+    ));
     for (i, text) in documents.iter().enumerate() {
         let text = text
             .replace('\\', "\\\\")
@@ -251,7 +254,7 @@ fn hover_and_completion_show_the_same_library_help_as_the_repl() {
             ]
         })
         .collect();
-    let results = serve(&p, &documents, &requests);
+    let results = serve(&p, "{}", &documents, &requests);
     for (h, results) in shown.iter().zip(results.chunks(3)) {
         let (usage, text) = (json(&h.usage), json(&h.text));
         let end = r"\u000a\u000a";
@@ -283,6 +286,7 @@ fn local_names_do_not_get_library_help() {
     ];
     let results = serve(
         &p,
+        "{}",
         &documents,
         &[
             (0, "hover", 3, 3),

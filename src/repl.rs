@@ -280,18 +280,22 @@ impl LineEditor {
             .take_while(|&(_, ch)| identifier(ch))
             .last()
             .map_or(*cursor, |(i, _)| i);
-        let prefix = &before[start..];
+        let mut prefix = before[start..].to_owned();
         let source = format!("{context}{text}");
         let at = context.len() + *cursor;
-        // No names inside a string or comment, including one left open here.
-        if crate::lsp::assist::in_literal(&source, at) {
-            self.tabbed = false;
-            return Tab::None;
-        }
-        let names: Vec<String> = crate::lsp::assist::complete(&source, at)
-            .into_iter()
-            .filter(|n| n.starts_with(prefix))
-            .collect();
+        let names: Vec<String> =
+            if let Some((typed, modules)) = crate::lsp::assist::modules(&source, at) {
+                prefix = typed;
+                modules
+            } else if crate::lsp::assist::in_literal(&source, at) {
+                // No other names inside a string or comment, even an open one.
+                vec![]
+            } else {
+                crate::lsp::assist::complete(&source, at)
+                    .into_iter()
+                    .filter(|n| n.starts_with(&prefix))
+                    .collect()
+            };
         let Some(first) = names.first() else {
             self.tabbed = false;
             return Tab::None;
@@ -345,6 +349,10 @@ impl LineEditor {
         }
         let source = format!("{context}{text}");
         let at = context.len() + cursor;
+        if let Some((typed, mut names)) = crate::lsp::assist::modules(&source, at) {
+            names.retain(|name| *name != typed);
+            return names;
+        }
         if crate::lsp::assist::in_literal(&source, at) {
             return vec![];
         }
@@ -493,11 +501,8 @@ impl LineEditor {
             let size = term.size();
             let context = format!("{session}{pending}");
             let names = self.suggest(&context, pending.is_empty());
-            let hint = if names.is_empty() {
-                help::hint(&context, &self.edit.text, self.edit.cursor)
-            } else {
-                Some(names[..names.len().min(40)].join("  "))
-            };
+            let Edit { text, cursor } = &self.edit;
+            let hint = help::hint(&context, text, *cursor, &names, size.cols.saturating_sub(1));
             self.redraw(prompt, pending, hint.as_deref(), size.cols, output)?;
             let key = read_key(input)?;
             // The cursor is where the prediction starts.
@@ -838,6 +843,29 @@ mod tests {
         type_text(&mut editor, "  ");
         assert_eq!(editor.tab(""), Tab::Inserted);
         assert_eq!(editor.edit.text, "  \t");
+    }
+
+    #[test]
+    fn tab_completes_the_module_in_an_import() {
+        let mut editor = LineEditor {
+            color: true,
+            ..LineEditor::default()
+        };
+        type_text(&mut editor, "import { sqrt } from \"");
+        assert_eq!(editor.suggest("", true).len(), 27);
+        assert_eq!(editor.tab(""), Tab::Inserted);
+        type_text(&mut editor, "ma");
+        assert_eq!(editor.suggest("", true), ["std.math"]);
+        assert_eq!(editor.tab(""), Tab::Inserted);
+        assert_eq!(editor.edit.text, "import { sqrt } from \"std.math");
+        assert!(editor.suggest("", true).is_empty());
+        assert_eq!(editor.tab(""), Tab::None);
+        // Only at the end of the path, and never in other strings.
+        editor.apply(Key::Left, 1);
+        assert_eq!(editor.tab(""), Tab::None);
+        editor.clear();
+        type_text(&mut editor, "print(\"std.");
+        assert_eq!(editor.tab(""), Tab::None);
     }
 
     #[test]

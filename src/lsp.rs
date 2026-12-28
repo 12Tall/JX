@@ -46,6 +46,8 @@ struct Document {
 #[derive(Default)]
 struct Server {
     state: State,
+    // The client takes parameter labels as ranges.
+    offsets: bool,
     docs: BTreeMap<Rc<str>, Document>,
     // Prepared dependencies reused across checks while unchanged.
     modules: crate::module::Cache,
@@ -93,13 +95,24 @@ impl Server {
                 return Err(-32002);
             }
             self.state = State::Ready;
+            let path = [
+                "capabilities",
+                "textDocument",
+                "signatureHelp",
+                "signatureInformation",
+                "parameterInformation",
+                "labelOffsetSupport",
+            ];
+            let support = path.iter().fold(params.clone(), |v, key| field(&v, key));
+            self.offsets = matches!(support, Value::Bool(true));
             let legend = document::LEGEND;
             let version = env!("CARGO_PKG_VERSION");
             return Ok(format!(
                 concat!(
                     r#"{{"capabilities":{{"positionEncoding":"utf-16","textDocumentSync":1,"#,
                     r#""documentFormattingProvider":true,"documentSymbolProvider":true,"#,
-                    r#""completionProvider":{{"triggerCharacters":["."]}},"inlineCompletionProvider":true,"#,
+                    r#""completionProvider":{{"triggerCharacters":[".","\"","'"]}},"inlineCompletionProvider":true,"#,
+                    r#""signatureHelpProvider":{{"triggerCharacters":["(",","]}},"#,
                     r#""hoverProvider":true,"definitionProvider":true,"referencesProvider":true,"#,
                     r#""renameProvider":{{"prepareProvider":true}},"#,
                     r#""semanticTokensProvider":{{"legend":{{"tokenTypes":{},"tokenModifiers":[]}},"full":true}}}},"#,
@@ -119,6 +132,7 @@ impl Server {
             "textDocument/formatting"
             | "textDocument/completion"
             | "textDocument/inlineCompletion"
+            | "textDocument/signatureHelp"
             | "textDocument/hover"
             | "textDocument/definition"
             | "textDocument/references"
@@ -140,10 +154,17 @@ impl Server {
                         };
                         let (line, column) = (coordinate("line")?, coordinate("character")?);
                         if method == "textDocument/completion" {
-                            document::complete(&doc.source, line, column, |receiver| {
+                            let trigger = text(&field(params, "context"), "triggerCharacter");
+                            let quoted = matches!(trigger.as_deref(), Some("\"" | "'"));
+                            document::complete(&doc.source, line, column, quoted, |receiver| {
                                 document::members(self, &uri, receiver)
                             })
                             .ok_or(-32602)
+                        } else if method == "textDocument/signatureHelp" {
+                            let byte = document::offset(&doc.source, line, column).ok_or(-32602)?;
+                            let pos = document::position(&doc.source, byte);
+                            Ok(document::signature(self, &uri, pos)
+                                .map_or("null".into(), |found| found.json(self.offsets)))
                         } else if method == "textDocument/inlineCompletion" {
                             let byte = document::offset(&doc.source, line, column).ok_or(-32602)?;
                             let text = if assist::in_literal(&doc.source, byte) {
@@ -359,9 +380,23 @@ pub(crate) mod assist {
         document::describe(source, name)
     }
 
-    /// The function name of the innermost call open before `byte`.
-    pub(crate) fn call_at(source: &str, byte: usize) -> Option<String> {
-        document::call_at(source, byte)
+    /// The innermost call open before `byte`.
+    pub(crate) fn signature(source: &str, byte: usize) -> Option<document::Signature> {
+        document::signature(&server(source), URI, document::position(source, byte))
+    }
+
+    /// Inside the path of an import, the part before `byte` and the standard
+    /// modules that continue it.
+    pub(crate) fn modules(source: &str, byte: usize) -> Option<(String, Vec<String>)> {
+        let path = document::module_path(source, byte)?;
+        let typed = &source[path.start..byte];
+        let names = crate::stdlib::help::MODULES
+            .iter()
+            .map(|m| m.0)
+            .filter(|name| path.end == byte && name.starts_with(typed))
+            .map(String::from)
+            .collect();
+        Some((typed.into(), names))
     }
 
     /// True when `byte` is inside a string or comment, even an unterminated one.

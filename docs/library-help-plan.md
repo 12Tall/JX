@@ -1,6 +1,6 @@
 # REPL 与编辑器中的标准库帮助
 
-> 状态：H-1 已实现，H-2 和 H-3 尚未开始。需求：为 `jx repl` 和 `jx-lsp` 增加标准库帮助，提示更智能。
+> 状态：H-1、H-2 已实现，H-3 尚未开始。需求：为 `jx repl` 和 `jx-lsp` 增加标准库帮助，提示更智能。
 
 ## 结论
 
@@ -57,7 +57,7 @@ Standard library
 
 ```text
 > clamp(15, 0
-  clamp(x, [low], high)   Limit x to the range from low to high.
+  clamp(x: number, [low: number], high: number): number   Limit an i32, i64 or f64 to a range. …
 ```
 
 REPL 中写错名称时，原错误信息不变，在下一行补充建议：

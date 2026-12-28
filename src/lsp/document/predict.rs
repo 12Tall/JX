@@ -88,7 +88,7 @@ pub(crate) fn rank(names: &mut [String], before: &str) {
 pub(crate) fn matching(
     source: &str,
     byte: usize,
-    members: impl FnOnce(usize) -> Vec<(String, u8)>,
+    members: impl FnOnce(usize) -> Members,
 ) -> Vec<String> {
     let Some(before) = source.get(..byte) else {
         return vec![];
@@ -114,7 +114,7 @@ pub(crate) fn matching(
 pub(crate) fn predict(
     source: &str,
     byte: usize,
-    members: impl FnOnce(usize) -> Vec<(String, u8)>,
+    members: impl FnOnce(usize) -> Members,
 ) -> Option<String> {
     let (before, after) = (source.get(..byte)?, source.get(byte..)?);
     if !after.lines().next().unwrap_or("").trim().is_empty() {
@@ -230,7 +230,7 @@ mod tests {
 
     fn at_end(source: &str) -> Option<String> {
         predict(source, source.len(), |_| {
-            vec![("get".into(), 2), ("add".into(), 2)]
+            ["get", "add"].map(|n| (n.into(), 2, String::new())).into()
         })
     }
 

@@ -2,29 +2,32 @@ use super::*;
 use crate::stdlib::help::{self, Entry};
 use std::collections::BTreeMap;
 
-/// The LSP kind of a name, and its help if it is a standard export.
-type Item = (u8, Option<(&'static str, &'static Entry)>);
+/// The LSP kind of a name, its signature and a description, if any.
+type Item = (u8, String, &'static str);
+
+fn standard(path: &str, entry: &Entry, kind: u8) -> Item {
+    (kind, entry.usage(path), entry.text)
+}
 
 #[derive(Default)]
 struct Items(BTreeMap<String, Item>);
 
 impl Items {
     fn add(&mut self, name: &str, kind: u8) {
-        self.0.insert(name.to_owned(), (kind, None));
+        self.0.insert(name.to_owned(), (kind, String::new(), ""));
     }
 
     fn list(self) -> String {
         let items: Vec<_> = self
             .0
             .into_iter()
-            .map(|(name, (kind, help))| {
-                let help = help.map_or(String::new(), |(path, entry)| {
-                    format!(
-                        r#","detail":{},"documentation":{}"#,
-                        quote(&entry.usage(path)),
-                        quote(entry.text)
-                    )
-                });
+            .map(|(name, (kind, detail, text))| {
+                let mut help = String::new();
+                for (key, value) in [("detail", detail.as_str()), ("documentation", text)] {
+                    if !value.is_empty() {
+                        help.push_str(&format!(r#","{key}":{}"#, quote(value)));
+                    }
+                }
                 format!(r#"{{"label":{},"kind":{kind}{help}}}"#, quote(&name))
             })
             .collect();
@@ -38,7 +41,7 @@ impl Items {
                 let class = entry.name.starts_with(char::is_uppercase);
                 let kind = if class { 7 } else { 3 };
                 self.0
-                    .insert(entry.name.to_owned(), (kind, Some((path, entry))));
+                    .insert(entry.name.to_owned(), standard(path, entry, kind));
             }
         }
     }
@@ -77,8 +80,9 @@ fn imports(tokens: &[Token], pos: Pos, names: &mut Items) -> Option<Items> {
             && let Some((path, _)) = help::MODULES.iter().find(|m| m.0 == module)
         {
             for (name, original) in bound {
-                let entry = help::find(path, original).map(|entry| (*path, entry));
-                names.0.insert(name.clone(), (6, entry));
+                if let Some(entry) = help::find(path, original) {
+                    names.0.insert(name.clone(), standard(path, entry, 6));
+                }
             }
         }
         if let Some(close) = tokens.get(i)
@@ -99,19 +103,42 @@ fn imports(tokens: &[Token], pos: Pos, names: &mut Items) -> Option<Items> {
     None
 }
 
+/// The completion list. `quoted` tells that typing a quote asked for it.
 pub(crate) fn complete(
     source: &str,
     line: usize,
     character: usize,
-    members: impl FnOnce(usize) -> Vec<(String, u8)>,
+    quoted: bool,
+    members: impl FnOnce(usize) -> Members,
 ) -> Option<String> {
-    let pos = Cursor::new(source).locate(line, character)?;
+    let mut cursor = Cursor::new(source);
+    let pos = cursor.locate(line, character)?;
+    if let Some(path) = module_path(source, cursor.byte) {
+        // Replace the whole path: editors take the dot as the end of a word.
+        let units = |text: &str| text.encode_utf16().count();
+        let start = character - units(&source[path.start..cursor.byte]);
+        let end = character + units(&source[cursor.byte..path.end]);
+        let items: Vec<_> = help::MODULES
+            .iter()
+            .filter(|_| !source[path.clone()].starts_with('.'))
+            .map(|(name, _)| {
+                let name = quote(name);
+                format!(
+                    r#"{{"label":{name},"kind":9,"textEdit":{{"range":{{"start":{{"line":{line},"character":{start}}},"end":{{"line":{line},"character":{end}}}}},"newText":{name}}}}}"#
+                )
+            })
+            .collect();
+        return Some(format!("[{}]", items.join(",")));
+    }
+    if quoted {
+        return Some("[]".into());
+    }
     Some(candidates(source, pos, members).list())
 }
 
 /// Completion candidates at `pos`, shared by jx-lsp and the REPL. `members`
 /// receives the token index of the receiver before a '.'.
-fn candidates(source: &str, pos: Pos, members: impl FnOnce(usize) -> Vec<(String, u8)>) -> Items {
+fn candidates(source: &str, pos: Pos, members: impl FnOnce(usize) -> Members) -> Items {
     let mut tokens = editor_tokens(source);
     for token in &tokens {
         if token.pos < pos
@@ -134,8 +161,8 @@ fn candidates(source: &str, pos: Pos, members: impl FnOnce(usize) -> Vec<(String
         if before > 1 && spelling(&tokens[before - 2]) == "JSON" {
             items.standard("std.json");
         } else if before > 1 {
-            for (name, kind) in members(before - 2) {
-                items.add(&name, kind);
+            for (name, kind, detail) in members(before - 2) {
+                items.0.insert(name, (kind, detail, ""));
             }
         }
         return items;
@@ -216,7 +243,7 @@ fn candidates(source: &str, pos: Pos, members: impl FnOnce(usize) -> Vec<(String
 pub(crate) fn names_at(
     source: &str,
     byte: usize,
-    members: impl FnOnce(usize) -> Vec<(String, u8)>,
+    members: impl FnOnce(usize) -> Members,
 ) -> Vec<String> {
     let mut cursor = Cursor::new(source);
     while cursor.byte < byte && cursor.step() {}
@@ -226,35 +253,40 @@ pub(crate) fn names_at(
         .collect()
 }
 
-/// The function name of the innermost call left open before `byte`, for the
-/// REPL's parameter hint. Declarations such as `fn f(` are not calls.
-pub(crate) fn call_at(source: &str, byte: usize) -> Option<String> {
+/// The byte range of the module path being written at `byte`, as in
+/// `import { x } from "std.`. The closing quote may be missing.
+pub(crate) fn module_path(source: &str, byte: usize) -> Option<std::ops::Range<usize>> {
+    let before = source.get(..byte)?;
+    // Most positions need no second look at the whole file.
+    let line = before.rsplit('\n').next().unwrap_or("");
+    line.contains("from").then_some(())?;
     let mut cursor = Cursor::new(source);
     while cursor.byte < byte && cursor.step() {}
-    let pos = cursor.pos;
-    let tokens: Vec<_> = editor_tokens(source)
-        .into_iter()
-        .filter(|t| !is_comment(t) && t.pos < pos)
-        .collect();
-    let mut open: Vec<Option<String>> = vec![];
-    for (i, token) in tokens.iter().enumerate() {
-        match spelling(token) {
-            "(" => {
-                let callee = match tokens.get(i.wrapping_sub(1)).map(|t| &t.kind) {
-                    Some(Kind::Word(name))
-                        if i < 2 || !matches!(spelling(&tokens[i - 2]), "fn" | "function") =>
-                    {
-                        Some(name.clone())
-                    }
-                    _ => None,
-                };
-                open.push(callee);
-            }
-            ")" => {
-                open.pop();
-            }
-            _ => {}
-        }
+    let mut tokens = editor_tokens(source);
+    tokens.retain(|t| !is_comment(t) && t.pos < cursor.pos);
+    if let Some(last) = tokens.last()
+        && matches!(last.kind, Kind::Text(_))
+        && cursor.pos < end(last)
+    {
+        tokens.pop();
     }
-    open.pop().flatten()
+    let [.., close, from] = tokens.as_slice() else {
+        return None;
+    };
+    if (spelling(close), spelling(from)) != ("}", "from") {
+        return None;
+    }
+    let mut cursor = Cursor::new(source);
+    cursor.advance(end(from));
+    let text = before.get(cursor.byte..)?.trim_start();
+    let quote = text.chars().next().filter(|q| matches!(q, '"' | '\''))?;
+    let path = &text[1..];
+    if path.contains(|c: char| c == quote || c.is_whitespace()) {
+        return None;
+    }
+    let rest = &source[byte..];
+    let after = rest
+        .find(|c: char| c == quote || c == ';' || c.is_whitespace())
+        .unwrap_or(rest.len());
+    Some(byte - path.len()..byte + after)
 }
