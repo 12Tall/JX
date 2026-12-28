@@ -95,6 +95,9 @@ mod lexer_fixtures;
 #[cfg(unix)]
 #[path = "cli/library_help.rs"]
 mod library_help;
+#[cfg(unix)]
+#[path = "cli/library_suggestions.rs"]
+mod library_suggestions;
 #[path = "cli/loans.rs"]
 mod loans;
 #[path = "cli/lsp.rs"]

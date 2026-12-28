@@ -168,6 +168,15 @@ pub(super) fn formatting(source: &str) -> String {
 const KEYWORDS: &str = "let const fn return try catch throw defer errdefer if else while do for switch case default break continue import from as export class struct interface true false null print";
 const TYPES: &str = "bool string i32 int32 i64 int64 u64 f64 float64";
 
+/// Keywords and types, except those that stand for a value or function.
+pub(super) fn reserved(name: &str) -> bool {
+    !matches!(name, "print" | "true" | "false" | "null")
+        && KEYWORDS
+            .split(' ')
+            .chain(TYPES.split(' '))
+            .any(|word| word == name)
+}
+
 fn spelling(token: &Token) -> &str {
     match &token.kind {
         Kind::Word(s) => s,

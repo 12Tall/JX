@@ -26,6 +26,7 @@ mod repl;
 mod safety;
 mod scope;
 mod stdlib;
+mod suggest;
 mod syntax;
 mod tty;
 mod unsigned;
@@ -609,6 +610,7 @@ fn main() -> ExitCode {
                 eprintln!("{}", message.json(&args));
             } else {
                 eprintln!("{message}");
+                eprint!("{}", suggest::lines(&message.suggestions(&args)));
             }
             ExitCode::FAILURE
         }

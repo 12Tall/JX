@@ -1,5 +1,6 @@
 use crate::diagnostic::{detail, quote, source};
 use crate::module::{ModuleError, Origin};
+use crate::suggest::{self, Suggestion};
 use crate::{Backend, BuildOptions};
 use std::fmt;
 
@@ -90,6 +91,14 @@ pub fn artifact_header(
 }
 
 impl CliError {
+    /// Only `check` suggests corrections: other output is for programs too.
+    pub fn suggestions(&self, args: &[String]) -> Vec<Suggestion> {
+        match self {
+            Self::Source(e) if args.first().is_some_and(|a| a == "check") => suggest::imports(e),
+            _ => vec![],
+        }
+    }
+
     pub fn json(&self, args: &[String]) -> String {
         let mode = match args.first().map(String::as_str) {
             Some("build") => BuildOptions::parse(&args[1..]).backend.mode(),
@@ -129,6 +138,12 @@ impl CliError {
         } else {
             args
         };
-        header(mode, phase, replay, false) + &source(file) + &detail(pos, message)
+        let mut out = header(mode, phase, replay, false) + &source(file) + &detail(pos, message);
+        if mode == "check" {
+            out.pop();
+            let found = suggest::json(&self.suggestions(args));
+            out.push_str(&format!(",\"suggestions\":{found}}}"));
+        }
+        out
     }
 }

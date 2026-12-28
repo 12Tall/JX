@@ -202,6 +202,7 @@ pub(super) fn serve(
         let text = text
             .replace('\\', "\\\\")
             .replace('"', "\\\"")
+            .replace('\r', "\\r")
             .replace('\n', "\\n");
         send(format!(
             r#"{{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{{"textDocument":{{"uri":"untitled:{i}","languageId":"jx","version":1,"text":"{text}"}}}}}}"#

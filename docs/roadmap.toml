@@ -9,6 +9,8 @@
 "argument_hints::hints_follow_the_import_and_the_nearest_definition" = "同名函数和导入别名的参数提示来自正确的模块，本地定义优先"
 "argument_hints::module_names_replace_the_whole_path" = "在 `from \"` 之后补全标准模块名，替换整个路径"
 "argument_hints::collections_list_methods_that_work_and_no_internals" = "7 个集合补全全部公开方法，附参数和返回类型，不含内部字段"
+"library_suggestions::choosing_a_library_name_adds_an_import_that_works" = "编辑器补全未导入的标准库名字时自动加入 import，合并到已有的导入列表"
+"library_suggestions::check_suggests_module_and_export_names_and_run_does_not" = "`jx check` 对写错的模块名和导出名给出建议，JSON 诊断增加 suggestions 字段，其他命令的输出不变"
 
 ["v0.14.0 · 动态库代码中的结构体与类"]
 "c_structs::structs_match_the_vm" = "导出的代码可以构造、修改、比较和打印结构体，结果与 VM 一致"

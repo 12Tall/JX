@@ -34,7 +34,8 @@ const fn h(
 }
 
 /// The standard modules in order, for lookup by name.
-pub(crate) const MODULES: &[(&str, &[Entry])] = &[
+/// These tables are static: each user of a const would get its own copy.
+pub(crate) static MODULES: &[(&str, &[Entry])] = &[
     ("std.ascii", ASCII),
     ("std.bytes", BYTES),
     ("std.collections", COLLECTIONS),
@@ -198,7 +199,7 @@ impl Entry {
     }
 }
 
-const ASCII: &[Entry] = &[
+static ASCII: &[Entry] = &[
     h(
         "codeAt",
         "(text: string, index: i32): i32",
@@ -236,7 +237,7 @@ const ASCII: &[Entry] = &[
     ),
 ];
 
-const BYTES: &[Entry] = &[
+static BYTES: &[Entry] = &[
     h(
         "isValidUtf8",
         "",
@@ -330,7 +331,7 @@ const BYTES: &[Entry] = &[
     ),
 ];
 
-const COLLECTIONS: &[Entry] = &[
+static COLLECTIONS: &[Entry] = &[
     h(
         "HashMap",
         "<K, V>()",
@@ -382,7 +383,7 @@ const COLLECTIONS: &[Entry] = &[
     ),
 ];
 
-const COMPARE: &[Entry] = &[h(
+static COMPARE: &[Entry] = &[h(
     "deepEqual",
     "(a, b): bool",
     "Compare arrays, structs, classes and objects by content. Checks at most 65536 pairs.",
@@ -390,7 +391,7 @@ const COMPARE: &[Entry] = &[h(
     "true false",
 )];
 
-const COMPRESS: &[Entry] = &[
+static COMPRESS: &[Entry] = &[
     h(
         "gunzip",
         "(bytes: i32[], limit: i32): i32[]",
@@ -407,7 +408,7 @@ const COMPRESS: &[Entry] = &[
     ),
 ];
 
-const CRYPTO: &[Entry] = &[h(
+static CRYPTO: &[Entry] = &[h(
     "sha256",
     "(data: string | i32[]): string",
     "The SHA-256 digest as 64 hexadecimal digits. Needs /usr/bin/python3.",
@@ -415,7 +416,7 @@ const CRYPTO: &[Entry] = &[h(
     "ba7816bf",
 )];
 
-const DB: &[Entry] = &[
+static DB: &[Entry] = &[
     h(
         "openSnapshot",
         "(bytes: i32[]): device",
@@ -432,7 +433,7 @@ const DB: &[Entry] = &[
     ),
 ];
 
-const DEVICE: &[Entry] = &[
+static DEVICE: &[Entry] = &[
     h(
         "bankInfo",
         "(bank: device): object",
@@ -463,7 +464,7 @@ const DEVICE: &[Entry] = &[
     ),
 ];
 
-const FS: &[Entry] = &[
+static FS: &[Entry] = &[
     h(
         "makeDir",
         "(path: string): made, err",
@@ -508,7 +509,7 @@ const FS: &[Entry] = &[
     ),
 ];
 
-const IO: &[Entry] = &[
+static IO: &[Entry] = &[
     h(
         "readStdin",
         "(limit: i32): text, err",
@@ -532,7 +533,7 @@ const IO: &[Entry] = &[
     ),
 ];
 
-const JSON: &[Entry] = &[
+static JSON: &[Entry] = &[
     h(
         "has",
         "",
@@ -556,7 +557,7 @@ const JSON: &[Entry] = &[
     ),
 ];
 
-const LOG: &[Entry] = &[h(
+static LOG: &[Entry] = &[h(
     "logLine",
     "(level: string, event: string, unit: i32, count: i32): string",
     "One JSON log line. level is info, warn or error. Print it yourself.",
@@ -564,7 +565,7 @@ const LOG: &[Entry] = &[h(
     "{\"level\":\"info\",\"event\":\"registers.read\",\"unit\":17,\"count\":3}",
 )];
 
-const MATH: &[Entry] = &[
+static MATH: &[Entry] = &[
     h(
         "abs",
         "(x: number): number",
@@ -791,7 +792,7 @@ const MATH: &[Entry] = &[
     ),
 ];
 
-const MODBUS: &[Entry] = &[
+static MODBUS: &[Entry] = &[
     h(
         "decodeHoldingResponse",
         "(request: i32[], reply: i32[]): i32[]",
@@ -808,7 +809,7 @@ const MODBUS: &[Entry] = &[
     ),
 ];
 
-const NET: &[Entry] = &[
+static NET: &[Entry] = &[
     h(
         "closeSocket",
         "(s: socket): bool",
@@ -944,7 +945,7 @@ const NET: &[Entry] = &[
     ),
 ];
 
-const NUMERIC: &[Entry] = &[
+static NUMERIC: &[Entry] = &[
     h(
         "dot",
         "(x: f64[], y: f64[]): f64",
@@ -1024,7 +1025,7 @@ const NUMERIC: &[Entry] = &[
     ),
 ];
 
-const OS: &[Entry] = &[
+static OS: &[Entry] = &[
     h(
         "currentDir",
         "(): path, err",
@@ -1055,7 +1056,7 @@ const OS: &[Entry] = &[
     ),
 ];
 
-const PATH: &[Entry] = &[h(
+static PATH: &[Entry] = &[h(
     "joinPath",
     "(base: string, part: string): path, err",
     "Join two paths with one slash. part must not start with a slash.",
@@ -1063,7 +1064,7 @@ const PATH: &[Entry] = &[h(
     "src/main.jx",
 )];
 
-const PROCESS: &[Entry] = &[
+static PROCESS: &[Entry] = &[
     h(
         "arg",
         "(index: i32): text, err",
@@ -1087,7 +1088,7 @@ const PROCESS: &[Entry] = &[
     ),
 ];
 
-const RANDOM: &[Entry] = &[
+static RANDOM: &[Entry] = &[
     h(
         "RandomV1",
         "(seed: i32)",
@@ -1104,7 +1105,7 @@ const RANDOM: &[Entry] = &[
     ),
 ];
 
-const REGEX: &[Entry] = &[
+static REGEX: &[Entry] = &[
     h(
         "compile",
         "(pattern: string): regex",
@@ -1149,7 +1150,7 @@ const REGEX: &[Entry] = &[
     ),
 ];
 
-const RESOURCE: &[Entry] = &[
+static RESOURCE: &[Entry] = &[
     h(
         "borrowRead",
         "(b: buffer): lease",
@@ -1229,7 +1230,7 @@ const RESOURCE: &[Entry] = &[
     ),
 ];
 
-const STRING: &[Entry] = &[
+static STRING: &[Entry] = &[
     h(
         "find",
         "",
@@ -1253,7 +1254,7 @@ const STRING: &[Entry] = &[
     ),
 ];
 
-const TASK: &[Entry] = &[
+static TASK: &[Entry] = &[
     h(
         "after",
         "(w: work, first: work): bool",
@@ -1431,7 +1432,7 @@ const TASK: &[Entry] = &[
     ),
 ];
 
-const TIME: &[Entry] = &[
+static TIME: &[Entry] = &[
     h(
         "formatUtc",
         "",
@@ -1455,7 +1456,7 @@ const TIME: &[Entry] = &[
     ),
 ];
 
-const TUI: &[Entry] = &[
+static TUI: &[Entry] = &[
     h(
         "beside",
         "(left: string, right: string, gap: i32): string",
@@ -1542,7 +1543,7 @@ const TUI: &[Entry] = &[
     ),
 ];
 
-const UNICODE: &[Entry] = &[
+static UNICODE: &[Entry] = &[
     h(
         "isAlphabetic",
         "(text: string): bool",

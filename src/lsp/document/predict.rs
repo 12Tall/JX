@@ -88,7 +88,7 @@ pub(crate) fn rank(names: &mut [String], before: &str) {
 pub(crate) fn matching(
     source: &str,
     byte: usize,
-    members: impl FnOnce(usize) -> Members,
+    members: &dyn Fn(usize) -> Members,
 ) -> Vec<String> {
     let Some(before) = source.get(..byte) else {
         return vec![];
@@ -114,7 +114,7 @@ pub(crate) fn matching(
 pub(crate) fn predict(
     source: &str,
     byte: usize,
-    members: impl FnOnce(usize) -> Members,
+    members: &dyn Fn(usize) -> Members,
 ) -> Option<String> {
     let (before, after) = (source.get(..byte)?, source.get(byte..)?);
     if !after.lines().next().unwrap_or("").trim().is_empty() {
@@ -229,7 +229,7 @@ mod tests {
     use super::*;
 
     fn at_end(source: &str) -> Option<String> {
-        predict(source, source.len(), |_| {
+        predict(source, source.len(), &|_| {
             ["get", "add"].map(|n| (n.into(), 2, String::new())).into()
         })
     }
@@ -257,15 +257,15 @@ mod tests {
         assert_eq!(at_end("let q = 1; z = q"), None);
         assert_eq!(at_end(""), None);
         // Text after the cursor belongs to the user.
-        assert_eq!(predict("pri x", 3, |_| vec![]), None);
-        assert_eq!(predict("pri \nx", 3, |_| vec![]).unwrap(), "nt");
+        assert_eq!(predict("pri x", 3, &|_| vec![]), None);
+        assert_eq!(predict("pri \nx", 3, &|_| vec![]).unwrap(), "nt");
     }
 
     #[test]
     fn ranks_by_latest_use() {
         let source = "const total = 1\nconst totem = 2\nprint(total)\nto";
         assert_eq!(
-            matching(source, source.len(), |_| vec![]),
+            matching(source, source.len(), &|_| vec![]),
             ["total", "totem"]
         );
     }
