@@ -73,7 +73,9 @@ def session(command, root):
 
     def labels_at(line, character):
         params = dict(textDocument=doc, position=dict(line=line, character=character))
-        return {item["label"] for item in request("textDocument/completion", params)["result"]}
+        items = request("textDocument/completion", params)["result"]
+        # Items that add an import are not in scope yet.
+        return {item["label"] for item in items if "additionalTextEdits" not in item}
 
     def predicted(line, character):
         params = dict(textDocument=doc, position=dict(line=line, character=character))

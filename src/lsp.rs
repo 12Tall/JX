@@ -156,7 +156,7 @@ impl Server {
                         if method == "textDocument/completion" {
                             let trigger = text(&field(params, "context"), "triggerCharacter");
                             let quoted = matches!(trigger.as_deref(), Some("\"" | "'"));
-                            document::complete(&doc.source, line, column, quoted, |receiver| {
+                            document::complete(&doc.source, line, column, quoted, &|receiver| {
                                 document::members(self, &uri, receiver)
                             })
                             .ok_or(-32602)
@@ -170,7 +170,7 @@ impl Server {
                             let text = if assist::in_literal(&doc.source, byte) {
                                 None
                             } else {
-                                document::predict(&doc.source, byte, |receiver| {
+                                document::predict(&doc.source, byte, &|receiver| {
                                     document::members(self, &uri, receiver)
                                 })
                             };
@@ -349,15 +349,22 @@ pub(crate) mod assist {
     /// Sorted completion candidates at a byte offset of `source`.
     pub(crate) fn complete(source: &str, byte: usize) -> Vec<String> {
         let server = server(source);
-        document::names_at(source, byte, |receiver| {
+        document::names_at(source, byte, &|receiver| {
             document::members(&server, URI, receiver)
         })
+    }
+
+    /// The names that code at a byte offset can use, without most keywords.
+    pub(crate) fn in_scope(source: &str, byte: usize) -> Vec<String> {
+        let mut names = complete(source, byte);
+        names.retain(|name| !document::reserved(name));
+        names
     }
 
     /// Names that continue the word before `byte`, most likely first.
     pub(crate) fn matching(source: &str, byte: usize) -> Vec<String> {
         let server = server(source);
-        document::matching(source, byte, |receiver| {
+        document::matching(source, byte, &|receiver| {
             document::members(&server, URI, receiver)
         })
     }
@@ -365,7 +372,7 @@ pub(crate) mod assist {
     /// The likely rest of the line at the end of `source`, outside literals.
     pub(crate) fn predict(source: &str) -> Option<String> {
         let server = server(source);
-        document::predict(source, source.len(), |receiver| {
+        document::predict(source, source.len(), &|receiver| {
             document::members(&server, URI, receiver)
         })
     }

@@ -3,7 +3,7 @@ use super::library_help::serve;
 use super::{Project, success};
 
 /// Ask at each `|` of the cases, and return the results.
-fn ask(p: &Project, capabilities: &str, method: &str, cases: &[String]) -> Vec<String> {
+pub(super) fn ask(p: &Project, capabilities: &str, method: &str, cases: &[String]) -> Vec<String> {
     let mut documents = vec![];
     let mut requests = vec![];
     for (i, case) in cases.iter().enumerate() {

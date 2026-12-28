@@ -702,6 +702,45 @@ impl<W: Write> Drop for PagerScreen<'_, W> {
     }
 }
 
+/// Corrections of a name in this submission. The error can also come from an
+/// imported file or a function submitted earlier: leave those alone.
+fn suggestions(error: &ModuleError, session: &str, source: &str) -> String {
+    if error.source != "<repl>" {
+        return String::new();
+    }
+    let pos = error.error.pos;
+    let Some(line) = source.split_inclusive('\n').nth(pos.line - 1) else {
+        return String::new();
+    };
+    let column = line
+        .char_indices()
+        .nth(pos.col - 1)
+        .map_or(line.len(), |c| c.0);
+    let message = error.error.message.as_str();
+    let unknown = ["unknown function '", "unknown variable '"]
+        .iter()
+        .find_map(|start| message.strip_prefix(start)?.strip_suffix('\''));
+    let found = match unknown {
+        Some(name)
+            if line[column..]
+                .strip_prefix(name)
+                .is_some_and(|rest| !rest.starts_with(identifier)) =>
+        {
+            let before: usize = source
+                .split_inclusive('\n')
+                .take(pos.line - 1)
+                .map(str::len)
+                .sum();
+            let at = session.len() + before + column;
+            let scope = crate::lsp::assist::in_scope(&format!("{session}{source}"), at);
+            crate::suggest::names(name, scope)
+        }
+        Some(_) => vec![],
+        None => crate::suggest::imports(error),
+    };
+    crate::suggest::lines(&found)
+}
+
 pub(crate) fn run() -> io::Result<()> {
     let base = std::env::current_dir()?;
     let mut input = io::stdin().lock();
@@ -780,8 +819,17 @@ pub(crate) fn run() -> io::Result<()> {
             Ok(program) => vm.execute_submission(program, "<repl>", &base, true, &mut output),
         };
         match result {
-            Err(e) if color && io::stderr().is_terminal() => eprintln!("\x1b[31m{e}\x1b[0m"),
-            Err(e) => eprintln!("{e}"),
+            Err(e) => {
+                if color && io::stderr().is_terminal() {
+                    eprintln!("\x1b[31m{e}\x1b[0m");
+                } else {
+                    eprintln!("{e}");
+                }
+                // Redirected sessions keep their exact output.
+                if terminal.is_some() {
+                    eprint!("{}", suggestions(&e, &session, &source));
+                }
+            }
             Ok(()) => session.push_str(&source),
         }
         if eof {
@@ -866,6 +914,35 @@ mod tests {
         editor.clear();
         type_text(&mut editor, "print(\"std.");
         assert_eq!(editor.tab(""), Tab::None);
+    }
+
+    #[test]
+    fn suggests_names_only_for_errors_in_this_submission() {
+        let at = |message: &str, line, col| {
+            ModuleError::new("<repl>", crate::lexer::Pos { line, col }.error(message))
+        };
+        let sqrt = "  Did you mean sqrt?  import { sqrt } from \"std.math\"\n";
+        let error = at("unknown function 'sqr'", 1, 1);
+        assert_eq!(suggestions(&error, "", "sqr(2.0)\n"), sqrt);
+        // Defined by an earlier submission, whose text is not here.
+        assert_eq!(suggestions(&error, "", "g()\n"), "");
+        let mut other = at("unknown function 'sqr'", 1, 1);
+        other.source = "lib.jx".into();
+        assert_eq!(suggestions(&other, "", "sqr(2.0)\n"), "");
+        // Names of the session, of this submission and of the enclosing block.
+        let source = "fn f(count) {\n  const 甲 = 1; return cuont\n}\nprint(f(1))\n";
+        let error = at("unknown variable 'cuont'", 2, 23);
+        assert_eq!(suggestions(&error, "", source), "  Did you mean count?\n");
+        let error = at("unknown variable 'totl'", 1, 7);
+        assert_eq!(
+            suggestions(&error, "const total = 1\n", "print(totl)\n"),
+            "  Did you mean total?\n"
+        );
+        let error = at("module 'std.math' does not export 'sqr'", 1, 10);
+        assert_eq!(
+            suggestions(&error, "", "import { sqr } from \"std.math\"\n"),
+            "  Did you mean sqrt?\n"
+        );
     }
 
     #[test]

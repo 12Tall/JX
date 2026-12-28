@@ -1,6 +1,7 @@
 use super::*;
 use crate::stdlib::help::{self, Entry};
 use std::collections::BTreeMap;
+use std::fmt::Write;
 
 /// The LSP kind of a name, its signature and a description, if any.
 type Item = (u8, String, &'static str);
@@ -109,7 +110,7 @@ pub(crate) fn complete(
     line: usize,
     character: usize,
     quoted: bool,
-    members: impl FnOnce(usize) -> Members,
+    members: &dyn Fn(usize) -> Members,
 ) -> Option<String> {
     let mut cursor = Cursor::new(source);
     let pos = cursor.locate(line, character)?;
@@ -133,16 +134,133 @@ pub(crate) fn complete(
     if quoted {
         return Some("[]".into());
     }
-    Some(candidates(source, pos, members).list())
+    let mut unimported = String::new();
+    let items = candidates(source, pos, members, Some(&mut unimported));
+    let mut list = items.list();
+    if !unimported.is_empty() {
+        list.pop();
+        // Each item starts with a comma.
+        let first = usize::from(list == "[");
+        list.push_str(&unimported[first..]);
+        list.push(']');
+    }
+    Some(list)
+}
+
+/// Library functions that are not imported yet. Choosing one also adds its
+/// import. Only editors can do that, so the REPL does not list them.
+///
+/// `typed` is the start of the word at the cursor. Keep the names with a part
+/// that starts with the same letter, such as `text` for readText: the editor
+/// filters them again, and the full list is slow to send on every key.
+fn unimported(source: &str, tokens: &[Token], visible: &Items, typed: &str, out: &mut String) {
+    let first = typed.chars().next().map(|c| c.to_ascii_lowercase());
+    let matches = |name: &str| {
+        first.is_none_or(|first| {
+            name.char_indices()
+                .any(|(i, c)| c.to_ascii_lowercase() == first && (i == 0 || !c.is_lowercase()))
+        })
+    };
+    let mut taken = std::collections::HashSet::new();
+    // Names that a top-level import could clash with, but that are not
+    // candidates: `const { a, b } = f()` and `const value, err = f()`.
+    let mut i = 0;
+    while i < tokens.len() {
+        if matches!(spelling(&tokens[i]), "const" | "let") {
+            for token in &tokens[i + 1..] {
+                match &token.kind {
+                    Kind::Word(name) => {
+                        taken.insert(name.as_str());
+                    }
+                    Kind::Symbol("{" | "}" | "[" | "]" | "," | ":" | "...") => {}
+                    _ => break,
+                }
+            }
+        }
+        i += 1;
+    }
+    // Each `import { a } from "path"`: its first token, the closing brace and
+    // the path.
+    let mut imports = vec![];
+    for (i, token) in tokens.iter().enumerate() {
+        if spelling(token) == "import"
+            && tokens.get(i + 1).map(spelling) == Some("{")
+            && let Some(close) = (i + 2..tokens.len()).find(|&k| spelling(&tokens[k]) == "}")
+            && let Some([from, path]) = tokens.get(close + 1..close + 3)
+            && spelling(from) == "from"
+            && let Kind::Text(path) = &path.kind
+        {
+            imports.push((i, close, path.as_str()));
+        }
+    }
+    let at = |pos: Pos| {
+        let mut cursor = Cursor::new(source);
+        cursor.advance(pos);
+        cursor.position(0)
+    };
+    let newline = if source.contains("\r\n") {
+        "\r\n"
+    } else {
+        "\n"
+    };
+    // A new line goes before the first import, or at the top of the file:
+    // comments stay with the code that they describe.
+    let top = imports
+        .first()
+        .map_or(Pos { line: 1, col: 1 }, |import| tokens[import.0].pos);
+    let top = at(top);
+    for &(path, entries) in help::MODULES {
+        let merge = imports
+            .iter()
+            .find(|import| import.2 == path)
+            .map(|import| {
+                let last = &tokens[import.1 - 1];
+                let (before, after) = match spelling(last) {
+                    "{" if last.end_col == tokens[import.1].pos.col => (" ", " "),
+                    "{" | "," => (" ", ""),
+                    _ => (", ", ""),
+                };
+                (at(end(last)), before, after)
+            });
+        for entry in entries {
+            let name = entry.name;
+            if !matches(name) || visible.0.contains_key(name) || taken.contains(name) {
+                continue;
+            }
+            let import = entry.import(path);
+            let (place, text) = match &merge {
+                Some((place, before, after)) => (place, format!("{before}{name}{after}")),
+                None => (&top, format!("{import}{newline}")),
+            };
+            let class = name.starts_with(char::is_uppercase);
+            let kind = if class { 7 } else { 3 };
+            let label = quote(name);
+            write!(
+                out,
+                r#",{{"label":{label},"kind":{kind},"sortText":"~{name}","labelDetails":{{"description":"{path}"}},"detail":{},"documentation":{},"additionalTextEdits":[{{"range":{{"start":{place},"end":{place}}},"newText":{}}}]}}"#,
+                quote(&entry.usage(path)),
+                quote(&format!("{}\n\n{import}", entry.text)),
+                quote(&text)
+            )
+            .unwrap();
+        }
+    }
 }
 
 /// Completion candidates at `pos`, shared by jx-lsp and the REPL. `members`
-/// receives the token index of the receiver before a '.'.
-fn candidates(source: &str, pos: Pos, members: impl FnOnce(usize) -> Members) -> Items {
+/// receives the token index of the receiver before a '.'. Items that add an
+/// import go to `library`.
+fn candidates(
+    source: &str,
+    pos: Pos,
+    members: &dyn Fn(usize) -> Members,
+    library: Option<&mut String>,
+) -> Items {
     let mut tokens = editor_tokens(source);
     for token in &tokens {
+        let line = spelling(token) == "//" && pos == end(token);
         if token.pos < pos
-            && pos < end(token)
+            && (pos < end(token) || line)
             && (is_comment(token) || matches!(token.kind, Kind::Text(_) | Kind::Template { .. }))
         {
             return Items::default();
@@ -236,6 +354,20 @@ fn candidates(source: &str, pos: Pos, members: impl FnOnce(usize) -> Members) ->
     for scope in scopes {
         result.0.extend(scope.0);
     }
+    // Not where a new name is being declared, or just after a literal.
+    let last = before.checked_sub(1).map(|i| &tokens[i]);
+    if let Some(out) = library
+        && last.is_none_or(|t| {
+            let literal = matches!(t.kind, Kind::Text(_) | Kind::Number(_));
+            declaration(spelling(t)).is_none() && !(literal && t.end_line == pos.line)
+        })
+    {
+        let typed = tokens
+            .get(before)
+            .filter(|t| t.pos < pos)
+            .map_or("", |t| spelling(t));
+        unimported(source, &tokens, &result, typed, out);
+    }
     result
 }
 
@@ -243,11 +375,11 @@ fn candidates(source: &str, pos: Pos, members: impl FnOnce(usize) -> Members) ->
 pub(crate) fn names_at(
     source: &str,
     byte: usize,
-    members: impl FnOnce(usize) -> Members,
+    members: &dyn Fn(usize) -> Members,
 ) -> Vec<String> {
     let mut cursor = Cursor::new(source);
     while cursor.byte < byte && cursor.step() {}
-    candidates(source, cursor.pos, members)
+    candidates(source, cursor.pos, members, None)
         .0
         .into_keys()
         .collect()
