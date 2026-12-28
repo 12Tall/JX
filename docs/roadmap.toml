@@ -2,7 +2,7 @@
 # 键为 tests/cli.rs 中的验收测试名。发布时只计入本次 musl 测试通过的项；
 # 尚未实现的测试名是预留的验收目标。首个未完成阶段的剩余项成为下一步计划。
 
-["标准库帮助"]
+["v0.15.0 · 标准库帮助"]
 "library_help::every_example_in_the_library_help_works" = "`.help 名字` 为全部 188 个标准库导出名显示参数、说明和示例，示例都能运行，输出与帮助一致"
 "library_help::hover_and_completion_show_the_same_library_help_as_the_repl" = "编辑器的悬停和补全显示与 REPL 相同的参数和说明，支持导入别名"
 "argument_hints::the_current_parameter_is_found_in_nested_and_unfinished_calls" = "输入函数调用时，REPL 与编辑器标出当前参数，支持嵌套调用、未写完的代码、方法和命名参数"
