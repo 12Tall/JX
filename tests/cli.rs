@@ -17,7 +17,6 @@ mod bootstrap;
 mod build_backend;
 #[path = "cli/c_abi.rs"]
 mod c_abi;
-#[cfg(unix)]
 #[path = "cli/c_classes.rs"]
 mod c_classes;
 #[cfg(unix)]
@@ -90,6 +89,9 @@ mod jx_formatter;
 mod kernels;
 #[path = "fixtures/lexer.rs"]
 mod lexer_fixtures;
+#[cfg(unix)]
+#[path = "cli/library_help.rs"]
+mod library_help;
 #[path = "cli/loans.rs"]
 mod loans;
 #[path = "cli/lsp.rs"]

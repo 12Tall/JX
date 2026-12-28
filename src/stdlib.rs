@@ -16,6 +16,7 @@ use crate::host::{file as file_io, task as scheduling};
 )))]
 mod file_io;
 pub(crate) mod fs;
+pub(crate) mod help;
 pub(crate) mod industrial;
 pub(crate) mod net;
 pub(crate) mod numeric;
