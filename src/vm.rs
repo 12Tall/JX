@@ -3,6 +3,7 @@ mod cleanup;
 mod coroutines;
 mod dispatch;
 pub(crate) mod loan;
+mod mistakes;
 mod named;
 use crate::inheritance::{self, Classes};
 use crate::lexer::{Pos, Result};
@@ -17,6 +18,7 @@ use crate::value::{
     ArrayConstraintUndo, BinaryOp, Cursor, Literal, StructDef, StructId, Type, Value,
 };
 use dispatch::MethodSite;
+pub(crate) use mistakes::Mistake;
 use named::{NamedArgs, NamedStack};
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
@@ -490,6 +492,17 @@ impl CallSite {
             }
         }
         bits
+    }
+
+    /// Check the arguments of `String` or a numeric conversion.
+    fn conversion(&self, name: &str, pos: Pos) -> Result<()> {
+        if self.named.is_some() {
+            return Err(pos.error(format!("{name} does not accept named arguments")));
+        }
+        if self.argc != 1 {
+            return Err(pos.error(format!("{name} expects one argument")));
+        }
+        Ok(())
     }
 
     /// Turn literal arguments into u64 where the parameter is a u64.
@@ -1600,6 +1613,19 @@ impl Function {
     }
 }
 
+impl CallSite {
+    /// The entry for `argc` arguments, after a spread or rest is packed.
+    fn entry(&self, f: &Function, argc: usize, pos: Pos) -> Result<usize> {
+        f.entry(&self.name, argc, pos).map_err(|err| {
+            if self.spread || f.rest {
+                pos.error(format!("wrong argument count for '{}'", self.name))
+            } else {
+                err
+            }
+        })
+    }
+}
+
 struct Binding {
     name: String,
     data_id: Option<(usize, Builtin)>,
@@ -2522,12 +2548,7 @@ impl<'vm> Runtime<'vm> {
                             return Ok(Some((request, *pos)));
                         }
                         if name == "#String" || (name == "String" && !namespace.contains(name)) {
-                            if site.named.is_some() {
-                                return Err(pos.error("String does not accept named arguments"));
-                            }
-                            if site.argc != 1 {
-                                return Err(pos.error("String expects one argument"));
-                            }
+                            site.conversion("String", *pos)?;
                             let value = stack.pop().unwrap();
                             stack.push(value.into_text());
                             continue;
@@ -2536,14 +2557,7 @@ impl<'vm> Runtime<'vm> {
                             && !namespace.contains(name)
                         {
                             let name = name.strip_prefix('#').unwrap_or(name);
-                            if site.named.is_some() {
-                                return Err(
-                                    pos.error(format!("{name} does not accept named arguments"))
-                                );
-                            }
-                            if site.argc != 1 {
-                                return Err(pos.error(format!("{name} expects one argument")));
-                            }
+                            site.conversion(name, *pos)?;
                             let value = stack.pop().unwrap();
                             stack.push(match crate::value::Unsigned::parse(name) {
                                 Some(width) => width.convert(&value, *pos)?,
@@ -2654,13 +2668,7 @@ impl<'vm> Runtime<'vm> {
                         }
                         named.arrange(stack, &slots, f, depth, *pos, undo)?
                     } else {
-                        let pc = f.entry(&site.name, argc, *pos).map_err(|err| {
-                            if site.spread || f.rest {
-                                pos.error(format!("wrong argument count for '{}'", site.name))
-                            } else {
-                                err
-                            }
-                        })?;
+                        let pc = site.entry(f, argc, *pos)?;
                         if depth > crate::machine::MAX_DEPTH {
                             return Err(pos.error("call depth exceeded"));
                         }
@@ -3269,9 +3277,9 @@ impl Vm {
         mut graph: ModuleGraph,
         echo: bool,
         out: Option<&mut impl Write>,
-        safety: Option<&mut crate::safety::Analysis>,
+        mut safety: Option<&mut crate::safety::Analysis>,
     ) -> ModuleResult<()> {
-        let mut linked = if let Some(pass) = safety {
+        let mut linked = if let Some(pass) = &mut safety {
             // The checked CLI paths always start with a fresh file VM.
             let classes = inheritance::link_all(&mut graph)?;
             pass.analyze(&graph)?;
@@ -3301,6 +3309,16 @@ impl Vm {
                     return Err(err);
                 }
             };
+            // Standard modules and code from .proto files are not the user's.
+            let own = path
+                .as_ref()
+                .is_some_and(|p| p.is_absolute() && p.extension().is_none_or(|ext| ext != "proto"));
+            if own
+                && out.is_none()
+                && let Some(pass) = &mut safety
+            {
+                pass.warnings.extend(self.mistakes(&prepared));
+            }
             if let Some(path) = path {
                 staged.insert(path.clone(), self.modules.len());
                 files.push((path, prepared.init));

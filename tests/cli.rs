@@ -111,6 +111,8 @@ mod math;
 mod methods;
 #[path = "cli/moduleloan.rs"]
 mod moduleloan;
+#[path = "cli/name_checks.rs"]
+mod name_checks;
 #[cfg(all(
     target_os = "linux",
     target_arch = "x86_64",

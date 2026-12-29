@@ -24,21 +24,34 @@ use std::fmt::Write;
 use std::path::Path;
 use std::rc::Rc;
 
-const USAGE: &str = "usage: jx check FILE.jx [--explain]\n       jx check NEW.proto [--against OLD.proto]\nInspect aliases and container cycles without running module initializers.\nUse --check-safety on run or build to apply the same optional check.";
+const USAGE: &str = "usage: jx check FILE.jx [--explain] [--strict]\n       jx check NEW.proto [--against OLD.proto]\nInspect aliases and container cycles without running module initializers.\nWarn about unknown names and wrong argument counts. With --strict, warnings exit with 1.\nUse --check-safety on run or build to apply the same optional check.";
 
-pub(crate) fn check(args: &[String]) -> std::result::Result<(), crate::CliError> {
-    let (path, explain) = match args {
+pub(crate) fn check(args: &[String], json: bool) -> std::result::Result<(), crate::CliError> {
+    let (path, options) = match args {
         [help] if help == "--help" || help == "-h" => {
             println!("{USAGE}");
             return Ok(());
         }
-        [file] => (file, false),
-        [file, opt] if opt == "--explain" => (file, true),
-        _ => return Err(USAGE.into()),
+        [file, options @ ..] => (file, options),
+        [] => return Err(USAGE.into()),
     };
+    let (mut explain, mut strict) = (false, false);
+    for option in options {
+        let seen = match option.as_str() {
+            "--explain" => &mut explain,
+            "--strict" => &mut strict,
+            _ => return Err(USAGE.into()),
+        };
+        if std::mem::replace(seen, true) {
+            return Err(USAGE.into());
+        }
+    }
     let graph = ModuleGraph::from_file(Path::new(path))?;
     let boundary = explain.then(|| trust_lines(&graph));
-    let pass = check_graph(graph, explain)?;
+    let mut pass = check_graph(graph, explain)?;
+    if crate::cli_error::warn(std::mem::take(&mut pass.warnings), path, options, json) && strict {
+        crate::stdlib::fs::set_exit_code(1).expect("valid exit code");
+    }
     if let Some(boundary) = boundary {
         println!("Direct reads are per binding and control-flow path, not storage release points.");
         print!("{}", pass.details);
@@ -206,6 +219,8 @@ pub(crate) struct Analysis {
     // Provisional summaries of recursive groups, and which were consulted.
     provisional: HashMap<summary::Key, Rc<std::result::Result<summary::Summary, &'static str>>>,
     consulted: Vec<usize>,
+    // Filled in after the analysis, by `jx check` alone.
+    pub(crate) warnings: Vec<crate::vm::Mistake>,
 }
 fn boolean(expr: &Expr) -> Option<bool> {
     match &expr.kind {
@@ -260,6 +275,7 @@ impl Analysis {
             reused: false,
             provisional: HashMap::new(),
             consulted: vec![],
+            warnings: vec![],
         }
     }
     fn charge(&mut self, n: usize, pos: Pos) -> Result<()> {

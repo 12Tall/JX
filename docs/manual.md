@@ -80,7 +80,7 @@
 | `jx run 文件.jx --jit-hot=N [--jit-stats]` | 按函数定义计数，第 N 次合格调用时尝试生成并执行机器码。N 为正整数。 |
 | `jx run 文件.jx --isolated=N [--task-stats] 入口...` | 在 N 个隔离的 VM 工作线程上运行零参数入口，允许取走未启动任务。 |
 | `jx run 文件.jx --coroutines 入口名...` | 初始化单一模块，再按命令行顺序调度一组零参数函数。 |
-| `jx check 文件.jx [--explain]` | 不执行程序，检查可证明的容器循环引用；可显示别名和直接读取位置。 |
+| `jx check 文件.jx [--explain] [--strict]` | 不执行程序，检查可证明的容器循环引用，并对[写错的名称和参数个数](#写错的名称和参数个数开发版)给出警告。`--explain` 显示别名和直接读取位置。 |
 | `jx fmt 文件.jx` | 预览排版改动，`--write` 才写入。用 `jx fmt --help` 查看全部选项。 |
 | `jx update --check` | 联网检查是否有更新的稳定版；只获取校验清单，不下载程序，也不修改安装。 |
 | `jx update` | 仅在有更高的稳定版时更新当前程序，不会自动降级；同时刷新用户级 Bash 补全。 |
@@ -113,7 +113,8 @@ jx --diagnostic=json build main.jx --backend=jx -o ./app
 | `phase` | `file` 文件级问题、`compile` 编译与检查、`runtime` 执行、`driver` 选项或工具链错误。 |
 | `source`、`line`、`column` | 出错文件的显示名、行、列。行列从 1 起，按 Unicode 标量计列；无位置时为 `null`。控制字符会转义。 |
 | `code`、`message`、`hint` | 错误码、原因和建议。未分类用 `JX0000`；没有可靠建议时 `hint` 为 `null`。 |
-| `suggestions` | 仅 `check`。写错的模块名或导出名的改法，每项含名称 `name` 和要导入的标准模块 `from`。`from` 为 `null` 时直接改名。没有建议时为空数组。 |
+| `severity` | 仅 `check` 的警告，值为 `warning`。错误没有此字段。 |
+| `suggestions` | 仅 `check`。写错的名称、模块名或导出名的改法，每项含名称 `name` 和要导入的标准模块 `from`。`from` 为 `null` 时直接改名。没有建议时为空数组。 |
 | `repro` | 按顺序列出参数数组。依赖出错仍从入口执行；独立程序给出重新构建和运行两步。无可用步骤时为空。 |
 
 例如上面的两次运行均在 `main.jx:1:26` 报 `JX1002`，应检查 `%` 右侧是否为零。`JX1001` 表示整数溢出，`JX1003` 表示移位次数越界。`JX2005` 表示部分原生编译路径的类型不匹配。
@@ -427,6 +428,27 @@ alias[0] = items
 这里 `alias` 与 `items` 是同一个数组。检查会在第 3 行报告 `array assignment would create a cycle` 并指出第 1 行的数组来源。还检查对象或结构体字段写入和已知数组的 `push`，包括经其他容器间接引用自身的情形。判断以**执行到该操作**为前提：未调用的函数体、不能排除的分支也会分析。已知布尔值的未选分支可以跳过。
 
 `--explain` 列出文件、行列、所在函数或 `<module>`、可追踪的来源和词法绑定的最后直接读取。位置以语句或条件为单位，不保证是该语句里最后一个子表达式的位置。不同分支可以各有最后读取；`before reassignment` 表示重绑定前旧值的最后读取。别名、容器、返回值或其他函数可能仍持有该数据，**不能把最后直接读取当作释放指令**。
+
+#### 写错的名称和参数个数（开发版）
+
+`check` 对运行到该处必定出错的名称和调用给出警告，包括从未执行的函数和分支：
+
+```text
+$ jx check main.jx
+main.jx:3:7: warning: unknown function 'sqr'
+  Did you mean sqrt?  import { sqrt } from "std.math"
+main.jx:5:7: warning: 'add' expects 1 to 2 arguments, got 3
+safety: 1 module, 2 bodies, 9 reachable nodes; no proven container cycle; runtime checks retained
+```
+
+| 项目 | 说明 |
+| --- | --- |
+| 检查 | 未知的函数和变量，函数、类和标准库函数的参数个数，命名参数的名称 |
+| 不检查 | 对象的方法和属性、含展开的调用 `f(...xs)` 的个数、参数类型 |
+| 退出码 | 有警告仍为 0。加 `--strict` 后有警告时为 1，可用于 CI |
+| 输出 | 警告写到标准错误，最多 50 条，其余只报条数。JSON 每条一行，含 `"severity":"warning"` |
+
+`jx run`、`jx -e`、`jx build` 和 REPL 不显示这些警告，程序仍在执行到该处时才报错，可以用 `try` 捕获。`sleepMs` 等只在 `--coroutines` 下可用的函数视为已知。
 
 #### 信任边界（开发版）
 

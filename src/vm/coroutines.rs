@@ -51,17 +51,24 @@ pub(super) struct Pause<'a> {
     pub pos: Pos,
 }
 
+/// The argument count of a function that only --coroutines provides.
+pub(super) fn arity(name: &str) -> Option<usize> {
+    Some(match name {
+        "yieldNow" | "cancelTasks" => 0,
+        "awaitTask" | "sleepMs" | "awaitStdinByte" => 1,
+        "awaitStdoutByte" => 2,
+        _ => return None,
+    })
+}
+
 pub(super) fn request(
     site: &CallSite,
     stack: &mut Vec<Value>,
     pos: Pos,
 ) -> Result<Option<Request>> {
     let name = site.name.as_str();
-    let arity = match name {
-        "yieldNow" | "cancelTasks" => 0,
-        "awaitTask" | "sleepMs" | "awaitStdinByte" => 1,
-        "awaitStdoutByte" => 2,
-        _ => return Ok(None),
+    let Some(arity) = arity(name) else {
+        return Ok(None);
     };
     if site.named.is_some() || site.argc != arity {
         return Err(pos.error(format!("invalid arguments to {name}")));
