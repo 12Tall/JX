@@ -219,7 +219,7 @@ pub(crate) struct Analysis {
     // Provisional summaries of recursive groups, and which were consulted.
     provisional: HashMap<summary::Key, Rc<std::result::Result<summary::Summary, &'static str>>>,
     consulted: Vec<usize>,
-    // Filled in after the analysis, by `jx check` alone.
+    // Filled in after the analysis, by `jx check` and the language server.
     pub(crate) warnings: Vec<crate::vm::Mistake>,
 }
 fn boolean(expr: &Expr) -> Option<bool> {

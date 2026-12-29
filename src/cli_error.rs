@@ -154,13 +154,7 @@ const WARNING: &str = r#""severity":"warning""#;
 
 /// Print what `jx check` warns about. Returns whether there is anything.
 pub(crate) fn warn(mut found: Vec<Mistake>, path: &str, options: &[String], json: bool) -> bool {
-    // Inherited and generic code is compiled more than once.
-    let key = |m: &Mistake| {
-        let e = &m.error;
-        (e.source.clone(), e.error.pos, e.error.message.clone())
-    };
-    found.sort_by_cached_key(key);
-    found.dedup_by(|a, b| key(a) == key(b));
+    crate::vm::tidy(&mut found);
     let command = ["check", path].map(String::from);
     let args: Vec<_> = command.into_iter().chain(options.iter().cloned()).collect();
     let mut file = (String::new(), String::new());

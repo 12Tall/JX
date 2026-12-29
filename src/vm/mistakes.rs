@@ -9,6 +9,17 @@ pub(crate) struct Mistake {
     pub name: Option<String>,
 }
 
+/// Sort by file and position, and drop repeated mistakes: inherited and
+/// generic code is compiled more than once.
+pub(crate) fn tidy(found: &mut Vec<Mistake>) {
+    let key = |m: &Mistake| {
+        let e = &m.error;
+        (e.source.clone(), e.error.pos, e.error.message.clone())
+    };
+    found.sort_by_cached_key(key);
+    found.dedup_by(|a, b| key(a) == key(b));
+}
+
 enum Callee<'a> {
     Function(&'a Function),
     Builtin(Builtin),

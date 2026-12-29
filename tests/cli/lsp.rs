@@ -34,6 +34,16 @@ fn incremental_diagnostics_match_a_fresh_server() {
     );
 }
 
+#[test]
+fn editor_warnings_have_quick_fixes_that_work() {
+    success(
+        Command::new("python3")
+            .args(["-B", "tools/lsp_fixes.py", JX])
+            .output()
+            .unwrap(),
+    );
+}
+
 // Reused functions of the edited file must follow edits to what they call,
 // both a free function and a class method that call an edited function.
 #[test]

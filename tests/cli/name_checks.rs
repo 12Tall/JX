@@ -220,6 +220,22 @@ fn strict_json_and_errors_have_the_documented_exit_codes_and_fields() {
 }
 
 #[test]
+fn suggestions_follow_every_kind_of_line_end() {
+    let p = Project::new("name-checks-lines");
+    for end in ["\n", "\r\n", "\r", "\u{2028}"] {
+        p.write(
+            "main.jx",
+            &format!("const s = 'é'{end}let count = 1{end}print(s, cuont)"),
+        );
+        assert_eq!(
+            stderr(&p.jx(&["check", "main.jx"])),
+            "main.jx:3:10: warning: unknown variable 'cuont'\n  Did you mean count?\n",
+            "{end:?}"
+        );
+    }
+}
+
+#[test]
 fn proto_code_has_no_warnings() {
     let p = Project::new("name-checks-proto");
     p.write(

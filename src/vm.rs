@@ -18,7 +18,7 @@ use crate::value::{
     ArrayConstraintUndo, BinaryOp, Cursor, Literal, StructDef, StructId, Type, Value,
 };
 use dispatch::MethodSite;
-pub(crate) use mistakes::Mistake;
+pub(crate) use mistakes::{Mistake, tidy};
 use named::{NamedArgs, NamedStack};
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
@@ -3389,6 +3389,10 @@ impl Vm {
                     return Err(err);
                 }
             };
+            // Dependencies can stay prepared, so only the entry has warnings.
+            if i + 1 == count {
+                pass.warnings = vm.mistakes(&prepared);
+            }
             if let Some(path) = path {
                 staged.insert(path, vm.modules.len());
             }

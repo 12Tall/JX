@@ -1,8 +1,10 @@
 mod completion;
+mod fix;
 mod highlight;
 mod navigation;
 mod predict;
 pub(super) use completion::{complete, module_path, names_at};
+pub(super) use fix::{fixes, warnings};
 pub(super) use highlight::{LEGEND, highlight, lexed_end, spans};
 pub(super) use navigation::{Signature, describe, members, query, signature};
 pub(super) use predict::{matching, predict};
@@ -58,6 +60,13 @@ pub(super) fn offset(source: &str, line: usize, character: usize) -> Option<usiz
     let mut cursor = Cursor::new(source);
     cursor.locate(line, character)?;
     Some(cursor.byte)
+}
+
+/// The byte offset of a JX position.
+pub(super) fn byte(source: &str, pos: Pos) -> usize {
+    let mut cursor = Cursor::new(source);
+    cursor.advance(pos);
+    cursor.byte
 }
 
 pub(super) fn position(source: &str, byte: usize) -> Pos {
@@ -146,8 +155,15 @@ pub(super) fn diagnostic(uri: &str, source: &str, err: ModuleError) -> String {
         // Never apply coordinates from an imported module to this document.
         (cursor.range(cursor.pos, 0), quote(&err.to_string()))
     };
-    let (code, _) = classify(&err.error.message);
-    format!(r#"{{"range":{range},"severity":1,"source":"jx","code":"{code}","message":{message}}}"#)
+    report(&range, 1, &err.error.message, &message)
+}
+
+/// `message` is quoted, and can name another file besides `error`.
+fn report(range: &str, severity: u8, error: &str, message: &str) -> String {
+    let (code, _) = classify(error);
+    format!(
+        r#"{{"range":{range},"severity":{severity},"source":"jx","code":"{code}","message":{message}}}"#
+    )
 }
 
 pub(super) fn formatting(source: &str) -> String {
