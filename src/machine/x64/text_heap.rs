@@ -10,6 +10,7 @@ use std::collections::HashSet;
 #[derive(Default)]
 pub(super) struct Heap {
     pub managed: bool,
+    pub slices: Vec<usize>,
     pub resources: bool,
     pub mailboxes: bool,
     pub roots: Vec<Slot>,
@@ -106,7 +107,8 @@ impl Code {
         if !self.text.managed {
             return Ok(());
         }
-        self.emit_graph()?;
+        let cursors = self.emit_slice_bounds()?;
+        self.emit_graph(cursors)?;
 
         for at in std::mem::take(&mut self.text.allocations) {
             self.here(at)?;

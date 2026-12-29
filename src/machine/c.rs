@@ -744,7 +744,7 @@ impl<'a> Emitter<'a> {
         if id == next {
             writeln!(
                 self.texts,
-                "static jxrt_text c{id} = {{-1, {}, {}, {}}};",
+                "static jxrt_text c{id} = {{-1, {}, {}, {}, 0, 0}};",
                 s.len(),
                 s.chars().count(),
                 quoted(s)

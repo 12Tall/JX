@@ -155,6 +155,64 @@ impl Code {
         self.here(none)?;
         self.here(end)
     }
+    // Shared by all indexing and slicing sites. RSI points to a text header,
+    // ECX is the checked start and EDX the scalar count. Return the source
+    // in RSI and its byte count in ECX, keeping EDX for the result header.
+    pub(super) fn emit_slice_bounds(&mut self) -> Result<Option<u32>, String> {
+        if self.text.slices.is_empty() {
+            return Ok(None);
+        }
+        for at in std::mem::take(&mut self.text.slices) {
+            self.here(at)?;
+        }
+        self.emit(&[0x8b, 0x3e, 0x48, 0x83, 0xc6, 8]); // edi = bytes; rsi = payload
+        self.emit(&[0x3b, 0x7e, 0xfc]); // bytes == scalars implies ASCII
+        let unicode = self.offset(&[0x0f, 0x85]);
+        self.emit(&[0x48, 0x01, 0xce, 0x89, 0xd1, 0xc3]); // source += start; bytes = count
+        self.here(unicode)?;
+        self.emit(&[0x48, 0x01, 0xf7]); // rdi = end
+
+        // Two cells allow alternating reads from a pair of strings. Each
+        // stores a payload pointer, a scalar index and a byte offset.
+        let base = self.reserve_cell()?;
+        self.reserve_cell()?;
+        self.data_address(10, base);
+        self.emit(&[0x49, 0x39, 0x32]); // cmp [r10],rsi
+        let first = self.offset(&[0x0f, 0x84]);
+        self.emit(&[0x49, 0x39, 0x72, 16]); // cmp [r10+16],rsi
+        let miss = self.offset(&[0x0f, 0x85]);
+        self.emit(&[0x49, 0x83, 0xc2, 16]); // select second cursor
+        self.here(first)?;
+        self.emit(&[0x41, 0x8b, 0x42, 8, 0x41, 0x89, 0x4a, 8]); // load old index; save new
+        self.emit(&[0x29, 0xc8, 0x39, 0xc8]); // eax = old - start; cmp eax,start
+        let restart = self.offset(&[0x0f, 0x8f]); // shorter walk from zero
+        self.emit(&[0x89, 0xc1, 0x41, 0x8b, 0x42, 12, 0x48, 0x01, 0xc6]); // resume at offset
+        self.emit(&[0xf7, 0xd9]); // neg ecx: signed distance to start
+        let forward = self.offset(&[0x0f, 0x89]);
+        let back = self.bytes.len();
+        self.emit(&[0x48, 0xff, 0xce, 0x8a, 0x06, 0x24, 0xc0, 0x3c, 0x80]); // --rsi; continuation?
+        let more = self.offset(&[0x0f, 0x84]);
+        self.patch(more, back)?;
+        self.emit(&[0xff, 0xc1]); // one scalar closer
+        let more = self.offset(&[0x0f, 0x85]);
+        self.patch(more, back)?;
+        let found = self.offset(&[0xe9]);
+
+        self.here(miss)?;
+        // Move the previous entry to the second cell before replacing it.
+        self.emit(&[0x49, 0x8b, 0x02, 0x49, 0x89, 0x42, 16]);
+        self.emit(&[0x49, 0x8b, 0x42, 8, 0x49, 0x89, 0x42, 24]);
+        self.emit(&[0x49, 0x89, 0x32, 0x41, 0x89, 0x4a, 8]);
+        self.here(restart)?;
+        self.here(forward)?;
+        self.skip_scalars()?;
+        self.here(found)?;
+        self.emit(&[0x48, 0x89, 0xf0, 0x49, 0x2b, 0x02, 0x41, 0x89, 0x42, 12]); // save offset
+        self.emit(&[0x49, 0x89, 0xf2, 0x89, 0xd1]); // r10 = first; ecx = count
+        self.skip_scalars()?;
+        self.emit(&[0x48, 0x89, 0xf1, 0x4c, 0x29, 0xd1, 0x4c, 0x89, 0xd6, 0xc3]);
+        Ok(Some(base))
+    }
     pub(super) fn slice(
         &mut self,
         dst: Slot,
@@ -178,11 +236,8 @@ impl Code {
             self.guard(0x72, pos, "index out of bounds");
             self.emit(&[0xba, 1, 0, 0, 0]);
         }
-        self.emit(&[0x8b, 0x3e, 0x48, 0x83, 0xc6, 8, 0x48, 0x01, 0xf7]); // rdi = end
-        self.skip_scalars()?;
-        self.emit(&[0x49, 0x89, 0xf2, 0x89, 0xd1]); // r10 = first; ecx = count
-        self.skip_scalars()?;
-        self.emit(&[0x48, 0x89, 0xf1, 0x4c, 0x29, 0xd1, 0x4c, 0x89, 0xd6]); // bytes, source
+        let at = self.offset(&[0xe8]);
+        self.text.slices.push(at);
         self.alloc_text();
         self.check_text(pos);
         self.emit(&[0x89, 0x50, 8, 0x48, 0x8d, 0x78, 12, 0xf3, 0xa4]);

@@ -1,6 +1,7 @@
 mod compare;
 mod iter;
 pub(crate) mod json;
+mod text_index;
 use crate::lexer::{Pos, Result};
 pub(crate) use iter::Cursor;
 use std::{
@@ -1340,7 +1341,7 @@ impl Value {
         match self {
             Self::Array(arr) => array_item(arr, idx, pos),
             Self::Text(s) => nonnegative_index(idx, "string index must be an integer", pos)?
-                .and_then(|i| s.chars().nth(i))
+                .and_then(|i| text_index::at(s, i))
                 .map(|c| Self::Text(Rc::from(c.encode_utf8(&mut [0; 4]) as &str)))
                 .ok_or_else(|| pos.error("index out of bounds")),
             _ => Err(pos.error("cannot index non-array")),
@@ -1447,7 +1448,7 @@ impl Value {
         let len = match (self, prop) {
             (Self::Object(object), _) => return Self::read_field(object, prop, pos),
             (Self::Array(arr), "length") => arr.borrow().elements.len(),
-            (Self::Text(s), "length") => s.chars().count(),
+            (Self::Text(s), "length") => text_index::length(s),
             _ => return Err(Self::missing_property(prop, pos)),
         };
         Self::length_value(len, pos)
