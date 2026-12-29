@@ -1,6 +1,7 @@
 //! Likely corrections of a misspelled name, for the REPL and `jx check`.
 //! Keep this out of diagnostic.rs, which is copied into generated programs.
 use crate::diagnostic::quote;
+use crate::lexer::Pos;
 use crate::module::ModuleError;
 use crate::stdlib::help;
 
@@ -149,6 +150,17 @@ fn library() -> impl Iterator<Item = Suggestion> {
 pub(crate) fn names(typed: &str, scope: Vec<String>) -> Vec<Suggestion> {
     let scope = scope.into_iter().filter(|name| name != typed);
     best(typed, &local(scope).chain(library()).collect::<Vec<_>>())
+}
+
+/// The byte offset of `name` in `source`, if that is what `pos` points at.
+pub(crate) fn offset(source: &str, pos: Pos, name: &str) -> Option<usize> {
+    let mut lines = source.split_inclusive('\n');
+    let before: usize = lines.by_ref().take(pos.line - 1).map(str::len).sum();
+    let line = lines.next()?;
+    let column = line.char_indices().nth(pos.col - 1)?.0;
+    let rest = line[column..].strip_prefix(name)?;
+    let identifier = |c: char| c.is_alphanumeric() || matches!(c, '_' | '$');
+    (!rest.starts_with(identifier)).then_some(before + column)
 }
 
 /// Corrections of a module or export name in an import.

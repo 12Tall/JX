@@ -1,6 +1,7 @@
 use crate::diagnostic::{detail, quote, source};
 use crate::module::{ModuleError, Origin};
 use crate::suggest::{self, Suggestion};
+use crate::vm::Mistake;
 use crate::{Backend, BuildOptions};
 use std::fmt;
 
@@ -146,4 +147,56 @@ impl CliError {
         }
         out
     }
+}
+
+const SHOWN: usize = 50;
+const WARNING: &str = r#""severity":"warning""#;
+
+/// Print what `jx check` warns about. Returns whether there is anything.
+pub(crate) fn warn(mut found: Vec<Mistake>, path: &str, options: &[String], json: bool) -> bool {
+    // Inherited and generic code is compiled more than once.
+    let key = |m: &Mistake| {
+        let e = &m.error;
+        (e.source.clone(), e.error.pos, e.error.message.clone())
+    };
+    found.sort_by_cached_key(key);
+    found.dedup_by(|a, b| key(a) == key(b));
+    let command = ["check", path].map(String::from);
+    let args: Vec<_> = command.into_iter().chain(options.iter().cloned()).collect();
+    let mut file = (String::new(), String::new());
+    for Mistake { error, name } in found.iter().take(SHOWN) {
+        let pos = error.error.pos;
+        if file.0 != error.source {
+            let text = std::fs::read_to_string(&error.source).unwrap_or_default();
+            file = (error.source.clone(), text);
+        }
+        let suggestions = name.as_ref().map_or(vec![], |name| {
+            let at = suggest::offset(&file.1, pos, name);
+            at.map_or(vec![], |at| {
+                suggest::names(name, crate::lsp::assist::in_scope(&file.1, at))
+            })
+        });
+        if json {
+            let mut line = header("check", "compile", &args, false) + &source(Some(&error.source));
+            line += &detail(Some((pos.line, pos.col)), &error.error.message);
+            line.pop();
+            let suggestions = suggest::json(&suggestions);
+            eprintln!("{line},\"suggestions\":{suggestions},{WARNING}}}");
+        } else {
+            eprintln!("{}:{pos}: warning: {}", error.source, error.error.message);
+            eprint!("{}", suggest::lines(&suggestions));
+        }
+    }
+    if found.len() > SHOWN {
+        let more = format!("{} more warnings are not shown", found.len() - SHOWN);
+        if json {
+            let mut line = header("check", "driver", &args, false) + &source(None);
+            line += &detail(None, &more);
+            line.pop();
+            eprintln!("{line},\"suggestions\":[],{WARNING}}}");
+        } else {
+            eprintln!("{more}");
+        }
+    }
+    !found.is_empty()
 }

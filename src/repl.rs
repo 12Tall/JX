@@ -708,34 +708,19 @@ fn suggestions(error: &ModuleError, session: &str, source: &str) -> String {
     if error.source != "<repl>" {
         return String::new();
     }
-    let pos = error.error.pos;
-    let Some(line) = source.split_inclusive('\n').nth(pos.line - 1) else {
-        return String::new();
-    };
-    let column = line
-        .char_indices()
-        .nth(pos.col - 1)
-        .map_or(line.len(), |c| c.0);
     let message = error.error.message.as_str();
     let unknown = ["unknown function '", "unknown variable '"]
         .iter()
         .find_map(|start| message.strip_prefix(start)?.strip_suffix('\''));
     let found = match unknown {
-        Some(name)
-            if line[column..]
-                .strip_prefix(name)
-                .is_some_and(|rest| !rest.starts_with(identifier)) =>
-        {
-            let before: usize = source
-                .split_inclusive('\n')
-                .take(pos.line - 1)
-                .map(str::len)
-                .sum();
-            let at = session.len() + before + column;
-            let scope = crate::lsp::assist::in_scope(&format!("{session}{source}"), at);
+        Some(name) => {
+            let Some(at) = crate::suggest::offset(source, error.error.pos, name) else {
+                return String::new();
+            };
+            let whole = format!("{session}{source}");
+            let scope = crate::lsp::assist::in_scope(&whole, session.len() + at);
             crate::suggest::names(name, scope)
         }
-        Some(_) => vec![],
         None => crate::suggest::imports(error),
     };
     crate::suggest::lines(&found)

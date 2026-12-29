@@ -47,7 +47,7 @@ const USAGE: &str = "JX — Linux x86-64 MVP
   jx [run] FILE [-- ARG...]       run a .jx source file with program arguments
   jx --diagnostic=json run|check|build ...  JSON errors, including in the built program
   jx check NEW.proto [--against OLD.proto]  check schema and field compatibility
-  jx check FILE [--explain]      inspect container aliases without executing
+  jx check FILE [--explain] [--strict]  find mistakes without executing
   jx run FILE --check-safety [-- ARG...]  check before running; also available on build
   jx -e SOURCE                    evaluate JX source
   jx build FILE -o OUT [--check-safety]  default JX backend (Linux x86-64, no rustc or libc)
@@ -111,7 +111,7 @@ _jx() {
             run|check)
                 if (( COMP_CWORD == 2 )); then files=source
                 elif (( COMP_CWORD == 3 )); then
-                    if [[ ${COMP_WORDS[1]} == check ]]; then words=--explain; else words='--check-safety --jit --jit-hot= --coroutines --isolated= --'; fi
+                    if [[ ${COMP_WORDS[1]} == check ]]; then words='--explain --strict'; else words='--check-safety --jit --jit-hot= --coroutines --isolated= --'; fi
                 elif (( COMP_CWORD == 4 )) && [[ $prev == --check-safety ]]; then words=--
                 elif [[ $prev == --jit || $prev == --jit-hot=* ]]; then words=--jit-stats
                 fi
@@ -505,7 +505,7 @@ fn cli(args: &[String], json: bool) -> Result<(), CliError> {
         Some("check") if args.get(1).is_some_and(|s| s.ends_with(".proto")) => {
             proto::check(&args[1..])
         }
-        Some("check") => safety::check(&args[1..]),
+        Some("check") => safety::check(&args[1..], json),
         Some("run")
             if args
                 .get(2)
