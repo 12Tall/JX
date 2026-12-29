@@ -2,6 +2,12 @@
 # 键为 tests/cli.rs 中的验收测试名。发布时只计入本次 musl 测试通过的项；
 # 尚未实现的测试名是预留的验收目标。首个未完成阶段的剩余项成为下一步计划。
 
+["v0.16.0 · 运行前检查名称"]
+"name_checks::each_mistake_is_a_warning_with_the_words_and_place_of_the_error" = "警告的位置和文字与运行时的错误相同，包括从未执行的代码"
+"name_checks::correct_programs_have_no_warnings" = "遮蔽、前向引用、默认与剩余参数、继承、组合、泛型、闭包、清理和解构没有误报"
+"name_checks::strict_json_and_errors_have_the_documented_exit_codes_and_fields" = "--strict 的退出码、JSON 字段、条数上限和有错误时的输出"
+"lsp::editor_warnings_have_quick_fixes_that_work" = "应用编辑器的快速修复后警告消失，程序运行正确"
+
 ["v0.15.0 · 标准库帮助"]
 "library_help::every_example_in_the_library_help_works" = "`.help 名字` 为全部 188 个标准库导出名显示参数、说明和示例，示例都能运行，输出与帮助一致"
 "library_help::hover_and_completion_show_the_same_library_help_as_the_repl" = "编辑器的悬停和补全显示与 REPL 相同的参数和说明，支持导入别名"

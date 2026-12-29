@@ -11,7 +11,7 @@ JX 是一门独立的编程语言，面向系统工具、并发服务和计算�
 
 > **MVP · Linux x86-64**：当前源码只接受 `.jx` 源文件，可用交互式 REPL，并把静态子集编译为独立的 Linux 可执行文件。完整兼容 ECMAScript 或 Node.js 不是设计目标。
 
-**[v0.15.0](https://github.com/12Tall/JX/releases/tag/v0.15.0)**　[REPL](docs/manual.md#2-repl) 和[编辑器](docs/manual.md#jx-lsp)显示标准库的参数、说明和示例，并标出当前参数。编辑器补全时自动加入 `import`，REPL 和 `jx check` 为写错的名称给出建议。
+**[v0.16.0](https://github.com/12Tall/JX/releases/tag/v0.16.0)**　`jx check` 和[编辑器](docs/manual.md#jx-lsp)在运行前指出[写错的名称和参数个数](docs/manual.md#写错的名称和参数个数)，编辑器可以一键修复拼写并加入 `import`。发布的程序减小约 1 MB。
 
 [泛型栈示例](examples/generic_stack.jx)用同一份类定义存放页码和编辑记录。可从 `Stack([3, 7])` 推断元素类型，空栈写作 `Stack<i32>([])`。详见[泛型类](docs/manual.md#泛型类开发版)。
 
@@ -112,7 +112,7 @@ curl -fsSL https://raw.githubusercontent.com/12Tall/JX/master/install.sh | bash 
 
 为 `.jx` 文件设置语言 ID `jx`，将 LSP 启动命令设为 `jx-lsp --stdio`。只复制了主程序时可用 `jx lsp --stdio`。用 `jx-lsp --version` 检查安装。
 
-支持未保存文件诊断、名称和对象成员补全、自动导入标准库、参数提示、语义高亮、文档符号、悬浮文档、跳转定义、查找引用、重命名和格式化。参见[编辑器设置和 Neovim 示例](docs/manual.md#jx-lsp)。
+支持未保存文件诊断、拼写快速修复、名称和对象成员补全、自动导入标准库、参数提示、语义高亮、文档符号、悬浮文档、跳转定义、查找引用、重命名和格式化。参见[编辑器设置和 Neovim 示例](docs/manual.md#jx-lsp)。
 
 ### 从源码构建
 
