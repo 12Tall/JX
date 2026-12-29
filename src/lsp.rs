@@ -5,6 +5,7 @@ mod wire;
 use crate::diagnostic::quote;
 use crate::module::{ModuleError, ModuleGraph};
 use crate::value::Value;
+use crate::vm::Mistake;
 use std::collections::{BTreeMap, HashSet};
 use std::io::{self, Write};
 use std::path::PathBuf;
@@ -41,6 +42,8 @@ struct Document {
     version: i32,
     source: Rc<str>,
     imports: HashSet<PathBuf>,
+    // Of the last check, sorted.
+    warnings: Vec<Mistake>,
 }
 
 #[derive(Default)]
@@ -115,6 +118,7 @@ impl Server {
                     r#""signatureHelpProvider":{{"triggerCharacters":["(",","]}},"#,
                     r#""hoverProvider":true,"definitionProvider":true,"referencesProvider":true,"#,
                     r#""renameProvider":{{"prepareProvider":true}},"#,
+                    r#""codeActionProvider":{{"codeActionKinds":["quickfix"]}},"#,
                     r#""semanticTokensProvider":{{"legend":{{"tokenTypes":{},"tokenModifiers":[]}},"full":true}}}},"#,
                     r#""serverInfo":{{"name":"jx-lsp","version":"{}"}}}}"#
                 ),
@@ -139,6 +143,7 @@ impl Server {
             | "textDocument/rename"
             | "textDocument/prepareRename"
             | "textDocument/documentSymbol"
+            | "textDocument/codeAction"
             | "textDocument/semanticTokens/full" => {
                 let uri = text(&field(params, "textDocument"), "uri").ok_or(-32602)?;
                 let doc = self.docs.get(&uri).ok_or(-32602)?;
@@ -146,13 +151,24 @@ impl Server {
                     "textDocument/formatting" => Ok(document::formatting(&doc.source)),
                     "textDocument/documentSymbol" => Ok(document::symbols(&uri, &doc.source)),
                     "textDocument/semanticTokens/full" => Ok(document::highlight(&doc.source)),
-                    _ => {
-                        let position = field(params, "position");
-                        let coordinate = |key| match field(&position, key) {
-                            Value::Int(n) if n >= 0 => Ok(n as usize),
-                            _ => Err(-32602),
+                    "textDocument/codeAction" => {
+                        let range = field(params, "range");
+                        let byte = |key| {
+                            let (line, column) = coordinates(&field(&range, key))?;
+                            document::offset(&doc.source, line, column).ok_or(-32602)
                         };
-                        let (line, column) = (coordinate("line")?, coordinate("character")?);
+                        let wanted = byte("start")?..byte("end")?;
+                        // The client can ask for other kinds only.
+                        let only = field(&field(params, "context"), "only");
+                        let quickfix = only.array_elements().is_none_or(|kinds| {
+                            let ours = |k: &Value| matches!(k, Value::Text(k) if &**k == "quickfix" || k.is_empty());
+                            kinds.iter().any(ours)
+                        });
+                        let found = if quickfix { &doc.warnings[..] } else { &[] };
+                        Ok(document::fixes(&uri, &doc.source, found, wanted))
+                    }
+                    _ => {
+                        let (line, column) = coordinates(&field(params, "position"))?;
                         if method == "textDocument/completion" {
                             let trigger = text(&field(params, "context"), "triggerCharacter");
                             let quoted = matches!(trigger.as_deref(), Some("\"" | "'"));
@@ -218,6 +234,7 @@ impl Server {
                     version,
                     source,
                     imports: HashSet::new(),
+                    warnings: vec![],
                 },
             );
             self.check(&uri, out)?;
@@ -247,6 +264,7 @@ impl Server {
         } = self;
         let doc = &docs[uri];
         let mut imports = HashSet::new();
+        let mut warnings = vec![];
         // The dependency fingerprint and outcome of a reusing check.
         #[cfg(debug_assertions)]
         let mut checked = None;
@@ -268,12 +286,18 @@ impl Server {
                 let prior = modules.prior(&graph);
                 #[cfg(debug_assertions)]
                 let print = prior.print;
-                let outcome = crate::safety::check_graph_warm(graph, prior, warm);
+                let mut outcome = crate::safety::check_graph_warm(graph, prior, warm);
+                if let Ok(pass) = &mut outcome {
+                    // An inherited default belongs to another file.
+                    pass.warnings.retain(|m| m.error.source == uri);
+                    crate::vm::tidy(&mut pass.warnings);
+                }
                 #[cfg(debug_assertions)]
                 {
                     checked = Some((print, verify::outcome(&outcome)));
                 }
                 let pass = outcome?;
+                warnings = pass.warnings;
                 modules.record(&paths, pass.produced, pass.produced_functions);
                 Ok(())
             })
@@ -297,14 +321,24 @@ impl Server {
                 "incremental check differs from a fresh one:\n{got:?}\n{fresh:?}"
             );
         }
-        let diagnostic = result
-            .err()
-            .map(|e| document::diagnostic(uri, &doc.source, e))
-            .unwrap_or_default();
+        let diagnostic = match result {
+            Ok(()) => document::warnings(&doc.source, &warnings),
+            Err(e) => document::diagnostic(uri, &doc.source, e),
+        };
         publish(out, uri, Some(doc.version), &diagnostic)?;
-        self.docs.get_mut(uri).unwrap().imports = imports;
+        let doc = self.docs.get_mut(uri).unwrap();
+        (doc.imports, doc.warnings) = (imports, warnings);
         Ok(())
     }
+}
+
+/// The line and character of an LSP position.
+fn coordinates(position: &Value) -> Result<(usize, usize), i32> {
+    let coordinate = |key| match field(position, key) {
+        Value::Int(n) if n >= 0 => Ok(n as usize),
+        _ => Err(-32602),
+    };
+    Ok((coordinate("line")?, coordinate("character")?))
 }
 
 fn publish(
@@ -341,6 +375,7 @@ pub(crate) mod assist {
                 version: 0,
                 source: Rc::from(source),
                 imports: HashSet::new(),
+                warnings: vec![],
             },
         );
         server
@@ -359,6 +394,11 @@ pub(crate) mod assist {
         let mut names = complete(source, byte);
         names.retain(|name| !document::reserved(name));
         names
+    }
+
+    /// The byte offset of a position. JX has more line ends than `\n`.
+    pub(crate) fn byte(source: &str, pos: crate::lexer::Pos) -> usize {
+        document::byte(source, pos)
     }
 
     /// Names that continue the word before `byte`, most likely first.
@@ -429,12 +469,19 @@ mod verify {
     use std::collections::HashMap;
     use std::path::Path;
 
-    type Results = (HashMap<usize, Vec<Prior>>, HashMap<u64, Prior>);
+    type Results = (HashMap<usize, Vec<Prior>>, HashMap<u64, Prior>, Vec<String>);
     pub(super) type Outcome = Result<Results, String>;
 
     pub(super) fn outcome(result: &ModuleResult<Analysis>) -> Outcome {
         match result {
-            Ok(pass) => Ok((pass.produced.clone(), pass.produced_functions.clone())),
+            Ok(pass) => {
+                let warnings = pass.warnings.iter();
+                Ok((
+                    pass.produced.clone(),
+                    pass.produced_functions.clone(),
+                    warnings.map(|m| m.error.to_string()).collect(),
+                ))
+            }
             Err(e) => Err(format!("{}:{}: {}", e.source, e.error.pos, e.error.message)),
         }
     }
@@ -453,16 +500,22 @@ mod verify {
             print,
             ..Default::default()
         };
-        outcome(&crate::safety::check_graph_reusing(graph, false, reuse))
+        let mut result = crate::safety::check_graph_reusing(graph, false, reuse);
+        if let Ok(pass) = &mut result {
+            pass.warnings.retain(|m| m.error.source == uri);
+            crate::vm::tidy(&mut pass.warnings);
+        }
+        outcome(&result)
     }
 
     pub(super) fn same(a: &Outcome, b: &Outcome) -> bool {
         match (a, b) {
-            (Ok((modules, functions)), Ok((other_modules, other_functions))) => {
+            (Ok((modules, functions, warnings)), Ok((other_modules, other_functions, other))) => {
                 let lists = |x: &Vec<Prior>, y: &Vec<Prior>| {
                     x.len() == y.len() && x.iter().zip(y).all(|(p, q)| p.same(q))
                 };
-                modules.len() == other_modules.len()
+                warnings == other
+                    && modules.len() == other_modules.len()
                     && modules
                         .iter()
                         .all(|(i, x)| other_modules.get(i).is_some_and(|y| lists(x, y)))

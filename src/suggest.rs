@@ -44,7 +44,7 @@ pub(crate) struct Suggestion {
     /// The standard module to import it from.
     pub from: Option<&'static str>,
     /// The name was right, and only the import is missing.
-    exact: bool,
+    pub exact: bool,
 }
 
 impl Suggestion {
@@ -154,13 +154,10 @@ pub(crate) fn names(typed: &str, scope: Vec<String>) -> Vec<Suggestion> {
 
 /// The byte offset of `name` in `source`, if that is what `pos` points at.
 pub(crate) fn offset(source: &str, pos: Pos, name: &str) -> Option<usize> {
-    let mut lines = source.split_inclusive('\n');
-    let before: usize = lines.by_ref().take(pos.line - 1).map(str::len).sum();
-    let line = lines.next()?;
-    let column = line.char_indices().nth(pos.col - 1)?.0;
-    let rest = line[column..].strip_prefix(name)?;
+    let byte = crate::lsp::assist::byte(source, pos);
+    let rest = source[byte..].strip_prefix(name)?;
     let identifier = |c: char| c.is_alphanumeric() || matches!(c, '_' | '$');
-    (!rest.starts_with(identifier)).then_some(before + column)
+    (!rest.starts_with(identifier)).then_some(byte)
 }
 
 /// Corrections of a module or export name in an import.

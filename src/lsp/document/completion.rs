@@ -147,6 +147,112 @@ pub(crate) fn complete(
     Some(list)
 }
 
+/// Where a file imports from the library, and how to add a name there.
+struct Importer<'a> {
+    source: &'a str,
+    tokens: &'a [Token],
+    taken: std::collections::HashSet<&'a str>,
+    // Each `import { a } from "path"`: its first token, the closing brace and
+    // the path.
+    imports: Vec<(usize, usize, &'a str)>,
+    top: String,
+    newline: &'static str,
+}
+
+/// The end of an import list, and the text around a name added to it.
+type List = (String, &'static str, &'static str);
+
+impl<'a> Importer<'a> {
+    /// `tokens` are those of `source` without comments.
+    fn new(source: &'a str, tokens: &'a [Token]) -> Self {
+        let mut taken = std::collections::HashSet::new();
+        // Names that a top-level import could clash with, but that are not
+        // candidates: `const { a, b } = f()` and `const value, err = f()`.
+        let mut i = 0;
+        while i < tokens.len() {
+            if matches!(spelling(&tokens[i]), "const" | "let") {
+                for token in &tokens[i + 1..] {
+                    match &token.kind {
+                        Kind::Word(name) => {
+                            taken.insert(name.as_str());
+                        }
+                        Kind::Symbol("{" | "}" | "[" | "]" | "," | ":" | "...") => {}
+                        _ => break,
+                    }
+                }
+            }
+            i += 1;
+        }
+        let mut imports = vec![];
+        for (i, token) in tokens.iter().enumerate() {
+            if spelling(token) == "import"
+                && tokens.get(i + 1).map(spelling) == Some("{")
+                && let Some(close) = (i + 2..tokens.len()).find(|&k| spelling(&tokens[k]) == "}")
+                && let Some([from, path]) = tokens.get(close + 1..close + 3)
+                && spelling(from) == "from"
+                && let Kind::Text(path) = &path.kind
+            {
+                imports.push((i, close, path.as_str()));
+            }
+        }
+        // A new line goes before the first import, or at the top of the file:
+        // comments stay with the code that they describe.
+        let top = imports
+            .first()
+            .map_or(Pos { line: 1, col: 1 }, |import| tokens[import.0].pos);
+        Self {
+            source,
+            tokens,
+            taken,
+            imports,
+            top: at(source, top),
+            newline: if source.contains("\r\n") {
+                "\r\n"
+            } else {
+                "\n"
+            },
+        }
+    }
+
+    fn list(&self, path: &str) -> Option<List> {
+        let import = self.imports.iter().find(|import| import.2 == path)?;
+        let last = &self.tokens[import.1 - 1];
+        let (before, after) = match spelling(last) {
+            "{" if last.end_col == self.tokens[import.1].pos.col => (" ", " "),
+            "{" | "," => (" ", ""),
+            _ => (", ", ""),
+        };
+        Some((at(self.source, end(last)), before, after))
+    }
+
+    /// The edit that adds `name` to the list, or `import` as a new line.
+    fn edit(&self, list: &Option<List>, name: &str, import: &str) -> String {
+        let (place, text) = match list {
+            Some((place, before, after)) => (place, format!("{before}{name}{after}")),
+            None => (&self.top, format!("{import}{}", self.newline)),
+        };
+        format!(
+            r#"{{"range":{{"start":{place},"end":{place}}},"newText":{}}}"#,
+            quote(&text)
+        )
+    }
+}
+
+fn at(source: &str, pos: Pos) -> String {
+    let mut cursor = Cursor::new(source);
+    cursor.advance(pos);
+    cursor.position(0)
+}
+
+/// The edit that imports a library function, unless its name is in use.
+pub(super) fn import_edit(source: &str, path: &str, name: &str) -> Option<String> {
+    let mut tokens = editor_tokens(source);
+    tokens.retain(|token| !is_comment(token));
+    let importer = Importer::new(source, &tokens);
+    let entry = help::find(path, name).filter(|_| !importer.taken.contains(name))?;
+    Some(importer.edit(&importer.list(path), name, &entry.import(path)))
+}
+
 /// Library functions that are not imported yet. Choosing one also adds its
 /// import. Only editors can do that, so the REPL does not list them.
 ///
@@ -161,86 +267,24 @@ fn unimported(source: &str, tokens: &[Token], visible: &Items, typed: &str, out:
                 .any(|(i, c)| c.to_ascii_lowercase() == first && (i == 0 || !c.is_lowercase()))
         })
     };
-    let mut taken = std::collections::HashSet::new();
-    // Names that a top-level import could clash with, but that are not
-    // candidates: `const { a, b } = f()` and `const value, err = f()`.
-    let mut i = 0;
-    while i < tokens.len() {
-        if matches!(spelling(&tokens[i]), "const" | "let") {
-            for token in &tokens[i + 1..] {
-                match &token.kind {
-                    Kind::Word(name) => {
-                        taken.insert(name.as_str());
-                    }
-                    Kind::Symbol("{" | "}" | "[" | "]" | "," | ":" | "...") => {}
-                    _ => break,
-                }
-            }
-        }
-        i += 1;
-    }
-    // Each `import { a } from "path"`: its first token, the closing brace and
-    // the path.
-    let mut imports = vec![];
-    for (i, token) in tokens.iter().enumerate() {
-        if spelling(token) == "import"
-            && tokens.get(i + 1).map(spelling) == Some("{")
-            && let Some(close) = (i + 2..tokens.len()).find(|&k| spelling(&tokens[k]) == "}")
-            && let Some([from, path]) = tokens.get(close + 1..close + 3)
-            && spelling(from) == "from"
-            && let Kind::Text(path) = &path.kind
-        {
-            imports.push((i, close, path.as_str()));
-        }
-    }
-    let at = |pos: Pos| {
-        let mut cursor = Cursor::new(source);
-        cursor.advance(pos);
-        cursor.position(0)
-    };
-    let newline = if source.contains("\r\n") {
-        "\r\n"
-    } else {
-        "\n"
-    };
-    // A new line goes before the first import, or at the top of the file:
-    // comments stay with the code that they describe.
-    let top = imports
-        .first()
-        .map_or(Pos { line: 1, col: 1 }, |import| tokens[import.0].pos);
-    let top = at(top);
+    let importer = Importer::new(source, tokens);
     for &(path, entries) in help::MODULES {
-        let merge = imports
-            .iter()
-            .find(|import| import.2 == path)
-            .map(|import| {
-                let last = &tokens[import.1 - 1];
-                let (before, after) = match spelling(last) {
-                    "{" if last.end_col == tokens[import.1].pos.col => (" ", " "),
-                    "{" | "," => (" ", ""),
-                    _ => (", ", ""),
-                };
-                (at(end(last)), before, after)
-            });
+        let list = importer.list(path);
         for entry in entries {
             let name = entry.name;
-            if !matches(name) || visible.0.contains_key(name) || taken.contains(name) {
+            if !matches(name) || visible.0.contains_key(name) || importer.taken.contains(name) {
                 continue;
             }
             let import = entry.import(path);
-            let (place, text) = match &merge {
-                Some((place, before, after)) => (place, format!("{before}{name}{after}")),
-                None => (&top, format!("{import}{newline}")),
-            };
+            let edit = importer.edit(&list, name, &import);
             let class = name.starts_with(char::is_uppercase);
             let kind = if class { 7 } else { 3 };
             let label = quote(name);
             write!(
                 out,
-                r#",{{"label":{label},"kind":{kind},"sortText":"~{name}","labelDetails":{{"description":"{path}"}},"detail":{},"documentation":{},"additionalTextEdits":[{{"range":{{"start":{place},"end":{place}}},"newText":{}}}]}}"#,
+                r#",{{"label":{label},"kind":{kind},"sortText":"~{name}","labelDetails":{{"description":"{path}"}},"detail":{},"documentation":{},"additionalTextEdits":[{edit}]}}"#,
                 quote(&entry.usage(path)),
-                quote(&format!("{}\n\n{import}", entry.text)),
-                quote(&text)
+                quote(&format!("{}\n\n{import}", entry.text))
             )
             .unwrap();
         }
