@@ -2,6 +2,7 @@
 //! the standard-library implementations as an independent reference.
 pub(crate) mod file;
 mod memory;
+pub(crate) mod process;
 pub(crate) mod stream;
 pub(crate) mod task;
 

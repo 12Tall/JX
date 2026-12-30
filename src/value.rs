@@ -28,6 +28,7 @@ pub enum Type {
     Ticket,
     Work,
     Socket,
+    Process,
     Regex,
     Device,
     Kernel, // compiler-only argument of startMap
@@ -394,6 +395,7 @@ pub enum Value {
     TaskSlot(crate::stdlib::task::Slot),
     Ticket(crate::stdlib::task::Ticket),
     Work(crate::stdlib::worker::Work),
+    Process(crate::stdlib::process::Process),
     Socket(crate::stdlib::net::Socket),
     Regex(Rc<crate::stdlib::regex::Program>),
     Device(Rc<crate::stdlib::industrial::Bank>),
@@ -580,6 +582,7 @@ impl PartialEq for Value {
             (Self::Lease(a), Self::Lease(b)) => a == b,
             (Self::TaskSlot(a), Self::TaskSlot(b)) => a == b,
             (Self::Ticket(a), Self::Ticket(b)) => a == b,
+            (Self::Process(a), Self::Process(b)) => a == b,
             (Self::Socket(a), Self::Socket(b)) => a == b,
             (Self::Regex(a), Self::Regex(b)) => Rc::ptr_eq(a, b),
             (Self::Device(a), Self::Device(b)) => Rc::ptr_eq(a, b),
@@ -610,6 +613,7 @@ impl fmt::Display for Value {
             Self::Lease(l) => l.fmt(f),
             Self::TaskSlot(s) => s.fmt(f),
             Self::Ticket(t) => t.fmt(f),
+            Self::Process(_) => f.write_str("<process>"),
             Self::Socket(_) => f.write_str("<socket>"),
             Self::Regex(_) => f.write_str("<regex>"),
             Self::Device(_) => f.write_str("<register bank>"),
@@ -816,6 +820,7 @@ impl CastPlan {
             | (Type::Lease, v @ Value::Lease(_))
             | (Type::TaskSlot, v @ Value::TaskSlot(_))
             | (Type::Ticket, v @ Value::Ticket(_))
+            | (Type::Process, v @ Value::Process(_))
             | (Type::Socket, v @ Value::Socket(_))
             | (Type::Regex, v @ Value::Regex(_))
             | (Type::Device, v @ Value::Device(_))
@@ -848,6 +853,7 @@ impl CastPlan {
             (Type::Lease, _) => Err(pos.error("expected buffer lease")),
             (Type::TaskSlot, _) => Err(pos.error("expected task slot")),
             (Type::Ticket, _) => Err(pos.error("expected task ticket")),
+            (Type::Process, _) => Err(pos.error("expected process")),
             (Type::Socket, _) => Err(pos.error("expected socket")),
             (Type::Regex, _) => Err(pos.error("expected regex")),
             (Type::Device, _) => Err(pos.error("expected register bank")),
@@ -1142,6 +1148,7 @@ impl Value {
             | (Self::Lease(_), Type::Lease)
             | (Self::TaskSlot(_), Type::TaskSlot)
             | (Self::Ticket(_), Type::Ticket)
+            | (Self::Process(_), Type::Process)
             | (Self::Socket(_), Type::Socket)
             | (Self::Regex(_), Type::Regex)
             | (Self::Device(_), Type::Device)

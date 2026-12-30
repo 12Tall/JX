@@ -511,6 +511,13 @@ static FS: &[Entry] = &[
 
 static IO: &[Entry] = &[
     h(
+        "pollStdinByte",
+        "(timeoutMs: i32): i32",
+        "Linux x86-64 VM. Read a byte, -1 at EOF or -2 after 0..60000 ms. Keeps terminal mode.",
+        "print(pollStdinByte(50))",
+        "",
+    ),
+    h(
         "readStdin",
         "(limit: i32): text, err",
         "Read standard input to its end, at most limit bytes of UTF-8.",
@@ -1027,6 +1034,13 @@ static NUMERIC: &[Entry] = &[
 
 static OS: &[Entry] = &[
     h(
+        "closeProcess",
+        "(child: process): bool",
+        "Linux x86-64 VM. Kill the group and reap the child. A second close returns false.",
+        "import { spawnProcess } from \"std.os\"\nconst child, err = spawnProcess(\"/bin/true\", [])\nif err == null { print(closeProcess(child), closeProcess(child)) }",
+        "true false",
+    ),
+    h(
         "currentDir",
         "(): path, err",
         "The absolute path of the working directory.",
@@ -1041,6 +1055,13 @@ static OS: &[Entry] = &[
         "",
     ),
     h(
+        "kill",
+        "(child: process, force: bool): bool",
+        "Linux x86-64 VM. Send TERM or, with force, KILL to the group. False if already exited.",
+        "import { spawnProcess } from \"std.os\"\nconst child, err = spawnProcess(\"/bin/sleep\", [\"1\"])\nif err == null { print(kill(child, false)) }",
+        "",
+    ),
+    h(
         "processId",
         "(): i32",
         "The number of this process.",
@@ -1048,11 +1069,39 @@ static OS: &[Entry] = &[
         "true",
     ),
     h(
+        "readErrorOutput",
+        "(child: process, limit: i32): text, err",
+        "Linux x86-64 VM. Read stderr (4..65536 bytes). Empty at EOF, WouldBlock if pending.",
+        "import { spawnProcess } from \"std.os\"\nconst child, err = spawnProcess(\"/bin/true\", [])\nif err == null {\n  const text, issue = readErrorOutput(child, 4096)\n  if issue == null { print(text.length) } else { print(issue) }\n}",
+        "",
+    ),
+    h(
+        "readOutput",
+        "(child: process, limit: i32): text, err",
+        "Linux x86-64 VM. Read stdout (4..65536 bytes). Empty at EOF, WouldBlock if pending.",
+        "import { spawnProcess } from \"std.os\"\nconst child, err = spawnProcess(\"/bin/true\", [])\nif err == null {\n  const text, issue = readOutput(child, 4096)\n  if issue == null { print(text.length) } else { print(issue) }\n}",
+        "",
+    ),
+    h(
         "runProcess",
         "(path: string, args: string[]): code, err",
         "Run a program and wait for its exit code. The path needs a /; no shell is used.",
         "const code, err = runProcess(\"/bin/echo\", [\"a b\", \"*\"])\nif err == null { print(code) } else { print(err) }",
         "a b *\n0",
+    ),
+    h(
+        "spawnProcess",
+        "(path: string, args: string[]): child, err",
+        "Linux x86-64 VM. Start a child with inherited environment. Drain both output pipes.",
+        "const child, err = spawnProcess(\"/bin/true\", [])\nif err == null { print(child) }",
+        "<process>",
+    ),
+    h(
+        "tryWait",
+        "(child: process): code, err",
+        "Linux x86-64 VM. Return exit code, WouldBlock while running, or Signaled.",
+        "import { spawnProcess } from \"std.os\"\nconst child, err = spawnProcess(\"/bin/true\", [])\nif err == null {\n  const code, issue = tryWait(child)\n  if issue == null { print(code) } else { print(issue) }\n}",
+        "",
     ),
 ];
 
@@ -1609,6 +1658,7 @@ mod tests {
             Type::Ticket => "ticket",
             Type::Work => "work",
             Type::Kernel => "fn(i32): i32",
+            Type::Process => "process",
             Type::Socket => "socket",
             Type::Device => "device",
             Type::Regex => "regex",
@@ -1654,7 +1704,7 @@ mod tests {
             assert_eq!(shown, names.into_iter().collect::<Vec<_>>(), "{path}");
             count += shown.len();
         }
-        assert_eq!(count, 188);
+        assert_eq!(count, 195);
     }
 
     #[test]

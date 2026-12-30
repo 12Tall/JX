@@ -152,6 +152,10 @@ struct Pending {
 }
 
 impl Pending {
+    fn has_loans(&self) -> bool {
+        self.module_loans || !self.loan_functions.is_empty()
+    }
+
     fn new(program: Program, source: String, path: Option<PathBuf>, base: PathBuf) -> Self {
         // Module-wide syntax flags that change how bodies are lowered.
         let flags = u8::from(program.nullable_syntax)
@@ -394,24 +398,16 @@ impl FileSource {
     }
 
     pub(crate) fn coroutine_graph(&self) -> ModuleResult<ModuleGraph> {
-        self.task_graph(false)
+        ModuleGraph::load_sources(self.entry()?, None, |_| None, None, None, true)
     }
 
-    pub(crate) fn task_graph(&self, network: bool) -> ModuleResult<ModuleGraph> {
+    pub(crate) fn isolated_graph(&self) -> ModuleResult<ModuleGraph> {
+        // Workers share one immutable source snapshot, never a dependency graph.
         let entry = self.entry()?;
-        // Reject before loan lowering erases the lifetime information. This
-        // mode cannot yet prove a borrow is safe across a suspension point.
-        if entry.module_loans
-            || !entry.loan_functions.is_empty()
-            || entry
-                .imports
-                .as_slice()
-                .iter()
-                .any(|item| !network || item.path != "std.net")
-        {
+        if entry.has_loans() || !entry.imports.as_slice().is_empty() {
             return Err(ModuleError::at_start(
                 &entry.module.source,
-                "coroutines require a single module without imports or borrows",
+                "isolated tasks require a single module without imports or borrows",
             ));
         }
         ModuleGraph::load(entry, None, |_| None)
@@ -444,6 +440,7 @@ impl ModuleGraph {
             |_| None,
             Some(lookup),
             Some(cache),
+            false,
         )
     }
 
@@ -466,7 +463,7 @@ impl ModuleGraph {
         session: Option<&Scope>,
         cached: impl Fn(&Path) -> Option<&'a Scope>,
     ) -> ModuleResult<Self> {
-        Self::load_sources(entry, session, cached, None, None)
+        Self::load_sources(entry, session, cached, None, None, false)
     }
 
     fn load_sources<'a>(
@@ -475,6 +472,7 @@ impl ModuleGraph {
         cached: impl Fn(&Path) -> Option<&'a Scope>,
         mut overlay: Option<&mut Overlay<'_>>,
         mut reuse: Option<&mut Cache>,
+        cooperative: bool,
     ) -> ModuleResult<Self> {
         // Texts of freshly parsed dependencies, recorded in the cache on success.
         let mut parsed: HashMap<PathBuf, Option<std::rc::Rc<str>>> = HashMap::new();
@@ -491,6 +489,14 @@ impl ModuleGraph {
         while let Some(current) = stack.last_mut() {
             let Some(import) = current.imports.next() else {
                 let pending = stack.pop().unwrap();
+                // Check every dependency before prepare lowers borrows. A
+                // suspension may keep any caller in this graph alive.
+                if cooperative && pending.has_loans() {
+                    return Err(ModuleError::at_start(
+                        &pending.module.source,
+                        "coroutines do not support borrows",
+                    ));
+                }
                 let mut finished = pending.module;
                 // Validate in postorder, before either backend sees the body.
                 // A cached dependency must use its original summary, never a

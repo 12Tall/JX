@@ -9,7 +9,7 @@
 "lsp::editor_warnings_have_quick_fixes_that_work" = "应用编辑器的快速修复后警告消失，程序运行正确"
 
 ["v0.15.0 · 标准库帮助"]
-"library_help::every_example_in_the_library_help_works" = "`.help 名字` 为全部 188 个标准库导出名显示参数、说明和示例，示例都能运行，输出与帮助一致"
+"library_help::every_example_in_the_library_help_works" = "`.help 名字` 为全部 195 个标准库导出名显示参数、说明和示例，示例都能运行，输出与帮助一致"
 "library_help::hover_and_completion_show_the_same_library_help_as_the_repl" = "编辑器的悬停和补全显示与 REPL 相同的参数和说明，支持导入别名"
 "argument_hints::the_current_parameter_is_found_in_nested_and_unfinished_calls" = "输入函数调用时，REPL 与编辑器标出当前参数，支持嵌套调用、未写完的代码、方法和命名参数"
 "argument_hints::hints_follow_the_import_and_the_nearest_definition" = "同名函数和导入别名的参数提示来自正确的模块，本地定义优先"
@@ -847,14 +847,32 @@ import_aliases_preserve_live_bindings_types_and_read_only_access = "具名导入
 "machine::virt_names_missing_services_in_dead_and_deferred_calls" = "在不可达分支和延迟调用中定位缺失的文件、标准流与进程服务，保留已有产物"
 "machine::virt_rejects_bad_entries_unbounded_stack_and_missing_services_before_publication" = "拒绝错误入口、无界调用栈和缺少运行时服务的程序，不留下产物或覆盖已有文件"
 
+["VM 子进程和标准输入轮询"]
+"process_io::concurrent_children_leave_the_loop_free_and_keep_independent_pipes" = "并行启动子进程，主循环可继续轮询，两条输出独立读取"
+"process_io::large_simultaneous_output_matches_byte_for_byte" = "标准输出和标准错误同时写满管道时仍能逐字节收齐"
+"process_io::split_utf8_invalid_bytes_truncated_tail_and_limits" = "跨块读取完整 UTF-8 字符，区分非法字节、截断和长度越界"
+"process_io::spawn_limits_errors_and_checked_bindings" = "检查路径、参数、句柄配额和错误绑定"
+"process_io::input_poll_preserves_bytes_and_timeout_semantics" = "标准输入轮询区分原始字节、超时和流结束"
+"process_io::all_backends_reject_even_unused_aliases_at_import" = "各构建后端在导入处拒绝 VM 专用接口，包括未使用的别名"
+"process_io::signals_reach_descendants_and_release_both_writers" = "终止进程组并释放后代持有的管道写端"
+"process_io::repeated_close_and_last_reference_release_leave_no_fds_or_children" = "反复关闭或释放最后一个引用后，不残留描述符和子进程"
+"process_io::exit_reaps_unclosed_children_even_on_error" = "正常和报错退出时都回收未关闭的子进程"
+
 ["VM 协作式协程"]
+"coroutines::imports_initialize_once_and_resume_in_the_defining_module" = "多模块只初始化一次，跨模块恢复调用帧和清理"
+"coroutines::transitive_borrows_fail_before_any_initializer" = "初始化前检查间接依赖中的借用"
+"coroutines::imported_failures_identify_the_resumed_task_and_unwind_callers" = "挂起后出错时标明来源模块并清理调用方"
+"coroutines::imported_entries_use_visible_aliases_and_check_arity_before_initialization" = "按别名调度导入的零参数函数，初始化前拒绝无效入口"
+"coroutines::io::imported_input_waits_yield_while_a_child_runs" = "等待输入时另一任务可启动并查询子进程，按顺序读取中文的三个字节"
+"coroutines::io::pending_stream_failure_reports_the_imported_call_site" = "异步读取失败定位到导入模块中的调用处"
+"coroutines::io::coroutine_poll_checks_limits_timeouts_and_cleanup_without_blocking" = "协程检查输入轮询的时限、参数与清理限制"
 "coroutines::catch_restores_the_suspended_caller_and_loop_cursor" = "挂起后抛出异常，恢复调用方与循环游标"
 "coroutines::nested_vm_frames_resume_and_waiters_observe_cleanup" = "保留嵌套函数局部值，清理结束后唤醒等待任务"
 "coroutines::fifo_preserves_loops_and_wakes_each_waiter_once" = "保持遍历位置和就绪顺序，每位等待者只恢复一次"
 "coroutines::group_cancellation_unwinds_sleeping_tasks_without_resuming_them" = "整组取消只执行清理，不再恢复挂起点"
 "coroutines::errors_win_over_cleanup_failures_and_completed_tasks_stay_complete" = "保留首错，不重复清理已完成任务"
 "coroutines::required_cycles_report_the_closing_edge_and_stop_the_queue" = "识别自等与闭环，报告任务链并停止调度"
-"coroutines::unsafe_inputs_or_unknown_entries_fail_before_initializers" = "初始化前拒绝借用、导入和无效入口"
+"coroutines::unsafe_inputs_or_unknown_entries_fail_before_initializers" = "初始化前拒绝借用和无效入口"
 "coroutines::user_functions_shadow_scheduler_names" = "用户函数优先于同名协程操作"
 "coroutines::timers_preserve_frames_and_yield_to_the_ready_queue" = "定时等待保留嵌套调用、迭代位置和清理记录，零毫秒也让出执行权"
 "coroutines::event_calls_check_arguments_and_respect_user_functions" = "检查时长、字节和参数数量，保留同名函数优先级与隔离模式边界"

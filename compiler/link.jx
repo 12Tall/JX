@@ -998,6 +998,11 @@ export class Graph(units: Unit[], order: i32[], error: string = "", bytes: i32 =
             const names = unit.kids(parts[j])
             const name = unit.word(names[0])
             const local = unit.word(names[names.length - 1])
+            const vmProcess = " spawnProcess tryWait readOutput readErrorOutput kill closeProcess "
+            if file == "std.os" ? inSet(name, vmProcess) : file == "std.io" ? name == "pollStdinByte" : false {
+                unit.fail(parts[j], name + " requires the VM")
+                return
+            }
             // One module can export both JX declarations and runtime calls.
             // Importing only clock or entropy primitives needs no source unit.
             const count = standard ? builtin(file, name) : -1

@@ -103,12 +103,7 @@ fn unsafe_inputs_or_unknown_entries_fail_before_initializers() {
         (
             "co-lease",
             "print(99)\nfn a(){let x=1;const p=&x;yieldNow();return 0}",
-            "without imports or borrows",
-        ),
-        (
-            "co-import",
-            "import {min} from \"std.math\"\nprint(99)\nfn a(){return 0}",
-            "without imports or borrows",
+            "coroutines do not support borrows",
         ),
     ] {
         let out = tasks(tag, src, &["a"]);
@@ -170,6 +165,7 @@ fn second(){defer print(2); awaitTask(0); print(99); return 0}
 #[test]
 fn isolated_rejects_shared_state_and_invalid_graphs_before_dispatch() {
     for (i, (code, message)) in [
+        ("import {min} from 'std.math'", "without imports or borrows"),
         ("let x=0", "functions-only"),
         ("print(99)", "functions-only"),
         (
@@ -263,4 +259,109 @@ fn event_calls_check_arguments_and_respect_user_functions() {
         &["work"],
     );
     failure(out, "unsupported isolated call");
+}
+
+#[test]
+fn imports_initialize_once_and_resume_in_the_defining_module() {
+    let p = Project::new("co-modules");
+    p.write(
+        "state.jx",
+        r#"
+print("init")
+let n = 0
+export fn bump() { n++; return n }
+export fn count() => n
+"#,
+    );
+    p.write(
+        "worker.jx",
+        r#"
+import {bump} from "./state"
+import {min as smaller} from "std.math"
+export fn work() {
+    const n = bump()
+    defer print("done", n)
+    yieldNow()
+    return smaller(bump(), 10)
+}
+"#,
+    );
+    p.write(
+        "main.jx",
+        r#"
+import {work as run} from "./worker"
+import {count} from "./state.jx"
+fn first() { print(run()); return 0 }
+fn second() { print(count()); awaitTask(0); print(count()); return 0 }
+"#,
+    );
+    assert_eq!(
+        success(p.jx(&["run", "main.jx", "--coroutines", "first", "second"])),
+        "init\n1\ndone 1\n2\n2\n"
+    );
+}
+
+#[test]
+fn transitive_borrows_fail_before_any_initializer() {
+    let p = Project::new("co-import-loan");
+    p.write(
+        "main.jx",
+        "import {work} from './worker'\nfn start() => work()",
+    );
+    p.write(
+        "worker.jx",
+        "import {bad} from './leaf'\nexport fn work() => bad()",
+    );
+    for src in [
+        "let n=1; const x=&n; export fn bad() => 0",
+        "export fn bad(){let n=1; const x=&n; yieldNow(); return 0}",
+    ] {
+        p.write("leaf.jx", &format!("print(99)\n{src}"));
+        let out = p.jx(&["run", "main.jx", "--coroutines", "start"]);
+        assert!(out.stdout.is_empty());
+        failure(out, "leaf.jx: coroutines do not support borrows");
+    }
+}
+
+#[test]
+fn imported_failures_identify_the_resumed_task_and_unwind_callers() {
+    let p = Project::new("co-error-source");
+    p.write(
+        "main.jx",
+        "import {fail} from './worker'\nfn start(){defer print(1);fail();return 0}\nfn other()=>0",
+    );
+    for (expr, error) in [
+        ("awaitTask(9)", "invalid coroutine index"),
+        ("throw 'failed'", "failed"),
+    ] {
+        p.write(
+            "worker.jx",
+            &format!("export fn fail() {{defer print(2);yieldNow();\n{expr};return 0}}"),
+        );
+        let out = p.jx(&["run", "main.jx", "--coroutines", "start", "other"]);
+        assert_eq!(out.stdout, b"2\n1\n");
+        failure(out, &format!("worker.jx:2:1: {error}"));
+    }
+}
+
+#[test]
+fn imported_entries_use_visible_aliases_and_check_arity_before_initialization() {
+    let p = Project::new("co-entry-alias");
+    p.write(
+        "jobs.jx",
+        "print(1)\nexport fn job(){yieldNow();print(3);return 0}\nexport fn takes(n) => n",
+    );
+    p.write(
+        "main.jx",
+        "import {job as start, takes} from './jobs'\nprint(2)",
+    );
+    for name in ["job", "takes"] {
+        let out = p.jx(&["run", "main.jx", "--coroutines", name]);
+        assert!(out.stdout.is_empty());
+        failure(out, "zero-argument coroutine function");
+    }
+    assert_eq!(
+        success(p.jx(&["run", "main.jx", "--coroutines", "start"])),
+        "1\n2\n3\n"
+    );
 }

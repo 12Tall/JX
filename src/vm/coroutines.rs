@@ -40,6 +40,10 @@ pub(super) enum Request {
     Event(Operation, u32),
 }
 impl Request {
+    pub(super) fn poll_stdin(ms: u32) -> Self {
+        Self::Event(Operation::Read("pollStdinByte"), ms)
+    }
+
     pub(super) fn network(job: crate::stdlib::net::Transfer) -> Self {
         let ms = job.ms;
         Self::Event(Operation::Network(job), ms)
@@ -87,7 +91,12 @@ pub(super) fn request(
             };
             let op = match name {
                 "sleepMs" => Operation::Sleep,
-                "awaitStdinByte" => Operation::Read,
+                "awaitStdinByte" => {
+                    if crate::stdlib::tui::is_open() {
+                        return Err(pos.error("awaitStdinByte: screen is open; use readEvent"));
+                    }
+                    Operation::Read("awaitStdinByte")
+                }
                 _ => {
                     let Some(Value::Int(byte @ 0..=255)) = stack.pop() else {
                         return Err(pos.error("awaitStdoutByte requires an i32 byte in 0..255"));
@@ -134,7 +143,7 @@ fn schedule(
     entries: &[Code],
     out: &mut impl Write,
     undo: &mut ArrayConstraintUndo,
-) -> Result<()> {
+) -> ModuleResult<()> {
     let mut tasks: Vec<_> = entries
         .iter()
         .map(|entry| Task {
@@ -145,16 +154,17 @@ fn schedule(
     let mut ready: VecDeque<_> = (0..tasks.len()).collect();
     let mut waiters = vec![Vec::<usize>::new(); tasks.len()];
     let mut waiting = vec![None; tasks.len()];
+    let mut active = module;
     let mut run = || -> Result<()> {
         let mut events = Events::default();
         loop {
-            events.drive(&mut tasks, &mut ready, undo)?;
+            events.drive(&mut tasks, &mut ready, undo, &mut active)?;
             let Some(id) = ready.pop_front() else {
                 break;
             };
             let task = &mut tasks[id];
             let frames = task.frames.take().expect("one ready entry per task");
-            let mut active = frames.frame.source;
+            active = frames.frame.source;
             match vm.resume(frames, &mut active, out, undo, &mut task.execution)? {
                 None => {
                     // A finished task never re-enters the queue. Waiters registered
@@ -197,7 +207,38 @@ fn schedule(
             task.execution.unwind(0, vm, out, undo);
         }
     }
-    result
+    result.map_err(|e| ModuleError::runtime(&vm.modules[active].source, e))
+}
+
+// Validate against the declaration before any initializer runs. Keep the
+// call in the entry namespace so ordinary import aliases and visibility apply.
+fn entry_position(graph: &ModuleGraph, name: &str) -> Option<Pos> {
+    let entry = graph.modules.last()?;
+    let declared = |module: &Module, symbol: &str| {
+        module.body.iter().find_map(|stmt| match &stmt.kind {
+            Statement::Function(n, params, _, _)
+                if n == symbol && params.is_empty() && !n.starts_with('#') =>
+            {
+                Some(stmt.pos)
+            }
+            _ => None,
+        })
+    };
+    if let Some(pos) = declared(entry, name) {
+        return Some(pos);
+    }
+    for import in &entry.imports {
+        if let Some(item) = import.names.iter().find(|item| item.name == name) {
+            let target = graph
+                .modules
+                .iter()
+                .find(|m| m.path.as_ref() == Some(&import.target))?;
+            if target.exports.contains(&item.exported) {
+                return declared(target, &item.exported).map(|_| item.pos);
+            }
+        }
+    }
+    None
 }
 
 fn entry_calls(graph: &ModuleGraph, names: &[String]) -> ModuleResult<Vec<Code>> {
@@ -208,10 +249,10 @@ fn entry_calls(graph: &ModuleGraph, names: &[String]) -> ModuleResult<Vec<Code>>
     }
     let mut entries = Vec::new();
     for name in names {
-        let Some(stmt) = entry.body.iter().find(|s| {
-            matches!(&s.kind, Statement::Function(n, p, _, _) if n == name && p.is_empty() && !n.starts_with('#'))
-        }) else {
-            return Err(error(&format!("expected a zero-argument coroutine function '{name}'")));
+        let Some(pos) = entry_position(graph, name) else {
+            return Err(error(&format!(
+                "expected a zero-argument coroutine function '{name}'"
+            )));
         };
         let call = CallSite {
             spread: false,
@@ -222,17 +263,14 @@ fn entry_calls(graph: &ModuleGraph, names: &[String]) -> ModuleResult<Vec<Code>>
             target: None,
             literals: 0,
         };
-        entries.push(vec![
-            (stmt.pos, Op::Call(Box::new(call))),
-            (stmt.pos, Op::Discard),
-        ]);
+        entries.push(vec![(pos, Op::Call(Box::new(call))), (pos, Op::Discard)]);
     }
     Ok(entries)
 }
 
 impl Vm {
     pub fn run_coroutines(path: &Path, names: &[String], out: &mut impl Write) -> ModuleResult<()> {
-        let graph = FileSource::open(path)?.task_graph(true)?;
+        let graph = FileSource::open(path)?.coroutine_graph()?;
         let entries = entry_calls(&graph, names)?;
         let mut vm = Self::default();
         vm.execute_graph(graph, false, out)?;
@@ -246,6 +284,5 @@ impl Vm {
             next_run: vm.next_run + 1,
         };
         schedule(&mut runtime, module, &entries, out, &mut undo)
-            .map_err(|e| ModuleError::runtime(&vm.modules[module].source, e))
     }
 }

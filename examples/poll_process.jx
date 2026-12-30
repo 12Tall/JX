@@ -1,0 +1,40 @@
+// Linux x86-64: jx run examples/poll_process.jx
+// Enter q followed by Return to stop the child early.
+import { spawnProcess, tryWait, readOutput, readErrorOutput, kill, closeProcess } from "std.os"
+import { pollStdinByte, writeStdout, writeStderr } from "std.io"
+
+fn run() {
+    const child, err = spawnProcess("/bin/sh", ["-c", "echo start; sleep 1; echo done"])
+    if err != null { throw err }
+    defer closeProcess(child)
+    while true {
+        const code, status = tryWait(child)
+        if status != null {
+            if status != "WouldBlock" { throw status }
+        }
+
+        // Drain both pipes even while the child is running.
+        const out, a = readOutput(child, 4096)
+        if a == null {
+            const _, problem = writeStdout(out)
+            if problem != null { throw problem }
+        } else if a != "WouldBlock" { throw a }
+        const log, b = readErrorOutput(child, 4096)
+        if b == null {
+            const _, problem = writeStderr(log)
+            if problem != null { throw problem }
+        } else if b != "WouldBlock" { throw b }
+
+        if status == null {
+            if a == null { if out != "" { continue } }
+            if b == null { if log != "" { continue } }
+            print("exit", code)
+            return 0
+        }
+        const byte = pollStdinByte(20)
+        if byte == -1 { return 0 }
+        if byte == 113 { kill(child, false); return 0 }
+    }
+}
+
+run()

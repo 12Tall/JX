@@ -37,20 +37,25 @@ const MODULES: [&str; 27] = [
 ];
 
 // The rest of the examples show their exact output.
-const VARIES: [&str; 16] = [
+const VARIES: [&str; 21] = [
     "chart",
     "closeScreen",
     "currentDir",
     "drawFrame",
     "drawStyled",
     "getEnv",
+    "kill",
     "openScreen",
     "panel",
+    "pollStdinByte",
     "quoteChar",
+    "readErrorOutput",
     "readEvent",
+    "readOutput",
     "readStdin",
     "secureI32",
     "terminalInfo",
+    "tryWait",
     "unixMillis",
     "wireframe",
     "writeStderr",
@@ -109,7 +114,7 @@ fn help(p: &Project) -> Vec<Shown> {
         let end = call.find(['(', '<']).unwrap();
         names.push(call[..end].to_owned());
     }
-    assert_eq!(names.len(), 188);
+    assert_eq!(names.len(), 195);
     names.sort();
     names.dedup();
     let mut found = vec![];
@@ -132,7 +137,7 @@ fn help(p: &Project) -> Vec<Shown> {
             });
         }
     }
-    assert_eq!(found.len(), 188);
+    assert_eq!(found.len(), 195);
     found
 }
 

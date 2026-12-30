@@ -466,6 +466,7 @@ fn rust_type(ty: &Type) -> String {
         Type::Lease => "resource::Lease".into(),
         Type::TaskSlot => "task::Slot".into(),
         Type::Ticket => "task::Ticket".into(),
+        Type::Process => unreachable!("VM-only process"),
         Type::Socket => unreachable!("VM-only socket"),
         Type::Regex => unreachable!("VM-only regex"),
         Type::Device => unreachable!("VM-only register bank"),
@@ -495,6 +496,7 @@ fn type_label(ty: &Type) -> String {
         Type::Lease => "buffer lease".into(),
         Type::TaskSlot => "task slot".into(),
         Type::Ticket => "task ticket".into(),
+        Type::Process => "process".into(),
         Type::Socket => "socket".into(),
         Type::Regex => "regex".into(),
         Type::Device => "register bank".into(),
@@ -1314,6 +1316,7 @@ fn lower_with_context(
             | Value::Lease(_)
             | Value::TaskSlot(_)
             | Value::Ticket(_)
+            | Value::Process(_)
             | Value::Socket(_)
             | Value::Regex(_)
             | Value::Device(_)
@@ -2460,6 +2463,25 @@ pub(crate) fn prepare_machine(graph: &ModuleGraph) -> ModuleResult<Prepared<'_>>
 
 fn prepare_for(graph: &ModuleGraph, machine: bool) -> ModuleResult<Prepared<'_>> {
     for module in &graph.modules {
+        // Check the original export, even for unused imports and aliases.
+        for import in &module.imports {
+            let Some(crate::stdlib::StandardModule::Builtins(ops)) =
+                import.target.to_str().and_then(crate::stdlib::lookup)
+            else {
+                continue;
+            };
+            for item in &import.names {
+                if ops
+                    .iter()
+                    .any(|op| op.vm_process_io() && op.name() == item.exported)
+                {
+                    return Err(ModuleError::new(
+                        &module.source,
+                        item.pos.error(format!("{} requires the VM", item.exported)),
+                    ));
+                }
+            }
+        }
         if let Some(import) = module.imports.iter().find(|item| {
             item.target.to_str() == Some("std.net")
                 || (!machine

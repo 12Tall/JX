@@ -42,7 +42,7 @@ pub(super) fn info() -> Value {
     target_arch = "x86_64",
     target_pointer_width = "64"
 ))]
-pub(crate) use linux::{close, draw, open, read};
+pub(crate) use linux::{close, draw, is_open, open, read};
 #[cfg(all(
     target_os = "linux",
     target_arch = "x86_64",
@@ -81,6 +81,9 @@ mod linux {
     }
 
     thread_local! {static SCREEN: RefCell<Option<Screen>>=const {RefCell::new(None)};}
+    pub(crate) fn is_open() -> bool {
+        SCREEN.with_borrow(Option::is_some)
+    }
     struct Screen {
         term: Terminal,
         _guard: RawMode,
@@ -206,6 +209,14 @@ mod linux {
     }
 }
 
+#[cfg(not(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    target_pointer_width = "64"
+)))]
+pub(crate) fn is_open() -> bool {
+    false
+}
 #[cfg(not(all(
     target_os = "linux",
     target_arch = "x86_64",

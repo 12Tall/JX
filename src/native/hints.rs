@@ -85,6 +85,7 @@ fn jx_type(ty: &Type, names: &TypeNames<'_>) -> Option<String> {
         | Type::Lease
         | Type::TaskSlot
         | Type::Ticket
+        | Type::Process
         | Type::Socket
         | Type::Regex
         | Type::Device

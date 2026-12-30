@@ -81,7 +81,7 @@
 | `jx run 文件.jx --jit [--jit-stats]` | 在准备模块时为可处理的函数生成本机代码，可将编译和实际调用次数写入标准错误。 |
 | `jx run 文件.jx --jit-hot=N [--jit-stats]` | 按函数定义计数，第 N 次合格调用时尝试生成并执行机器码。N 为正整数。 |
 | `jx run 文件.jx --isolated=N [--task-stats] 入口...` | 在 N 个隔离的 VM 工作线程上运行零参数入口，允许取走未启动任务。 |
-| `jx run 文件.jx --coroutines 入口名...` | 初始化单一模块，再按命令行顺序调度一组零参数函数。 |
+| `jx run 文件.jx --coroutines 入口名...` | 按依赖顺序初始化模块，再按命令行顺序调度一组零参数函数。 |
 | `jx check 文件.jx [--explain] [--strict]` | 不执行程序，检查可证明的容器循环引用，并对[写错的名称和参数个数](#写错的名称和参数个数)给出警告。`--explain` 显示别名和直接读取位置。 |
 | `jx fmt 文件.jx` | 预览排版改动，`--write` 才写入。用 `jx fmt --help` 查看全部选项。 |
 | `jx update --check` | 联网检查是否有更新的稳定版；只获取校验清单，不下载程序，也不修改安装。 |
@@ -365,7 +365,24 @@ fn consumer() { print(2); awaitTask(0); print(4); return 0 }
 | `awaitTask(i)` | 等待第 `i` 个入口完成清理，再排队恢复并返回 `true`。已完成的目标仍让出一次。越界、自等或闭环报错。 |
 | `cancelTasks()` | 以错误停止整组，不再恢复挂起任务。未完成的任务按入口逆序清理，各自按登记逆序执行，保留首错。 |
 
-同名用户函数优先。协程操作只能在任务执行中挂起。模块初始化和清理回调不能挂起。入口返回值丢弃。开发版允许导入 [`std.net`](network.md)，其他导入和借用语法仍受限。
+可以导入本地模块和标准库。入口可以是主文件定义的零参数函数，也可以是导入的零参数函数。导入时若起了别名，命令行使用别名。所有模块都不能使用借用语法。
+
+例如把以下两个文件放在同一目录，执行 `jx run main.jx --coroutines start tick`。先输出 `ready`，再输出 `done`。
+
+```jx
+// jobs.jx
+export fn work() { sleepMs(10); print("done"); return 0 }
+```
+
+```jx
+// main.jx
+import { work as start } from "./jobs"
+fn tick() { print("ready"); return 0 }
+```
+
+同名用户函数优先。协程操作只能在任务执行中挂起。模块初始化和清理回调不能挂起。入口返回值丢弃。
+
+同步调用仍会占用调度线程。等待输入用 `awaitStdinByte` 或 `pollStdinByte`，启动子进程用 [`spawnProcess`](#在主循环里轮询子进程与标准输入)。网络等待见 [`std.net`](network.md)。
 
 协程内不能进入 `parallel`。不提供多线程迁移或计时抢占，不能与 `--jit` 或 `--jit-hot=N` 同时使用。
 
@@ -469,8 +486,8 @@ pure.jx: trust boundary: pure JX
 | `file system` | `readText`、`writeTextNew`、`replaceTextIfUnchanged`、`makeDir`、`removeDir`、`readDir`、`currentDir` |
 | `environment` | `getEnv` |
 | `process` | `processId`、`argCount`、`arg`、`setExitCode` |
-| `child process` | `runProcess` |
-| `standard streams` | `readStdin`、`writeStdout`、`writeStderr` |
+| `child process` | `runProcess`、`spawnProcess`、`tryWait`、`readOutput`、`readErrorOutput`、`kill`、`closeProcess` |
+| `standard streams` | `readStdin`、`pollStdinByte`、`writeStdout`、`writeStderr` |
 | `clock` | `unixMillis`、`monotonicNanos` |
 | `OS random` | `secureI32` |
 | `network` | `std.net` 的全部函数 |
@@ -3095,6 +3112,48 @@ else { print("launch", err) }
 示例逐项传递参数，输出 `甲 乙 *` 和 `exit 0`。可执行文件路径须包含斜杠。调用不会搜索 PATH 或解析 shell 表达式。非零退出码也是成功等待的结果。
 
 [目录计数示例](../examples/directory_count.jx)读取 `JX_LIST_DIR`。变量缺失时使用当前工作目录。列举目录时先判断空串，再用 `split(names, fromCode(0))` 拆分。
+
+### 在主循环里轮询子进程与标准输入
+
+在 Linux x86-64 上运行 `jx run examples/poll_process.jx`。这个[示例](../examples/poll_process.jx)启动子进程，每轮读取两条输出并等待输入。输入 `q` 再回车或关闭标准输入可提前结束。
+
+以下接口可用于普通 VM 和单线程协程。各 `jx build` 后端和自举编译器在导入处报 `函数名 requires the VM`，包括别名和未使用的导入。
+
+其他平台的 VM 在配对调用中返回 `Unsupported`，调用 `pollStdinByte` 报运行时错误。
+
+| 模块 | 调用 | 结果 |
+| --- | --- | --- |
+| `std.os` | `const child, err = spawnProcess(path, args)` | 启动后返回进程句柄。最多同时保留 64 个未关闭的句柄，超出返回 `TooLarge`。 |
+| | `const code, err = tryWait(child)` | 运行中返回 `WouldBlock`。正常退出得到 0–255，被信号终止返回 `Signaled`。可重复查询。 |
+| | `const text, err = readOutput(child, limit)` | 读取标准输出。目前无数据返回 `WouldBlock`，流已结束返回空串。 |
+| | `const text, err = readErrorOutput(child, limit)` | 读取标准错误，规则相同。 |
+| | `kill(child, force)` | 向进程组发送信号，`false` 发 SIGTERM，`true` 发 SIGKILL。已发送返回 `true`，主进程已结束返回 `false`。 |
+| | `closeProcess(child)` | 强制终止整组，回收主进程，丢弃未读输出。首次返回 `true`，重复关闭返回 `false`。 |
+| `std.io` | `pollStdinByte(timeoutMs)` | 返回一个字节 0–255，EOF 返回 -1，超时返回 -2。0 毫秒表示立即检查。 |
+
+**启动与环境**。路径和参数限制同 `runProcess`。路径须含 `/`，最多 4095 字节。最多 128 项参数，连同每项末尾的 NUL 共计最多 65536 字节。路径和参数均不得含 NUL。
+
+启动前刷新标准输出。直接执行指定程序，不搜索 PATH，也不解释 shell 语法。子进程继承当前目录和环境变量，**能读到环境中的密钥**。标准输入接 `/dev/null`。
+
+**读取输出**。两条管道互相独立。每次最多读取 `limit` 个字节，范围为 4–65536，越界返回 `InvalidLimit`。跨块的 UTF-8 字符会留到下次读取。
+
+遇到非法编码时先返回前面的合法文本，随后跳过错误序列并返回一次 `InvalidUtf8`。流末尾残缺的字符也会报错。下一次可继续读取。
+
+每轮都要读取两条管道。任一管道写满都可能使子进程暂停，`tryWait` 不代读。主进程结束后，继续分别读取到空串或 `WouldBlock`。后代进程可能仍持有写端。
+
+**资源回收**。成功启动后建议立即写 `defer closeProcess(child)`。只有关闭时才回收退出状态。别名共享同一句柄，关闭后再读、查询或发信号会报 `process closed`。
+
+最后一个引用释放、普通运行正常或报错退出、退出 REPL 时会清理剩余句柄。后代进程如果自行离开进程组（例如调用 `setsid`），组信号将无法终止它。
+
+**实时按键**。`pollStdinByte` 接受 0–60000 毫秒，越界或读取失败报运行时错误。支持管道、流套接字、终端和 `/dev/null`，拒绝普通文件。它保持终端模式，通常要等回车才能读到输入。
+
+协程任务里的 `pollStdinByte` 与 `awaitStdinByte` 共用输入队列，等待时其他任务可以继续运行。即使传 0 也会让出一次。协程清理回调不能调用 `pollStdinByte`。
+
+要即时响应中文、方向键或 Ctrl+C，请用 `std.tui.openScreen(false)` 开启原始模式，再用 `readEvent(ms)`。此时两种字节读取都会报错。程序应自行处理 `ctrlC` 事件。
+
+`readEvent(ms)` 是同步调用。协程中可用 `readEvent(0)` 立即检查按键，空闲时调用 `sleepMs(10)` 让其他任务继续执行。
+
+`closeScreen()`、正常退出或报错退出时会恢复终端。若 JX 被信号直接终止，终端和子进程都可能来不及清理。普通终端模式下按 Ctrl+C 也有此风险。
 
 ### 网络与回环测试（开发版）
 

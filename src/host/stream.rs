@@ -1,4 +1,4 @@
-//! Nonblocking byte streams for the cooperative VM. Never change status flags
+//! Nonblocking byte streams for ordinary and cooperative VM calls. Never change status flags
 //! on an open file description shared with the shell or another process.
 use super::{file, syscall};
 use std::fs::{File, OpenOptions};
@@ -170,5 +170,35 @@ pub(crate) fn connect(address: std::net::SocketAddr) -> io::Result<std::net::Tcp
         Ok(_) => Ok(stream),
         Err(e) if e.raw_os_error() == Some(115) => Ok(stream), // EINPROGRESS
         Err(e) => Err(e),
+    }
+}
+
+/// Poll a private input description. A signal or a competing reader can
+/// invalidate readiness, so keep one deadline across all retries.
+pub(crate) fn poll_byte(millis: u32) -> io::Result<i32> {
+    use std::time::{Duration, Instant};
+    let deadline = Instant::now() + Duration::from_millis(millis as u64);
+    let input = Stream::open(false)?;
+    let mut byte = 0;
+    loop {
+        match input.transfer(false, &mut byte) {
+            Ok(0) => return Ok(-1),
+            Ok(_) => return Ok(i32::from(byte)),
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock
+                ) => {}
+            Err(e) => return Err(e),
+        }
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Ok(-2);
+        }
+        let ms = left.as_nanos().div_ceil(1_000_000) as i32;
+        match wait([Some(&input), None], &[], ms) {
+            Err(e) if e.kind() != io::ErrorKind::Interrupted => return Err(e),
+            _ => {}
+        }
     }
 }

@@ -66,6 +66,13 @@ impl<'a> Program<'a> {
                     | CurrentDir
                     | GetEnv
                     | RunProcess
+                    | SpawnProcess
+                    | TryWait
+                    | ReadOutput
+                    | ReadErrorOutput
+                    | Kill
+                    | CloseProcess
+                    | PollStdinByte
                     | ReadText
                     | WriteTextNew
                     | ReplaceTextIfUnchanged
