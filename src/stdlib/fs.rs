@@ -54,7 +54,7 @@ pub fn join_path(base: &str, part: &str) -> Pair {
     })())
 }
 
-fn open_error(error: io::Error) -> &'static str {
+pub(super) fn open_error(error: io::Error) -> &'static str {
     match error.kind() {
         io::ErrorKind::NotFound | io::ErrorKind::NotADirectory => NOT_FOUND,
         io::ErrorKind::PermissionDenied => PERMISSION_DENIED,
@@ -62,7 +62,7 @@ fn open_error(error: io::Error) -> &'static str {
     }
 }
 
-fn stream_error(error: io::Error) -> &'static str {
+pub(super) fn stream_error(error: io::Error) -> &'static str {
     match error.kind() {
         io::ErrorKind::WouldBlock => WOULD_BLOCK,
         io::ErrorKind::BrokenPipe => BROKEN_PIPE,
@@ -70,7 +70,7 @@ fn stream_error(error: io::Error) -> &'static str {
     }
 }
 
-fn retry<T>(mut operation: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+pub(super) fn retry<T>(mut operation: impl FnMut() -> io::Result<T>) -> io::Result<T> {
     loop {
         match operation() {
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
@@ -357,28 +357,33 @@ pub fn get_env(name: &str) -> Pair {
     })())
 }
 
+pub(super) fn prepare_process(path: &str, args: &[Rc<str>]) -> ResultOf<()> {
+    validate_path(path)?;
+    if !path.contains('/') {
+        return Err(INVALID_PATH);
+    }
+    if args.len() > MAX_ARGS {
+        return Err(TOO_LARGE);
+    }
+    let mut size = 0;
+    for arg in args {
+        size += arg.len() + 1;
+        if size > MAX_ARG_BYTES {
+            return Err(TOO_LARGE);
+        }
+        if arg.contains('\0') {
+            return Err(INVALID_ARGUMENT);
+        }
+    }
+    io::stdout().flush().map_err(stream_error)?;
+    Ok(())
+}
+
 // The internal pair is two text handles. Reuse the byte-count projection
 // for the bounded (0..255) exit status. No padding bytes escape the binding.
 pub fn run_process(path: &str, args: &[Rc<str>]) -> Pair {
     pair((|| {
-        validate_path(path)?;
-        if !path.contains('/') {
-            return Err(INVALID_PATH);
-        }
-        if args.len() > MAX_ARGS {
-            return Err(TOO_LARGE);
-        }
-        let mut size = 0;
-        for arg in args {
-            size += arg.len() + 1;
-            if size > MAX_ARG_BYTES {
-                return Err(TOO_LARGE);
-            }
-            if arg.contains('\0') {
-                return Err(INVALID_ARGUMENT);
-            }
-        }
-        io::stdout().flush().map_err(stream_error)?;
+        prepare_process(path, args)?;
         let code = spawn_wait(path, args)?;
         Ok("\0".repeat(code as usize))
     })())

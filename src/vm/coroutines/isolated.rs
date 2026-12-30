@@ -130,7 +130,7 @@ impl Pool {
         names: &[String],
         out: &mut impl Write,
     ) -> ModuleResult<()> {
-        let graph = file.coroutine_graph()?;
+        let graph = file.isolated_graph()?;
         let entries = entry_calls(&graph, names)?;
         let entry = &graph.modules[0];
         for stmt in &entry.body {

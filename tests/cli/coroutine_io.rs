@@ -200,3 +200,101 @@ fn stop(){defer print(3);cancelTasks();return 0}
     remaining.read_to_end(&mut rest).unwrap();
     assert_eq!(rest, b"y");
 }
+
+#[test]
+fn imported_input_waits_yield_while_a_child_runs() {
+    let p = Project::new("co-process-input");
+    p.write(
+        "reader.jx",
+        r#"
+import {pollStdinByte as poll} from "std.io"
+export fn read() { print(poll(10000),awaitStdinByte(10000),poll(0)); return 0 }
+"#,
+    );
+    let src = r#"
+import {read} from "./reader"
+import {spawnProcess,tryWait,closeProcess} from "std.os"
+fn reader() => read()
+fn worker() {
+    const child,e = spawnProcess("/bin/sleep",["30"])
+    if e != null { throw e }
+    defer closeProcess(child)
+    sleepMs(1)
+    const _,status = tryWait(child)
+    print(status)
+    awaitTask(0)
+    return 0
+}
+"#;
+    let (mut observer, output) = UnixStream::pair().unwrap();
+    observer
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let mut child = command(&p, src, &["reader", "worker"])
+        .stdin(Stdio::piped())
+        .stdout(OwnedFd::from(output))
+        .spawn()
+        .unwrap();
+    // Only send input once the other task has started and polled its child.
+    let mut first = [0; 11];
+    observer.read_exact(&mut first).unwrap();
+    assert_eq!(&first, b"WouldBlock\n");
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all("中".as_bytes())
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let mut rest = String::new();
+    observer.read_to_string(&mut rest).unwrap();
+    assert_eq!(rest, "228 184 173\n");
+}
+
+#[test]
+fn pending_stream_failure_reports_the_imported_call_site() {
+    let p = Project::new("co-import-stream");
+    let src = "import {read} from './input'\nfn reader() => read()";
+    for name in ["pollStdinByte", "awaitStdinByte"] {
+        let import = if name == "pollStdinByte" {
+            "import {pollStdinByte} from 'std.io'"
+        } else {
+            ""
+        };
+        p.write(
+            "input.jx",
+            &format!("{import}\nexport fn read() {{defer print(42);\n{name}(0);return 0}}"),
+        );
+        let out = command(&p, src, &["reader"])
+            .stdin(fs::File::open(p.0.join("input.jx")).unwrap())
+            .output()
+            .unwrap();
+        assert_eq!(out.stdout, b"42\n");
+        failure(out, &format!("input.jx:3:1: {name}: expected a pipe"));
+    }
+}
+
+#[test]
+fn coroutine_poll_checks_limits_timeouts_and_cleanup_without_blocking() {
+    let p = Project::new("co-input-limits");
+    let (reader, _writer) = pipe().unwrap();
+    let src = r#"
+import {pollStdinByte as poll} from "std.io"
+fn work(){
+    try { poll(-1) } catch(e) { print(e) }
+    try { poll(60001) } catch(e) { print(e) }
+    try { poll(true) } catch(e) { print(e) }
+    print(poll(0),poll(5))
+    defer poll(10)
+    return 0
+}
+"#;
+    let out = command(&p, src, &["work"]).stdin(reader).output().unwrap();
+    let limit = "pollStdinByte: timeout must be 0..60000 ms";
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        format!("{limit}\n{limit}\npollStdinByte expects an i32\n-2 -2\n")
+    );
+    failure(out, "pollStdinByte cannot wait during coroutine cleanup");
+}

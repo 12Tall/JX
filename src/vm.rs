@@ -1900,7 +1900,7 @@ struct Runtime<'a> {
 impl<'vm> Runtime<'vm> {
     // Deferred expressions resolve through Op::Call, while direct imports
     // use Op::Builtin. Both must obey the same scheduling boundary.
-    fn network_request(
+    fn builtin_request(
         &self,
         f: Builtin,
         args: &[Value],
@@ -1908,6 +1908,14 @@ impl<'vm> Runtime<'vm> {
         pos: Pos,
         cooperative: bool,
     ) -> Result<Option<coroutines::Request>> {
+        if self.running_tasks && f == Builtin::PollStdinByte {
+            f.check(args.len(), named, pos)?;
+            let ms = crate::stdlib::process::poll_timeout(args, pos)?;
+            if !cooperative {
+                return Err(pos.error("pollStdinByte cannot wait during coroutine cleanup"));
+            }
+            return Ok(Some(coroutines::Request::poll_stdin(ms)));
+        }
         let Builtin::Net(op) = f else { return Ok(None) };
         if self.running_tasks && !cooperative && op.may_wait() {
             return Err(pos.error("network waits cannot run during coroutine cleanup"));
@@ -2420,7 +2428,7 @@ impl<'vm> Runtime<'vm> {
                 Op::Builtin(f, argc, named) => {
                     let base = stack.len() - argc;
                     if let Some(request) =
-                        self.network_request(*f, &stack[base..], *named, *pos, cooperative)?
+                        self.builtin_request(*f, &stack[base..], *named, *pos, cooperative)?
                     {
                         stack.truncate(base);
                         return Ok(Some((request, *pos)));
@@ -2584,7 +2592,7 @@ impl<'vm> Runtime<'vm> {
                                 );
                             }
                             let base = stack.len() - site.argc;
-                            if let Some(request) = self.network_request(
+                            if let Some(request) = self.builtin_request(
                                 f,
                                 &stack[base..],
                                 site.named.is_some(),

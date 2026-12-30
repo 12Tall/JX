@@ -37,7 +37,7 @@ mod stream {
 pub(in crate::vm) enum Operation {
     Network(crate::stdlib::net::Transfer),
     Sleep,
-    Read,
+    Read(&'static str),
     Write(u8),
 }
 
@@ -73,6 +73,7 @@ impl Events {
         tasks: &mut [Task<'_>],
         ready: &mut VecDeque<usize>,
         undo: &ArrayConstraintUndo,
+        active: &mut usize,
     ) -> Result<()> {
         while let Some(first) = self.pending.front() {
             let mut until = first.until;
@@ -83,10 +84,11 @@ impl Events {
                 let result = self
                     .attempt(&event, &mut blocked, &mut sockets, undo)
                     .map_err(|e| {
+                        *active = tasks[event.id].frames.as_ref().unwrap().frame.source;
                         let name = if let Operation::Network(job) = &event.op {
                             job.name()
-                        } else if matches!(event.op, Operation::Read) {
-                            "awaitStdinByte"
+                        } else if let Operation::Read(name) = event.op {
+                            name
                         } else {
                             "awaitStdoutByte"
                         };
@@ -112,7 +114,9 @@ impl Events {
             if let Err(e) = stream::wait(streams, &sockets, millis)
                 && e.kind() != io::ErrorKind::Interrupted
             {
-                return Err(self.pending[0].pos.error(format!("coroutine poll: {e}")));
+                let event = &self.pending[0];
+                *active = tasks[event.id].frames.as_ref().unwrap().frame.source;
+                return Err(event.pos.error(format!("coroutine poll: {e}")));
             }
         }
         Ok(())
@@ -141,7 +145,13 @@ impl Events {
                 return Ok(expired.then_some(Value::Null));
             }
             Operation::Sleep => return Ok(expired.then_some(Value::Bool(true))),
-            Operation::Read => 0,
+            Operation::Read(_) => {
+                // Another task can open the screen while this read is pending.
+                if crate::stdlib::tui::is_open() {
+                    return Err(io::Error::other("screen is open; use readEvent"));
+                }
+                0
+            }
             Operation::Write(byte) => byte,
         };
         let output = matches!(event.op, Operation::Write(_));

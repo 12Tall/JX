@@ -1,0 +1,28 @@
+// Issue #83. Run with jx run or build a standalone executable.
+// Each row reports scalar count, forward ns, paired forward/reverse ns,
+// and checksums. Doubling the input should roughly double both timings.
+import { monotonicNanos as tick } from "std.time"
+
+let s = ""
+let t = ""
+for i in 0..1000 {
+    s += "第1234行内容\n"
+    t += "\n容内行4321第"
+}
+for size in 0..3 {
+    let hits = 0
+    let mismatches = 0
+    const start = tick()
+    for i in 0..s.length {
+        if s[i] == "第" { hits++ }
+    }
+    const middle = tick()
+    for i in 0..s.length {
+        if s[i] != t[t.length - 1 - i] { mismatches++ }
+    }
+    const end = tick()
+    print(s.length, middle - start, end - middle, hits, mismatches)
+    if hits * 9 != s.length || mismatches != 0 { throw "incorrect string index" }
+    s += s
+    t += t
+}

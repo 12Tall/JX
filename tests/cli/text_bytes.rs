@@ -8,6 +8,49 @@ fn checked(p: &Project, source: &str) -> Output {
 }
 
 #[test]
+fn string_indexing_tracks_scalar_boundaries_across_seeks_and_replacements() {
+    // Issue #83. Grow by doubling so that building the input is linear too.
+    let source = r#"
+        let s = "aé中🙂é"
+        for i in 0..12 { s += s }
+        let hits = 0
+        for i in 0..s.length {
+            if s[i] == "🙂" { hits++ }
+        }
+        print(s.length, hits, "e" + s[24575] == "é", s[0], s[3], s[3], s[2], s[1])
+
+        // Alternate a forward and a backward cursor, even across an empty
+        // slice at the exclusive end. Only the combining mark differs.
+        let t = "!e🙂中éa"
+        for i in 0..12 { t += t }
+        let different = 0
+        print(t.slice(t.length, t.length) == "")
+        for i in 0..s.length {
+            if s[i] != t[t.length - 1 - i] { different++ }
+        }
+        print(different, t[0], t[1], t[2], t.slice(1, 4))
+        const alias = s
+        s = "x" + "🙂乙"
+        print(s[2], alias[2], s[1], s.slice(3, 3) == "", s[0])
+
+        // Consecutive temporary strings can reuse the same heap address.
+        fn read(text: string): string { return (text + "!")[2] }
+        for i in 0..6 { print(read(i % 2 == 0 ? "🙂中A" : "xéB")) }
+    "#;
+    let expected = concat!(
+        "24576 4096 true a 🙂 🙂 中 é\ntrue\n4096 ! e 🙂 e🙂中\n",
+        "乙 中 🙂 true x\nA\nB\nA\nB\nA\nB\n"
+    );
+    let p = Project::new("text-index");
+    assert_eq!(success(checked(&p, source)), expected);
+    #[cfg(unix)]
+    assert_eq!(
+        success(c_export::matches_vm("c-text-index", source)),
+        expected
+    );
+}
+
+#[test]
 fn scalar_search_split_and_replacement_preserve_empty_fields() {
     let p = Project::new("text-scalars");
     let source = r#"

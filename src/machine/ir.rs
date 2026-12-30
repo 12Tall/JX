@@ -283,6 +283,7 @@ fn kind(t: &Type, pos: Pos) -> Result<Kind> {
         Type::Lease => Ok(Kind::Lease),
         Type::TaskSlot => Ok(Kind::Endpoint),
         Type::Ticket => Ok(Kind::Ticket),
+        Type::Process => Err(pos.error("process handle requires the VM")),
         Type::Socket => Err(pos.error("std.net requires the VM")),
         Type::Regex => Err(pos.error("std.regex requires the VM")),
         Type::Device => Err(pos.error("std.device requires the VM")),

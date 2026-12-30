@@ -5,7 +5,7 @@ mod render;
 use super::elementary;
 use render::{MAX_COLS, MAX_ROWS, MAX_TEXT, Result, layout};
 mod screen;
-pub(crate) use screen::close;
+pub(crate) use screen::{close, is_open};
 
 use super::Builtin;
 use crate::lexer::{Pos, Result as VmResult};

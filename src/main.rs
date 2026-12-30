@@ -602,6 +602,7 @@ fn main() -> ExitCode {
         cli(&args, json)
     })();
     stdlib::tui::close();
+    stdlib::process::close_all();
     match result {
         Ok(()) => ExitCode::from(stdlib::fs::exit_code()),
         Err(message) => {

@@ -217,6 +217,8 @@ pub struct PatternBinding {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum PairValue {
+    Process,
+    ExitCode,
     Text,
     ByteLength,
 }

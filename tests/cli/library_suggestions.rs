@@ -212,7 +212,7 @@ fn names_that_are_taken_or_out_of_place_add_no_import() {
     let sources = ["print(tex|)", "print(|)"].map(String::from);
     let results = ask(&p, "{}", "completion", &sources);
     assert_eq!(items(&results[0], "readText").len(), 1);
-    assert_eq!(results[1].matches("additionalTextEdits").count(), 188);
+    assert_eq!(results[1].matches("additionalTextEdits").count(), 195);
     let places = [
         "const o = { a: 1 }\no.|",
         "import { | } from \"std.math\"",

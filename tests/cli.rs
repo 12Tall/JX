@@ -132,6 +132,9 @@ mod parallel;
 #[path = "cli/platform.rs"]
 mod platform;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[path = "cli/process_io.rs"]
+mod process_io;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #[path = "cli/protobuf.rs"]
 mod protobuf;
 #[path = "cli/rangeloan.rs"]

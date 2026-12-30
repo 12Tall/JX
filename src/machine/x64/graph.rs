@@ -126,7 +126,7 @@ impl Code {
         self.here(text)
     }
 
-    pub(super) fn emit_graph(&mut self) -> Result<(), String> {
+    pub(super) fn emit_graph(&mut self, cursors: Option<u32>) -> Result<(), String> {
         if !self.text.checks.is_empty() {
             for at in std::mem::take(&mut self.text.checks) {
                 self.here(at)?;
@@ -164,6 +164,15 @@ impl Code {
         let next = self.bytes.len();
         self.emit(&[0x45, 0x85, 0xed, 0x75, 1, 0xc3]);
         self.emit(&[0x44, 0x89, 0xeb, 0x44, 0x8b, 0x2b]); // pop ebx
+        if let Some(base) = cursors {
+            // Invalidate before address reuse, even for children of aggregates.
+            self.data_address(7, base);
+            self.emit(&[0x48, 0x8d, 0x43, 12]); // rax = payload
+            for offset in [0, 16] {
+                self.emit(&[0x48, 0x39, 0x47, offset]); // cmp [rdi+offset],rax
+                self.emit(&[0x75, 8, 0x48, 0xc7, 0x47, offset, 0, 0, 0, 0]);
+            }
+        }
         self.children(true)?;
         // Only embedded library services pack small graph nodes. Return
         // their page to the ordinary free list when its last slot dies.

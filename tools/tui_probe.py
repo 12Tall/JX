@@ -88,6 +88,72 @@ def terminal(args, directory, env, error, exit_code):
         os.close(slave)
 
 
+def child_and_input(jx):
+    source = IMPORT + """
+import {spawnProcess, tryWait} from "std.os"
+import {pollStdinByte} from "std.io"
+const child, err = spawnProcess("/bin/sleep", ["15"])
+if err != null { throw err }
+openScreen(false)
+try { pollStdinByte(0) } catch (e) { drawFrame(e) }
+const key = readEvent(3000).key
+const _, status = tryWait(child)
+closeScreen()
+print(key, status)
+"""
+    with session(jx, False, "child-key", source) as con:
+        con.until(b"screen is open")
+        con.send("中".encode())
+        con.until(EXIT)
+        assert con.until(b"\n").strip() == "中 WouldBlock".encode()
+
+
+def coroutine_child_and_input(jx):
+    # Keep the screen in one task and the child in an imported task. Only
+    # send input after both have started and the parent has observed the child.
+    with TemporaryDirectory() as directory:
+        (Path(directory) / "worker.jx").write_text("""
+import {spawnProcess, tryWait, closeProcess} from "std.os"
+import {drawFrame} from "std.tui"
+export fn run() {
+    const child, err = spawnProcess("/bin/sleep", ["15"])
+    if err != null { throw err }
+    defer closeProcess(child)
+    sleepMs(1)
+    const _, status = tryWait(child)
+    if status == "WouldBlock" { drawFrame("running") }
+    awaitTask(0)
+    return 0
+}
+""", encoding="utf-8")
+        (Path(directory) / "main.jx").write_text(IMPORT + """
+import {run as worker} from "./worker"
+import {pollStdinByte} from "std.io"
+fn screen() {
+    openScreen(false)
+    try { pollStdinByte(0) } catch (e) { drawFrame(e) }
+    try { awaitStdinByte(0) } catch (e) { drawFrame(e) }
+    while true {
+        const event = readEvent(0)
+        if event.kind == "key" {
+            closeScreen()
+            print(event.key)
+            return 0
+        }
+        sleepMs(5)
+    }
+}
+""", encoding="utf-8")
+        args = [jx, "run", "main.jx", "--coroutines", "screen", "worker"]
+        with terminal(args, directory, None, False, 0) as con:
+            con.until(b"pollStdinByte")
+            con.until(b"awaitStdinByte")
+            con.until(b"running")
+            con.send("中".encode())
+            con.until(EXIT)
+            assert con.until(b"\n").strip() == "中".encode()
+
+
 def events(launch):
     program = '''
 const info = terminalInfo()
@@ -276,6 +342,8 @@ def projections(jx):
 if __name__ == "__main__":
     binary = str(Path(sys.argv[1]).resolve())
     extended = "--extended" in sys.argv[2:]
+    child_and_input(binary)
+    coroutine_child_and_input(binary)
     for standalone, name in [(False, "VM"), (True, "Standalone ELF")]:
         launch = partial(session, binary, standalone)
         events(launch)

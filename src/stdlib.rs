@@ -21,6 +21,7 @@ pub(crate) mod industrial;
 pub(crate) mod net;
 pub(crate) mod numeric;
 mod ops;
+pub(crate) mod process;
 pub(crate) mod regex;
 mod system;
 #[cfg(all(
@@ -80,6 +81,13 @@ pub(crate) enum Builtin {
     MonotonicNanos,
     SecureI32,
     RunProcess,
+    SpawnProcess,
+    TryWait,
+    ReadOutput,
+    ReadErrorOutput,
+    Kill,
+    CloseProcess,
+    PollStdinByte,
     JoinPath,
     ReadStdin,
     WriteStdout,
@@ -198,9 +206,20 @@ pub(crate) fn lookup(module: &str) -> Option<StandardModule> {
             RemoveDir,
             ReadDir,
         ]),
-        "std.os" => Builtins(&[CurrentDir, GetEnv, ProcessId, RunProcess]),
+        "std.os" => Builtins(&[
+            CurrentDir,
+            GetEnv,
+            ProcessId,
+            RunProcess,
+            SpawnProcess,
+            TryWait,
+            ReadOutput,
+            ReadErrorOutput,
+            Kill,
+            CloseProcess,
+        ]),
         "std.path" => Builtins(&[JoinPath]),
-        "std.io" => Builtins(&[ReadStdin, WriteStdout, WriteStderr]),
+        "std.io" => Builtins(&[ReadStdin, PollStdinByte, WriteStdout, WriteStderr]),
         "std.process" => Builtins(&[ArgCount, Arg, SetExitCode]),
         "std.compare" => Builtins(&[DeepEqual]),
         "std.math" => Builtins(&[
@@ -291,10 +310,27 @@ pub(crate) fn lookup(module: &str) -> Option<StandardModule> {
 }
 
 impl Builtin {
+    pub(crate) fn vm_process_io(self) -> bool {
+        matches!(
+            self,
+            Self::SpawnProcess
+                | Self::TryWait
+                | Self::ReadOutput
+                | Self::ReadErrorOutput
+                | Self::Kill
+                | Self::CloseProcess
+                | Self::PollStdinByte
+        )
+    }
+
     pub(crate) fn pair(self) -> Option<crate::syntax::PairValue> {
         use crate::syntax::PairValue;
         match self {
-            Self::ReadText
+            Self::SpawnProcess => Some(PairValue::Process),
+            Self::TryWait => Some(PairValue::ExitCode),
+            Self::ReadOutput
+            | Self::ReadErrorOutput
+            | Self::ReadText
             | Self::JoinPath
             | Self::ReadStdin
             | Self::Arg
@@ -341,8 +377,16 @@ impl Builtin {
             | Self::CurrentDir => "file system",
             Self::GetEnv => "environment",
             Self::ProcessId | Self::ArgCount | Self::Arg | Self::SetExitCode => "process",
-            Self::RunProcess => "child process",
-            Self::ReadStdin | Self::WriteStdout | Self::WriteStderr => "standard streams",
+            Self::RunProcess
+            | Self::SpawnProcess
+            | Self::TryWait
+            | Self::ReadOutput
+            | Self::ReadErrorOutput
+            | Self::Kill
+            | Self::CloseProcess => "child process",
+            Self::PollStdinByte | Self::ReadStdin | Self::WriteStdout | Self::WriteStderr => {
+                "standard streams"
+            }
             Self::UnixMillis | Self::MonotonicNanos => "clock",
             Self::SecureI32 => "OS random",
             _ => return None,
@@ -372,6 +416,13 @@ impl Builtin {
             Self::SecureI32 => "secureI32",
             Self::ProcessId => "processId",
             Self::RunProcess => "runProcess",
+            Self::SpawnProcess => "spawnProcess",
+            Self::TryWait => "tryWait",
+            Self::ReadOutput => "readOutput",
+            Self::ReadErrorOutput => "readErrorOutput",
+            Self::Kill => "kill",
+            Self::CloseProcess => "closeProcess",
+            Self::PollStdinByte => "pollStdinByte",
             Self::WriteTextNew => "writeTextNew",
             Self::ReplaceTextIfUnchanged => "replaceTextIfUnchanged",
             Self::JoinPath => "joinPath",
@@ -509,11 +560,25 @@ impl Builtin {
             | Self::WriteStdout
             | Self::WriteStderr => (&[String], Type::Array(Box::new(String), 2)),
             Self::CurrentDir => (&[], Type::Array(Box::new(String), 2)),
-            Self::RunProcess => {
+            Self::TryWait => (&[Type::Process], Type::Dynamic),
+            Self::ReadOutput | Self::ReadErrorOutput => {
+                (&[Type::Process, I32], Type::Array(Box::new(String), 2))
+            }
+            Self::Kill => (&[Type::Process, Bool], Bool),
+            Self::CloseProcess => (&[Type::Process], Bool),
+            Self::PollStdinByte => (&[I32], I32),
+            Self::RunProcess | Self::SpawnProcess => {
                 static INPUTS: std::sync::LazyLock<[Type; 2]> = std::sync::LazyLock::new(|| {
                     [Type::String, Type::DynArray(Box::new(Type::String))]
                 });
-                (&*INPUTS, Type::Array(Box::new(String), 2))
+                (
+                    &*INPUTS,
+                    if self == Self::SpawnProcess {
+                        Type::Dynamic
+                    } else {
+                        Type::Array(Box::new(String), 2)
+                    },
+                )
             }
             Self::UnixMillis | Self::MonotonicNanos => (&[], I64),
             Self::SecureI32 | Self::ProcessId | Self::ArgCount => (&[], I32),
@@ -628,7 +693,11 @@ impl Builtin {
             | Self::CurrentDir
             | Self::ProcessId
             | Self::ArgCount => "no arguments",
-            Self::RunProcess => "a string path and a string[] argument list",
+            Self::TryWait | Self::CloseProcess => "a process",
+            Self::ReadOutput | Self::ReadErrorOutput => "a process and an i32 limit",
+            Self::Kill => "a process and a bool",
+            Self::PollStdinByte => "an i32",
+            Self::RunProcess | Self::SpawnProcess => "a string path and a string[] argument list",
             Self::DeepEqual => "two values",
             #[cfg(feature = "c-abi-probe")]
             Self::ProbeMix => "an i32, an i64 and an i32",
@@ -700,6 +769,9 @@ impl Builtin {
     ) -> Result<Value> {
         use Value::{Bool, Int, Long, Number, Text, ULong};
         self.check(args.len(), named, pos)?;
+        if self.vm_process_io() {
+            return process::call(self, args, pos, undo);
+        }
         if let Self::Regex(op) = self {
             return op.call(args, pos, undo);
         }
@@ -957,6 +1029,15 @@ impl Builtin {
         let checked = |call: String| format!("{call}.unwrap_or_else(|e| fail({location}, e))");
         let text = |call| format!("Rc::<str>::from({})", checked(call));
         Ok(match self {
+            Self::SpawnProcess
+            | Self::TryWait
+            | Self::ReadOutput
+            | Self::ReadErrorOutput
+            | Self::Kill
+            | Self::CloseProcess
+            | Self::PollStdinByte => {
+                return Err(pos.error(format!("{} requires the VM", self.name())));
+            }
             Self::Net(_) => return Err(pos.error("std.net requires the VM")),
             Self::Industrial(_) => return Err(pos.error("industrial module requires the VM")),
             Self::Tui(_) => return Err(pos.error("std.tui requires the VM")),
