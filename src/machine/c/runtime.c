@@ -62,7 +62,13 @@ JXRT int32_t jxrt_exit;
 static int jxrt_state;
 
 /* Managed values are counted. A negative count marks a constant. */
-typedef struct { int64_t refs; uint32_t bytes, chars; const char *data; } jxrt_text;
+typedef struct {
+    int64_t refs;
+    uint32_t bytes, chars;
+    const char *data;
+    int32_t scalar;
+    uint32_t offset;
+} jxrt_text;
 enum { JXRT_I32, JXRT_I64, JXRT_U64, JXRT_F64, JXRT_BOOL, JXRT_TEXT, JXRT_ARRAY, JXRT_RECORD };
 /* JXRT_GRAPH: some write could make a value contain itself. The link is only
    in use while such a write is checked. */
@@ -546,6 +552,8 @@ JXRT jxrt_text *jxrt_text_new(const char *a, size_t n, const char *b, size_t m) 
     s->bytes = (uint32_t)(n + m);
     s->chars = jxrt_chars(data, n + m);
     s->data = data;
+    s->scalar = 0;
+    s->offset = 0;
     return s;
 }
 JXRT jxrt_text *jxrt_concat(const jxrt_text *a, const jxrt_text *b) {
@@ -561,10 +569,22 @@ JXRT bool jxrt_same_text(const jxrt_text *a, const jxrt_text *b) {
     return a->bytes == b->bytes && !memcmp(a->data, b->data, a->bytes);
 }
 /* Bounds, counted in Unicode scalars, are checked by the caller. */
-JXRT jxrt_text *jxrt_slice(const jxrt_text *s, int32_t from, int32_t to) {
+JXRT jxrt_text *jxrt_slice(jxrt_text *s, int32_t from, int32_t to) {
+    if (s->bytes == s->chars) return jxrt_text_new(s->data + from, to - from, NULL, 0);
     uint32_t at = 0, first;
     int32_t i = 0;
+    /* Start from the nearer of the cursor and the beginning. */
+    if (s->scalar - from <= from) {
+        i = s->scalar;
+        at = s->offset;
+        while (i > from) {
+            do { at--; } while (((unsigned char)s->data[at] & 0xC0) == 0x80);
+            i--;
+        }
+    }
     while (i < from) { at++; while (at < s->bytes && ((unsigned char)s->data[at] & 0xC0) == 0x80) at++; i++; }
+    s->scalar = from;
+    s->offset = at;
     first = at;
     while (i < to) { at++; while (at < s->bytes && ((unsigned char)s->data[at] & 0xC0) == 0x80) at++; i++; }
     return jxrt_text_new(s->data + first, at - first, NULL, 0);

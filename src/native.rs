@@ -2306,11 +2306,11 @@ fn set_global<T>(slot: &RefCell<Option<T>>, value: T, pos: &str, name: &str) {
 fn check_length(len: usize, pos: &str) -> i32 {
     i32::try_from(len).unwrap_or_else(|_| fail(pos, "length out of range"))
 }
-fn str_len(s: &str, pos: &str) -> i32 {
-    check_length(s.chars().count(), pos)
+fn str_len(s: &Rc<str>, pos: &str) -> i32 {
+    check_length(text_index::length(s), pos)
 }
-fn str_index(s: &str, i: i32, pos: &str) -> std::rc::Rc<str> {
-    let c = usize::try_from(i).ok().and_then(|i| s.chars().nth(i))
+fn str_index(s: &Rc<str>, i: i32, pos: &str) -> std::rc::Rc<str> {
+    let c = usize::try_from(i).ok().and_then(|i| text_index::at(s, i))
         .unwrap_or_else(|| fail(pos, "index out of bounds"));
     char_string(c)
 }
@@ -3005,6 +3005,9 @@ pub fn generate_with_diagnostics(
     let prepared = prepare(graph)?;
     let defs = &prepared.defs;
     let mut code = String::from(RUNTIME);
+    code.push_str("mod text_index {\n");
+    code.push_str(include_str!("value/text_index.rs"));
+    code.push_str("}\n");
     if let Some(header) = header {
         writeln!(
             code,
